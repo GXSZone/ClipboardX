@@ -292,7 +292,8 @@ fn stage_verified_artifact(
 }
 
 /// Atomically replaces `target_binary` with `staged_binary`, preserving a `.old` backup,
-/// preserving Unix executable permission bits, and rolling back automatically on write failure.
+/// applying Unix executable permission bits *before* moving the replacement into place,
+/// and reporting explicit rollback status when replacement fails.
 pub fn apply_atomic_binary_replacement(
     staged_binary: &Path,
     target_binary: &Path,
@@ -316,33 +317,69 @@ pub fn apply_atomic_binary_replacement(
     let backup_path = backup_path_for(target_binary);
     let _ = fs::remove_file(&backup_path);
 
-    let had_target = target_binary.exists();
+    apply_atomic_binary_replacement_with_ops(
+        staged_binary,
+        target_binary,
+        &backup_path,
+        original_mode,
+        || target_binary.exists(),
+        ensure_executable_permissions,
+        |from, to| fs::rename(from, to),
+        |staged, target, mode| match fs::rename(staged, target) {
+            Ok(()) => Ok(()),
+            Err(_) => copy_then_atomic_rename(staged, target, mode),
+        },
+        |backup, target| fs::rename(backup, target),
+    )?;
+    Ok(backup_path)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dependency-injected file operations enable deterministic cross-platform fault-injection tests for rollback paths"
+)]
+fn apply_atomic_binary_replacement_with_ops(
+    staged_binary: &Path,
+    target_binary: &Path,
+    backup_path: &Path,
+    original_mode: Option<u32>,
+    target_exists: impl Fn() -> bool,
+    mut prepare_permissions: impl FnMut(&Path, Option<u32>) -> Result<(), UpdaterError>,
+    mut stage_backup: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    mut install_replacement: impl FnMut(&Path, &Path, Option<u32>) -> std::io::Result<()>,
+    mut restore_backup: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), UpdaterError> {
+    // Apply executable permissions to the staged file BEFORE touching the live target so a
+    // permission failure never leaves the live installation displaced without rollback.
+    prepare_permissions(staged_binary, original_mode)?;
+
+    let had_target = target_exists();
     if had_target {
-        fs::rename(target_binary, &backup_path).map_err(|err| {
+        stage_backup(target_binary, backup_path).map_err(|err| {
             UpdaterError::Install(format!(
                 "cannot move current executable aside (check folder write permissions): {err}"
             ))
         })?;
     }
 
-    // Attempt same-volume atomic rename first; fall back to copying into a sibling temporary file
-    // followed by fsync and same-volume atomic rename so cross-filesystem swaps never tear.
-    let write_res = match fs::rename(staged_binary, target_binary) {
-        Ok(()) => Ok(()),
-        Err(_) => copy_then_atomic_rename(staged_binary, target_binary),
-    };
-
-    if let Err(err) = write_res {
-        if had_target && backup_path.exists() {
-            let _ = fs::rename(&backup_path, target_binary);
+    if let Err(err) = install_replacement(staged_binary, target_binary, original_mode) {
+        if had_target {
+            return match restore_backup(backup_path, target_binary) {
+                Ok(()) => Err(UpdaterError::Install(format!(
+                    "failed to install updated binary (restored previous executable): {err}"
+                ))),
+                Err(rb_err) => Err(UpdaterError::Install(format!(
+                    "failed to install updated binary ({err}); rollback from {} also failed ({rb_err}) — previous executable remains at backup path",
+                    backup_path.display()
+                ))),
+            };
         }
         return Err(UpdaterError::Install(format!(
             "failed to install updated binary: {err}"
         )));
     }
 
-    ensure_executable_permissions(target_binary, original_mode)?;
-    Ok(backup_path)
+    Ok(())
 }
 
 /// Cleans up leftover `.old` executable backups from a prior successful restart update.
@@ -557,7 +594,11 @@ fn backup_path_for(target: &Path) -> PathBuf {
     target.with_file_name(format!("{name}.old"))
 }
 
-fn copy_then_atomic_rename(staged_binary: &Path, target_binary: &Path) -> std::io::Result<()> {
+fn copy_then_atomic_rename(
+    staged_binary: &Path,
+    target_binary: &Path,
+    original_mode: Option<u32>,
+) -> std::io::Result<()> {
     let temp_target = unique_temp_target_path(target_binary);
     let _ = fs::remove_file(&temp_target);
 
@@ -572,6 +613,11 @@ fn copy_then_atomic_rename(staged_binary: &Path, target_binary: &Path) -> std::i
     if let Err(err) = copy_res {
         let _ = fs::remove_file(&temp_target);
         return Err(err);
+    }
+
+    if let Err(err) = ensure_executable_permissions(&temp_target, original_mode) {
+        let _ = fs::remove_file(&temp_target);
+        return Err(std::io::Error::other(err.to_string()));
     }
 
     if let Err(err) = fs::rename(&temp_target, target_binary) {
@@ -1089,5 +1135,160 @@ mod tests {
             assert_eq!(applied, Some(0o0755));
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn counterexample_binary_replacement_prepares_permissions_first_and_reports_rollback_status() {
+        let root = make_installer_test_dir("rollback_faults");
+        let target = root.join("clipboardx");
+        let staged = root.join("clipboardx.new");
+        let backup = root.join("clipboardx.old");
+        assert!(fs::write(&target, b"v1-live").is_ok());
+        assert!(fs::write(&staged, b"v2-staged").is_ok());
+
+        // Case 1: Permission setup fails BEFORE moving live binary -> live target untouched.
+        let perm_err = apply_atomic_binary_replacement_with_ops(
+            &staged,
+            &target,
+            &backup,
+            Some(0o755),
+            || target.exists(),
+            |_, _| Err(UpdaterError::Install("simulated chmod EPERM".to_owned())),
+            |from, to| fs::rename(from, to),
+            |from, to, _| fs::rename(from, to),
+            |from, to| fs::rename(from, to),
+        );
+        assert!(perm_err.is_err());
+        assert_eq!(fs::read(&target).ok().as_deref(), Some(&b"v1-live"[..]));
+        assert!(!backup.exists());
+
+        // Case 2: Install fails and rollback succeeds -> error states restored, live intact.
+        let restored_err = apply_atomic_binary_replacement_with_ops(
+            &staged,
+            &target,
+            &backup,
+            Some(0o755),
+            || target.exists(),
+            |_, _| Ok(()),
+            |from, to| fs::rename(from, to),
+            |_, _, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated install failure",
+                ))
+            },
+            |from, to| fs::rename(from, to),
+        );
+        let restored_msg = restored_err
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(restored_msg.contains("restored previous executable"));
+        assert_eq!(fs::read(&target).ok().as_deref(), Some(&b"v1-live"[..]));
+        assert!(!backup.exists());
+
+        // Case 3: Both install and rollback fail -> error reports rollback failure & backup path.
+        let double_err = apply_atomic_binary_replacement_with_ops(
+            &staged,
+            &target,
+            &backup,
+            Some(0o755),
+            || target.exists(),
+            |_, _| Ok(()),
+            |from, to| fs::rename(from, to),
+            |_, _, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated install failure",
+                ))
+            },
+            |_, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated rollback failure",
+                ))
+            },
+        );
+        let double_msg = double_err.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(
+            double_msg.contains("rollback from") && double_msg.contains("also failed"),
+            "double failure must report rollback failure and backup location: {double_msg}"
+        );
+        assert!(!target.exists());
+        assert_eq!(fs::read(&backup).ok().as_deref(), Some(&b"v1-live"[..]));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn property_binary_replacement_preserves_live_or_backup_across_all_fault_combinations() {
+        for had_target in [false, true] {
+            for fail_perm in [false, true] {
+                for fail_install in [false, true] {
+                    for fail_rollback in [false, true] {
+                        let root = make_installer_test_dir(&format!(
+                            "prop_{had_target}_{fail_perm}_{fail_install}_{fail_rollback}"
+                        ));
+                        let target = root.join("clipboardx");
+                        let staged = root.join("clipboardx.new");
+                        let backup = root.join("clipboardx.old");
+                        if had_target {
+                            assert!(fs::write(&target, b"v1-old").is_ok());
+                        }
+                        assert!(fs::write(&staged, b"v2-new").is_ok());
+
+                        let res = apply_atomic_binary_replacement_with_ops(
+                            &staged,
+                            &target,
+                            &backup,
+                            Some(0o755),
+                            || target.exists(),
+                            |_, _| {
+                                if fail_perm {
+                                    Err(UpdaterError::Install("chmod err".to_owned()))
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                            |from, to| fs::rename(from, to),
+                            |from, to, _| {
+                                if fail_install {
+                                    Err(std::io::Error::other("install err"))
+                                } else {
+                                    fs::rename(from, to)
+                                }
+                            },
+                            |from, to| {
+                                if fail_rollback {
+                                    Err(std::io::Error::other("rollback err"))
+                                } else {
+                                    fs::rename(from, to)
+                                }
+                            },
+                        );
+
+                        if !fail_perm && !fail_install {
+                            assert!(res.is_ok());
+                            assert_eq!(fs::read(&target).ok().as_deref(), Some(&b"v2-new"[..]));
+                        } else {
+                            assert!(res.is_err());
+                            if had_target {
+                                // Either target still holds v1-old, or backup holds v1-old and error explicitly says so.
+                                let live_ok =
+                                    fs::read(&target).ok().as_deref() == Some(&b"v1-old"[..]);
+                                let backup_ok =
+                                    fs::read(&backup).ok().as_deref() == Some(&b"v1-old"[..]);
+                                assert!(live_ok || backup_ok);
+                                if !live_ok {
+                                    let msg = res.err().map(|e| e.to_string()).unwrap_or_default();
+                                    assert!(msg.contains("also failed"));
+                                }
+                            }
+                        }
+                        let _ = fs::remove_dir_all(&root);
+                    }
+                }
+            }
+        }
     }
 }
