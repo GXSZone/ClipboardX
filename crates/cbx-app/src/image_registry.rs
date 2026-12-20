@@ -270,16 +270,44 @@ impl BoundedImageLruCache {
     }
 }
 
+/// Resolved bytes for a full-resolution preview request together with whether the returned bytes
+/// represent the authoritative image (`true`) or a transient thumbnail fallback (`false`) when
+/// `blob_ref` existed but could not be read.
+#[derive(Debug, PartialEq, Eq)]
+struct ResolvedFullImageBytes {
+    bytes: Vec<u8>,
+    is_full_res: bool,
+}
+
 /// Resolves full-resolution image bytes for the main preview canvas, prioritizing `blob_ref`
-/// and falling back to `thumb_ref` only when the full blob is absent or unreadable.
+/// and falling back to `thumb_ref` only when the full blob is absent or unreadable. When
+/// `blob_ref` is present yet temporarily unreadable, the returned fallback carries
+/// `is_full_res = false` so callers never poison the full-resolution cache with a thumbnail.
 fn resolve_full_image_bytes(
     blob_ref: Option<&str>,
     thumb_ref: Option<&str>,
     mut load_blob: impl FnMut(&str) -> Option<Vec<u8>>,
-) -> Option<Vec<u8>> {
-    blob_ref
-        .and_then(&mut load_blob)
-        .or_else(|| thumb_ref.and_then(load_blob))
+) -> Option<ResolvedFullImageBytes> {
+    if let Some(primary) = blob_ref {
+        if let Some(bytes) = load_blob(primary) {
+            return Some(ResolvedFullImageBytes {
+                bytes,
+                is_full_res: true,
+            });
+        }
+        return thumb_ref
+            .and_then(load_blob)
+            .map(|bytes| ResolvedFullImageBytes {
+                bytes,
+                is_full_res: false,
+            });
+    }
+    thumb_ref
+        .and_then(load_blob)
+        .map(|bytes| ResolvedFullImageBytes {
+            bytes,
+            is_full_res: true,
+        })
 }
 
 impl AppRuntime {
@@ -553,13 +581,26 @@ impl AppRuntime {
         let orig_w = meta["width"].as_u64().unwrap_or(0) as u32;
         let orig_h = meta["height"].as_u64().unwrap_or(0) as u32;
 
-        let bytes = resolve_full_image_bytes(
+        let resolved = resolve_full_image_bytes(
             item.primary_blob_ref(),
             item.summary.thumb_ref.as_deref(),
             |hash| self.engine.load_blob_png(hash).ok(),
         )?;
-        let entry = self.prepare_gpu_bounded_png(bytes, orig_w, orig_h, FULL_GPU_MAX_EDGE, true);
-        self.insert_full_image_cache(id, entry.clone());
+        let max_edge = if resolved.is_full_res {
+            FULL_GPU_MAX_EDGE
+        } else {
+            THUMB_GPU_MAX_EDGE
+        };
+        let entry = self.prepare_gpu_bounded_png(
+            resolved.bytes,
+            orig_w,
+            orig_h,
+            max_edge,
+            resolved.is_full_res,
+        );
+        if entry.is_full_res {
+            self.insert_full_image_cache(id, entry.clone());
+        }
         Some(entry)
     }
 
@@ -693,9 +734,9 @@ mod tests {
     }
 
     #[test]
-    fn resolve_full_image_bytes_prefers_blob_ref_and_falls_back_to_thumb_ref() {
+    fn resolve_full_image_bytes_prefers_blob_ref_and_marks_transient_thumb_fallback() {
         let mut requested = Vec::new();
-        let bytes = resolve_full_image_bytes(Some("full_hash"), Some("thumb_hash"), |hash| {
+        let resolved = resolve_full_image_bytes(Some("full_hash"), Some("thumb_hash"), |hash| {
             requested.push(hash.to_owned());
             match hash {
                 "full_hash" => Some(b"FULL-PNG".to_vec()),
@@ -703,7 +744,13 @@ mod tests {
                 _ => None,
             }
         });
-        assert_eq!(bytes.as_deref(), Some(b"FULL-PNG".as_slice()));
+        assert_eq!(
+            resolved,
+            Some(ResolvedFullImageBytes {
+                bytes: b"FULL-PNG".to_vec(),
+                is_full_res: true,
+            })
+        );
         assert_eq!(requested, vec!["full_hash".to_owned()]);
 
         let mut fallback_requested = Vec::new();
@@ -711,7 +758,13 @@ mod tests {
             fallback_requested.push(hash.to_owned());
             (hash == "thumb_hash").then(|| b"THUMB-PNG".to_vec())
         });
-        assert_eq!(fallback.as_deref(), Some(b"THUMB-PNG".as_slice()));
+        assert_eq!(
+            fallback,
+            Some(ResolvedFullImageBytes {
+                bytes: b"THUMB-PNG".to_vec(),
+                is_full_res: false,
+            })
+        );
         assert_eq!(
             fallback_requested,
             vec!["missing_full".to_owned(), "thumb_hash".to_owned()]
@@ -720,7 +773,13 @@ mod tests {
         let thumb_only = resolve_full_image_bytes(None, Some("thumb_hash"), |hash| {
             (hash == "thumb_hash").then(|| b"THUMB-ONLY".to_vec())
         });
-        assert_eq!(thumb_only.as_deref(), Some(b"THUMB-ONLY".as_slice()));
+        assert_eq!(
+            thumb_only,
+            Some(ResolvedFullImageBytes {
+                bytes: b"THUMB-ONLY".to_vec(),
+                is_full_res: true,
+            })
+        );
     }
 
     #[test]

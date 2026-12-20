@@ -123,18 +123,34 @@ impl SettingsView {
                         Ok((stats, restored_cfg_opt)) => {
                             view.runtime
                                 .apply_imported_cbx_preferences(stats.source_os, restored_cfg_opt);
-                            let key = if stats.config_imported {
-                                "settings.storage.cbx_import_with_config_ok"
+                            let msg = if stats.vault_skipped_duplicates > 0 {
+                                let key = if stats.config_imported {
+                                    "settings.storage.cbx_import_with_config_ok_with_vault_skipped"
+                                } else {
+                                    "settings.storage.cbx_import_ok_with_vault_skipped"
+                                };
+                                crate::t!(
+                                    key,
+                                    imported = stats.history_imported,
+                                    skipped = stats.history_skipped_duplicates,
+                                    vault = stats.vault_imported,
+                                    vault_skipped = stats.vault_skipped_duplicates
+                                )
+                                .into_owned()
                             } else {
-                                "settings.storage.cbx_import_ok"
+                                let key = if stats.config_imported {
+                                    "settings.storage.cbx_import_with_config_ok"
+                                } else {
+                                    "settings.storage.cbx_import_ok"
+                                };
+                                crate::t!(
+                                    key,
+                                    imported = stats.history_imported,
+                                    skipped = stats.history_skipped_duplicates,
+                                    vault = stats.vault_imported
+                                )
+                                .into_owned()
                             };
-                            let msg = crate::t!(
-                                key,
-                                imported = stats.history_imported,
-                                skipped = stats.history_skipped_duplicates,
-                                vault = stats.vault_imported
-                            )
-                            .into_owned();
                             view.refresh_tab_metrics(SettingsTab::StorageBackup);
                             view.set_storage_feedback(msg, false, false, cx);
                         }

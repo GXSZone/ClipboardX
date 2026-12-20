@@ -260,19 +260,28 @@ impl CoreEngine {
         Ok(updated)
     }
 
+    pub fn add_item_tags(
+        &mut self,
+        id: ClipItemId,
+        tags: Vec<String>,
+    ) -> Result<Vec<String>, ClipboardXError> {
+        let taxonomy = self.store.taxonomy();
+        let refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+        let _ = taxonomy.add_item_tags(id, &refs, current_unix_ms())?;
+        let final_tags = taxonomy.list_item_tags(id)?;
+        if !self.hot_index.update_tags(id, final_tags.clone()) && !final_tags.is_empty() {
+            self.upsert_hot_item_from_storage(id)?;
+        }
+        self.apply_effects(MutationEffects::TAGS_AND_EVICTION | MutationEffects::SNAPSHOT)?;
+        Ok(final_tags)
+    }
+
     pub fn add_item_tag(
         &mut self,
         id: ClipItemId,
         tag: impl AsRef<str>,
     ) -> Result<Vec<String>, ClipboardXError> {
-        let taxonomy = self.store.taxonomy();
-        taxonomy.add_item_tag(id, tag.as_ref(), current_unix_ms())?;
-        let tags = taxonomy.list_item_tags(id)?;
-        if !self.hot_index.update_tags(id, tags.clone()) && !tags.is_empty() {
-            self.upsert_hot_item_from_storage(id)?;
-        }
-        self.apply_effects(MutationEffects::TAGS_AND_EVICTION | MutationEffects::SNAPSHOT)?;
-        Ok(tags)
+        self.add_item_tags(id, vec![tag.as_ref().to_owned()])
     }
 
     pub fn remove_item_tag(

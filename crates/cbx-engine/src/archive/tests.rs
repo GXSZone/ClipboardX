@@ -508,3 +508,172 @@ fn counterexample_encrypted_export_reports_locked_vault_and_fails_closed_on_vaul
     let _ = fs::remove_dir_all(dir);
     Ok(())
 }
+
+#[test]
+fn counterexample_cbx_vault_restore_preserves_distinct_sites_with_same_title_and_username()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = temp_archive_dir("vault_distinct_sites")?;
+    let src_dir = dir.join("src");
+    let dst_dir = dir.join("dst");
+    fs::create_dir_all(&src_dir)?;
+    fs::create_dir_all(&dst_dir)?;
+
+    let src_history = open_test_history(&src_dir)?;
+    let src_vault = VaultService::new(
+        VaultStore::new(src_dir.join("vault.db")),
+        Arc::new(TestSecretStore),
+    );
+    src_vault.init_with_passphrase(b"vault-master-2026", false)?;
+    src_vault.create_entry(&VaultEntryDraft {
+        title: "Admin Portal".to_owned(),
+        username: "admin@example.com".to_owned(),
+        password: "prod-password-1".to_owned(),
+        login_url: "https://prod.example.com/login".to_owned(),
+        category: cbx_model::VaultCategory::Server,
+        totp_secret: String::new(),
+        note: "prod".to_owned(),
+        auto_submit: false,
+    })?;
+    src_vault.create_entry(&VaultEntryDraft {
+        title: "Admin Portal".to_owned(),
+        username: "admin@example.com".to_owned(),
+        password: "staging-password-2".to_owned(),
+        login_url: "https://staging.example.com/login".to_owned(),
+        category: cbx_model::VaultCategory::Server,
+        totp_secret: String::new(),
+        note: "staging".to_owned(),
+        auto_submit: false,
+    })?;
+
+    let cbx_path = dir.join("vault_sites.cbx");
+    let export_stats = CbxArchive::export_to_path(
+        &cbx_path,
+        &src_history,
+        Some(&src_vault),
+        Some(b"archive-pass-2026"),
+    )?;
+    assert_eq!(export_stats.vault_exported, 2);
+
+    let dst_history = open_test_history(&dst_dir)?;
+    let dst_vault = VaultService::new(
+        VaultStore::new(dst_dir.join("vault.db")),
+        Arc::new(TestSecretStore),
+    );
+    dst_vault.init_with_passphrase(b"vault-master-2026", false)?;
+
+    let import_stats = CbxArchive::import_from_path(
+        &cbx_path,
+        &dst_history,
+        Some(&dst_vault),
+        Some(b"archive-pass-2026"),
+    )?;
+    assert_eq!(import_stats.vault_imported, 2);
+    assert_eq!(import_stats.vault_skipped_duplicates, 0);
+    let restored = dst_vault.export_all_entries()?;
+    assert_eq!(restored.len(), 2);
+    let urls: HashSet<String> = restored.iter().map(|e| e.login_url.clone()).collect();
+    assert!(urls.contains("https://prod.example.com/login"));
+    assert!(urls.contains("https://staging.example.com/login"));
+
+    // Re-importing the exact same archive into the populated vault must skip both duplicates
+    // and report them accurately via `vault_skipped_duplicates`.
+    let repeat_stats = CbxArchive::import_from_path(
+        &cbx_path,
+        &dst_history,
+        Some(&dst_vault),
+        Some(b"archive-pass-2026"),
+    )?;
+    assert_eq!(repeat_stats.vault_imported, 0);
+    assert_eq!(repeat_stats.vault_skipped_duplicates, 2);
+    assert_eq!(dst_vault.export_all_entries()?.len(), 2);
+
+    let _ = fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[test]
+fn counterexample_cbx_import_missing_blob_leaves_zero_orphan_groups()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Read;
+
+    let dir = temp_archive_dir("missing_blob_no_groups")?;
+    let src_dir = dir.join("src");
+    let dst_dir = dir.join("dst");
+    fs::create_dir_all(&src_dir)?;
+    fs::create_dir_all(&dst_dir)?;
+
+    let src_history = open_test_history(&src_dir)?;
+    let gid = src_history
+        .taxonomy()
+        .create_group("ArchiveOnlyGroup", 1_700_000_000_000)?;
+    let png_bytes = b"\x89PNG\r\n\x1a\nfake-image-payload-for-missing-blob-test";
+    let blob_hash = src_history.blobs().put_bytes(png_bytes)?;
+    let rec = NewClipRecord {
+        content_hash: sha256_hex(png_bytes),
+        kind: cbx_model::ClipKind::Image,
+        subtype: cbx_model::SmartSubtype::Plain,
+        detected_lang: None,
+        preview_text: "Screenshot".to_owned(),
+        search_text: String::new(),
+        pinyin_index: String::new(),
+        thumb_ref: Some(blob_hash.clone()),
+        meta_json: r#"{"width":32,"height":32}"#.to_owned(),
+        source_app_name: Some("TestApp".to_owned()),
+        source_app_id: None,
+        byte_size: png_bytes.len() as u64,
+        timestamp_ms: 1_700_000_001_000,
+        formats: vec![cbx_storage::NewFormatRecord {
+            tier: cbx_model::FormatTier::Canonical,
+            os_kind: None,
+            format_name: cbx_model::CANONICAL_MIME_IMAGE_PNG.to_owned(),
+            inline_data: None,
+            blob_hash: Some(blob_hash),
+            byte_size: png_bytes.len() as u64,
+        }],
+    };
+    let clip_id = src_history.clips().upsert_item(&rec)?;
+    src_history.taxonomy().assign_group(clip_id, Some(gid))?;
+
+    let valid_cbx = dir.join("valid.cbx");
+    let export_stats = CbxArchive::export_to_path(&valid_cbx, &src_history, None, None)?;
+    assert_eq!(export_stats.groups_exported, 1);
+    assert_eq!(export_stats.blobs_exported, 1);
+
+    // Strip all `blobs/*` entries from the archive while keeping `manifest.json` and `payload.json`.
+    let truncated_cbx = dir.join("missing_blob.cbx");
+    {
+        let mut src_zip = ZipArchive::new(File::open(&valid_cbx)?)?;
+        let mut dst_zip = ZipWriter::new(File::create(&truncated_cbx)?);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for idx in 0..src_zip.len() {
+            let mut entry = src_zip.by_index(idx)?;
+            let name = entry.name().to_owned();
+            if name.starts_with("blobs/") {
+                continue;
+            }
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf)?;
+            dst_zip.start_file(&name, opts)?;
+            dst_zip.write_all(&buf)?;
+        }
+        dst_zip.finish()?;
+    }
+
+    let dst_history = open_test_history(&dst_dir)?;
+    let err = CbxArchive::import_from_path(&truncated_cbx, &dst_history, None, None);
+    assert!(
+        err.is_err(),
+        "archive missing a listed blob entry must fail import"
+    );
+    drop(dst_history);
+
+    // Reopen the target database and confirm zero groups were persisted before the error.
+    let reopened = open_test_history(&dst_dir)?;
+    assert!(
+        reopened.taxonomy().list_groups()?.is_empty(),
+        "failed .cbx import must not leave orphaned groups behind in SQLite"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+    Ok(())
+}

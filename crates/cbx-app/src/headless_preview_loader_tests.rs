@@ -1065,3 +1065,236 @@ fn counterexample_issue65_hover_preview_persists_independent_image_and_text_zoom
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
 }
+
+#[gpui_kit::test]
+fn counterexample_transient_full_blob_failure_does_not_poison_full_image_cache(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("transient_full_blob_fallback");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
+    runtime.update_config(|c| {
+        c.portable.smooth_collapse_animation = false;
+    });
+
+    // Build a 640x480 synthetic PNG larger than the 256px thumbnail edge so `primary_blob_ref`
+    // and `thumb_ref` are stored as two distinct CAS blobs.
+    let mut img_buf = image::RgbaImage::new(640, 480);
+    for (x, y, px_out) in img_buf.enumerate_pixels_mut() {
+        *px_out = image::Rgba([(x % 256) as u8, (y % 256) as u8, 128, 255]);
+    }
+    let mut png_bytes = Vec::new();
+    let encoded = image::DynamicImage::ImageRgba8(img_buf).write_to(
+        &mut std::io::Cursor::new(&mut png_bytes),
+        image::ImageFormat::Png,
+    );
+    assert!(encoded.is_ok(), "encode test PNG failed: {encoded:?}");
+
+    let img_event = CapturedClipboardEvent {
+        payload: ClipboardPayload::Image {
+            png_bytes,
+            width: 640,
+            height: 480,
+        },
+        native_formats: Vec::new(),
+        source_app_name: Some("Snipaste".to_owned()),
+        source_app_id: None,
+        source_window_title: None,
+        captured_at_ms: 1_700_000_700_000,
+    };
+    let img_res = runtime.engine.ingest_event(img_event);
+    assert!(img_res.is_ok(), "image ingest should succeed: {img_res:?}");
+    let Some(img_id) = img_res.ok().flatten() else {
+        panic!("expected image clip id");
+    };
+    let _ = runtime.engine.sync_barrier();
+
+    let cold_item = match runtime.engine.load_cold_clip(img_id) {
+        Ok(item) => item,
+        Err(err) => panic!("load_cold_clip failed: {err}"),
+    };
+    let Some(primary_hash) = cold_item.primary_blob_ref().map(str::to_owned) else {
+        panic!("expected primary_blob_ref for ingested PNG");
+    };
+    assert_ne!(
+        cold_item.summary.thumb_ref.as_deref(),
+        Some(primary_hash.as_str()),
+        "640x480 PNG should generate a distinct thumbnail blob"
+    );
+
+    let blobs_dir = runtime.data_dir.join("blobs");
+    let primary_blob_path = blobs_dir
+        .join(&primary_hash[..2])
+        .join(format!("{primary_hash}.blob"));
+    let hidden_blob_path = blobs_dir.join(format!("{primary_hash}.temporarily_unavailable"));
+    assert!(
+        primary_blob_path.is_file(),
+        "primary blob file should exist on disk before fault injection"
+    );
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(860.0), px(540.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+
+    // 1. Temporarily move the full-resolution blob aside while keeping the thumbnail intact, then
+    //    enter 1:1 full-image inspection.
+    assert!(std::fs::rename(&primary_blob_path, &hidden_blob_path).is_ok());
+    click_debug_selector(&mut vcx, "top-img-scale-chip", Modifiers::none());
+    redraw_headless(&mut vcx);
+
+    assert!(
+        !vcx.read(|cx| history.read(cx).test_cached_image_full_res()),
+        "thumbnail fallback must not mark the active preview as full resolution"
+    );
+    assert!(
+        runtime.cached_image_full(img_id).is_none(),
+        "thumbnail fallback must never be inserted into full_image_cache"
+    );
+
+    // 2. Restore the full-resolution blob on disk and re-sync active resolution; the preview must
+    //    now load and cache the true full-resolution image.
+    assert!(std::fs::rename(&hidden_blob_path, &primary_blob_path).is_ok());
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.sync_active_image_resolution();
+            cx.notify();
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+
+    assert!(
+        vcx.read(|cx| history.read(cx).test_cached_image_full_res()),
+        "restoring the full blob must promote the active preview to full resolution"
+    );
+    assert!(
+        runtime.cached_image_full(img_id).is_some(),
+        "restored full blob must populate full_image_cache"
+    );
+
+    if let Some(prev) = prior_clip {
+        let _ = runtime.platform.write_clipboard(&prev);
+    }
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}
+
+#[gpui_kit::test]
+fn counterexample_batch_tag_failure_preserves_tag_input_until_commit_succeeds(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("batch_tag_input_preservation");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    runtime.update_config(|c| {
+        c.portable.smooth_collapse_animation = false;
+    });
+
+    let clip_id = match runtime.engine.create_text_item(
+        "tag-input-preservation-clip".to_owned(),
+        String::new(),
+        None,
+    ) {
+        Ok(id) => id,
+        Err(err) => panic!("create_text_item failed: {err}"),
+    };
+    let clip_ok = match runtime.engine.create_text_item(
+        "tag-input-healthy-clip".to_owned(),
+        String::new(),
+        None,
+    ) {
+        Ok(id) => id,
+        Err(err) => panic!("create_text_item failed: {err}"),
+    };
+    let _ = runtime.engine.sync_barrier();
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(860.0), px(540.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+
+    // 1. Open tag modal for `clip_id`, then delete the clip underneath so `add_item_tags` fails.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_open_tag_modal_for_clip(clip_id, window, cx)
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(runtime.engine.delete_item(clip_id).is_ok());
+
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_set_tag_input_and_commit("alpha, beta", window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_tag_input_value(cx)),
+        "alpha, beta",
+        "failed batch tag submission must keep the user's input intact"
+    );
+
+    // 2. Open tag modal on a healthy clip and commit the same batch; input clears and both tags persist.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_open_tag_modal_for_clip(clip_ok, window, cx)
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_set_tag_input_and_commit("alpha, beta", window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_tag_input_value(cx)),
+        "",
+        "successful batch tag submission must clear the tag input"
+    );
+    let persisted = runtime
+        .engine
+        .load_cold_clip(clip_ok)
+        .map(|it| it.summary.tags)
+        .unwrap_or_default();
+    assert_eq!(persisted, vec!["alpha".to_owned(), "beta".to_owned()]);
+
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}

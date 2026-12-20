@@ -25,6 +25,24 @@ fn clean_tag_token(raw: &str) -> &str {
     raw.trim().trim_start_matches('#').trim()
 }
 
+/// Splits raw batch tag input (comma, Chinese comma, space, or tab separated) into deduplicated,
+/// cleaned tag tokens preserving first-seen order.
+pub(crate) fn parse_raw_tag_batch(raw_input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen_lower = std::collections::HashSet::new();
+    for part in raw_input.split([',', '，', ' ', '\t']) {
+        let clean = clean_tag_token(part);
+        if clean.is_empty() {
+            continue;
+        }
+        let lower = clean.to_lowercase();
+        if seen_lower.insert(lower) {
+            out.push(clean.to_owned());
+        }
+    }
+    out
+}
+
 /// Checks whether `query` currently contains an exact `tag:<name>` filter token (case-insensitive).
 pub(crate) fn query_has_exact_tag(query: &str, tag: &str) -> bool {
     let clean = clean_tag_token(tag);
@@ -242,21 +260,25 @@ impl HistoryPanel {
         item_id: ClipItemId,
         raw_input: &str,
         cx: &mut Context<'_, Self>,
-    ) {
-        let mut changed = false;
-        for part in raw_input.split([',', '，', ' ', '\t']) {
-            let clean = clean_tag_token(part);
-            if clean.is_empty() {
-                continue;
-            }
-            match self.runtime.engine.add_item_tag(item_id, clean) {
-                Ok(_) => changed = true,
-                Err(err) => tracing::warn!(error = %err, "add item tag failed"),
-            }
+    ) -> bool {
+        let batch = parse_raw_tag_batch(raw_input);
+        if batch.is_empty() {
+            return false;
         }
-        if changed {
-            self.item_cache.remove(&item_id);
-            self.refresh_items(cx);
+        match self.runtime.engine.add_item_tags(item_id, batch) {
+            Ok(_) => {
+                self.item_cache.remove(&item_id);
+                self.refresh_items(cx);
+                true
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, item_id = item_id.0, "add item tags failed");
+                self.show_toast(
+                    crate::t!("tags.add_failed_toast", error = err.to_string()).into_owned(),
+                    cx,
+                );
+                false
+            }
         }
     }
 
@@ -267,7 +289,11 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) {
         if let Err(err) = self.runtime.engine.remove_item_tag(item_id, tag) {
-            tracing::warn!(error = %err, "remove item tag failed");
+            tracing::warn!(error = %err, item_id = item_id.0, "remove item tag failed");
+            self.show_toast(
+                crate::t!("tags.remove_failed_toast", error = err.to_string()).into_owned(),
+                cx,
+            );
             return;
         }
         self.item_cache.remove(&item_id);
@@ -284,7 +310,7 @@ impl HistoryPanel {
         if current.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
             self.remove_tag_from_item(item_id, tag, cx);
         } else {
-            self.add_tags_from_raw_input(item_id, tag, cx);
+            let _ = self.add_tags_from_raw_input(item_id, tag, cx);
         }
     }
 
@@ -296,9 +322,10 @@ impl HistoryPanel {
         if raw.is_empty() {
             return;
         }
-        self.tag_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.add_tags_from_raw_input(item_id, &raw, cx);
+        if self.add_tags_from_raw_input(item_id, &raw, cx) {
+            self.tag_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
     }
 
     /// Renders a single-row quick `#tag (count)` filter strip below the main tab bar in dual-pane
@@ -728,6 +755,23 @@ impl HistoryPanel {
     pub(crate) fn test_search_query_str(&self) -> &str {
         &self.search_query
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_tag_input_and_commit(
+        &mut self,
+        raw: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.tag_input
+            .update(cx, |s, cx| s.set_value(raw.to_owned(), window, cx));
+        self.commit_tag_input_add(window, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_tag_input_value(&self, cx: &App) -> String {
+        self.tag_input.read(cx).value().to_string()
+    }
 }
 
 #[cfg(test)]
@@ -746,5 +790,14 @@ mod tests {
             strip_all_tag_tokens_from_query("tag:work rust tag:api|sdk"),
             "rust"
         );
+    }
+
+    #[test]
+    fn parse_raw_tag_batch_deduplicates_case_insensitively_and_preserves_order() {
+        assert_eq!(
+            parse_raw_tag_batch(" #alpha, beta，ALPHA\t#gamma  ##  "),
+            vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()]
+        );
+        assert!(parse_raw_tag_batch(" , ， # \t ").is_empty());
     }
 }

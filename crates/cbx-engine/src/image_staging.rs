@@ -20,12 +20,18 @@ pub const DEFAULT_IMAGE_STAGING_MIN_AGE_SECS: u64 = 600;
 const STAGED_FILE_PREFIX: &str = "clipboardx-";
 const STAGED_FILE_SUFFIX: &str = ".png";
 
+fn refresh_staged_file_mtime(path: &Path) -> std::io::Result<()> {
+    let file = fs::File::options().write(true).open(path)?;
+    file.set_modified(SystemTime::now())
+}
+
 /// Pure-safe managed directory helper staging PNG payloads for dual-channel clipboard paste.
 pub struct ImagePasteStaging;
 
 impl ImagePasteStaging {
     /// Materializes `png_bytes` under `staging_dir/clipboardx-<hash16>.png` via an atomic
-    /// temporary file rename, reusing existing non-empty files with matching hash.
+    /// temporary file rename, reusing existing non-empty files with matching hash while
+    /// refreshing their modification timestamp so immediate budget pruning cannot evict them.
     pub fn stage_png(staging_dir: &Path, png_bytes: &[u8]) -> Result<PathBuf, ClipboardXError> {
         if png_bytes.is_empty() {
             return Err(ClipboardXError::Validation(
@@ -46,6 +52,7 @@ impl ImagePasteStaging {
         if let Ok(meta) = fs::metadata(&target_path)
             && meta.is_file()
             && meta.len() == png_bytes.len() as u64
+            && refresh_staged_file_mtime(&target_path).is_ok()
         {
             return Ok(target_path);
         }
@@ -68,6 +75,7 @@ impl ImagePasteStaging {
         if let Err(err) = fs::rename(&tmp_path, &target_path) {
             let _ = fs::remove_file(&tmp_path);
             if target_path.is_file() {
+                let _ = refresh_staged_file_mtime(&target_path);
                 return Ok(target_path);
             }
             return Err(ClipboardXError::Storage(StorageError::BlobIo(format!(
@@ -205,6 +213,56 @@ mod tests {
         // When `min_age_secs = 0`, budget pruning trims surplus files down to `max_files = 2`.
         let deleted_unprotected = ImagePasteStaging::prune_budget(&dir, 2, 1024, 0);
         assert_eq!(deleted_unprotected, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn counterexample_reused_stale_staged_png_refreshes_mtime_and_survives_prune() -> TestResult {
+        let dir = std::env::temp_dir().join(format!(
+            "cbx_img_staging_stale_reuse_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&dir)?;
+
+        // 1. Stage a target PNG and backdate its mtime well beyond the 10-minute grace window.
+        let target_png = b"\x89PNG\r\n\x1a\nreused-stale-target-image";
+        let target_path = ImagePasteStaging::stage_png(&dir, target_png)?;
+        let stale_time = SystemTime::now()
+            .checked_sub(Duration::from_secs(
+                DEFAULT_IMAGE_STAGING_MIN_AGE_SECS + 600,
+            ))
+            .unwrap_or(UNIX_EPOCH);
+        fs::File::options()
+            .write(true)
+            .open(&target_path)?
+            .set_modified(stale_time)?;
+
+        // 2. Populate `DEFAULT_IMAGE_STAGING_MAX_FILES` newer staged files so the directory is
+        //    over the file-count budget.
+        for idx in 0..DEFAULT_IMAGE_STAGING_MAX_FILES {
+            let mut payload = b"\x89PNG\r\n\x1a\n".to_vec();
+            payload.extend_from_slice(format!("newer-staged-file-{idx:02}").as_bytes());
+            let _ = ImagePasteStaging::stage_png(&dir, &payload)?;
+        }
+
+        // 3. Re-stage the identical target PNG (reusing `target_path`) and immediately prune.
+        let reused_path = ImagePasteStaging::stage_png(&dir, target_png)?;
+        assert_eq!(reused_path, target_path);
+
+        let _ = ImagePasteStaging::prune_budget(
+            &dir,
+            DEFAULT_IMAGE_STAGING_MAX_FILES,
+            DEFAULT_IMAGE_STAGING_MAX_BYTES,
+            DEFAULT_IMAGE_STAGING_MIN_AGE_SECS,
+        );
+        assert!(
+            reused_path.is_file(),
+            "reused staged PNG must refresh mtime so immediate budget pruning does not delete it"
+        );
+        assert_eq!(fs::read(&reused_path)?, target_png);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

@@ -298,6 +298,14 @@ impl CoreEngineActor {
         self.exec(move |e| e.assign_group_batch(&ids, group_id))
     }
 
+    pub fn add_item_tags(
+        &self,
+        id: ClipItemId,
+        tags: Vec<String>,
+    ) -> Result<Vec<String>, ClipboardXError> {
+        self.exec(move |e| e.add_item_tags(id, tags))
+    }
+
     pub fn add_item_tag(
         &self,
         id: ClipItemId,

@@ -625,6 +625,8 @@ settings:
     cbx_export_locked_skipped_vault_with_config_ok: "已加密导出 %{clips} 条历史 · %{groups} 分组（含偏好设置；密码保险箱当前已锁定，未包含 %{vault} 账号，如需备份请先解锁）"
     cbx_import_ok: "已导入 %{imported} 条（跳过重复 %{skipped} 条）· %{vault} 账号"
     cbx_import_with_config_ok: "已导入 %{imported} 条（跳过重复 %{skipped} 条）· %{vault} 账号（已同步偏好设置）"
+    cbx_import_ok_with_vault_skipped: "已导入 %{imported} 条（跳过重复 %{skipped} 条）· %{vault} 账号（跳过重复 %{vault_skipped} 账号）"
+    cbx_import_with_config_ok_with_vault_skipped: "已导入 %{imported} 条（跳过重复 %{skipped} 条）· %{vault} 账号（跳过重复 %{vault_skipped} 账号 · 已同步偏好设置）"
     ditto_title: "从 Ditto 数据库迁移 (Ditto.db)"
     ditto_choose_prompt: "选择要迁移的 Ditto 数据库文件 (Ditto.db)"
     ditto_importing: "正在从 Ditto.db 迁移数据，请稍候..."
@@ -814,6 +816,8 @@ tags:
   filter_chip_all: "全部标签"
   context_manage: "管理 #标签"
   empty_hint: "尚未添加标签"
+  add_failed_toast: "添加标签失败：%{error}"
+  remove_failed_toast: "移除标签失败：%{error}"
 lan_drop:
   title: "局域网扫码秒传"
   subtitle: "同一 Wi-Fi 手机扫码即可双向秒传文本、验证码或图片；关闭弹窗立即释放端口。"

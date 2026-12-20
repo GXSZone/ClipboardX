@@ -61,9 +61,105 @@ pub struct CbxImportStats {
     pub history_skipped_duplicates: usize,
     pub groups_created: usize,
     pub vault_imported: usize,
+    pub vault_skipped_duplicates: usize,
     pub encrypted: bool,
     pub config_imported: bool,
     pub source_os: Option<OsKind>,
+}
+
+/// Computes a length-prefixed SHA-256 fingerprint over all semantic fields of a vault entry so
+/// duplicate detection never conflates distinct logins sharing a title and username and never
+/// retains extra copies of plaintext secrets in memory.
+fn vault_entry_dedup_digest(entry: &cbx_model::VaultEntry) -> String {
+    let mut buf = Zeroizing::new(Vec::new());
+    let mut push_field = |bytes: &[u8]| {
+        buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        buf.extend_from_slice(bytes);
+    };
+    push_field(entry.title.as_bytes());
+    push_field(entry.username.as_bytes());
+    push_field(entry.login_url.as_bytes());
+    push_field(entry.password.as_bytes());
+    push_field(entry.totp_secret.as_bytes());
+    push_field(entry.note.as_bytes());
+    let cat_tag: u8 = match entry.category {
+        cbx_model::VaultCategory::Common => 0,
+        cbx_model::VaultCategory::Work => 1,
+        cbx_model::VaultCategory::Server => 2,
+    };
+    buf.push(cat_tag);
+    buf.push(u8::from(entry.auto_submit));
+    sha256_hex(&buf)
+}
+
+fn read_and_verify_v3_blob(
+    zip: &mut ZipArchive<File>,
+    hash: &str,
+    derived_key: Option<&cbx_storage::AeadEnvelopeKey>,
+    remaining_budget: &mut u64,
+) -> Result<Zeroizing<Vec<u8>>, ClipboardXError> {
+    if !is_valid_sha256_hex(hash) {
+        return Err(ArchiveError::InvalidFormat(format!(
+            "invalid SHA-256 blob identifier in archive: {hash}"
+        ))
+        .into());
+    }
+    let framing_overhead = (ARCHIVE_V3_BLOB_MAGIC.len() + AEAD_NONCE_LEN + AEAD_TAG_LEN) as u64;
+    let plain_bytes: Zeroizing<Vec<u8>> = if let Some(key) = derived_key {
+        let entry_name = format!("blobs/{hash}.enc");
+        let max_entry = remaining_budget.saturating_add(framing_overhead);
+        let sealed = {
+            let mut bf = zip.by_name(&entry_name).map_err(|err| {
+                ArchiveError::InvalidFormat(format!(
+                    "missing encrypted blob entry {entry_name}: {err}"
+                ))
+            })?;
+            if bf.size() > max_entry {
+                return Err(ArchiveError::InvalidFormat(format!(
+                    "{entry_name} exceeds maximum allowed size of {} bytes",
+                    *remaining_budget
+                ))
+                .into());
+            }
+            read_zip_entry_bounded(&mut bf, &entry_name, max_entry)?
+        };
+        let blob_aad = build_archive_v3_blob_aad(hash);
+        AeadEnvelope::open_framed(ARCHIVE_V3_BLOB_MAGIC, key, &blob_aad, &sealed)
+            .map_err(|_| ArchiveError::BadPassphrase)?
+    } else {
+        let entry_name = format!("blobs/{hash}.bin");
+        let mut bf = zip.by_name(&entry_name).map_err(|err| {
+            ArchiveError::InvalidFormat(format!("missing blob entry {entry_name}: {err}"))
+        })?;
+        if bf.size() > *remaining_budget {
+            return Err(ArchiveError::InvalidFormat(format!(
+                "{entry_name} exceeds maximum allowed size of {} bytes",
+                *remaining_budget
+            ))
+            .into());
+        }
+        Zeroizing::new(read_zip_entry_bounded(
+            &mut bf,
+            &entry_name,
+            *remaining_budget,
+        )?)
+    };
+
+    let plain_len = plain_bytes.len() as u64;
+    if plain_len > *remaining_budget {
+        return Err(ArchiveError::InvalidFormat(
+            "cumulative archive blobs exceed maximum allowed size".to_owned(),
+        )
+        .into());
+    }
+    *remaining_budget -= plain_len;
+    if sha256_hex(&plain_bytes) != *hash {
+        return Err(ArchiveError::InvalidFormat(format!(
+            "archive blob {hash} SHA-256 content digest mismatch"
+        ))
+        .into());
+    }
+    Ok(plain_bytes)
 }
 
 /// Offline `.cbx` migration packager supporting plaintext ZIP export or
@@ -465,11 +561,65 @@ impl CbxArchive {
             (None, Zeroizing::new(raw))
         };
 
-        let mut remaining_budget = max_payload_bytes.saturating_sub(bundle_bytes.len() as u64);
+        let initial_blob_budget = max_payload_bytes.saturating_sub(bundle_bytes.len() as u64);
         let bundle: CbxBundle = serde_json::from_slice(&bundle_bytes)
             .map_err(|err| ArchiveError::InvalidFormat(format!("corrupt bundle payload: {err}")))?;
 
-        // 1. Recreate groups and map old group IDs to local DB group IDs.
+        // 1. Validate every streaming v3 blob entry (presence, size budget, AEAD auth, and SHA-256)
+        //    and unlocked vault readability before mutating groups, blobs, or history records so a
+        //    corrupt or truncated archive never leaves orphaned groups in SQLite.
+        if manifest.format_version >= ARCHIVE_FORMAT_VERSION_V3 {
+            if bundle.blob_hashes.len() != manifest.blob_count {
+                return Err(ArchiveError::InvalidFormat(format!(
+                    "archive blob_count mismatch: manifest={} bundle={}",
+                    manifest.blob_count,
+                    bundle.blob_hashes.len()
+                ))
+                .into());
+            }
+            let mut verify_budget = initial_blob_budget;
+            for hash in &bundle.blob_hashes {
+                let _verified = read_and_verify_v3_blob(
+                    &mut zip,
+                    hash,
+                    derived_key.as_ref(),
+                    &mut verify_budget,
+                )?;
+            }
+        }
+
+        let existing_vault_digests: Option<HashSet<String>> = if let Some(v) = vault
+            && !bundle.vault_entries.is_empty()
+            && v.is_unlocked()
+        {
+            let existing = v.export_all_entries()?;
+            Some(existing.iter().map(vault_entry_dedup_digest).collect())
+        } else {
+            None
+        };
+
+        // 2. Restore legacy inline blobs (`v1`/`v2`) and streaming per-entry blobs (`v3`).
+        let mut blob_remap: HashMap<String, String> = HashMap::new();
+        for (old_hash, plain_bytes) in &bundle.blobs_raw {
+            let new_hash = history.blobs().put_bytes(plain_bytes)?;
+            blob_remap.insert(old_hash.clone(), new_hash);
+        }
+
+        if manifest.format_version >= ARCHIVE_FORMAT_VERSION_V3 {
+            let mut commit_budget = initial_blob_budget;
+            for hash in &bundle.blob_hashes {
+                let plain_bytes = read_and_verify_v3_blob(
+                    &mut zip,
+                    hash,
+                    derived_key.as_ref(),
+                    &mut commit_budget,
+                )?;
+                let new_hash = history.blobs().put_bytes(&plain_bytes)?;
+                blob_remap.insert(hash.clone(), new_hash);
+            }
+        }
+
+        // 3. Recreate groups and map old group IDs to local DB group IDs after blob validation.
         let existing_groups = history.taxonomy().list_groups()?;
         let mut groups_created = 0usize;
         let mut group_map: HashMap<i64, GroupId> = HashMap::new();
@@ -480,90 +630,6 @@ impl CbxArchive {
                 groups_created += 1;
             }
             group_map.insert(g.id.0, local_gid);
-        }
-
-        // 2. Restore legacy inline blobs (`v1`/`v2`) and streaming per-entry blobs (`v3`).
-        let mut blob_remap: HashMap<String, String> = HashMap::new();
-        for (old_hash, plain_bytes) in &bundle.blobs_raw {
-            let new_hash = history.blobs().put_bytes(plain_bytes)?;
-            blob_remap.insert(old_hash.clone(), new_hash);
-        }
-
-        if manifest.format_version >= ARCHIVE_FORMAT_VERSION_V3 {
-            if bundle.blob_hashes.len() != manifest.blob_count {
-                return Err(ArchiveError::InvalidFormat(format!(
-                    "archive blob_count mismatch: manifest={} bundle={}",
-                    manifest.blob_count,
-                    bundle.blob_hashes.len()
-                ))
-                .into());
-            }
-            let framing_overhead =
-                (ARCHIVE_V3_BLOB_MAGIC.len() + AEAD_NONCE_LEN + AEAD_TAG_LEN) as u64;
-            for hash in &bundle.blob_hashes {
-                if !is_valid_sha256_hex(hash) {
-                    return Err(ArchiveError::InvalidFormat(format!(
-                        "invalid SHA-256 blob identifier in archive: {hash}"
-                    ))
-                    .into());
-                }
-                let plain_bytes: Zeroizing<Vec<u8>> = if let Some(ref key) = derived_key {
-                    let entry_name = format!("blobs/{hash}.enc");
-                    let max_entry = remaining_budget.saturating_add(framing_overhead);
-                    let sealed = {
-                        let mut bf = zip.by_name(&entry_name).map_err(|err| {
-                            ArchiveError::InvalidFormat(format!(
-                                "missing encrypted blob entry {entry_name}: {err}"
-                            ))
-                        })?;
-                        if bf.size() > max_entry {
-                            return Err(ArchiveError::InvalidFormat(format!(
-                                "{entry_name} exceeds maximum allowed size of {remaining_budget} bytes"
-                            ))
-                            .into());
-                        }
-                        read_zip_entry_bounded(&mut bf, &entry_name, max_entry)?
-                    };
-                    let blob_aad = build_archive_v3_blob_aad(hash);
-                    AeadEnvelope::open_framed(ARCHIVE_V3_BLOB_MAGIC, key, &blob_aad, &sealed)
-                        .map_err(|_| ArchiveError::BadPassphrase)?
-                } else {
-                    let entry_name = format!("blobs/{hash}.bin");
-                    let mut bf = zip.by_name(&entry_name).map_err(|err| {
-                        ArchiveError::InvalidFormat(format!(
-                            "missing blob entry {entry_name}: {err}"
-                        ))
-                    })?;
-                    if bf.size() > remaining_budget {
-                        return Err(ArchiveError::InvalidFormat(format!(
-                            "{entry_name} exceeds maximum allowed size of {remaining_budget} bytes"
-                        ))
-                        .into());
-                    }
-                    Zeroizing::new(read_zip_entry_bounded(
-                        &mut bf,
-                        &entry_name,
-                        remaining_budget,
-                    )?)
-                };
-
-                let plain_len = plain_bytes.len() as u64;
-                if plain_len > remaining_budget {
-                    return Err(ArchiveError::InvalidFormat(
-                        "cumulative archive blobs exceed maximum allowed size".to_owned(),
-                    )
-                    .into());
-                }
-                remaining_budget -= plain_len;
-                if sha256_hex(&plain_bytes) != *hash {
-                    return Err(ArchiveError::InvalidFormat(format!(
-                        "archive blob {hash} SHA-256 content digest mismatch"
-                    ))
-                    .into());
-                }
-                let new_hash = history.blobs().put_bytes(&plain_bytes)?;
-                blob_remap.insert(hash.clone(), new_hash);
-            }
         }
 
         // 3. Merge history items idempotently by content_hash.
@@ -625,38 +691,36 @@ impl CbxArchive {
             }
         }
 
-        // 4. Import vault entries when vault is attached and unlocked.
+        // 5. Import vault entries when vault is attached and unlocked, deduplicating by full
+        //    semantic identity rather than `(title, username)` alone.
         let mut vault_imported = 0usize;
+        let mut vault_skipped_duplicates = 0usize;
         if let Some(v) = vault
-            && !bundle.vault_entries.is_empty()
-            && let Ok(existing_vault) = v.export_all_entries()
+            && let Some(mut seen) = existing_vault_digests
         {
-            let mut seen: HashSet<(String, String)> = existing_vault
-                .iter()
-                .map(|e| (e.title.clone(), e.username.clone()))
-                .collect();
             for entry in &bundle.vault_entries {
-                let key = (entry.title.clone(), entry.username.clone());
-                if !seen.contains(&key) {
-                    let draft = VaultEntryDraft {
-                        title: entry.title.clone(),
-                        username: entry.username.clone(),
-                        password: entry.password.clone(),
-                        login_url: entry.login_url.clone(),
-                        category: entry.category,
-                        totp_secret: entry.totp_secret.clone(),
-                        note: entry.note.clone(),
-                        auto_submit: entry.auto_submit,
-                    };
-                    if v.create_entry(&draft).is_ok() {
-                        seen.insert(key);
-                        vault_imported += 1;
-                    }
+                let key = vault_entry_dedup_digest(entry);
+                if seen.contains(&key) {
+                    vault_skipped_duplicates += 1;
+                    continue;
                 }
+                let draft = VaultEntryDraft {
+                    title: entry.title.clone(),
+                    username: entry.username.clone(),
+                    password: entry.password.clone(),
+                    login_url: entry.login_url.clone(),
+                    category: entry.category,
+                    totp_secret: entry.totp_secret.clone(),
+                    note: entry.note.clone(),
+                    auto_submit: entry.auto_submit,
+                };
+                v.create_entry(&draft)?;
+                seen.insert(key);
+                vault_imported += 1;
             }
         }
 
-        // 5. Fault-tolerantly parse optional bundled `PortablePreferences`.
+        // 6. Fault-tolerantly parse optional bundled `PortablePreferences`.
         let restored_prefs = bundle
             .app_config
             .and_then(parse_archived_preferences_tolerant);
@@ -669,6 +733,7 @@ impl CbxArchive {
                 history_skipped_duplicates,
                 groups_created,
                 vault_imported,
+                vault_skipped_duplicates,
                 encrypted: manifest.encrypted,
                 config_imported,
                 source_os,

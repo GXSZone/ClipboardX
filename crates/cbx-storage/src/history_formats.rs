@@ -2,7 +2,7 @@
 //! (`sync_oplog`), lossless derived-text overrides, item tagging, and `ClipboardWriteBatch`
 //! assembly for [`HistoryStore`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cbx_model::{
     CANONICAL_MIME_IMAGE_PNG, CANONICAL_MIME_TEXT_HTML, CANONICAL_MIME_TEXT_PLAIN,
@@ -410,24 +410,35 @@ impl ClipRepo<'_> {
 }
 
 impl TaxonomyRepo<'_> {
-    /// Attaches a normalized tag to `item_id`, creating the tag record if needed and recording
-    /// a `Metadata` synchronization oplog entry in the same transaction.
-    pub fn add_item_tag(
+    /// Attaches one or more normalized tags to `item_id` inside a single SQLite `IMMEDIATE`
+    /// transaction so a failure on any tag rolls back the entire batch atomically. Records a
+    /// `Metadata` synchronization oplog entry when at least one new tag link is inserted.
+    pub fn add_item_tags(
         &self,
         item_id: ClipItemId,
-        tag_name: &str,
+        tag_names: &[&str],
         now_ms: i64,
-    ) -> Result<(), StorageError> {
-        let Some(normalized) = normalize_tag_input(tag_name) else {
+    ) -> Result<usize, StorageError> {
+        let mut normalized_tags = Vec::new();
+        let mut seen_lower = HashSet::new();
+        for raw in tag_names {
+            if let Some(normalized) = normalize_tag_input(raw) {
+                let lower = normalized.to_lowercase();
+                if seen_lower.insert(lower) {
+                    normalized_tags.push(normalized);
+                }
+            }
+        }
+        if normalized_tags.is_empty() {
             return Err(StorageError::Database(
                 "tag name cannot be empty".to_owned(),
             ));
-        };
+        }
 
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StorageError::Database(format!("add_item_tag tx failed: {err}")))?;
+            .map_err(|err| StorageError::Database(format!("add_item_tags tx failed: {err}")))?;
 
         let sync_uuid: Option<String> = tx
             .query_row(
@@ -436,29 +447,38 @@ impl TaxonomyRepo<'_> {
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|err| StorageError::Database(format!("add_item_tag lookup: {err}")))?;
+            .map_err(|err| StorageError::Database(format!("add_item_tags lookup: {err}")))?;
 
         let Some(sync_uuid) = sync_uuid else {
             return Err(StorageError::NotFound(item_id.to_string()));
         };
 
-        let (tag_id, canonical_name) = resolve_or_insert_tag_tx(&tx, &normalized, now_ms)?;
+        let mut added_names = Vec::new();
+        for normalized in &normalized_tags {
+            let (tag_id, canonical_name) = resolve_or_insert_tag_tx(&tx, normalized, now_ms)?;
+            let inserted = tx
+                .execute(
+                    "INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?1, ?2)",
+                    params![item_id.0, tag_id],
+                )
+                .map_err(|err| StorageError::Database(format!("insert item_tag failed: {err}")))?;
+            if inserted > 0 {
+                added_names.push(canonical_name);
+            }
+        }
 
-        let inserted = tx
-            .execute(
-                "INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?1, ?2)",
-                params![item_id.0, tag_id],
-            )
-            .map_err(|err| StorageError::Database(format!("insert item_tag failed: {err}")))?;
-
-        if inserted > 0 {
+        if !added_names.is_empty() {
             let hlc = self.next_hlc_sortable(now_ms);
             tx.execute(
                 "UPDATE clip_items SET hlc_clock = ?1 WHERE id = ?2",
                 params![hlc, item_id.0],
             )
             .map_err(|err| StorageError::Database(format!("update item hlc failed: {err}")))?;
-            let payload = json!({ "field": "tags", "added": canonical_name }).to_string();
+            let payload = if added_names.len() == 1 {
+                json!({ "field": "tags", "added": added_names[0] }).to_string()
+            } else {
+                json!({ "field": "tags", "added": added_names }).to_string()
+            };
             append_sync_oplog_tx(
                 &tx,
                 &sync_uuid,
@@ -470,7 +490,19 @@ impl TaxonomyRepo<'_> {
         }
 
         tx.commit()
-            .map_err(|err| StorageError::Database(format!("add_item_tag commit failed: {err}")))?;
+            .map_err(|err| StorageError::Database(format!("add_item_tags commit failed: {err}")))?;
+        Ok(added_names.len())
+    }
+
+    /// Attaches a normalized tag to `item_id`, creating the tag record if needed and recording
+    /// a `Metadata` synchronization oplog entry in the same transaction.
+    pub fn add_item_tag(
+        &self,
+        item_id: ClipItemId,
+        tag_name: &str,
+        now_ms: i64,
+    ) -> Result<(), StorageError> {
+        let _ = self.add_item_tags(item_id, &[tag_name], now_ms)?;
         Ok(())
     }
 

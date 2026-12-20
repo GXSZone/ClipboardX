@@ -625,6 +625,8 @@ settings:
     cbx_export_locked_skipped_vault_with_config_ok: "Exported %{clips} clips · %{groups} groups encrypted with settings (vault is locked, %{vault} accounts included; unlock vault first to back up accounts)"
     cbx_import_ok: "Imported %{imported} clips (skipped %{skipped}) · %{vault} accounts"
     cbx_import_with_config_ok: "Imported %{imported} clips (skipped %{skipped}) · %{vault} accounts (settings restored)"
+    cbx_import_ok_with_vault_skipped: "Imported %{imported} clips (skipped %{skipped}) · %{vault} accounts (skipped %{vault_skipped})"
+    cbx_import_with_config_ok_with_vault_skipped: "Imported %{imported} clips (skipped %{skipped}) · %{vault} accounts (skipped %{vault_skipped}, settings restored)"
     ditto_title: "Migrate from Ditto (Ditto.db)"
     ditto_choose_prompt: "Select Ditto SQLite database file (Ditto.db)"
     ditto_importing: "Migrating items from Ditto.db..."
@@ -814,6 +816,8 @@ tags:
   filter_chip_all: "All Tags"
   context_manage: "Manage #Tags"
   empty_hint: "No tags assigned yet"
+  add_failed_toast: "Failed to add tags: %{error}"
+  remove_failed_toast: "Failed to remove tag: %{error}"
 lan_drop:
   title: "LAN QR Quick Drop"
   subtitle: "Scan on the same Wi-Fi to beam text, OTP codes, or images instantly; closing stops the port immediately."

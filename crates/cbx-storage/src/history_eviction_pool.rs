@@ -1265,4 +1265,57 @@ mod tests {
             prop_assert_eq!(active_after_restore as usize, total_inserted);
         }
     }
+
+    #[test]
+    fn counterexample_batch_add_item_tags_rolls_back_all_tags_when_second_tag_fails() -> TestResult
+    {
+        let dir = TempDirGuard::new("atomic_batch_tags")?;
+        let db_path = dir.path().join("history.db");
+        let blobs = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+        let store = HistoryStore::open(&db_path, blobs)?;
+
+        let rec = make_plain_record("batch-tag-target", "UnitTest", 1_700_000_000_000);
+        let clip_id = store.clips().upsert_item(&rec)?;
+
+        // Install a SQLite trigger that rejects linking the second tag (`forbidden-second`) so we
+        // verify the first tag (`alpha`) is rolled back within the same transaction.
+        let raw_conn = Connection::open(&db_path)?;
+        raw_conn.execute_batch(
+            "CREATE TRIGGER reject_second_tag
+             BEFORE INSERT ON item_tags
+             WHEN (SELECT name FROM tags WHERE id = NEW.tag_id) = 'forbidden-second'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated second tag write failure');
+             END;",
+        )?;
+
+        let err = store.taxonomy().add_item_tags(
+            clip_id,
+            &["alpha", "forbidden-second"],
+            1_700_000_005_000,
+        );
+        assert!(
+            err.is_err(),
+            "batch tag insertion must fail when any tag write fails"
+        );
+        assert!(
+            store.taxonomy().list_item_tags(clip_id)?.is_empty(),
+            "first tag must be rolled back atomically when second tag fails"
+        );
+
+        // Removing the fault trigger allows the full batch to commit cleanly.
+        raw_conn.execute_batch("DROP TRIGGER reject_second_tag;")?;
+        let inserted = store.taxonomy().add_item_tags(
+            clip_id,
+            &["alpha", "ALPHA", "forbidden-second"],
+            1_700_000_006_000,
+        )?;
+        assert_eq!(inserted, 2);
+        assert_eq!(
+            store.taxonomy().list_item_tags(clip_id)?,
+            vec!["alpha".to_owned(), "forbidden-second".to_owned()]
+        );
+
+        Ok(())
+    }
 }

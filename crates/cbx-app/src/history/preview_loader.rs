@@ -713,7 +713,7 @@ impl HistoryPanel {
     /// Synchronizes the active right-pane preview texture between the lightweight thumbnail cache
     /// (fit-to-pane browsing) and on-demand full-resolution inspection (`1:1` / zoomed view in
     /// dual-pane mode), immediately releasing full-resolution textures when leaving inspection.
-    pub(super) fn sync_active_image_resolution(&mut self) {
+    pub(crate) fn sync_active_image_resolution(&mut self) {
         let Some(item) = self.selected_item.clone() else {
             return;
         };
