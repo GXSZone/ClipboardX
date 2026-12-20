@@ -4,6 +4,38 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
+## [v0.8.21] - 2026-12-20
+
+> Windows 被动覆盖层键盘导航修复、经典彩色分类徽章升级与全平台底层安全可靠性加固版本：修复 Windows 唤出面板后 `↑`/`↓`/`Tab` 按键事件透传给 Edge 等底层窗口的问题（#63）；升级「经典图标」为高对比度的分类语义彩色方块并与顶部分类标签页及右侧预览胶囊统一配色（#60）；同步完成流式 `.cbx` v3 归档、双进程有界字节流 IPC、锁释放后 Clean-Room 自更新重启、OCR/macOS 解包符号链接前审以及三端平台 FFI 加固。
+
+### 🎨 交互与视觉升级
+- **升级「经典图标」为类目对应语义彩色方案（#60）**：
+  - 调整日常 `TXT`/`RTF`/`FIL`/`B64`/`SH` 默认落入灰色 `Slate` 的映射：按内容类目统一赋予清晰语义色（`TXT`/`RTF` 蓝、`IMG`/`URL` 翠绿、`FIL`/`JSN`/`TS` 琥珀金、`CODE`/`JWT`/`B64` 紫、`HEX` 真实色块与玫红、`SH` 终端深墨）；
+  - 为四套内置主题与自定义配色新增专用经典色块色阶，提升色彩层次与饱和度，各色槽通过 WCAG AA（`>= 4.5:1`）对比度校验，在选中行蓝底上保持区分度并支持暗/亮主题热切换平滑插值；
+  - 顶部分类标签栏激活态文字色与右侧预览顶栏类型胶囊同步联动同一套 SSOT 语义色，同时「默认双行」极简模式下的普通纯文本微标签仍维持克制中性。
+
+### 🐛 Windows 焦点导航修复与三端底层加固
+- **修复 Windows 被动覆盖层唤出后键盘导航漏给底层浏览器（#63）**：
+  - 通过 `raw-window-handle` 确定性原生句柄直接绑定主窗口与被动覆盖层会话，取代启发式 `EnumWindows` 窗口枚举；
+  - 主召唤热键统一在 `WH_KEYBOARD_LL` 钩子侧实现预武装与双通道去重，注入 `VK_WIN_MASK` 避免 Edge 等应用触发 `SC_KEYMENU` 菜单栏夺焦，并单调剥离尚未松开的残留修饰键、接纳 PowerToys/AHK/Kanata 等外部重映射按键。
+- **全平台安全、存储与自更新可靠性改进**：
+  - **存储与同步**：统一全仓 `AeadEnvelope` 密码学信封并升级 `.cbx` v3 逐条流式分块加密导出/校验导入，修复 WebDAV `PROPFIND` 500/截断响应误折为空列表的问题，新增无头后台检查只读 Fail-Closed 配置加载与损坏窗口状态备份保护；
+  - **双进程与自更新**：自更新统一收口为在释放单实例锁与日志锁后以 Clean-Room 环境重启（自动剥离 `.cbx-prev` 备份后缀），双进程 IPC 升级为 32 MiB 有界字节流帧读取并自动 `zeroize` 帧缓冲；
+  - **解包与平台 FFI**：OCR `.7z`/`tar` 插件与 macOS 更新包在解包落盘前审计归档清单拦截符号链接穿越与解压炸弹（并为 Windows 7-Zip 指定 `-sccUTF-8` 兼容中文路径）；WinMM 音频播放改为堆固定 `WaveHdr` 安全回收；macOS `NSPasteboard` 访问采用 `ObjcBool` 双架构 ABI 与主线程超时 Fail-Closed 保护，并补齐暂时不可读剪贴板变更重试；Linux 完成 `libei` 协议对齐、GNOME Bridge v2 鉴权、Wayland/EIS `SCM_RIGHTS` 事务化解包、Portal 信号预订阅、`EINTR` 重试及 X11 异步错误隔离与 AppImage 子进程 `LD_LIBRARY_PATH` 净化。
+
+### 🙏 社区致谢
+- 感谢 `@JsonBorn98` 在 #63 中提供详尽的 Windows + Edge 复现步骤与诊断日志，感谢 `@kabuka7777` 在 #60 中反馈经典图标配色问题并提出与顶部分类标签页颜色联动的建议。
+
+---
+
+### 🎨 Vibrant Category-Aligned Classic Badges, Windows Passive-Overlay Navigation Fix & Cross-Platform Hardening (English)
+> Fixes Windows passive-overlay keyboard leaks into Edge and other underlying apps (#63), upgrades classic leading badges with category-aligned WCAG AA colors synchronized with top filter tabs and preview pills (#60), and lands streaming `.cbx` v3 archives, bounded binary IPC, clean-room post-lock self-update relaunch, pre-extraction archive security gates, and Windows/macOS/Linux FFI hardening.
+
+- **Category-Aligned Classic Type Badges (#60)**: Replaces grey `Slate` fallback for everyday `TXT`, `RTF`, `FIL`, `B64`, and `SH` items; aligns content types (`TXT`/`RTF` Blue, `IMG`/`URL` Green, `FIL`/`JSN`/`TS` Amber, `CODE`/`JWT`/`B64` Purple, `HEX` Red + live swatch, `SH` Ink) across classic `26x26` tiles, active top filter tabs, and right-pane preview pills with WCAG AA (`>= 4.5:1`) contrast while keeping minimal `DefaultTwoLine` plain-text micro-tags subtle.
+- **Windows Passive-Overlay Keyboard Authority (#63)**: Replaces heuristic `EnumWindows` matching with deterministic `raw-window-handle` bindings, pre-arms `WH_KEYBOARD_LL` on summon with dual-channel deduplication and `VK_WIN_MASK` `SC_KEYMENU` suppression, monotonically strips held summon modifiers, and honors external key-remapping injections (PowerToys/AHK/Kanata).
+- **Storage, Sync, Updater, IPC & Platform Hardening**: Unifies `AeadEnvelope` and adds streaming `.cbx` v3 blob encryption/verification; reports WebDAV `PROPFIND` 500/truncated transport errors instead of returning empty listings; consolidates self-update relaunches behind single-instance/log lock release with Clean-Room environment and `.cbx-prev` stripping; upgrades dual-process IPC to 32 MiB bounded byte framing with buffer zeroization; enforces pre-extraction symlink/bomb manifest audits for OCR `.7z`/`tar` (with `-sccUTF-8` for localized Windows paths) and macOS update zips; heap-pins WinMM `WaveHdr` teardown; enforces macOS `ObjcBool` ABI, fail-closed main-queue pasteboard handoff timeouts, and retryable clipboard reads; and hardens Linux `libei`, GNOME Bridge v2 auth, transactional `SCM_RIGHTS` unpacking, Portal signal pre-subscription, X11 error handler isolation, and AppImage child `LD_LIBRARY_PATH` sanitization.
+- **Community Thanks**: Thanks to `@JsonBorn98` (#63) and `@kabuka7777` (#60) for actionable reports and design feedback.
+
 ## [v0.8.20] - 2026-12-19
 
 > 跨平台体验与底层可靠性专项版本：新增经典左侧彩色分类方块列表样式（#60）与默认关闭的面板外 `1~9` 全局快捷直贴及 `--paste-slot` CLI（#28）；根治 Windows 跨设备互联/延迟渲染剪贴板漏捕（#61）；全平台统一轻量无边框窗口根外壳，彻底消除 KDE/KWin 等 Wayland 合成器下的服务端标题栏与 20px 多余 CSD 边距（#62）。
