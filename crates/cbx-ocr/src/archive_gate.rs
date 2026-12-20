@@ -1,0 +1,491 @@
+//! Pre-extraction manifest security gate for external `.7z` / `tar` OCR plugin archives.
+//!
+//! Enforces fail-closed inspection of archive entry counts, total uncompressed byte budgets,
+//! path traversal (`..`, absolute roots, drive prefixes), and symbolic/hard/special links
+//! (`CWE-59` / 7-Zip `CVE-2025-55188`) *before* any system extractor writes bytes to disk.
+
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use cbx_model::OcrError;
+
+use crate::plugin::{ChildCommandConfigurator, apply_default_background_flags};
+
+const SEVEN_ZIP_CANDIDATES: &[&str] = &[
+    "7z",
+    "7za",
+    r"C:\Program Files\7-Zip\7z.exe",
+    r"C:\Program Files (x86)\7-Zip\7z.exe",
+];
+
+/// Validates a relative archive entry path, rejecting empty paths, absolute roots, Windows drive
+/// prefixes, control characters, and `..` parent-directory traversal segments.
+pub(crate) fn validate_archive_relative_path(raw: &str) -> Result<(), OcrError> {
+    let trimmed = raw.trim_matches(|c| c == '\r' || c == '\n');
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains(':')
+    {
+        return Err(OcrError::PluginInvalid(format!(
+            "forbidden archive entry path in plugin package: {trimmed}"
+        )));
+    }
+
+    let mut has_normal_segment = false;
+    for seg in trimmed.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(OcrError::PluginInvalid(format!(
+                "forbidden path traversal in plugin archive: {trimmed}"
+            )));
+        }
+        has_normal_segment = true;
+    }
+
+    if !has_normal_segment {
+        return Err(OcrError::PluginInvalid(
+            "empty archive entry path in plugin package".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct SevenZipEntryRecord {
+    path: Option<String>,
+    size: u64,
+    attributes: Option<String>,
+    mode: Option<String>,
+    symbolic_link: Option<String>,
+}
+
+impl SevenZipEntryRecord {
+    fn is_populated(&self) -> bool {
+        self.path.is_some()
+            || self.attributes.is_some()
+            || self.mode.is_some()
+            || self.symbolic_link.is_some()
+    }
+
+    fn validate_and_accumulate(
+        &self,
+        entries: &mut usize,
+        total_bytes: &mut u64,
+        max_entries: usize,
+        max_total_bytes: u64,
+    ) -> Result<(), OcrError> {
+        let Some(ref path) = self.path else {
+            return Err(OcrError::PluginInvalid(
+                "malformed 7z technical listing entry missing Path".to_owned(),
+            ));
+        };
+        validate_archive_relative_path(path)?;
+
+        if self
+            .symbolic_link
+            .as_deref()
+            .is_some_and(|target| !target.trim().is_empty())
+            || self
+                .mode
+                .as_deref()
+                .is_some_and(|m| !m.trim().starts_with('-') && !m.trim().starts_with('d'))
+            || self.attributes.as_deref().is_some_and(|attr| {
+                let first_token = attr.split_whitespace().next().unwrap_or("");
+                first_token.contains('L') || first_token.contains('l')
+            })
+        {
+            return Err(OcrError::PluginInvalid(
+                "symbolic links or reparse points are forbidden inside OCR plugin archives"
+                    .to_owned(),
+            ));
+        }
+
+        *entries = entries.saturating_add(1);
+        if *entries > max_entries {
+            return Err(OcrError::PluginInvalid(format!(
+                "plugin archive entry count exceeds limit ({entries} > {max_entries})"
+            )));
+        }
+
+        *total_bytes = total_bytes.saturating_add(self.size);
+        if *total_bytes > max_total_bytes {
+            return Err(OcrError::PluginInvalid(format!(
+                "plugin archive uncompressed size exceeds limit ({total_bytes} > {max_total_bytes} bytes)"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Audits `7z l -slt` technical listing output prior to disk extraction.
+pub(crate) fn audit_7z_slt_manifest(
+    slt_output: &str,
+    max_entries: usize,
+    max_total_bytes: u64,
+) -> Result<(), OcrError> {
+    let mut in_entries = false;
+    let mut current = SevenZipEntryRecord::default();
+    let mut entries = 0usize;
+    let mut total_bytes = 0u64;
+
+    for raw_line in slt_output.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if !in_entries {
+            if line.trim() == "----------" {
+                in_entries = true;
+            }
+            continue;
+        }
+
+        if line.trim().is_empty() {
+            if current.is_populated() {
+                current.validate_and_accumulate(
+                    &mut entries,
+                    &mut total_bytes,
+                    max_entries,
+                    max_total_bytes,
+                )?;
+                current = SevenZipEntryRecord::default();
+            }
+            continue;
+        }
+
+        if let Some((key, val)) = line.split_once(" = ") {
+            match key.trim() {
+                "Path" => current.path = Some(val.to_owned()),
+                "Size" => {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        current.size = trimmed.parse::<u64>().map_err(|_| {
+                            OcrError::PluginInvalid(format!(
+                                "invalid entry size in 7z manifest: {trimmed}"
+                            ))
+                        })?;
+                    }
+                }
+                "Attributes" => current.attributes = Some(val.to_owned()),
+                "Mode" => current.mode = Some(val.to_owned()),
+                "Symbolic Link" => current.symbolic_link = Some(val.to_owned()),
+                _ => {}
+            }
+        }
+    }
+
+    if current.is_populated() {
+        current.validate_and_accumulate(
+            &mut entries,
+            &mut total_bytes,
+            max_entries,
+            max_total_bytes,
+        )?;
+    }
+
+    if entries == 0 {
+        return Err(OcrError::PluginInvalid(
+            "plugin 7z archive manifest contains zero valid entries".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn nth_whitespace_token_spans(line: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, ch) in line.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(s) = start.take() {
+                spans.push((s, idx));
+            }
+        } else if start.is_none() {
+            start = Some(idx);
+        }
+    }
+    if let Some(s) = start {
+        spans.push((s, line.len()));
+    }
+    spans
+}
+
+fn looks_like_iso_date(token: &str) -> bool {
+    let b = token.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+/// Audits `tar -tvf` (both libarchive `bsdtar` and GNU `tar`) verbose listing output before
+/// extracting any bytes onto disk.
+pub(crate) fn audit_tar_verbose_manifest(
+    tvf_output: &str,
+    max_entries: usize,
+    max_total_bytes: u64,
+) -> Result<(), OcrError> {
+    let mut entries = 0usize;
+    let mut total_bytes = 0u64;
+
+    for raw_line in tvf_output.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        let spans = nth_whitespace_token_spans(line);
+        let Some(&(m_start, m_end)) = spans.first() else {
+            continue;
+        };
+        let mode = &line[m_start..m_end];
+        let kind = mode.as_bytes().first().copied().unwrap_or(b'?');
+        if kind != b'-' && kind != b'd' {
+            return Err(OcrError::PluginInvalid(
+                "symbolic links or special files are forbidden inside OCR plugin archives"
+                    .to_owned(),
+            ));
+        }
+        if line.contains(" -> ") || line.contains(" link to ") {
+            return Err(OcrError::PluginInvalid(
+                "symbolic or hard links are forbidden inside OCR plugin archives".to_owned(),
+            ));
+        }
+
+        // Format A (GNU tar): `-rw-r--r-- owner/group SIZE YYYY-MM-DD HH:MM[:SS] PATH`
+        // Format B (bsdtar):  `-rw-r--r-- NLINK UID GID SIZE MON DD [HH:MM|YYYY] PATH`
+        let (entry_size, path_start) = if spans.len() >= 6
+            && looks_like_iso_date(&line[spans[3].0..spans[3].1])
+            && let Ok(sz) = line[spans[2].0..spans[2].1].parse::<u64>()
+        {
+            let after_time = spans[4].1;
+            let p_start = line[after_time..]
+                .find(|c: char| !c.is_whitespace())
+                .map(|off| after_time + off)
+                .unwrap_or(line.len());
+            (sz, p_start)
+        } else if spans.len() >= 9
+            && line[spans[1].0..spans[1].1].parse::<u64>().is_ok()
+            && let Ok(sz) = line[spans[4].0..spans[4].1].parse::<u64>()
+        {
+            let after_time = spans[7].1;
+            let p_start = line[after_time..]
+                .find(|c: char| !c.is_whitespace())
+                .map(|off| after_time + off)
+                .unwrap_or(line.len());
+            (sz, p_start)
+        } else {
+            return Err(OcrError::PluginInvalid(format!(
+                "unrecognized tar verbose manifest line: {line}"
+            )));
+        };
+
+        let entry_path = &line[path_start..];
+        validate_archive_relative_path(entry_path)?;
+
+        entries = entries.saturating_add(1);
+        if entries > max_entries {
+            return Err(OcrError::PluginInvalid(format!(
+                "plugin archive entry count exceeds limit ({entries} > {max_entries})"
+            )));
+        }
+
+        total_bytes = total_bytes.saturating_add(entry_size);
+        if total_bytes > max_total_bytes {
+            return Err(OcrError::PluginInvalid(format!(
+                "plugin archive uncompressed size exceeds limit ({total_bytes} > {max_total_bytes} bytes)"
+            )));
+        }
+    }
+
+    if entries == 0 {
+        return Err(OcrError::PluginInvalid(
+            "plugin archive manifest contains zero valid entries".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Inspects an external `.7z` archive's central header via `7z l -slt` or `tar -tvf` to enforce
+/// zero-symlink, zero-traversal, and bounded-byte invariants *before* spawning disk extraction.
+pub(crate) fn verify_and_extract_7z_archive(
+    archive_path: &Path,
+    dest_dir: &Path,
+    max_entries: usize,
+    max_total_bytes: u64,
+    configurator: Option<&ChildCommandConfigurator>,
+) -> Result<(), OcrError> {
+    for bin in SEVEN_ZIP_CANDIDATES {
+        let mut list_cmd = Command::new(bin);
+        list_cmd
+            .args(["l", "-slt", "-bd"])
+            .arg(archive_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        apply_default_background_flags(&mut list_cmd, configurator);
+
+        if let Ok(list_out) = list_cmd.output()
+            && list_out.status.success()
+        {
+            let manifest_text = String::from_utf8(list_out.stdout).map_err(|_| {
+                OcrError::PluginInvalid("7z manifest contains non-UTF-8 entry paths".to_owned())
+            })?;
+            // Fail closed immediately on any security violation without falling through to tar.
+            audit_7z_slt_manifest(&manifest_text, max_entries, max_total_bytes)?;
+
+            let mut extract_cmd = Command::new(bin);
+            extract_cmd
+                .args(["x", "-y", "-bd", "-snl"])
+                .arg(format!("-o{}", dest_dir.display()))
+                .arg(archive_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            apply_default_background_flags(&mut extract_cmd, configurator);
+
+            let status = extract_cmd.status().map_err(|err| {
+                OcrError::PluginInvalid(format!("failed to run 7z extraction: {err}"))
+            })?;
+            if status.success() {
+                return Ok(());
+            }
+            return Err(OcrError::PluginInvalid(
+                "7z extraction exited with failure after manifest audit".to_owned(),
+            ));
+        }
+    }
+
+    let mut tar_list = Command::new("tar");
+    tar_list
+        .arg("-tvf")
+        .arg(archive_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    apply_default_background_flags(&mut tar_list, configurator);
+
+    if let Ok(list_out) = tar_list.output()
+        && list_out.status.success()
+    {
+        let manifest_text = String::from_utf8(list_out.stdout).map_err(|_| {
+            OcrError::PluginInvalid("tar manifest contains non-UTF-8 entry paths".to_owned())
+        })?;
+        audit_tar_verbose_manifest(&manifest_text, max_entries, max_total_bytes)?;
+
+        let mut tar_extract = Command::new("tar");
+        tar_extract
+            .args(["--no-same-owner", "--no-same-permissions", "-xf"])
+            .arg(archive_path)
+            .arg("-C")
+            .arg(dest_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        apply_default_background_flags(&mut tar_extract, configurator);
+
+        if let Ok(status) = tar_extract.status()
+            && status.success()
+        {
+            return Ok(());
+        }
+        return Err(OcrError::PluginInvalid(
+            "tar extraction exited with failure after manifest audit".to_owned(),
+        ));
+    }
+
+    Err(OcrError::PluginInvalid(
+        "failed to verify and extract .7z archive: ensure 7-Zip or libarchive tar is available"
+            .to_owned(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counterexample_7z_slt_manifest_blocks_cve_2025_55188_symlinks_traversal_and_bombs() {
+        let valid_slt = "\
+7-Zip 25.01 (x64)
+Listing archive: RapidOCR.7z
+
+----------
+Path = RapidOCR-json_v0.2.0
+Size = 0
+Attributes = D....
+
+Path = RapidOCR-json_v0.2.0/RapidOCR-json.exe
+Size = 4096
+Attributes = ....A
+";
+        assert!(audit_7z_slt_manifest(valid_slt, 16, 10_000).is_ok());
+
+        // CVE-2025-55188 intra-archive directory symlink vector (`Symbolic Link` or `L` attribute or `l` mode).
+        let symlink_slt = "\
+----------
+Path = RapidOCR-json_v0.2.0/models
+Size = 18
+Attributes = .L..D
+Symbolic Link = ../../.ssh
+";
+        assert!(audit_7z_slt_manifest(symlink_slt, 16, 10_000).is_err());
+
+        let unix_mode_symlink = "\
+----------
+Path = RapidOCR-json_v0.2.0/run
+Size = 12
+Mode = lrwxrwxrwx
+";
+        assert!(audit_7z_slt_manifest(unix_mode_symlink, 16, 10_000).is_err());
+
+        let traversal_slt = "\
+----------
+Path = RapidOCR-json_v0.2.0/../../evil.dll
+Size = 128
+Attributes = ....A
+";
+        assert!(audit_7z_slt_manifest(traversal_slt, 16, 10_000).is_err());
+
+        // Size bomb rejected before writing a single byte to disk.
+        assert!(audit_7z_slt_manifest(valid_slt, 16, 1024).is_err());
+        // Entry flood rejected before extraction.
+        assert!(audit_7z_slt_manifest(valid_slt, 1, 10_000).is_err());
+        // Empty / unparseable output fails closed.
+        assert!(audit_7z_slt_manifest("no separator here", 16, 10_000).is_err());
+    }
+
+    #[test]
+    fn counterexample_tar_verbose_manifest_supports_gnu_and_bsdtar_and_blocks_links_and_traversal()
+    {
+        let gnu_valid = "\
+drwxr-xr-x 0/0               0 2026-01-15 12:00 RapidOCR-json/
+-rwxr-xr-x root/wheel     2048 2026-01-15 12:00 RapidOCR-json/RapidOCR-json
+-rw-r--r-- 1000/1000      1024 2026-01-15 12:00 RapidOCR-json/model file v4.onnx
+";
+        assert!(audit_tar_verbose_manifest(gnu_valid, 16, 10_000).is_ok());
+
+        let bsdtar_valid = "\
+drwxr-xr-x  0 501    20          0 Jan 15 12:00 RapidOCR-json/
+-rwxr-xr-x  0 root   wheel    2048 Jan 15  2026 RapidOCR-json/RapidOCR-json
+-rw-r--r--@ 0 user   staff    1024 Jan  5 09:30 RapidOCR-json/model file v4.onnx
+";
+        assert!(audit_tar_verbose_manifest(bsdtar_valid, 16, 10_000).is_ok());
+
+        let symlink_line =
+            "lrwxrwxrwx  0 501    20          0 Jan 15 12:00 RapidOCR-json/escape -> /etc/passwd\n";
+        assert!(audit_tar_verbose_manifest(symlink_line, 16, 10_000).is_err());
+
+        let hardlink_line =
+            "hrw-r--r-- 0/0 0 2026-01-15 12:00 RapidOCR-json/hard link to /etc/shadow\n";
+        assert!(audit_tar_verbose_manifest(hardlink_line, 16, 10_000).is_err());
+
+        let traversal_line = "-rw-r--r-- 0/0 12 2026-01-15 12:00 ../outside.txt\n";
+        assert!(audit_tar_verbose_manifest(traversal_line, 16, 10_000).is_err());
+
+        assert!(audit_tar_verbose_manifest(bsdtar_valid, 16, 2000).is_err());
+        assert!(audit_tar_verbose_manifest(bsdtar_valid, 2, 10_000).is_err());
+        assert!(audit_tar_verbose_manifest("", 16, 10_000).is_err());
+    }
+}

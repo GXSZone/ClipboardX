@@ -13,6 +13,7 @@ use cbx_model::{OcrError, OsKind};
 use ureq::{Agent, Error as UreqError};
 use zip::ZipArchive;
 
+use crate::archive_gate::verify_and_extract_7z_archive;
 #[cfg(any(feature = "network", test))]
 use crate::catalog::resolve_rapidocr_download_sources;
 #[cfg(test)]
@@ -22,9 +23,9 @@ pub use crate::catalog::{
     verify_ocr_manifest_ed25519_hex,
 };
 use crate::catalog::{
-    MAX_PLUGIN_MANIFEST_BYTES, RAPIDOCR_PLUGIN_ID, RAPIDOCR_RELEASE_VERSION,
-    extract_7z_via_system_tool, find_file_recursive, is_7z_archive, read_file_with_limit,
-    replace_plugin_dir_atomically, validate_plugin_id, verify_file_sha256,
+    MAX_PLUGIN_MANIFEST_BYTES, RAPIDOCR_PLUGIN_ID, RAPIDOCR_RELEASE_VERSION, find_file_recursive,
+    is_7z_archive, read_file_with_limit, replace_plugin_dir_atomically, validate_plugin_id,
+    verify_file_sha256,
 };
 #[cfg(feature = "network")]
 use crate::catalog::{
@@ -670,9 +671,11 @@ impl OcrPluginManager {
         fs::create_dir_all(staging_root.path())
             .map_err(|err| OcrError::PluginInvalid(format!("create staging dir failed: {err}")))?;
 
-        extract_7z_via_system_tool(
+        verify_and_extract_7z_archive(
             archive_path,
             staging_root.path(),
+            MAX_ZIP_ENTRIES,
+            MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES,
             self.command_configurator.as_ref(),
         )?;
         audit_extracted_plugin_tree(
