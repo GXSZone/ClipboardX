@@ -279,6 +279,7 @@ impl TaxonomyRepo<'_> {
 
         if inserted > 0 {
             let hlc = self.next_hlc_sortable(now_ms);
+            record_group_clock_tx(&tx, trimmed, &hlc, false)?;
             append_group_sync_op_tx(
                 &tx,
                 &hlc,
@@ -390,6 +391,8 @@ impl TaxonomyRepo<'_> {
         }
 
         let group_hlc = self.next_hlc_sortable(now_ms);
+        record_group_clock_tx(&tx, &current_name, &group_hlc, true)?;
+        record_group_clock_tx(&tx, trimmed, &group_hlc, false)?;
         append_group_sync_op_tx(
             &tx,
             &group_hlc,
@@ -636,6 +639,7 @@ impl TaxonomyRepo<'_> {
 
         if let Some(name) = deleted_name {
             let group_hlc = self.next_hlc_sortable(now_ms);
+            record_group_clock_tx(&tx, &name, &group_hlc, true)?;
             append_group_sync_op_tx(&tx, &group_hlc, &SyncGroupOp::Delete { name }, now_ms)?;
         }
 
@@ -643,6 +647,46 @@ impl TaxonomyRepo<'_> {
             .map_err(|err| StorageError::Database(format!("delete_group commit: {err}")))?;
         Ok(())
     }
+}
+
+/// Records the latest causal HLC watermark and deletion flag for `group_name` so out-of-order
+/// remote group create/delete/rename operations converge deterministically under LWW semantics.
+pub(crate) fn record_group_clock_tx(
+    tx: &Transaction<'_>,
+    group_name: &str,
+    hlc: &str,
+    is_deleted: bool,
+) -> Result<(), StorageError> {
+    tx.execute(
+        "INSERT INTO sync_group_clocks (group_name, last_hlc, is_deleted)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(group_name) DO UPDATE
+         SET last_hlc = excluded.last_hlc,
+             is_deleted = excluded.is_deleted
+         WHERE excluded.last_hlc > sync_group_clocks.last_hlc",
+        params![group_name, hlc, i64::from(is_deleted)],
+    )
+    .map_err(|err| StorageError::Database(format!("record sync_group_clocks failed: {err}")))?;
+    Ok(())
+}
+
+/// Returns `true` when `remote_hlc` is strictly newer than the last recorded HLC for `group_name`.
+pub(crate) fn group_clock_allows_tx(
+    tx: &Transaction<'_>,
+    group_name: &str,
+    remote_hlc: &str,
+) -> Result<bool, StorageError> {
+    let existing_hlc: Option<String> = tx
+        .query_row(
+            "SELECT last_hlc FROM sync_group_clocks WHERE group_name = ?1",
+            params![group_name],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|err| StorageError::Database(format!("query sync_group_clocks failed: {err}")))?;
+    Ok(existing_hlc
+        .as_deref()
+        .is_none_or(|local_hlc| remote_hlc > local_hlc))
 }
 
 impl RetentionRepo<'_> {

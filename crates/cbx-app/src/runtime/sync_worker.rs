@@ -258,13 +258,17 @@ pub(super) fn spawn_periodic_webdav_sync(deps: PeriodicWebDavSyncDeps) {
                             }
                         }
                         let report = exec.report;
-                        let (rec, _) = cbx_sync::persist_webdav_sync_outcome(
+                        let outcome = cbx_sync::persist_webdav_sync_outcome(
                             &data_dir,
                             None,
                             attempt_ms,
                             sync_trigger,
                             Ok(report),
                         );
+                        if let Some(ref persist_err) = outcome.persist_error {
+                            tracing::warn!(error = %persist_err, "failed to persist auto-sync status");
+                        }
+                        let rec = outcome.record;
                         if let Ok(mut slot) = last_sync_status.lock() {
                             *slot = Some(rec);
                         }
@@ -282,13 +286,18 @@ pub(super) fn spawn_periodic_webdav_sync(deps: PeriodicWebDavSyncDeps) {
                     Err(err) => {
                         tracing::debug!(error = %err, "background WebDAV auto-sync attempt skipped");
                         let prev = last_sync_status.lock().ok().and_then(|g| g.clone());
-                        let (rec, rl_secs) = cbx_sync::persist_webdav_sync_outcome(
+                        let outcome = cbx_sync::persist_webdav_sync_outcome(
                             &data_dir,
                             prev.as_ref(),
                             attempt_ms,
                             sync_trigger,
                             Err(&err),
                         );
+                        if let Some(ref persist_err) = outcome.persist_error {
+                            tracing::warn!(error = %persist_err, "failed to persist auto-sync failure status");
+                        }
+                        let rec = outcome.record;
+                        let rl_secs = outcome.rate_limit_secs;
                         if let Ok(mut slot) = last_sync_status.lock() {
                             *slot = Some(rec);
                         }

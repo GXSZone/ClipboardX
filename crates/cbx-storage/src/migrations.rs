@@ -108,6 +108,12 @@ CREATE TABLE IF NOT EXISTS sync_oplog (
 );
 CREATE INDEX IF NOT EXISTS idx_sync_oplog_hlc ON sync_oplog(hlc_clock ASC);
 
+CREATE TABLE IF NOT EXISTS sync_group_clocks (
+    group_name TEXT PRIMARY KEY,
+    last_hlc   TEXT NOT NULL,
+    is_deleted INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS clip_items_fts USING fts5(
     search_text,
     alias,
@@ -229,6 +235,7 @@ pub fn migrate_history_db(
                 StorageError::Database(format!("history schema v4 triggers failed: {err}"))
             })?;
         ensure_v4_covering_indexes(conn)?;
+        ensure_sync_group_clocks_table(conn)?;
         conn.execute_batch(
             "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', '4');",
         )
@@ -243,6 +250,7 @@ pub fn migrate_history_db(
         migrate_history_v2(conn)?;
         migrate_history_v3(conn)?;
         migrate_history_v4(conn, blobs)?;
+        ensure_sync_group_clocks_table(conn)?;
     } else {
         conn.execute_batch(CLIP_ITEMS_INDEXES_AND_TRIGGERS_V4)
             .map_err(|err| {
@@ -250,6 +258,7 @@ pub fn migrate_history_db(
             })?;
         crate::history_maintenance::compact_pin_orders(conn)?;
         ensure_v4_covering_indexes(conn)?;
+        ensure_sync_group_clocks_table(conn)?;
         conn.execute_batch(
             "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', '4');",
         )
@@ -259,6 +268,17 @@ pub fn migrate_history_db(
     }
 
     Ok(())
+}
+
+fn ensure_sync_group_clocks_table(conn: &Connection) -> Result<(), StorageError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sync_group_clocks (
+            group_name TEXT PRIMARY KEY,
+            last_hlc   TEXT NOT NULL,
+            is_deleted INTEGER NOT NULL DEFAULT 0
+        );",
+    )
+    .map_err(|err| StorageError::Database(format!("ensure sync_group_clocks table failed: {err}")))
 }
 
 fn read_clip_items_columns(conn: &Connection) -> Result<BTreeSet<String>, StorageError> {

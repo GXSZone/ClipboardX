@@ -208,13 +208,19 @@ pub fn run_webdav_sync_once_headless(
         let _ = secret_store.update_cached_sync_derived_key(Some(&new_key));
     }
 
-    let _ = cbx_sync::persist_webdav_sync_outcome(
+    let status_outcome = cbx_sync::persist_webdav_sync_outcome(
         &paths.data_dir,
         None,
         now_ms,
         trigger,
         result.as_ref().copied(),
     );
+    if let Some(ref persist_err) = status_outcome.persist_error {
+        tracing::warn!(
+            error = %persist_err,
+            "failed to persist background WebDAV sync status record"
+        );
+    }
     result.map(Some)
 }
 
