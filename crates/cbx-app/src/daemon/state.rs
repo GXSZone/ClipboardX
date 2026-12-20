@@ -21,6 +21,8 @@ pub(crate) use crate::host::{
 };
 /// Maximum time a retiring ephemeral UI worker may linger after standby handoff before forced kill.
 pub(crate) const WORKER_RETIRE_KILL_GRACE: Duration = Duration::from_secs(5);
+/// Maximum time a newly spawned UI worker may stay unready before being retired and respawned.
+pub(crate) const WORKER_STARTUP_READY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Returns `true` when an unready UI worker launched with GPU affinity overrides should retry
 /// once without those environment overrides.
@@ -341,8 +343,30 @@ pub(crate) const fn compute_main_thread_daemon_pump_timeout(
 pub(crate) enum WorkerSlotState {
     Absent,
     Starting,
+    StartingStalled,
     Ready,
     ExitingStandbyHandoff,
+}
+
+/// Classifies the current ephemeral UI worker slot, promoting an unready worker whose startup
+/// exceeded [`WORKER_STARTUP_READY_TIMEOUT`] into [`WorkerSlotState::StartingStalled`].
+pub(crate) fn classify_worker_slot_state(
+    present: bool,
+    exiting: bool,
+    ready: bool,
+    elapsed_since_spawn: Duration,
+) -> WorkerSlotState {
+    if !present {
+        WorkerSlotState::Absent
+    } else if exiting {
+        WorkerSlotState::ExitingStandbyHandoff
+    } else if ready {
+        WorkerSlotState::Ready
+    } else if elapsed_since_spawn >= WORKER_STARTUP_READY_TIMEOUT {
+        WorkerSlotState::StartingStalled
+    } else {
+        WorkerSlotState::Starting
+    }
 }
 
 /// Action the resident thin daemon should take when dispatching a wake/toggle/settings message.
@@ -353,6 +377,9 @@ pub(crate) enum WorkerDispatchPlan {
     /// Ignore a redundant Show/Toggle pressed while a brand-new worker is still booting so the
     /// freshly spawned panel is not immediately dismissed right after its first paint.
     SuppressDuplicateWhileStarting,
+    /// Retire a stalled startup worker that missed `WORKER_STARTUP_READY_TIMEOUT` and spawn a
+    /// fresh replacement immediately so wakeup shortcuts never stay permanently dropped.
+    RetireStalledAndSpawnNew,
     /// Retire the exiting standby-handoff worker without writing to its closing pipe and spawn a
     /// fresh worker immediately so the user's wakeup shortcut is never swallowed.
     RetireExitingAndSpawnNew,
@@ -367,6 +394,7 @@ pub(crate) const fn decide_worker_dispatch(
 ) -> WorkerDispatchPlan {
     match slot {
         WorkerSlotState::Absent => WorkerDispatchPlan::SpawnNew,
+        WorkerSlotState::StartingStalled => WorkerDispatchPlan::RetireStalledAndSpawnNew,
         WorkerSlotState::ExitingStandbyHandoff => WorkerDispatchPlan::RetireExitingAndSpawnNew,
         WorkerSlotState::Starting => {
             if is_panel_show_or_toggle {
@@ -376,6 +404,19 @@ pub(crate) const fn decide_worker_dispatch(
             }
         }
         WorkerSlotState::Ready => WorkerDispatchPlan::ForwardToActive,
+    }
+}
+
+/// Parses an IPC required-hotkey slot token into its corresponding [`cbx_model::HotkeyEventKind`].
+pub(crate) fn parse_required_hotkey_slot(
+    token: Option<&str>,
+) -> Option<cbx_model::HotkeyEventKind> {
+    match token? {
+        "toggle" => Some(cbx_model::HotkeyEventKind::TogglePanelPressed),
+        "compact" => Some(cbx_model::HotkeyEventKind::ToggleCompactPressed),
+        "pause" => Some(cbx_model::HotkeyEventKind::TogglePausePressed),
+        "queue_advance" => Some(cbx_model::HotkeyEventKind::AdvancePasteQueuePressed),
+        _ => None,
     }
 }
 
@@ -1056,5 +1097,26 @@ mod tests {
         // Only after an actual completion should pending triggers reset.
         tracker.mark_completed(t_retry, RetentionPruneReason::PeriodicMaintenance);
         assert_eq!(tracker.due_reason(t_retry, true), None);
+    }
+
+    #[test]
+    fn counterexample_stalled_starting_worker_is_retired_and_respawned_after_timeout() {
+        let early = classify_worker_slot_state(true, false, false, Duration::from_secs(2));
+        assert_eq!(early, WorkerSlotState::Starting);
+        assert_eq!(
+            decide_worker_dispatch(early, true),
+            WorkerDispatchPlan::SuppressDuplicateWhileStarting
+        );
+
+        let stalled = classify_worker_slot_state(true, false, false, WORKER_STARTUP_READY_TIMEOUT);
+        assert_eq!(stalled, WorkerSlotState::StartingStalled);
+        assert_eq!(
+            decide_worker_dispatch(stalled, true),
+            WorkerDispatchPlan::RetireStalledAndSpawnNew
+        );
+        assert_eq!(
+            decide_worker_dispatch(stalled, false),
+            WorkerDispatchPlan::RetireStalledAndSpawnNew
+        );
     }
 }

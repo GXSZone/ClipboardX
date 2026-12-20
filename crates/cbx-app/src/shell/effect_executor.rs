@@ -557,11 +557,19 @@ pub(super) fn handoff_and_exit_ephemeral_ui_worker(shell: &mut ShellController, 
             .runtime
             .host
             .notify_paste_queue_changed(queue_remaining);
-        let _ = shell.runtime.host.prepare_standby_handoff(
-            show_native_capsule,
-            capsule_bounds,
-            is_dark,
-        );
+        if let Err(err) =
+            shell
+                .runtime
+                .host
+                .prepare_standby_handoff(show_native_capsule, capsule_bounds, is_dark)
+        {
+            tracing::warn!(
+                error = %err,
+                show_native_capsule,
+                "standby handoff rejected by daemon; keeping UI worker alive"
+            );
+            return;
+        }
     }
     shell.shutdown_and_quit(cx);
 }

@@ -1066,12 +1066,16 @@ impl AppRuntime {
     pub fn apply_staged_update_and_handoff(&self) -> Result<bool, ClipboardXError> {
         match self.apply_staged_update()? {
             UpdateApplyOutcome::SwappedPendingExitRelaunch { relaunch_target } => {
-                self.config_persister.flush_now();
+                if let Err(err) = self.config_persister.flush_now() {
+                    tracing::warn!(error = %err, "pre-relaunch config flush failed");
+                }
                 self.host.request_relaunch_with_target(relaunch_target);
                 Ok(true)
             }
             UpdateApplyOutcome::HandoffToHelper => {
-                self.config_persister.flush_now();
+                if let Err(err) = self.config_persister.flush_now() {
+                    tracing::warn!(error = %err, "pre-update-handoff config flush failed");
+                }
                 self.host.request_quit_for_update();
                 Ok(true)
             }

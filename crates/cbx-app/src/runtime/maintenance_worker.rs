@@ -198,7 +198,7 @@ pub(crate) fn spawn_event_driven_maintenance(deps: MaintenanceDeps) {
                         let _ = ui_tx.send(UiEvent::HistoryUpdated);
                         trigger_ui_wakeup(&ui_wakeup);
                     }
-                    otp_sweep_armed = engine.has_active_otp_items().unwrap_or(false);
+                    otp_sweep_armed = engine.has_active_otp_items().unwrap_or(true);
                 }
 
                 let max_items_now = cfg_now.portable.retention.max_items > 0;
@@ -249,7 +249,7 @@ fn apply_signal(
         MaintenanceSignal::ConfigChanged => {
             retention_tracker.force_startup_or_config_sweep();
             *otp_sweep_armed = config.load().portable.auto_expire_otp_seconds > 0
-                && engine.has_active_otp_items().unwrap_or(false);
+                && engine.has_active_otp_items().unwrap_or(true);
         }
         MaintenanceSignal::ScrubberArmed => {}
     }

@@ -55,6 +55,40 @@ impl ClipboardCoalescer {
         }
     }
 
+    /// Side-effect-free duplicate check within `duplicate_window_ms`.
+    ///
+    /// Callers that persist clipboard events fallibly should check `is_duplicate` before writing
+    /// and invoke [`Self::record_observed`] only after persistence succeeds so a failed write never
+    /// suppresses an immediate healthy retry of the same payload.
+    pub fn is_duplicate(&mut self, content_hash: &str, now_ms: i64) -> bool {
+        let retain_horizon = self.duplicate_window_ms.max(self.burst_window_ms);
+        self.evict_expired(now_ms, retain_horizon);
+        self.duplicate_window_ms > 0
+            && self.recent.back().is_some_and(|last| {
+                last.content_hash == content_hash
+                    && now_ms >= last.timestamp_ms
+                    && now_ms.saturating_sub(last.timestamp_ms) <= self.duplicate_window_ms
+            })
+    }
+
+    /// Commits an accepted/persisted event into the sliding deduplication window.
+    pub fn record_observed(&mut self, content_hash: &str, source_app: Option<&str>, now_ms: i64) {
+        let retain_horizon = self.duplicate_window_ms.max(self.burst_window_ms);
+        self.evict_expired(now_ms, retain_horizon);
+        let normalized_app = source_app
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        if self.recent.len() >= MAX_WINDOW_ENTRIES {
+            let _ = self.recent.pop_front();
+        }
+        self.recent.push_back(ObservedEvent {
+            content_hash: content_hash.to_owned(),
+            source_app: normalized_app,
+            timestamp_ms: now_ms,
+        });
+    }
+
     /// Evaluates an incoming clipboard hash at `now_ms`, updating internal sliding-window state.
     pub fn evaluate(
         &mut self,
@@ -62,23 +96,11 @@ impl ClipboardCoalescer {
         source_app: Option<&str>,
         now_ms: i64,
     ) -> CoalesceDecision {
-        let retain_horizon = self.duplicate_window_ms.max(self.burst_window_ms);
-        self.evict_expired(now_ms, retain_horizon);
-
-        // 1. Suppress duplicate OS notifications only when identical to the immediately
-        //    preceding event (`recent.back()`) within `duplicate_window_ms`. When an intermediate
-        //    payload `B` intervened (`A -> B -> A`), let the `A` restoration pass through so
-        //    `CoreEngine` can detect and retract transient clipboard borrows.
-        if self.duplicate_window_ms > 0
-            && let Some(last) = self.recent.back()
-            && last.content_hash == content_hash
-            && now_ms >= last.timestamp_ms
-            && now_ms.saturating_sub(last.timestamp_ms) <= self.duplicate_window_ms
-        {
+        if self.is_duplicate(content_hash, now_ms) {
             return CoalesceDecision::DropDuplicate;
         }
 
-        // 2. Detect same-app rapid burst mutation (for example progressive copy or streaming write).
+        // Detect same-app rapid burst mutation (for example progressive copy or streaming write).
         let normalized_app = source_app
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -98,15 +120,7 @@ impl ClipboardCoalescer {
             CoalesceDecision::Accept
         };
 
-        if self.recent.len() >= MAX_WINDOW_ENTRIES {
-            let _ = self.recent.pop_front();
-        }
-        self.recent.push_back(ObservedEvent {
-            content_hash: content_hash.to_owned(),
-            source_app: normalized_app,
-            timestamp_ms: now_ms,
-        });
-
+        self.record_observed(content_hash, source_app, now_ms);
         decision
     }
 

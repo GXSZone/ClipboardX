@@ -209,6 +209,10 @@ impl NativeCapsuleHost {
     }
 
     /// Handles a zero-flicker deep-standby handoff right before the ephemeral UI worker exits.
+    ///
+    /// Returns `Err` when the caller requested a visible native standby capsule but the platform
+    /// controller is unavailable (even after a lazy retry) so the UI worker stays alive instead of
+    /// exiting with no capsule on screen.
     pub(crate) fn accept_standby_handoff(
         &mut self,
         show_native_capsule: bool,
@@ -217,13 +221,31 @@ impl NativeCapsuleHost {
         platform: &PlatformBundle,
         cfg: &AppConfig,
         caps: &PlatformCapabilities,
-    ) {
+    ) -> Result<(), String> {
+        if show_native_capsule
+            && self.controller.is_none()
+            && caps.supports_native_standby_capsule()
+        {
+            match platform.desktop.create_native_capsule() {
+                Ok(ctrl) => self.controller = ctrl,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "standby handoff retry failed to create native standby capsule"
+                    );
+                }
+            }
+        }
+        if show_native_capsule && self.controller.is_none() {
+            return Err("native standby capsule controller is unavailable".to_owned());
+        }
         self.last_dark_hint = Some(is_dark);
         if let Some(bounds) = capsule_bounds {
             self.handoff_bounds = Some(bounds);
         }
         self.worker_panel_active = !show_native_capsule;
         self.sync_visuals(platform, cfg, caps);
+        Ok(())
     }
 
     pub(crate) fn on_worker_exited(

@@ -20,7 +20,7 @@ const SHUTDOWN_CONFIG_FLUSH_TIMEOUT: Duration = Duration::from_millis(1500);
 enum ConfigPersistMsg {
     Save { sync_startup: Option<bool> },
     SaveWindowState,
-    Flush(mpsc::SyncSender<()>),
+    Flush(mpsc::SyncSender<Result<(), String>>),
 }
 
 /// Single-threaded serial `config.toml` writer that always snapshots the latest in-memory
@@ -88,10 +88,12 @@ impl ConfigPersister {
                         consume(extra);
                     }
 
+                    let mut persist_result: Result<(), String> = Ok(());
                     if should_save_config {
                         let latest = config.load();
                         if let Err(err) = config_store.save(&latest) {
                             tracing::warn!(error = %err, "serial config.toml persistence failed");
+                            persist_result = Err(err.to_string());
                         }
                     } else if should_save_window {
                         let latest = config.load();
@@ -100,13 +102,14 @@ impl ConfigPersister {
                                 error = %err,
                                 "serial window-state.toml persistence failed"
                             );
+                            persist_result = Err(err.to_string());
                         }
                     }
                     if let Some(enabled) = pending_startup {
                         startup_sync(enabled);
                     }
                     for ack in flush_acks {
-                        let _ = ack.send(());
+                        let _ = ack.send(persist_result.clone());
                     }
                 }
             });
@@ -130,23 +133,31 @@ impl ConfigPersister {
         }
     }
 
-    pub(crate) fn flush(&self) {
-        self.flush_with_timeout(CONFIG_FLUSH_TIMEOUT);
+    pub(crate) fn flush(&self) -> Result<(), String> {
+        self.flush_with_timeout(CONFIG_FLUSH_TIMEOUT)
     }
 
     /// Synchronously flushes any queued dirty `config.toml` snapshot within a bounded `1500ms`
-    /// shutdown budget.
-    pub(crate) fn flush_now(&self) {
-        self.flush_with_timeout(SHUTDOWN_CONFIG_FLUSH_TIMEOUT);
+    /// shutdown budget and returns the persistence outcome.
+    pub(crate) fn flush_now(&self) -> Result<(), String> {
+        self.flush_with_timeout(SHUTDOWN_CONFIG_FLUSH_TIMEOUT)
     }
 
-    fn flush_with_timeout(&self, timeout: Duration) {
+    fn flush_with_timeout(&self, timeout: Duration) -> Result<(), String> {
         let Some(tx) = self.tx.lock().ok().and_then(|slot| slot.clone()) else {
-            return;
+            return Ok(());
         };
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if tx.send(ConfigPersistMsg::Flush(ack_tx)).is_ok() {
-            let _ = ack_rx.recv_timeout(timeout);
+        tx.send(ConfigPersistMsg::Flush(ack_tx))
+            .map_err(|_| "config persistence worker channel closed".to_owned())?;
+        match ack_rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err("config persistence flush timed out".to_owned())
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("config persistence worker disconnected".to_owned())
+            }
         }
     }
 
@@ -222,7 +233,7 @@ mod tests {
         let persister =
             ConfigPersister::spawn(store.clone(), Arc::clone(&shared), Arc::new(|_| {}));
         assert!(!persister.is_worker_spawned());
-        persister.flush_now();
+        assert!(persister.flush_now().is_ok());
         assert!(!persister.is_worker_spawned());
 
         for step in 1..=25u32 {
@@ -233,7 +244,7 @@ mod tests {
             persister.schedule_save(None);
         }
         assert!(persister.is_worker_spawned());
-        persister.flush_now();
+        assert!(persister.flush_now().is_ok());
 
         let loaded = store.load_or_default().ok();
         assert!(loaded.is_some());
@@ -323,5 +334,29 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn counterexample_config_persister_flush_surfaces_disk_save_failure() {
+        let blocker = std::env::temp_dir().join(format!(
+            "cbx_cfg_blocker_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        assert!(std::fs::write(&blocker, b"not-a-directory").is_ok());
+
+        let store = ConfigStore::new(blocker.join("config.toml"));
+        let cfg = Arc::new(ArcSwap::from_pointee(AppConfig::default()));
+        let persister = ConfigPersister::spawn(store, cfg, Arc::new(|_| {}));
+        persister.schedule_save(None);
+        let flush_res = persister.flush();
+        assert!(
+            flush_res.is_err(),
+            "flush must return Err when config.toml cannot be persisted"
+        );
+
+        let _ = std::fs::remove_file(&blocker);
     }
 }

@@ -242,9 +242,9 @@ where
                     .take();
                 return None;
             }
-            // Main thread already won `try_claim()` right as the timeout elapsed; collect the
-            // imminent completion value (or `None` if the main-thread closure unwound).
-            rx.recv().ok()
+            // Main thread already won `try_claim()` right as the timeout elapsed; bound the final
+            // completion wait as well so a stalled main-thread AppKit call never wedges the caller.
+            rx.recv_timeout(timeout).ok()
         }
     }
 }
@@ -445,5 +445,35 @@ mod tests {
             prop_assert_eq!(plan.use_single_pasteboard_item, !is_file_list);
             prop_assert_eq!(plan.attach_confidential_markers, is_confidential);
         }
+    }
+
+    #[test]
+    fn counterexample_stalled_claimed_main_queue_job_returns_none_within_bounded_timeout() {
+        let (started_tx, started_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let start = std::time::Instant::now();
+
+        let res = run_main_queue_handoff_bounded(
+            Duration::from_millis(25),
+            move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                42u32
+            },
+            move |job| {
+                let _ = std::thread::spawn(move || {
+                    job.execute_on_main(|f| f());
+                });
+                let _ = started_rx.recv_timeout(Duration::from_secs(1));
+            },
+        );
+        let elapsed = start.elapsed();
+        let _ = release_tx.send(());
+
+        assert_eq!(res, None, "stalled claimed main-thread job must time out");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "bounded handoff took too long: {elapsed:?}"
+        );
     }
 }
