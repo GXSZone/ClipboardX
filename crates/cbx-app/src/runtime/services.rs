@@ -686,35 +686,10 @@ impl AppRuntime {
 
     /// Signals the background auto-sync worker that the main panel was just summoned so an
     /// asynchronous, cooldown-gated pull can fetch fresh remote items without blocking UI open.
+    /// Automatically attempts to respawn the worker in-process if a prior spawn failed.
     pub fn notify_panel_summoned_for_sync(&self) {
-        if let Some(ref tx) = self.auto_sync_wake_tx {
-            self.notify_panel_summoned_for_sync_via(tx);
-        }
-    }
-
-    pub(super) fn notify_panel_summoned_for_sync_via(
-        &self,
-        tx: &std::sync::mpsc::Sender<super::sync_worker::AutoSyncSignal>,
-    ) {
-        if tx
-            .send(super::sync_worker::AutoSyncSignal::SummonPull)
-            .is_err()
-        {
-            let cfg = self.config.load();
-            if cfg.local.webdav_sync_enabled
-                && cfg.local.webdav_pull_on_summon
-                && !cfg.local.webdav_endpoint_url.trim().is_empty()
-            {
-                tracing::warn!("background WebDAV auto-sync channel disconnected on panel summon");
-                super::sync_worker::record_auto_sync_worker_unavailable(
-                    &self.data_dir,
-                    &self.last_webdav_sync_status,
-                    &self.ui_tx,
-                    &self.ui_wakeup,
-                    cbx_sync::WebDavSyncTrigger::PanelSummon,
-                    "background auto-sync worker unavailable",
-                );
-            }
+        if let Some(ref worker) = self.auto_sync_worker {
+            let _ = worker.send(super::sync_worker::AutoSyncSignal::SummonPull);
         }
     }
 
@@ -758,23 +733,8 @@ impl AppRuntime {
     /// clears in-memory derived key / transport caches when endpoint or credentials may have changed.
     pub fn notify_sync_config_changed(&self) {
         self.engine.invalidate_sync_session_cache();
-        if let Some(ref tx) = self.auto_sync_wake_tx
-            && tx
-                .send(super::sync_worker::AutoSyncSignal::ConfigChanged)
-                .is_err()
-        {
-            let cfg = self.config.load();
-            if cfg.local.webdav_sync_enabled && !cfg.local.webdav_endpoint_url.trim().is_empty() {
-                tracing::warn!("background WebDAV auto-sync channel disconnected on config update");
-                super::sync_worker::record_auto_sync_worker_unavailable(
-                    &self.data_dir,
-                    &self.last_webdav_sync_status,
-                    &self.ui_tx,
-                    &self.ui_wakeup,
-                    cbx_sync::WebDavSyncTrigger::AutoPeriodic,
-                    "background auto-sync worker unavailable",
-                );
-            }
+        if let Some(ref worker) = self.auto_sync_worker {
+            let _ = worker.send(super::sync_worker::AutoSyncSignal::ConfigChanged);
         }
     }
 
@@ -848,8 +808,8 @@ impl AppRuntime {
         if let Ok(mut slot) = self.last_webdav_sync_status.lock() {
             *slot = Some(record.clone());
         }
-        if let Some(ref tx) = self.auto_sync_wake_tx {
-            let _ = tx.send(super::sync_worker::AutoSyncSignal::ManualSyncCompleted {
+        if let Some(ref worker) = self.auto_sync_worker {
+            let _ = worker.send(super::sync_worker::AutoSyncSignal::ManualSyncCompleted {
                 succeeded,
                 rate_limit_secs,
             });
@@ -885,7 +845,7 @@ impl AppRuntime {
         let data_dir = self.data_dir.clone();
         let creds_store = self.sync_credentials.clone();
         let last_status_slot = Arc::clone(&self.last_webdav_sync_status);
-        let wake_tx = self.auto_sync_wake_tx.clone();
+        let auto_sync_worker = self.auto_sync_worker.clone();
         let sink = self.event_sink();
 
         let last_status_on_err = Arc::clone(&self.last_webdav_sync_status);
@@ -961,8 +921,8 @@ impl AppRuntime {
                             if let Ok(mut slot) = last_status_slot.lock() {
                                 *slot = Some(rec);
                             }
-                            if let Some(ref tx) = wake_tx {
-                                let _ = tx.send(
+                            if let Some(ref worker) = auto_sync_worker {
+                                let _ = worker.send(
                                     super::sync_worker::AutoSyncSignal::ManualSyncCompleted {
                                         succeeded: true,
                                         rate_limit_secs: None,
@@ -1002,12 +962,13 @@ impl AppRuntime {
                         if let Ok(mut slot) = last_status_slot.lock() {
                             *slot = Some(rec);
                         }
-                        if let Some(ref tx) = wake_tx {
-                            let _ =
-                                tx.send(super::sync_worker::AutoSyncSignal::ManualSyncCompleted {
+                        if let Some(ref worker) = auto_sync_worker {
+                            let _ = worker.send(
+                                super::sync_worker::AutoSyncSignal::ManualSyncCompleted {
                                     succeeded: false,
                                     rate_limit_secs: rl_secs,
-                                });
+                                },
+                            );
                         }
                         if emit_toast {
                             sink.push_toast(cbx_sync::sanitize_sync_error_summary(

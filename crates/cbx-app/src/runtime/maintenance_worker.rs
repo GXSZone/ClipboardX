@@ -5,9 +5,9 @@
 //! expiration, active OTP expiry, and periodic retention/WAL/cache sweeps.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -73,13 +73,120 @@ pub(crate) struct MaintenanceDeps {
     pub(crate) data_dir: PathBuf,
     pub(crate) has_native_wakeup_listener: bool,
     pub(crate) writes_since_prune: Arc<AtomicUsize>,
-    pub(crate) wake_rx: Receiver<MaintenanceSignal>,
     pub(crate) ui_tx: Sender<UiEvent>,
     pub(crate) ui_wakeup: UiWakeupSlot,
 }
 
-/// Spawns the event-driven maintenance loop. Returns immediately if thread creation fails.
-pub(crate) fn spawn_event_driven_maintenance(deps: MaintenanceDeps) {
+impl Clone for MaintenanceDeps {
+    fn clone(&self) -> Self {
+        Self {
+            platform: Arc::clone(&self.platform),
+            engine: self.engine.clone(),
+            config: Arc::clone(&self.config),
+            confidential_scrubber: self.confidential_scrubber.clone(),
+            data_dir: self.data_dir.clone(),
+            has_native_wakeup_listener: self.has_native_wakeup_listener,
+            writes_since_prune: Arc::clone(&self.writes_since_prune),
+            ui_tx: self.ui_tx.clone(),
+            ui_wakeup: Arc::clone(&self.ui_wakeup),
+        }
+    }
+}
+
+/// Self-healing supervisor handle for the single-process background maintenance worker.
+///
+/// If initial thread creation fails (e.g. transient `EAGAIN`) or the worker thread exits, any
+/// subsequent maintenance signal (`ScrubberArmed`, `ClipboardWritten`, `ConfigChanged`) respawns
+/// the maintenance loop in-process so confidential clipboard scrubbing, vault lock timeouts, and
+/// retention sweeps recover without requiring a restart.
+#[derive(Clone, Default)]
+pub(crate) struct MaintenanceWorkerHandle {
+    deps: Arc<Mutex<Option<MaintenanceDeps>>>,
+    tx: Arc<Mutex<Option<Sender<MaintenanceSignal>>>>,
+}
+
+impl MaintenanceWorkerHandle {
+    pub(crate) fn new_unattached() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn attach_and_start(&self, deps: MaintenanceDeps) {
+        self.attach_and_start_with(deps, default_spawn_maintenance_thread);
+    }
+
+    fn attach_and_start_with<F>(&self, deps: MaintenanceDeps, spawn_worker: F)
+    where
+        F: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    {
+        if let Ok(mut slot) = self.deps.lock() {
+            *slot = Some(deps.clone());
+        }
+        let (tx, rx) = mpsc::channel();
+        if let Err(err) = spawn_event_driven_maintenance_with(deps, rx, spawn_worker) {
+            tracing::warn!(error = %err, "failed to spawn background maintenance worker thread");
+            return;
+        }
+        if let Ok(mut slot) = self.tx.lock() {
+            *slot = Some(tx);
+        }
+    }
+
+    pub(crate) fn send(&self, signal: MaintenanceSignal) -> bool {
+        self.send_with(signal, default_spawn_maintenance_thread)
+    }
+
+    fn send_with<F>(&self, signal: MaintenanceSignal, spawn_worker: F) -> bool
+    where
+        F: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    {
+        if let Ok(mut slot) = self.tx.lock()
+            && let Some(existing) = slot.as_ref()
+        {
+            if existing.send(signal).is_ok() {
+                return true;
+            }
+            *slot = None;
+        }
+        let Some(deps) = self.deps.lock().ok().and_then(|g| g.clone()) else {
+            return false;
+        };
+        let (tx, rx) = mpsc::channel();
+        match spawn_event_driven_maintenance_with(deps, rx, spawn_worker) {
+            Ok(()) => {
+                let delivered = tx.send(signal).is_ok();
+                if delivered && let Ok(mut slot) = self.tx.lock() {
+                    *slot = Some(tx);
+                }
+                delivered
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    ?signal,
+                    "failed to respawn background maintenance worker thread"
+                );
+                false
+            }
+        }
+    }
+}
+
+fn default_spawn_maintenance_thread(task: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    thread::Builder::new()
+        .name("clipboardx-maintenance".to_owned())
+        .spawn(task)
+        .map(|_| ())
+}
+
+/// Spawns the event-driven maintenance loop. Returns `Err` if OS thread creation fails.
+fn spawn_event_driven_maintenance_with<F>(
+    deps: MaintenanceDeps,
+    wake_rx: Receiver<MaintenanceSignal>,
+    spawn_worker: F,
+) -> std::io::Result<()>
+where
+    F: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+{
     let MaintenanceDeps {
         platform,
         engine,
@@ -88,149 +195,142 @@ pub(crate) fn spawn_event_driven_maintenance(deps: MaintenanceDeps) {
         data_dir,
         has_native_wakeup_listener,
         writes_since_prune,
-        wake_rx,
         ui_tx,
         ui_wakeup,
     } = deps;
     clear_stale_single_instance_wakeup(&data_dir);
-    let _ = thread::Builder::new()
-        .name("clipboardx-maintenance".to_owned())
-        .spawn(move || {
-            let start = Instant::now();
-            let mut retention_tracker = RetentionPruneTracker::new(start);
-            let mut last_vault_sweep = start;
-            let mut last_otp_sweep = start;
-            let mut otp_sweep_armed = config.load().portable.auto_expire_otp_seconds > 0
-                && engine.has_active_otp_items().unwrap_or(false);
+    let task: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let start = Instant::now();
+        let mut retention_tracker = RetentionPruneTracker::new(start);
+        let mut last_vault_sweep = start;
+        let mut last_otp_sweep = start;
+        let mut otp_sweep_armed = config.load().portable.auto_expire_otp_seconds > 0
+            && engine.has_active_otp_items().unwrap_or(false);
 
-            loop {
-                let now_wait = Instant::now();
-                let cfg_snap = config.load();
-                let max_items_enabled = cfg_snap.portable.retention.max_items > 0;
-                let vault_unlocked = engine.snapshot_handle().load().vault_unlocked;
-                let otp_enabled = cfg_snap.portable.auto_expire_otp_seconds > 0;
+        loop {
+            let now_wait = Instant::now();
+            let cfg_snap = config.load();
+            let max_items_enabled = cfg_snap.portable.retention.max_items > 0;
+            let vault_unlocked = engine.snapshot_handle().load().vault_unlocked;
+            let otp_enabled = cfg_snap.portable.auto_expire_otp_seconds > 0;
 
-                let next_vault_sweep_in = vault_unlocked.then(|| {
-                    VAULT_TIMEOUT_SWEEP_INTERVAL
-                        .saturating_sub(now_wait.saturating_duration_since(last_vault_sweep))
-                });
-                let next_otp_sweep_in = (otp_enabled && otp_sweep_armed).then(|| {
-                    OTP_SWEEP_INTERVAL
-                        .saturating_sub(now_wait.saturating_duration_since(last_otp_sweep))
-                });
-                let wait = compute_maintenance_wait(MaintenanceWaitInputs {
-                    has_native_wakeup_listener,
-                    next_retention_in: retention_tracker.next_due_in(now_wait, max_items_enabled),
-                    next_scrubber_in: confidential_scrubber.time_until_due(now_wait),
-                    next_vault_sweep_in,
-                    next_otp_sweep_in,
-                });
+            let next_vault_sweep_in = vault_unlocked.then(|| {
+                VAULT_TIMEOUT_SWEEP_INTERVAL
+                    .saturating_sub(now_wait.saturating_duration_since(last_vault_sweep))
+            });
+            let next_otp_sweep_in = (otp_enabled && otp_sweep_armed).then(|| {
+                OTP_SWEEP_INTERVAL
+                    .saturating_sub(now_wait.saturating_duration_since(last_otp_sweep))
+            });
+            let wait = compute_maintenance_wait(MaintenanceWaitInputs {
+                has_native_wakeup_listener,
+                next_retention_in: retention_tracker.next_due_in(now_wait, max_items_enabled),
+                next_scrubber_in: confidential_scrubber.time_until_due(now_wait),
+                next_vault_sweep_in,
+                next_otp_sweep_in,
+            });
 
-                match wake_rx.recv_timeout(wait) {
-                    Ok(sig) => {
+            match wake_rx.recv_timeout(wait) {
+                Ok(sig) => {
+                    apply_signal(
+                        sig,
+                        &engine,
+                        &config,
+                        &mut retention_tracker,
+                        &mut otp_sweep_armed,
+                    );
+                    while let Ok(extra) = wake_rx.try_recv() {
                         apply_signal(
-                            sig,
+                            extra,
                             &engine,
                             &config,
                             &mut retention_tracker,
                             &mut otp_sweep_armed,
                         );
-                        while let Ok(extra) = wake_rx.try_recv() {
-                            apply_signal(
-                                extra,
-                                &engine,
-                                &config,
-                                &mut retention_tracker,
-                                &mut otp_sweep_armed,
-                            );
-                        }
                     }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
 
-                let now = Instant::now();
-                let _ = confidential_scrubber.poll_and_scrub_due(&platform);
+            let now = Instant::now();
+            let _ = confidential_scrubber.poll_and_scrub_due(&platform);
 
-                if should_poll_wakeup_fallback(has_native_wakeup_listener)
-                    && let Some(signal) = poll_single_instance_wakeup(&data_dir)
-                {
-                    let ev = match signal {
-                        SingleInstanceWakeup::Toggle => UiEvent::TogglePanelFromCli,
-                        SingleInstanceWakeup::Wake => UiEvent::ActivateExistingInstance,
-                        SingleInstanceWakeup::PasteSlot(slot) => {
-                            UiEvent::QuickPasteSlotFromCli(slot)
-                        }
-                    };
-                    let _ = ui_tx.send(ev);
+            if should_poll_wakeup_fallback(has_native_wakeup_listener)
+                && let Some(signal) = poll_single_instance_wakeup(&data_dir)
+            {
+                let ev = match signal {
+                    SingleInstanceWakeup::Toggle => UiEvent::TogglePanelFromCli,
+                    SingleInstanceWakeup::Wake => UiEvent::ActivateExistingInstance,
+                    SingleInstanceWakeup::PasteSlot(slot) => UiEvent::QuickPasteSlotFromCli(slot),
+                };
+                let _ = ui_tx.send(ev);
+                trigger_ui_wakeup(&ui_wakeup);
+            }
+
+            if engine.snapshot_handle().load().vault_unlocked
+                && now.saturating_duration_since(last_vault_sweep) >= VAULT_TIMEOUT_SWEEP_INTERVAL
+            {
+                last_vault_sweep = now;
+                if let Ok(true) = engine.expire_vault_if_timed_out() {
+                    let _ = ui_tx.send(UiEvent::HistoryUpdated);
                     trigger_ui_wakeup(&ui_wakeup);
                 }
+            }
 
-                if engine.snapshot_handle().load().vault_unlocked
-                    && now.saturating_duration_since(last_vault_sweep)
-                        >= VAULT_TIMEOUT_SWEEP_INTERVAL
-                {
-                    last_vault_sweep = now;
-                    if let Ok(true) = engine.expire_vault_if_timed_out() {
-                        let _ = ui_tx.send(UiEvent::HistoryUpdated);
-                        trigger_ui_wakeup(&ui_wakeup);
-                    }
-                }
-
-                let newly_written = writes_since_prune.swap(0, Ordering::AcqRel);
-                let cfg_now = config.load();
-                let otp_ttl = cfg_now.portable.auto_expire_otp_seconds;
-                if newly_written > 0 {
-                    retention_tracker.record_writes(newly_written);
-                    if otp_ttl > 0 {
-                        otp_sweep_armed = engine.has_active_otp_items().unwrap_or(true);
-                    }
-                }
-
-                if otp_ttl > 0
-                    && otp_sweep_armed
-                    && now.saturating_duration_since(last_otp_sweep) >= OTP_SWEEP_INTERVAL
-                {
-                    last_otp_sweep = now;
-                    if let Ok(burned) = engine.purge_expired_otp()
-                        && burned > 0
-                    {
-                        let _ = ui_tx.send(UiEvent::HistoryUpdated);
-                        trigger_ui_wakeup(&ui_wakeup);
-                    }
+            let newly_written = writes_since_prune.swap(0, Ordering::AcqRel);
+            let cfg_now = config.load();
+            let otp_ttl = cfg_now.portable.auto_expire_otp_seconds;
+            if newly_written > 0 {
+                retention_tracker.record_writes(newly_written);
+                if otp_ttl > 0 {
                     otp_sweep_armed = engine.has_active_otp_items().unwrap_or(true);
                 }
+            }
 
-                let max_items_now = cfg_now.portable.retention.max_items > 0;
-                if let Some(reason) = retention_tracker.due_reason(now, max_items_now) {
-                    match engine.prune_retention() {
-                        Ok(pruned) => {
-                            retention_tracker.mark_completed(now, reason);
-                            if pruned > 0 {
-                                let _ = ui_tx.send(UiEvent::HistoryUpdated);
-                                trigger_ui_wakeup(&ui_wakeup);
-                            }
-                            if reason == RetentionPruneReason::PeriodicMaintenance {
-                                let _ = prune_transient_disk_caches(
-                                    &data_dir,
-                                    &data_dir.join("updates"),
-                                );
-                                engine.checkpoint_wal_passive();
-                                platform.system.trim_allocator_caches();
-                            }
+            if otp_ttl > 0
+                && otp_sweep_armed
+                && now.saturating_duration_since(last_otp_sweep) >= OTP_SWEEP_INTERVAL
+            {
+                last_otp_sweep = now;
+                if let Ok(burned) = engine.purge_expired_otp()
+                    && burned > 0
+                {
+                    let _ = ui_tx.send(UiEvent::HistoryUpdated);
+                    trigger_ui_wakeup(&ui_wakeup);
+                }
+                otp_sweep_armed = engine.has_active_otp_items().unwrap_or(true);
+            }
+
+            let max_items_now = cfg_now.portable.retention.max_items > 0;
+            if let Some(reason) = retention_tracker.due_reason(now, max_items_now) {
+                match engine.prune_retention() {
+                    Ok(pruned) => {
+                        retention_tracker.mark_completed(now, reason);
+                        if pruned > 0 {
+                            let _ = ui_tx.send(UiEvent::HistoryUpdated);
+                            trigger_ui_wakeup(&ui_wakeup);
                         }
-                        Err(err) => {
-                            tracing::warn!(
-                                error = %err,
-                                ?reason,
-                                "background retention prune failed; scheduling retry"
-                            );
-                            retention_tracker.mark_failed(now);
+                        if reason == RetentionPruneReason::PeriodicMaintenance {
+                            let _ =
+                                prune_transient_disk_caches(&data_dir, &data_dir.join("updates"));
+                            engine.checkpoint_wal_passive();
+                            platform.system.trim_allocator_caches();
                         }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            ?reason,
+                            "background retention prune failed; scheduling retry"
+                        );
+                        retention_tracker.mark_failed(now);
                     }
                 }
             }
-        });
+        }
+    });
+    spawn_worker(task)
 }
 
 fn apply_signal(
@@ -290,5 +390,45 @@ mod tests {
             next_otp_sweep_in: Some(Duration::from_secs(5)),
         });
         assert_eq!(scrubber, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn counterexample_maintenance_handle_respawns_on_scrubber_armed_after_initial_spawn_failure() {
+        let _guard = crate::headless_ui_tests::acquire_headless_ui_test_lock();
+        let dir = crate::headless_ui_tests::IsolatedTestDir::new("maint_respawn_scrubber");
+        let Ok(rt) = crate::runtime::AppRuntime::new_for_headless_ui_test(dir.path()) else {
+            return;
+        };
+        let scrubber = ConfidentialClipboardScrubber::new();
+        let (ui_tx, _ui_rx) = mpsc::channel();
+        let deps = MaintenanceDeps {
+            platform: Arc::clone(&rt.platform),
+            engine: rt.engine.clone(),
+            config: Arc::clone(&rt.config),
+            confidential_scrubber: scrubber.clone(),
+            data_dir: rt.data_dir.clone(),
+            has_native_wakeup_listener: true,
+            writes_since_prune: Arc::new(AtomicUsize::new(0)),
+            ui_tx,
+            ui_wakeup: Arc::clone(&rt.ui_wakeup),
+        };
+
+        let handle = MaintenanceWorkerHandle::new_unattached();
+        // 1. Initial startup spawn fails with EAGAIN -> no live worker channel yet.
+        handle.attach_and_start_with(deps, |_task| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "EAGAIN",
+            ))
+        });
+        assert!(handle.tx.lock().is_ok_and(|slot| slot.is_none()));
+
+        // 2. Subsequent ScrubberArmed signal self-heals and spawns the real maintenance thread.
+        scrubber.arm("synthetic-secret-token", None);
+        assert!(handle.send(MaintenanceSignal::ScrubberArmed));
+        assert!(handle.tx.lock().is_ok_and(|slot| slot.is_some()));
+
+        rt.shutdown_gracefully();
+        rt.engine.shutdown();
     }
 }

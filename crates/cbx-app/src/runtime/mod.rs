@@ -55,12 +55,10 @@ use self::config_persister::{
     ConfigPersister, PENDING_TOAST_TTL, push_toast_to_slot, take_fresh_toast_from_slot,
 };
 use self::host_client::{DirectHostClient, HostClient, PipeRpcHostClient};
-use self::maintenance_worker::{
-    MaintenanceDeps, MaintenanceSignal, spawn_event_driven_maintenance,
-};
+use self::maintenance_worker::{MaintenanceDeps, MaintenanceSignal, MaintenanceWorkerHandle};
 use self::paste_executor::PasteExecutor;
 pub use self::services::{LoadedSyncCredentials, RuntimeEventSink};
-use self::sync_worker::{PeriodicWebDavSyncDeps, spawn_periodic_webdav_sync};
+use self::sync_worker::{AutoSyncWorkerHandle, PeriodicWebDavSyncDeps};
 use self::update_worker::spawn_periodic_update_check;
 pub(crate) use self::update_worker::{load_fresh_pending_update, save_or_clear_pending_update};
 pub(crate) use crate::host::background_workers::prune_transient_disk_caches;
@@ -240,7 +238,7 @@ pub struct AppRuntime {
     pub(super) external_editor_depth: Arc<AtomicUsize>,
     pub(super) sync_in_flight_depth: Arc<AtomicUsize>,
     pub(super) last_webdav_sync_status: Arc<Mutex<Option<cbx_sync::WebDavSyncStatusRecord>>>,
-    pub(super) auto_sync_wake_tx: Option<Sender<sync_worker::AutoSyncSignal>>,
+    auto_sync_worker: Option<AutoSyncWorkerHandle>,
     pub platform: Arc<PlatformBundle>,
     pub cached_capabilities: PlatformCapabilities,
     async_portal_hotkey_init: bool,
@@ -383,29 +381,20 @@ impl AppRuntime {
         let (ui_tx, ui_rx) = mpsc::channel();
         let ui_wakeup: UiWakeupSlot = Arc::new(Mutex::new(None));
 
-        let (sync_wake_tx, sync_wake_rx) = if start_background_workers {
-            let (tx, rx) = mpsc::channel();
-            (Some(tx), Some(rx))
-        } else {
-            (None, None)
-        };
-        let (maintenance_tx, maintenance_rx) = if start_background_workers {
-            let (tx, rx) = mpsc::channel();
-            (Some(tx), Some(rx))
-        } else {
-            (None, None)
-        };
+        let auto_sync_worker = start_background_workers.then(AutoSyncWorkerHandle::new_unattached);
+        let maintenance_worker =
+            start_background_workers.then(MaintenanceWorkerHandle::new_unattached);
         let engine_tx = ui_tx.clone();
         let engine_wakeup_slot = Arc::clone(&ui_wakeup);
-        let engine_sync_tx = sync_wake_tx.clone();
-        let engine_maint_tx = maintenance_tx.clone();
+        let engine_sync_worker = auto_sync_worker.clone();
+        let engine_maint_worker = maintenance_worker.clone();
         let engine_wakeup: EngineWakeup = Arc::new(move |_rev| {
             let _ = engine_tx.send(UiEvent::HistoryUpdated);
-            if let Some(ref tx) = engine_sync_tx {
-                let _ = tx.send(sync_worker::AutoSyncSignal::LocalMutation);
+            if let Some(ref worker) = engine_sync_worker {
+                let _ = worker.send(sync_worker::AutoSyncSignal::LocalMutation);
             }
-            if let Some(ref tx) = engine_maint_tx {
-                let _ = tx.send(MaintenanceSignal::ClipboardWritten);
+            if let Some(ref worker) = engine_maint_worker {
+                let _ = worker.send(MaintenanceSignal::ClipboardWritten);
             }
             trigger_ui_wakeup(&engine_wakeup_slot);
         });
@@ -619,8 +608,8 @@ impl AppRuntime {
                 Arc::clone(&ui_wakeup),
             );
 
-            if let Some(wake_rx) = sync_wake_rx {
-                spawn_periodic_webdav_sync(PeriodicWebDavSyncDeps {
+            if let Some(ref worker) = auto_sync_worker {
+                worker.attach_and_start(PeriodicWebDavSyncDeps {
                     platform: Arc::clone(&platform),
                     engine: engine.clone(),
                     config: Arc::clone(&shared_config),
@@ -628,14 +617,13 @@ impl AppRuntime {
                     sync_credentials: sync_credentials.clone(),
                     sync_in_flight_depth: Arc::clone(&sync_in_flight_depth),
                     last_sync_status: Arc::clone(&last_webdav_sync_status),
-                    wake_rx,
                     ui_tx: ui_tx.clone(),
                     ui_wakeup: Arc::clone(&ui_wakeup),
                 });
             }
 
-            if let Some(wake_rx) = maintenance_rx {
-                spawn_event_driven_maintenance(MaintenanceDeps {
+            if let Some(ref worker) = maintenance_worker {
+                worker.attach_and_start(MaintenanceDeps {
                     platform: Arc::clone(&platform),
                     engine: engine.clone(),
                     config: Arc::clone(&shared_config),
@@ -643,7 +631,6 @@ impl AppRuntime {
                     data_dir: paths.data_dir.clone(),
                     has_native_wakeup_listener,
                     writes_since_prune,
-                    wake_rx,
                     ui_tx: ui_tx.clone(),
                     ui_wakeup: Arc::clone(&ui_wakeup),
                 });
@@ -668,7 +655,7 @@ impl AppRuntime {
                 engine: engine.clone(),
                 paste_executor: paste_executor.clone(),
                 confidential_scrubber: confidential_scrubber.clone(),
-                maintenance_tx,
+                maintenance_worker,
                 pending_toast: Arc::clone(&pending_toast),
                 ui_tx: ui_tx.clone(),
                 ui_wakeup: Arc::clone(&ui_wakeup),
@@ -702,7 +689,7 @@ impl AppRuntime {
             external_editor_depth: Arc::new(AtomicUsize::new(0)),
             sync_in_flight_depth,
             last_webdav_sync_status,
-            auto_sync_wake_tx: sync_wake_tx,
+            auto_sync_worker,
             platform,
             cached_capabilities: caps,
             async_portal_hotkey_init,

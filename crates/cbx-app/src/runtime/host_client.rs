@@ -15,7 +15,7 @@ use cbx_model::{
 use cbx_platform::{AutofillAction, CaptureGate, PlatformBundle};
 
 use super::config_persister::{ConfigPersister, push_toast_to_slot};
-use super::maintenance_worker::MaintenanceSignal;
+use super::maintenance_worker::{MaintenanceSignal, MaintenanceWorkerHandle};
 use super::paste_executor::VaultAutofillRequest;
 use super::{PendingToastSlot, UiEvent, UiWakeupSlot};
 use crate::daemon::paste_worker::PasteExecutor;
@@ -119,7 +119,7 @@ pub(crate) struct DirectHostClient {
     pub(crate) engine: CoreEngineActor,
     pub(crate) paste_executor: PasteExecutor,
     pub(crate) confidential_scrubber: ConfidentialClipboardScrubber,
-    pub(crate) maintenance_tx: Option<Sender<MaintenanceSignal>>,
+    pub(crate) maintenance_worker: Option<MaintenanceWorkerHandle>,
     pub(crate) pending_toast: PendingToastSlot,
     pub(crate) ui_tx: Sender<UiEvent>,
     pub(crate) ui_wakeup: UiWakeupSlot,
@@ -148,8 +148,10 @@ impl HostClient for DirectHostClient {
         self.platform.write_confidential_text(secret)?;
         let seq = self.platform.clipboard.sequence_number();
         self.confidential_scrubber.arm(secret, seq);
-        if let Some(ref tx) = self.maintenance_tx {
-            let _ = tx.send(MaintenanceSignal::ScrubberArmed);
+        if let Some(ref worker) = self.maintenance_worker
+            && !worker.send(MaintenanceSignal::ScrubberArmed)
+        {
+            tracing::warn!("failed to arm background maintenance worker for confidential scrub");
         }
         Ok(())
     }
@@ -219,8 +221,8 @@ impl HostClient for DirectHostClient {
         _config_persister: &ConfigPersister,
         _required_hotkey_slot: Option<&str>,
     ) -> Result<(), String> {
-        if let Some(ref tx) = self.maintenance_tx {
-            let _ = tx.send(MaintenanceSignal::ConfigChanged);
+        if let Some(ref worker) = self.maintenance_worker {
+            let _ = worker.send(MaintenanceSignal::ConfigChanged);
         }
         Ok(())
     }
@@ -326,7 +328,11 @@ impl HostClient for PipeRpcHostClient {
         let toast_slot = Arc::clone(&self.pending_toast);
         let ui_tx = self.ui_tx.clone();
         let ui_wakeup = Arc::clone(&self.ui_wakeup);
-        self.paste_executor
+        let toast_on_err = Arc::clone(&self.pending_toast);
+        let ui_tx_on_err = self.ui_tx.clone();
+        let ui_wakeup_on_err = Arc::clone(&self.ui_wakeup);
+        if let Err(err) = self
+            .paste_executor
             .enqueue(move || match engine.load_vault_secret(id) {
                 Ok(secret) => {
                     match ipc.vault_autofill(target, &secret, action, restore_clipboard) {
@@ -357,7 +363,16 @@ impl HostClient for PipeRpcHostClient {
                             .into_owned(),
                     );
                 }
-            });
+            })
+        {
+            tracing::warn!(error = %err, "failed to enqueue daemon vault autofill task");
+            push_toast_to_slot(
+                &toast_on_err,
+                &ui_tx_on_err,
+                &ui_wakeup_on_err,
+                crate::t!("vault.autofill_failed_toast", error = err.to_string()).into_owned(),
+            );
+        }
     }
 
     fn set_paused(&self, paused: bool) -> Result<(), PlatformError> {

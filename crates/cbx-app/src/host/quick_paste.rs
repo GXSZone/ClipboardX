@@ -215,7 +215,7 @@ pub(crate) fn execute_headless_quick_paste_slot(
         AutoPasteDispatch::EnqueueVerifyAndPaste => {
             if let Some(tok) = target_window {
                 let plat = Arc::clone(platform);
-                paste_executor.enqueue(move || {
+                if let Err(err) = paste_executor.enqueue(move || {
                     if let Err(err) = plat.verify_and_paste(tok) {
                         tracing::warn!(
                             slot,
@@ -223,13 +223,21 @@ pub(crate) fn execute_headless_quick_paste_slot(
                             "quick-paste verify_and_paste failed; clipboard remains updated"
                         );
                     }
-                });
-                Ok(HeadlessQuickPasteOutcome::Pasted)
+                }) {
+                    tracing::warn!(
+                        slot,
+                        error = %err,
+                        "failed to enqueue quick-paste worker; clipboard remains updated"
+                    );
+                    Ok(HeadlessQuickPasteOutcome::CopiedOnly)
+                } else {
+                    Ok(HeadlessQuickPasteOutcome::Pasted)
+                }
             } else if !caps.foreground_window_capture {
                 // Pure Wayland sessions with RemoteDesktop/EIS enabled cannot capture an opaque
                 // foreground window handle, so paste directly into the compositor's active focus.
                 let plat = Arc::clone(platform);
-                paste_executor.enqueue(move || {
+                if let Err(err) = paste_executor.enqueue(move || {
                     if let Err(err) =
                         plat.simulate_paste_with_shortcut(cbx_platform::PasteShortcut::PrimaryV)
                     {
@@ -239,8 +247,16 @@ pub(crate) fn execute_headless_quick_paste_slot(
                             "quick-paste direct EIS paste failed; clipboard remains updated"
                         );
                     }
-                });
-                Ok(HeadlessQuickPasteOutcome::Pasted)
+                }) {
+                    tracing::warn!(
+                        slot,
+                        error = %err,
+                        "failed to enqueue direct EIS quick-paste worker; clipboard remains updated"
+                    );
+                    Ok(HeadlessQuickPasteOutcome::CopiedOnly)
+                } else {
+                    Ok(HeadlessQuickPasteOutcome::Pasted)
+                }
             } else {
                 tracing::debug!(
                     slot,

@@ -895,7 +895,7 @@ pub fn run_thin_daemon(
                         }
                         WorkerToDaemonMsg::AutoPaste { target, label } => {
                             let plat = Arc::clone(&platform);
-                            paste_executor.enqueue(move || {
+                            if let Err(err) = paste_executor.enqueue(move || {
                                 if let Some(tok) = target
                                     && let Err(err) = plat.verify_and_paste(tok)
                                 {
@@ -905,7 +905,9 @@ pub fn run_thin_daemon(
                                         "daemon auto-paste failed"
                                     );
                                 }
-                            });
+                            }) {
+                                tracing::warn!(error = %err, "failed to enqueue daemon auto-paste");
+                            }
                         }
                         WorkerToDaemonMsg::AutoPasteChecked {
                             req_id,
@@ -948,7 +950,7 @@ pub fn run_thin_daemon(
                                 totp_code,
                                 auto_submit,
                             );
-                            paste_executor.enqueue(move || {
+                            if let Err(err) = paste_executor.enqueue(move || {
                                 let degraded_copy = !plat.capabilities().auto_paste
                                     && matches!(
                                         action,
@@ -966,7 +968,9 @@ pub fn run_thin_daemon(
                                     // shortens the sleep deadline from 60s down to the 30s scrub.
                                     send_daemon_event(&plat, &wake_tx, DaemonEvent::PollSubsystems);
                                 }
-                            });
+                            }) {
+                                tracing::warn!(error = %err, "failed to enqueue daemon autofill");
+                            }
                         }
                         WorkerToDaemonMsg::CacheVaultDek { dek_hex } => {
                             if let Some(dek) = decode_dek_hex(&dek_hex) {

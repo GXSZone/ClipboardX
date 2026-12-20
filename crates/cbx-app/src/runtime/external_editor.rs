@@ -358,6 +358,31 @@ fn commit_external_editor_scratch_file(
     true
 }
 
+fn spawn_external_editor_session_with<F>(deps: ExternalEditorSessionDeps, spawn_worker: F) -> bool
+where
+    F: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+{
+    let toast_on_err = Arc::clone(&deps.toast_slot);
+    let ui_tx_on_err = deps.ui_tx.clone();
+    let ui_wakeup_on_err = Arc::clone(&deps.ui_wakeup);
+    let task: Box<dyn FnOnce() + Send> = Box::new(move || run_external_editor_session(deps));
+    if let Err(err) = spawn_worker(task) {
+        tracing::warn!(error = %err, "failed to spawn external editor session worker thread");
+        push_toast_to_slot(
+            &toast_on_err,
+            &ui_tx_on_err,
+            &ui_wakeup_on_err,
+            crate::t!(
+                "editor.external_launch_failed_toast",
+                error = err.to_string()
+            )
+            .into_owned(),
+        );
+        return false;
+    }
+    true
+}
+
 impl AppRuntime {
     /// Returns `true` while any external text editor background session is waiting for close.
     pub fn has_active_external_editor(&self) -> bool {
@@ -380,9 +405,12 @@ impl AppRuntime {
             ui_wakeup: Arc::clone(&self.ui_wakeup),
             _session_guard: session_guard,
         };
-        let _ = thread::Builder::new()
-            .name("clipboardx-external-editor".to_owned())
-            .spawn(move || run_external_editor_session(deps));
+        let _ = spawn_external_editor_session_with(deps, |task| {
+            thread::Builder::new()
+                .name("clipboardx-external-editor".to_owned())
+                .spawn(task)
+                .map(|_| ())
+        });
     }
 }
 
@@ -777,5 +805,49 @@ mod tests {
             "error toast must surface preserved scratch path, got: {toast}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn counterexample_external_editor_spawn_failure_emits_toast_and_releases_guard() {
+        let _guard = crate::headless_ui_tests::acquire_headless_ui_test_lock();
+        let dir = crate::headless_ui_tests::IsolatedTestDir::new("ext_editor_spawn_fail");
+        let Ok(rt) = AppRuntime::new_for_headless_ui_test(dir.path()) else {
+            return;
+        };
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let session_guard = ModalDialogGuard::acquire(Arc::clone(&rt.external_editor_depth));
+        assert!(rt.has_active_external_editor());
+        let deps = ExternalEditorSessionDeps {
+            engine: rt.engine.clone(),
+            data_dir: rt.data_dir.clone(),
+            system: Arc::clone(&rt.platform.system),
+            configured_cmd: String::new(),
+            id: ClipItemId(1),
+            toast_slot: Arc::clone(&rt.pending_toast),
+            ui_tx,
+            ui_wakeup: Arc::clone(&rt.ui_wakeup),
+            _session_guard: session_guard,
+        };
+
+        let started = spawn_external_editor_session_with(deps, |_task| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "EAGAIN",
+            ))
+        });
+        assert!(!started);
+        assert!(
+            !rt.has_active_external_editor(),
+            "session guard must be released when worker thread spawn fails"
+        );
+        let toast = rt.take_pending_toast().unwrap_or_default();
+        assert!(
+            toast.contains("EAGAIN"),
+            "external editor spawn failure must surface launch failed toast, got: {toast}"
+        );
+        assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::ToastUpdated)));
+
+        rt.shutdown_gracefully();
+        rt.engine.shutdown();
     }
 }

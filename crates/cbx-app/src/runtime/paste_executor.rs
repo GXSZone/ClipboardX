@@ -55,7 +55,7 @@ impl PasteExecutor {
             );
             return;
         };
-        self.enqueue(move || {
+        if let Err(err) = self.enqueue(move || {
             if let Err(err) = platform.verify_and_paste(target) {
                 tracing::warn!(
                     action = label,
@@ -66,7 +66,13 @@ impl PasteExecutor {
                     push_toast_to_slot(&toast_slot, &ui_tx, &ui_wakeup, msg);
                 }
             }
-        });
+        }) {
+            tracing::warn!(
+                action = label,
+                error = %err,
+                "failed to enqueue auto-paste task; degrading to clipboard-only copy"
+            );
+        }
     }
 
     /// Enqueues an on-demand zeroizing vault credential lookup and autofill sequence on the same
@@ -85,7 +91,10 @@ impl PasteExecutor {
             ui_tx,
             ui_wakeup,
         } = req;
-        self.enqueue(move || {
+        let toast_on_err = Arc::clone(&toast_slot);
+        let ui_tx_on_err = ui_tx.clone();
+        let ui_wakeup_on_err = Arc::clone(&ui_wakeup);
+        if let Err(err) = self.enqueue(move || {
             let secret = match engine.load_vault_secret(id) {
                 Ok(secret) => secret,
                 Err(err) => {
@@ -129,7 +138,15 @@ impl PasteExecutor {
                     push_toast_to_slot(&toast_slot, &ui_tx, &ui_wakeup, msg);
                 }
             }
-        });
+        }) {
+            tracing::warn!(error = %err, "failed to enqueue vault autofill task");
+            push_toast_to_slot(
+                &toast_on_err,
+                &ui_tx_on_err,
+                &ui_wakeup_on_err,
+                crate::t!("vault.autofill_failed_toast", error = err.to_string()).into_owned(),
+            );
+        }
     }
 }
 
@@ -443,18 +460,22 @@ mod tests {
             let order_ref = Arc::clone(&completed_order);
             let done_ref = (seq == 11).then(|| done_tx.clone());
 
-            executor.enqueue(move || {
-                let active = in_flight_ref.fetch_add(1, Ordering::AcqRel) + 1;
-                max_ref.fetch_max(active, Ordering::AcqRel);
-                thread::sleep(Duration::from_millis(3));
-                if let Ok(mut list) = order_ref.lock() {
-                    list.push(seq);
-                }
-                in_flight_ref.fetch_sub(1, Ordering::AcqRel);
-                if let Some(tx) = done_ref {
-                    let _ = tx.send(());
-                }
-            });
+            assert!(
+                executor
+                    .enqueue(move || {
+                        let active = in_flight_ref.fetch_add(1, Ordering::AcqRel) + 1;
+                        max_ref.fetch_max(active, Ordering::AcqRel);
+                        thread::sleep(Duration::from_millis(3));
+                        if let Ok(mut list) = order_ref.lock() {
+                            list.push(seq);
+                        }
+                        in_flight_ref.fetch_sub(1, Ordering::AcqRel);
+                        if let Some(tx) = done_ref {
+                            let _ = tx.send(());
+                        }
+                    })
+                    .is_ok()
+            );
         }
 
         assert!(done_rx.recv_timeout(Duration::from_secs(3)).is_ok());

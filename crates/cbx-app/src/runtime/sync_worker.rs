@@ -38,9 +38,147 @@ pub(super) struct PeriodicWebDavSyncDeps {
     pub(super) sync_credentials: SyncCredentialsStore,
     pub(super) sync_in_flight_depth: Arc<AtomicUsize>,
     pub(super) last_sync_status: Arc<Mutex<Option<cbx_sync::WebDavSyncStatusRecord>>>,
-    pub(super) wake_rx: std::sync::mpsc::Receiver<AutoSyncSignal>,
     pub(super) ui_tx: Sender<UiEvent>,
     pub(super) ui_wakeup: UiWakeupSlot,
+}
+
+impl Clone for PeriodicWebDavSyncDeps {
+    fn clone(&self) -> Self {
+        Self {
+            platform: Arc::clone(&self.platform),
+            engine: self.engine.clone(),
+            config: Arc::clone(&self.config),
+            data_dir: self.data_dir.clone(),
+            sync_credentials: self.sync_credentials.clone(),
+            sync_in_flight_depth: Arc::clone(&self.sync_in_flight_depth),
+            last_sync_status: Arc::clone(&self.last_sync_status),
+            ui_tx: self.ui_tx.clone(),
+            ui_wakeup: Arc::clone(&self.ui_wakeup),
+        }
+    }
+}
+
+/// Self-healing supervisor handle for the single-process WebDAV background auto-sync worker.
+///
+/// If initial thread creation fails (e.g. transient `EAGAIN`) or the worker thread exits, any
+/// subsequent signal (`SummonPull`, `LocalMutation`, `ConfigChanged`, or `ManualSyncCompleted`)
+/// attempts to respawn the worker thread cleanly in the same process instead of staying broken
+/// until restart.
+#[derive(Clone, Default)]
+pub(super) struct AutoSyncWorkerHandle {
+    deps: Arc<Mutex<Option<PeriodicWebDavSyncDeps>>>,
+    tx: Arc<Mutex<Option<Sender<AutoSyncSignal>>>>,
+}
+
+impl AutoSyncWorkerHandle {
+    pub(super) fn new_unattached() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn attach_and_start(&self, deps: PeriodicWebDavSyncDeps) {
+        self.attach_and_start_with(deps, default_spawn_auto_sync_thread);
+    }
+
+    fn attach_and_start_with<F>(&self, deps: PeriodicWebDavSyncDeps, spawn_worker: F)
+    where
+        F: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    {
+        if let Ok(mut slot) = self.deps.lock() {
+            *slot = Some(deps.clone());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Err(err) = spawn_periodic_webdav_sync_with(deps.clone(), rx, spawn_worker) {
+            tracing::warn!(error = %err, "failed to spawn background WebDAV auto-sync worker thread");
+            let cfg = deps.config.load();
+            if cfg.local.webdav_sync_enabled && !cfg.local.webdav_endpoint_url.trim().is_empty() {
+                record_auto_sync_worker_unavailable(
+                    &deps.data_dir,
+                    &deps.last_sync_status,
+                    &deps.ui_tx,
+                    &deps.ui_wakeup,
+                    cbx_sync::WebDavSyncTrigger::AutoPeriodic,
+                    &format!("failed to start auto-sync worker: {err}"),
+                );
+            }
+            return;
+        }
+        if let Ok(mut slot) = self.tx.lock() {
+            *slot = Some(tx);
+        }
+    }
+
+    pub(super) fn send(&self, signal: AutoSyncSignal) -> bool {
+        self.send_with(signal, default_spawn_auto_sync_thread)
+    }
+
+    fn send_with<F>(&self, signal: AutoSyncSignal, spawn_worker: F) -> bool
+    where
+        F: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    {
+        if let Ok(mut slot) = self.tx.lock()
+            && let Some(existing) = slot.as_ref()
+        {
+            if existing.send(signal).is_ok() {
+                return true;
+            }
+            *slot = None;
+        }
+        let Some(deps) = self.deps.lock().ok().and_then(|g| g.clone()) else {
+            return false;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        match spawn_periodic_webdav_sync_with(deps.clone(), rx, spawn_worker) {
+            Ok(()) => {
+                let delivered = tx.send(signal).is_ok();
+                if delivered && let Ok(mut slot) = self.tx.lock() {
+                    *slot = Some(tx);
+                }
+                delivered
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    ?signal,
+                    "failed to respawn background WebDAV auto-sync worker thread"
+                );
+                let cfg = deps.config.load();
+                let should_surface = cfg.local.webdav_sync_enabled
+                    && !cfg.local.webdav_endpoint_url.trim().is_empty()
+                    && match signal {
+                        AutoSyncSignal::SummonPull => cfg.local.webdav_pull_on_summon,
+                        AutoSyncSignal::ConfigChanged
+                        | AutoSyncSignal::LocalMutation
+                        | AutoSyncSignal::ManualSyncCompleted { .. } => true,
+                    };
+                if should_surface {
+                    let trigger = match signal {
+                        AutoSyncSignal::SummonPull => cbx_sync::WebDavSyncTrigger::PanelSummon,
+                        AutoSyncSignal::LocalMutation => cbx_sync::WebDavSyncTrigger::AutoMutation,
+                        AutoSyncSignal::ConfigChanged
+                        | AutoSyncSignal::ManualSyncCompleted { .. } => {
+                            cbx_sync::WebDavSyncTrigger::AutoPeriodic
+                        }
+                    };
+                    record_auto_sync_worker_unavailable(
+                        &deps.data_dir,
+                        &deps.last_sync_status,
+                        &deps.ui_tx,
+                        &deps.ui_wakeup,
+                        trigger,
+                        &format!("background auto-sync worker unavailable: {err}"),
+                    );
+                }
+                false
+            }
+        }
+    }
+}
+
+fn default_spawn_auto_sync_thread(task: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    thread::Builder::new()
+        .name("clipboardx-auto-sync".to_owned())
+        .spawn(task)
+        .map(|_| ())
 }
 
 fn current_unix_ms() -> i64 {
@@ -86,16 +224,11 @@ pub(super) fn record_auto_sync_worker_unavailable(
 /// Sleeps on `wake_rx.recv()` (`0` wakeups/hour) when sync is disabled, unconfigured, or set to
 /// `OnDemand` with no queued summon pull, caches loaded credentials in `Zeroizing` memory until
 /// `ConfigChanged`, and avoids waking hidden UI windows on silent no-op sync cycles.
-pub(super) fn spawn_periodic_webdav_sync(deps: PeriodicWebDavSyncDeps) {
-    spawn_periodic_webdav_sync_with(deps, |task| {
-        thread::Builder::new()
-            .name("clipboardx-auto-sync".to_owned())
-            .spawn(task)
-            .map(|_| ())
-    });
-}
-
-fn spawn_periodic_webdav_sync_with<F>(deps: PeriodicWebDavSyncDeps, spawn_worker: F)
+fn spawn_periodic_webdav_sync_with<F>(
+    deps: PeriodicWebDavSyncDeps,
+    wake_rx: std::sync::mpsc::Receiver<AutoSyncSignal>,
+    spawn_worker: F,
+) -> std::io::Result<()>
 where
     F: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
 {
@@ -107,15 +240,9 @@ where
         sync_credentials,
         sync_in_flight_depth,
         last_sync_status,
-        wake_rx,
         ui_tx,
         ui_wakeup,
     } = deps;
-    let config_on_err = Arc::clone(&config);
-    let data_dir_on_err = data_dir.clone();
-    let status_on_err = Arc::clone(&last_sync_status);
-    let ui_tx_on_err = ui_tx.clone();
-    let ui_wakeup_on_err = Arc::clone(&ui_wakeup);
     let task: Box<dyn FnOnce() + Send> = Box::new(move || {
         let init_cfg = config.load();
         let mut scheduler = cbx_model::AutoWebDavSyncScheduler::new(
@@ -231,34 +358,77 @@ where
             }
 
             if !creds_loaded {
-                cached_creds = sync_credentials.load_with_cache().ok().flatten();
-                creds_loaded = true;
+                match sync_credentials.load_with_cache() {
+                    Ok(Some((pw, pass, key))) if !pass.is_empty() => {
+                        cached_creds = Some((pw, pass, key));
+                        creds_loaded = true;
+                    }
+                    Ok(_) => {
+                        cached_creds = None;
+                        creds_loaded = false;
+                        let (trigger_kind, _) = scheduler.mark_started_plan();
+                        let sync_trigger = map_auto_sync_trigger(trigger_kind);
+                        let err = cbx_sync::SyncError::InvalidConfig(
+                            crate::t!("sync.missing_e2ee_pass_err").into_owned(),
+                        );
+                        record_auto_sync_failure(
+                            &data_dir,
+                            &last_sync_status,
+                            &ui_tx,
+                            &ui_wakeup,
+                            sync_trigger,
+                            &err,
+                        );
+                        scheduler.mark_finished_with_backoff(Instant::now(), false, None, cadence);
+                        continue;
+                    }
+                    Err(load_err) => {
+                        cached_creds = None;
+                        creds_loaded = false;
+                        let (trigger_kind, _) = scheduler.mark_started_plan();
+                        let sync_trigger = map_auto_sync_trigger(trigger_kind);
+                        tracing::warn!(
+                            error = %load_err,
+                            "background WebDAV auto-sync failed to load credentials"
+                        );
+                        let err = cbx_sync::SyncError::InvalidConfig(format!(
+                            "failed to load sync credentials: {load_err}"
+                        ));
+                        record_auto_sync_failure(
+                            &data_dir,
+                            &last_sync_status,
+                            &ui_tx,
+                            &ui_wakeup,
+                            sync_trigger,
+                            &err,
+                        );
+                        scheduler.mark_finished_with_backoff(Instant::now(), false, None, cadence);
+                        continue;
+                    }
+                }
             }
             let Some((ref webdav_password, ref e2ee_passphrase, ref seeded_key)) = cached_creds
             else {
-                let _ = scheduler.mark_started_plan();
+                let (trigger_kind, _) = scheduler.mark_started_plan();
+                let sync_trigger = map_auto_sync_trigger(trigger_kind);
+                let err = cbx_sync::SyncError::InvalidConfig(
+                    crate::t!("sync.missing_e2ee_pass_err").into_owned(),
+                );
+                record_auto_sync_failure(
+                    &data_dir,
+                    &last_sync_status,
+                    &ui_tx,
+                    &ui_wakeup,
+                    sync_trigger,
+                    &err,
+                );
                 scheduler.mark_finished_with_backoff(Instant::now(), false, None, cadence);
                 continue;
             };
-            if e2ee_passphrase.is_empty() {
-                let _ = scheduler.mark_started_plan();
-                scheduler.mark_finished_with_backoff(Instant::now(), false, None, cadence);
-                continue;
-            }
 
             let _busy_guard = ModalDialogGuard::acquire(Arc::clone(&sync_in_flight_depth));
             let (trigger_kind, dir_token) = scheduler.mark_started_plan();
-            let sync_trigger = match trigger_kind {
-                cbx_model::AutoSyncTriggerKind::Periodic => {
-                    cbx_sync::WebDavSyncTrigger::AutoPeriodic
-                }
-                cbx_model::AutoSyncTriggerKind::Mutation => {
-                    cbx_sync::WebDavSyncTrigger::AutoMutation
-                }
-                cbx_model::AutoSyncTriggerKind::PanelSummon => {
-                    cbx_sync::WebDavSyncTrigger::PanelSummon
-                }
-            };
+            let sync_trigger = map_auto_sync_trigger(trigger_kind);
             let direction = match dir_token {
                 cbx_model::AutoSyncDirectionToken::PushOnly => cbx_sync::SyncDirection::PushOnly,
                 cbx_model::AutoSyncDirectionToken::PullOnly => cbx_sync::SyncDirection::PullOnly,
@@ -357,20 +527,43 @@ where
             );
         }
     });
-    if let Err(err) = spawn_worker(task) {
-        tracing::warn!(error = %err, "failed to spawn background WebDAV auto-sync worker thread");
-        let cfg = config_on_err.load();
-        if cfg.local.webdav_sync_enabled && !cfg.local.webdav_endpoint_url.trim().is_empty() {
-            record_auto_sync_worker_unavailable(
-                &data_dir_on_err,
-                &status_on_err,
-                &ui_tx_on_err,
-                &ui_wakeup_on_err,
-                cbx_sync::WebDavSyncTrigger::AutoPeriodic,
-                &format!("failed to start auto-sync worker: {err}"),
-            );
-        }
+    spawn_worker(task)
+}
+
+const fn map_auto_sync_trigger(
+    kind: cbx_model::AutoSyncTriggerKind,
+) -> cbx_sync::WebDavSyncTrigger {
+    match kind {
+        cbx_model::AutoSyncTriggerKind::Periodic => cbx_sync::WebDavSyncTrigger::AutoPeriodic,
+        cbx_model::AutoSyncTriggerKind::Mutation => cbx_sync::WebDavSyncTrigger::AutoMutation,
+        cbx_model::AutoSyncTriggerKind::PanelSummon => cbx_sync::WebDavSyncTrigger::PanelSummon,
     }
+}
+
+fn record_auto_sync_failure(
+    data_dir: &std::path::Path,
+    last_sync_status: &Arc<Mutex<Option<cbx_sync::WebDavSyncStatusRecord>>>,
+    ui_tx: &Sender<UiEvent>,
+    ui_wakeup: &UiWakeupSlot,
+    trigger: cbx_sync::WebDavSyncTrigger,
+    err: &cbx_sync::SyncError,
+) {
+    let prev = last_sync_status.lock().ok().and_then(|g| g.clone());
+    let outcome = cbx_sync::persist_webdav_sync_outcome(
+        data_dir,
+        prev.as_ref(),
+        current_unix_ms(),
+        trigger,
+        Err(err),
+    );
+    if let Some(ref persist_err) = outcome.persist_error {
+        tracing::warn!(error = %persist_err, "failed to persist auto-sync error status");
+    }
+    if let Ok(mut slot) = last_sync_status.lock() {
+        *slot = Some(outcome.record);
+    }
+    let _ = ui_tx.send(UiEvent::UpdateStateChanged);
+    trigger_ui_wakeup(ui_wakeup);
 }
 
 #[cfg(test)]
@@ -380,57 +573,9 @@ mod tests {
     use crate::runtime::AppRuntime;
 
     #[test]
-    fn counterexample_auto_sync_spawn_failure_records_error_status_when_enabled() {
+    fn counterexample_auto_sync_handle_surfaces_spawn_error_and_self_heals_on_later_signal() {
         let _guard = acquire_headless_ui_test_lock();
-        let dir = IsolatedTestDir::new("auto_sync_spawn_fail");
-        let Ok(rt) = AppRuntime::new_for_headless_ui_test(dir.path()) else {
-            return;
-        };
-        rt.update_config(|c| {
-            c.local.webdav_sync_enabled = true;
-            c.local.webdav_endpoint_url = "https://dav.example.com/remote".to_owned();
-        });
-        let (_tx, rx) = std::sync::mpsc::channel();
-        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
-        spawn_periodic_webdav_sync_with(
-            PeriodicWebDavSyncDeps {
-                platform: Arc::clone(&rt.platform),
-                engine: rt.engine.clone(),
-                config: Arc::clone(&rt.config),
-                data_dir: rt.data_dir.clone(),
-                sync_credentials: rt.sync_credentials.clone(),
-                sync_in_flight_depth: Arc::clone(&rt.sync_in_flight_depth),
-                last_sync_status: Arc::clone(&rt.last_webdav_sync_status),
-                wake_rx: rx,
-                ui_tx,
-                ui_wakeup: Arc::clone(&rt.ui_wakeup),
-            },
-            |_task| {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "EAGAIN",
-                ))
-            },
-        );
-
-        let snap = rt.webdav_sync_ui_snapshot();
-        assert!(
-            snap.last_status
-                .as_ref()
-                .and_then(|s| s.last_error.as_deref())
-                .is_some_and(|msg| msg.contains("EAGAIN")),
-            "auto-sync spawn failure must surface error in UI snapshot, got: {snap:?}"
-        );
-        assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::UpdateStateChanged)));
-
-        rt.shutdown_gracefully();
-        rt.engine.shutdown();
-    }
-
-    #[test]
-    fn counterexample_panel_summon_surfaces_error_when_auto_sync_channel_disconnected() {
-        let _guard = acquire_headless_ui_test_lock();
-        let dir = IsolatedTestDir::new("auto_sync_summon_disconnected");
+        let dir = IsolatedTestDir::new("auto_sync_self_heal");
         let Ok(rt) = AppRuntime::new_for_headless_ui_test(dir.path()) else {
             return;
         };
@@ -439,17 +584,76 @@ mod tests {
             c.local.webdav_pull_on_summon = true;
             c.local.webdav_endpoint_url = "https://dav.example.com/remote".to_owned();
         });
-        let (tx, rx) = std::sync::mpsc::channel();
-        drop(rx);
+        let (ui_tx, ui_rx) = std::sync::mpsc::channel();
+        let deps = PeriodicWebDavSyncDeps {
+            platform: Arc::clone(&rt.platform),
+            engine: rt.engine.clone(),
+            config: Arc::clone(&rt.config),
+            data_dir: rt.data_dir.clone(),
+            sync_credentials: rt.sync_credentials.clone(),
+            sync_in_flight_depth: Arc::clone(&rt.sync_in_flight_depth),
+            last_sync_status: Arc::clone(&rt.last_webdav_sync_status),
+            ui_tx,
+            ui_wakeup: Arc::clone(&rt.ui_wakeup),
+        };
 
-        rt.notify_panel_summoned_for_sync_via(&tx);
-        let snap = rt.webdav_sync_ui_snapshot();
+        let handle = AutoSyncWorkerHandle::new_unattached();
+        // 1. Initial spawn fails (EAGAIN) -> error status is surfaced immediately.
+        handle.attach_and_start_with(deps, |_task| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "EAGAIN",
+            ))
+        });
+        let snap1 = rt.webdav_sync_ui_snapshot();
         assert!(
-            snap.last_status
+            snap1
+                .last_status
+                .as_ref()
+                .and_then(|s| s.last_error.as_deref())
+                .is_some_and(|msg| msg.contains("EAGAIN")),
+            "initial spawn failure must surface error status, got: {snap1:?}"
+        );
+        assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::UpdateStateChanged)));
+
+        // 2. Next SummonPull while EAGAIN persists still surfaces unavailable status.
+        assert!(!handle.send_with(AutoSyncSignal::SummonPull, |_task| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "EAGAIN",
+            ))
+        }));
+        let snap2 = rt.webdav_sync_ui_snapshot();
+        assert!(
+            snap2
+                .last_status
                 .as_ref()
                 .and_then(|s| s.last_error.as_deref())
                 .is_some_and(|msg| msg.contains("auto-sync worker unavailable")),
-            "summon pull with dead auto-sync channel must record error status, got: {snap:?}"
+            "failed respawn on summon must keep surfacing error status, got: {snap2:?}"
+        );
+
+        // 3. Once thread spawning recovers, SummonPull respawns the real worker in-process
+        //    and surfaces missing-credentials error instead of staying dead or stale-synced.
+        assert!(handle.send(AutoSyncSignal::SummonPull));
+        let deadline = Instant::now() + std::time::Duration::from_secs(3);
+        let mut saw_missing_creds = false;
+        while Instant::now() < deadline {
+            let snap = rt.webdav_sync_ui_snapshot();
+            if snap
+                .last_status
+                .as_ref()
+                .and_then(|s| s.last_error.as_deref())
+                .is_some_and(|msg| !msg.contains("auto-sync worker unavailable"))
+            {
+                saw_missing_creds = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            saw_missing_creds,
+            "self-healed worker must process SummonPull and report missing credentials rather than stale status"
         );
 
         rt.shutdown_gracefully();
