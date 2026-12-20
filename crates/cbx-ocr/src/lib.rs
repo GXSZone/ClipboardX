@@ -6,6 +6,7 @@
 //! idle reclamation, bounded stdio parsing, and seamless fallback to the injected OS-native
 //! [`OcrProvider`] without platform-conditional branches.
 
+mod archive_gate;
 mod catalog;
 pub mod installer;
 pub mod plugin;

@@ -5,7 +5,6 @@ use std::io::Read;
 #[cfg(any(feature = "network", test))]
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 #[cfg(feature = "network")]
 use std::time::Duration;
 
@@ -16,8 +15,6 @@ use sha2::{Digest, Sha256};
 use ureq::tls::{RootCerts, TlsConfig};
 #[cfg(feature = "network")]
 use ureq::{Agent, Error as UreqError, Proxy};
-
-use crate::plugin::{ChildCommandConfigurator, apply_default_background_flags};
 
 /// Official Ed25519 verifying key (32-byte hex) for signed OCR plugin manifests.
 pub const DEFAULT_OCR_MANIFEST_PUBLIC_KEY_HEX: &str =
@@ -424,57 +421,6 @@ pub(crate) fn is_7z_archive(path: &Path) -> Result<bool, OcrError> {
 pub(crate) fn is_zip_archive(path: &Path) -> Result<bool, OcrError> {
     let h = read_magic_header(path)?;
     Ok(h[0] == b'P' && h[1] == b'K')
-}
-
-/// Extracts a `.7z` archive using built-in `tar` (libarchive) or `7z` if available.
-pub(crate) fn extract_7z_via_system_tool(
-    archive_path: &Path,
-    dest_dir: &Path,
-    configurator: Option<&ChildCommandConfigurator>,
-) -> Result<(), OcrError> {
-    let mut tar_cmd = Command::new("tar");
-    tar_cmd
-        .arg("-xf")
-        .arg(archive_path)
-        .arg("-C")
-        .arg(dest_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    apply_default_background_flags(&mut tar_cmd, configurator);
-
-    if let Ok(output) = tar_cmd.output()
-        && output.status.success()
-    {
-        return Ok(());
-    }
-
-    let candidates: &[&str] = &[
-        "7z",
-        "7za",
-        r"C:\Program Files\7-Zip\7z.exe",
-        r"C:\Program Files (x86)\7-Zip\7z.exe",
-    ];
-    for bin in candidates {
-        let mut cmd = Command::new(bin);
-        cmd.arg("x")
-            .arg("-y")
-            .arg(format!("-o{}", dest_dir.display()))
-            .arg(archive_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        apply_default_background_flags(&mut cmd, configurator);
-        if let Ok(status) = cmd.status()
-            && status.success()
-        {
-            return Ok(());
-        }
-    }
-
-    Err(OcrError::PluginInvalid(
-        "failed to extract .7z archive: ensure tar or 7-Zip is available".to_owned(),
-    ))
 }
 
 #[cfg(any(feature = "network", test))]
