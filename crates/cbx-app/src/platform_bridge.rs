@@ -47,6 +47,122 @@ pub fn resolve_runtime_platform_bundle(isolated: bool) -> Arc<PlatformBundle> {
     }
 }
 
+/// Builds an isolated [`PlatformBundle`] for headless unit and GPUI UI tests with an in-memory
+/// [`cbx_platform::ClipboardBackend`] so copy/paste assertions run deterministically on headless
+/// CI runners without X11/Wayland displays and never mutate the developer's host clipboard.
+#[cfg(test)]
+pub fn resolve_headless_test_platform_bundle() -> Arc<PlatformBundle> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use cbx_model::{
+        ClipboardEventHandler, ClipboardPayload, ClipboardSensitivity, ClipboardWriteBatch,
+        PlatformError,
+    };
+    use cbx_platform::{
+        CaptureGate, ClipboardBackend, ClipboardWatchSubscription, ForegroundWindowProbe,
+        SelfWriteSuppressor,
+    };
+
+    struct InMemoryTestClipboard {
+        seq: AtomicU64,
+        batch: Mutex<Option<ClipboardWriteBatch>>,
+        png_format: &'static str,
+    }
+
+    impl ClipboardBackend for InMemoryTestClipboard {
+        fn sequence_number(&self) -> Option<u64> {
+            Some(self.seq.load(Ordering::Acquire))
+        }
+
+        fn has_confidential_marker(&self) -> bool {
+            self.batch.lock().ok().is_some_and(|guard| {
+                guard
+                    .as_ref()
+                    .is_some_and(|b| b.sensitivity == ClipboardSensitivity::Confidential)
+            })
+        }
+
+        fn native_png_format_name(&self) -> &'static str {
+            self.png_format
+        }
+
+        fn read_snapshot(&self) -> Result<Option<ClipboardPayload>, PlatformError> {
+            let guard = self
+                .batch
+                .lock()
+                .map_err(|_| PlatformError::Clipboard("test clipboard lock poisoned".to_owned()))?;
+            Ok(guard.as_ref().map(|b| b.primary.clone()))
+        }
+
+        fn read_batch_snapshot(&self) -> Result<Option<ClipboardWriteBatch>, PlatformError> {
+            let guard = self
+                .batch
+                .lock()
+                .map_err(|_| PlatformError::Clipboard("test clipboard lock poisoned".to_owned()))?;
+            Ok(guard.clone())
+        }
+
+        fn write_payload(
+            &self,
+            payload: &ClipboardPayload,
+            suppressor: &SelfWriteSuppressor,
+        ) -> Result<(), PlatformError> {
+            self.write_batch(
+                &ClipboardWriteBatch::primary_only(payload.clone()),
+                suppressor,
+            )
+        }
+
+        fn write_batch(
+            &self,
+            batch: &ClipboardWriteBatch,
+            suppressor: &SelfWriteSuppressor,
+        ) -> Result<(), PlatformError> {
+            let mut guard = self
+                .batch
+                .lock()
+                .map_err(|_| PlatformError::Clipboard("test clipboard lock poisoned".to_owned()))?;
+            *guard = Some(batch.clone());
+            let next_seq = self.seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            suppressor.suppress_observed_sequence(Some(next_seq));
+            Ok(())
+        }
+
+        fn clear(&self, suppressor: &SelfWriteSuppressor) -> Result<(), PlatformError> {
+            let mut guard = self
+                .batch
+                .lock()
+                .map_err(|_| PlatformError::Clipboard("test clipboard lock poisoned".to_owned()))?;
+            *guard = None;
+            let next_seq = self.seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            suppressor.suppress_observed_sequence(Some(next_seq));
+            Ok(())
+        }
+
+        fn start_watcher(
+            &self,
+            _gate: CaptureGate,
+            _suppressor: SelfWriteSuppressor,
+            _foreground_probe: ForegroundWindowProbe,
+            _on_event: ClipboardEventHandler,
+        ) -> Result<Box<dyn ClipboardWatchSubscription>, PlatformError> {
+            Err(PlatformError::Unsupported(
+                "in-memory headless test clipboard does not run an OS watcher".to_owned(),
+            ))
+        }
+    }
+
+    let mut bundle = PlatformBundle::detect();
+    let png_format = bundle.clipboard.native_png_format_name();
+    bundle.clipboard = Arc::new(InMemoryTestClipboard {
+        seq: AtomicU64::new(1),
+        batch: Mutex::new(None),
+        png_format,
+    });
+    Arc::new(bundle)
+}
+
 /// Process-lifetime immutable subset of desktop capabilities cached on first access.
 pub fn static_capabilities() -> &'static PlatformCapabilities {
     static CAPS: OnceLock<PlatformCapabilities> = OnceLock::new();

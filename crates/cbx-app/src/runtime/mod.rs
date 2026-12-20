@@ -270,6 +270,14 @@ pub struct AppRuntime {
     pub(super) hot_index_expanded: AtomicBool,
 }
 
+struct RuntimeBootstrapOptions {
+    isolated_local_secret: bool,
+    start_background_workers: bool,
+    sync_os_autostart: bool,
+    initial_hot_soft_cap: usize,
+    ephemeral_ui_worker: bool,
+}
+
 impl AppRuntime {
     /// Initializes directories, master keys, single-writer encrypted engine actor,
     /// OS tray, global hotkeys, and background clipboard capture.
@@ -285,13 +293,17 @@ impl AppRuntime {
         paths: AppPaths,
         before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
     ) -> Result<Rc<Self>, ClipboardXError> {
-        Self::bootstrap_with_options(
+        let platform = crate::platform_bridge::resolve_runtime_platform_bundle(false);
+        Self::bootstrap_with_platform(
             paths,
-            false,
-            true,
-            true,
-            DEFAULT_HOT_INDEX_SOFT_CAP,
-            false,
+            platform,
+            RuntimeBootstrapOptions {
+                isolated_local_secret: false,
+                start_background_workers: true,
+                sync_os_autostart: true,
+                initial_hot_soft_cap: DEFAULT_HOT_INDEX_SOFT_CAP,
+                ephemeral_ui_worker: false,
+            },
             before_opening_data,
         )
     }
@@ -302,13 +314,18 @@ impl AppRuntime {
         paths: AppPaths,
         isolated_local_secret: bool,
     ) -> Result<Rc<Self>, ClipboardXError> {
-        Self::bootstrap_with_options(
+        let platform =
+            crate::platform_bridge::resolve_runtime_platform_bundle(isolated_local_secret);
+        Self::bootstrap_with_platform(
             paths,
-            isolated_local_secret,
-            false,
-            false,
-            200,
-            true,
+            platform,
+            RuntimeBootstrapOptions {
+                isolated_local_secret,
+                start_background_workers: false,
+                sync_os_autostart: false,
+                initial_hot_soft_cap: 200,
+                ephemeral_ui_worker: true,
+            },
             || Ok(()),
         )
     }
@@ -317,13 +334,17 @@ impl AppRuntime {
     /// without touching the user's real data directory, OS keyring, autostart entries, or
     /// background clipboard/update watchers.
     pub fn bootstrap_smoke(paths: AppPaths) -> Result<Rc<Self>, ClipboardXError> {
-        Self::bootstrap_with_options(
+        let platform = crate::platform_bridge::resolve_runtime_platform_bundle(true);
+        Self::bootstrap_with_platform(
             paths,
-            true,
-            false,
-            false,
-            DEFAULT_HOT_INDEX_SOFT_CAP,
-            false,
+            platform,
+            RuntimeBootstrapOptions {
+                isolated_local_secret: true,
+                start_background_workers: false,
+                sync_os_autostart: false,
+                initial_hot_soft_cap: DEFAULT_HOT_INDEX_SOFT_CAP,
+                ephemeral_ui_worker: false,
+            },
             || Ok(()),
         )
     }
@@ -339,26 +360,34 @@ impl AppRuntime {
     pub fn new_for_headless_ui_test_with_paths(
         paths: AppPaths,
     ) -> Result<Rc<Self>, ClipboardXError> {
-        Self::bootstrap_with_options(
+        let platform = crate::platform_bridge::resolve_headless_test_platform_bundle();
+        Self::bootstrap_with_platform(
             paths,
-            true,
-            false,
-            false,
-            DEFAULT_HOT_INDEX_SOFT_CAP,
-            false,
+            platform,
+            RuntimeBootstrapOptions {
+                isolated_local_secret: true,
+                start_background_workers: false,
+                sync_os_autostart: false,
+                initial_hot_soft_cap: DEFAULT_HOT_INDEX_SOFT_CAP,
+                ephemeral_ui_worker: false,
+            },
             || Ok(()),
         )
     }
 
-    fn bootstrap_with_options(
+    fn bootstrap_with_platform(
         paths: AppPaths,
-        isolated_local_secret: bool,
-        start_background_workers: bool,
-        sync_os_autostart: bool,
-        initial_hot_soft_cap: usize,
-        ephemeral_ui_worker: bool,
+        platform: Arc<PlatformBundle>,
+        opts: RuntimeBootstrapOptions,
         before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
     ) -> Result<Rc<Self>, ClipboardXError> {
+        let RuntimeBootstrapOptions {
+            isolated_local_secret,
+            start_background_workers,
+            sync_os_autostart,
+            initial_hot_soft_cap,
+            ephemeral_ui_worker,
+        } = opts;
         ensure_runtime_dirs(&paths)?;
 
         if start_background_workers {
@@ -372,8 +401,6 @@ impl AppRuntime {
         config.normalize_legacy_fields();
         crate::i18n::set_locale(config.portable.locale.code());
 
-        let platform =
-            crate::platform_bridge::resolve_runtime_platform_bundle(isolated_local_secret);
         let suppressor = platform.suppressor.clone();
         platform.sync_user_app_paste_rules(&paths.data_dir, &config.portable.app_paste_rules);
         let caps = platform.capabilities();
