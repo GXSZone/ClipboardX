@@ -28,13 +28,14 @@ pub const STARTUP_HEALTH_TIMEOUT: Duration = STARTUP_CONFIRM_TIMEOUT;
 /// Standardized cross-platform outcome returned by [`apply_staged_update`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateApplyOutcome {
-    /// New executable or AppImage replaced atomically and relaunched; current process should exit.
-    Relaunched,
-    /// New executable or AppImage replaced atomically, but spawning the new process failed;
-    /// UI should prompt the user to reopen ClipboardX manually.
-    AppliedManualRestartRequired,
+    /// Target executable or AppImage was atomically swapped on disk at `relaunch_target`; the
+    /// owning host process must release all single-instance/session/log locks and spawn
+    /// `relaunch_target` on exit.
+    SwappedPendingExitRelaunch { relaunch_target: PathBuf },
+    /// No staged update was ready to apply in the current state.
+    NoStagedUpdateReady,
     /// Handed off to a detached installer helper (macOS `.app` bundle transaction or Windows MSI);
-    /// current process should exit immediately to release locks.
+    /// current process tree must exit cleanly without self-relaunching so the helper takes over.
     HandoffToHelper,
     /// Current environment is read-only or sandboxed (`SelfUpdateStrategy::ExternalManual`);
     /// opened the official release page in the OS browser for manual update.
@@ -42,10 +43,13 @@ pub enum UpdateApplyOutcome {
 }
 
 impl UpdateApplyOutcome {
-    /// Returns `true` when the current process should initiate a graceful exit so the
-    /// replacement binary or detached installer helper can take over.
+    /// Returns `true` when the current process should initiate a graceful exit so either the
+    /// post-lock-release relaunch path or detached installer helper can take over.
     pub const fn should_exit_current_process(&self) -> bool {
-        matches!(self, Self::Relaunched | Self::HandoffToHelper)
+        matches!(
+            self,
+            Self::SwappedPendingExitRelaunch { .. } | Self::HandoffToHelper
+        )
     }
 }
 
@@ -528,7 +532,6 @@ pub fn apply_staged_update(
             appimage_path: appimage_override.as_deref(),
         },
         system,
-        spawn_relaunch_process,
         |url| {
             system
                 .open_external_url(url)
@@ -541,7 +544,6 @@ fn apply_staged_update_with(
     staged: StagedUpdate,
     env: ApplyEnv<'_>,
     system: &dyn SystemBackend,
-    relaunch: impl Fn(&Path) -> bool,
     open_url: impl Fn(&str) -> Result<(), UpdaterError>,
 ) -> Result<UpdateApplyOutcome, UpdaterError> {
     let data_dir = env.data_dir;
@@ -588,11 +590,9 @@ fn apply_staged_update_with(
                 UpdaterError::Install("staged update is missing AppImage binary payload".to_owned())
             })?;
             apply_atomic_binary_replacement(staged_binary, target_appimage)?;
-            if relaunch(target_appimage) {
-                Ok(UpdateApplyOutcome::Relaunched)
-            } else {
-                Ok(UpdateApplyOutcome::AppliedManualRestartRequired)
-            }
+            Ok(UpdateApplyOutcome::SwappedPendingExitRelaunch {
+                relaunch_target: target_appimage.to_path_buf(),
+            })
         }
         SelfUpdateStrategy::AtomicBinarySwap => {
             let staged_binary = staged.executable_path().ok_or_else(|| {
@@ -603,17 +603,11 @@ fn apply_staged_update_with(
                 return Ok(UpdateApplyOutcome::HandoffToHelper);
             }
             apply_atomic_binary_replacement(staged_binary, current_exe)?;
-            if relaunch(current_exe) {
-                Ok(UpdateApplyOutcome::Relaunched)
-            } else {
-                Ok(UpdateApplyOutcome::AppliedManualRestartRequired)
-            }
+            Ok(UpdateApplyOutcome::SwappedPendingExitRelaunch {
+                relaunch_target: current_exe.to_path_buf(),
+            })
         }
     }
-}
-
-fn spawn_relaunch_process(target: &Path) -> bool {
-    Command::new(target).spawn().is_ok()
 }
 
 fn is_windows_msi_installer(path: &Path) -> bool {
@@ -890,7 +884,6 @@ mod tests {
         let _ = fs::write(&target_ai, b"OLD-APPIMAGE-V1");
         let _ = fs::write(&fake_mount_exe, b"MOUNTED-INNER");
 
-        let relaunched_target = RefCell::new(None::<PathBuf>);
         let staged_update = StagedUpdate::from_executable_for_test(
             "0.7.0",
             "https://github.com/GXSZone/ClipboardX/releases/tag/v0.7.0",
@@ -905,17 +898,21 @@ mod tests {
                 appimage_path: Some(&target_ai),
             },
             &system,
-            |p| {
-                *relaunched_target.borrow_mut() = Some(p.to_path_buf());
-                true
-            },
             |_| Ok(()),
         );
-        assert_eq!(outcome.ok(), Some(UpdateApplyOutcome::Relaunched));
         assert_eq!(
-            relaunched_target.borrow().as_deref(),
-            Some(target_ai.as_path())
+            outcome.ok(),
+            Some(UpdateApplyOutcome::SwappedPendingExitRelaunch {
+                relaunch_target: target_ai.clone(),
+            })
         );
+        assert!(
+            UpdateApplyOutcome::SwappedPendingExitRelaunch {
+                relaunch_target: target_ai.clone(),
+            }
+            .should_exit_current_process()
+        );
+        assert!(!UpdateApplyOutcome::NoStagedUpdateReady.should_exit_current_process());
         assert_eq!(
             fs::read(&target_ai).ok().as_deref(),
             Some(b"NEW-APPIMAGE-V2".as_slice())
@@ -943,12 +940,13 @@ mod tests {
                 appimage_path: None,
             },
             &system,
-            |_| false,
             |_| Ok(()),
         );
         assert_eq!(
             outcome.ok(),
-            Some(UpdateApplyOutcome::AppliedManualRestartRequired)
+            Some(UpdateApplyOutcome::SwappedPendingExitRelaunch {
+                relaunch_target: target_bin.clone(),
+            })
         );
         assert_eq!(
             fs::read(&target_bin).ok().as_deref(),
@@ -970,7 +968,6 @@ mod tests {
                 appimage_path: None,
             },
             &system,
-            |_| true,
             |url| {
                 *opened.borrow_mut() = url.to_owned();
                 Ok(())

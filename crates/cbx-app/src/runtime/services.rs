@@ -1007,7 +1007,7 @@ impl AppRuntime {
     pub fn apply_staged_update(&self) -> Result<UpdateApplyOutcome, ClipboardXError> {
         let (version, staged) = match self.update_status() {
             UpdateStatus::ReadyToRestart { info, staged } => (info.version, staged),
-            _ => return Ok(UpdateApplyOutcome::AppliedManualRestartRequired),
+            _ => return Ok(UpdateApplyOutcome::NoStagedUpdateReady),
         };
 
         let locale = self.snapshot_config().portable.locale.code().to_owned();
@@ -1019,8 +1019,11 @@ impl AppRuntime {
         ) {
             Ok(outcome) => {
                 super::save_or_clear_pending_update(&self.data_dir, None);
-                if !matches!(outcome, UpdateApplyOutcome::OpenedExternalDownload { .. })
-                    && let Ok(mut s) = self.update_status.lock()
+                if matches!(
+                    outcome,
+                    UpdateApplyOutcome::SwappedPendingExitRelaunch { .. }
+                        | UpdateApplyOutcome::HandoffToHelper
+                ) && let Ok(mut s) = self.update_status.lock()
                 {
                     *s = UpdateStatus::AppliedPendingRelaunch(version);
                 }
@@ -1037,17 +1040,25 @@ impl AppRuntime {
         }
     }
 
-    /// Applies the staged update and coordinates clean dual-process daemon shutdown whenever
-    /// the OS installer requires the running application tree to exit first.
+    /// Applies the staged update and coordinates either post-lock-release self-relaunch (for
+    /// in-place binary/AppImage swaps) or clean exit for a detached installer helper (macOS bundle
+    /// transaction or Windows MSI).
     ///
     /// Returns `Ok(true)` when the caller should immediately terminate the UI loop (`cx.quit()`).
     pub fn apply_staged_update_and_handoff(&self) -> Result<bool, ClipboardXError> {
-        let outcome = self.apply_staged_update()?;
-        if !outcome.should_exit_current_process() {
-            return Ok(false);
+        match self.apply_staged_update()? {
+            UpdateApplyOutcome::SwappedPendingExitRelaunch { relaunch_target } => {
+                self.config_persister.flush_now();
+                self.host.request_relaunch_with_target(relaunch_target);
+                Ok(true)
+            }
+            UpdateApplyOutcome::HandoffToHelper => {
+                self.config_persister.flush_now();
+                self.host.request_quit_for_update();
+                Ok(true)
+            }
+            UpdateApplyOutcome::OpenedExternalDownload { .. }
+            | UpdateApplyOutcome::NoStagedUpdateReady => Ok(false),
         }
-        self.config_persister.flush_now();
-        self.host.request_quit_for_update();
-        Ok(true)
     }
 }

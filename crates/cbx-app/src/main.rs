@@ -63,9 +63,15 @@ fn run_check_update_once() -> ExitCode {
     let Ok(paths) = AppPaths::resolve_default() else {
         return ExitCode::FAILURE;
     };
-    let cfg = ConfigStore::new(paths.config_path)
-        .load_or_default()
-        .unwrap_or_default();
+    let caps = global_platform_bundle().capabilities();
+    let cfg =
+        match ConfigStore::new(paths.config_path).load_existing_readonly_for_os(caps.os_kind()) {
+            Ok(Some(cfg)) => cfg,
+            // Uninitialized data directory or unreadable/corrupt config MUST fail closed without
+            // writing default files or initiating outbound GitHub network requests.
+            Ok(None) => return ExitCode::SUCCESS,
+            Err(_) => return ExitCode::FAILURE,
+        };
     if !cfg.local.background_auto_update {
         crate::runtime::save_or_clear_pending_update(&paths.data_dir, None);
         return ExitCode::SUCCESS;
@@ -660,9 +666,10 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        drop(startup_guard);
         drop(log_guard);
         drop(instance_guard);
-        launch::relaunch_if_requested(&cli_args);
+        launch::relaunch_if_requested(&cli_args, platform.system.as_ref());
         return exit_code;
     }
 
@@ -708,7 +715,7 @@ fn main() -> ExitCode {
     // relaunch process so the successor acquires the lock and migrates files with zero contention.
     drop(log_guard);
     drop(instance_guard);
-    launch::relaunch_if_requested(&cli_args);
+    launch::relaunch_if_requested(&cli_args, platform.system.as_ref());
 
     ExitCode::SUCCESS
 }

@@ -715,7 +715,7 @@ fn ensure_executable_permissions(
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = preserved_mode
-            .map(|m| (m & 0o7777) | 0o700)
+            .map(|m| (m & 0o0777) | 0o700)
             .unwrap_or(0o755);
         let perms = fs::Permissions::from_mode(mode);
         fs::set_permissions(path, perms).map_err(|err| UpdaterError::Install(err.to_string()))?;
@@ -1071,6 +1071,23 @@ mod tests {
         assert!(!part.exists());
         assert!(unrelated.is_file());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn counterexample_ensure_executable_permissions_strips_setuid_setgid_and_sticky_bits() {
+        let root = make_installer_test_dir("perm_mask");
+        let bin = root.join("clipboardx-bin");
+        assert!(fs::write(&bin, b"binary").is_ok());
+        assert!(ensure_executable_permissions(&bin, Some(0o6755)).is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let applied = fs::metadata(&bin)
+                .map(|m| m.permissions().mode() & 0o7777)
+                .ok();
+            assert_eq!(applied, Some(0o0755));
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

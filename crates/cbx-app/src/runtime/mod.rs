@@ -44,7 +44,7 @@ use cbx_shell_fsm::SequentialPasteQueue;
 use cbx_updater::{StagedUpdate, prune_stale_updates_dir};
 
 pub(crate) use crate::daemon::shared::{dir_size, ensure_runtime_dirs};
-pub use crate::daemon::shared::{request_relaunch_on_exit, take_relaunch_on_exit};
+pub use crate::daemon::shared::{request_relaunch_on_exit, take_relaunch_request_on_exit};
 use crate::daemon::worker_bridge::{WorkerIpcClient, WorkerPushEvent};
 use crate::image_registry::{
     BoundedImageLruCache, CachedGpuImage, MAX_FULL_IMAGE_BYTES, MAX_FULL_IMAGE_CACHE,

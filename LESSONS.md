@@ -163,6 +163,15 @@
 - **铁证**：全仓历史 Issue 深度治理重构与模块化公理门禁升级（2026-12-16；已固化为 `business_and_ui_crates_forbid_os_family_cfg_and_implicit_platform_branching`、`production_app_forbids_cas_thumb_bytes_as_sync_barrier`、`counterexample_lexical_scanner_handles_nested_block_comments_urls_and_raw_strings`）。
 - **Seen**：1（2026-12-16）
 
+### 21. 自更新重启严禁占锁早产、双进程管道禁调裸 `read_line`、归档解压与合成器传输必须前置限流
+- **规则**：
+  1. 原地替换二进制或 Linux AppImage 的自更新（`AtomicBinarySwap` / `LinuxAppImageSwap`）严禁在运行期直接 `spawn` 新进程；必须返回 `UpdateApplyOutcome::SwappedPendingExitRelaunch`，统一交由主进程或常驻 `clipboardx-daemon` 在显式释放 `startup_guard`、`log_guard` 与 `instance_guard` 后，剥离 `.cbx-prev` 备份后缀并施加 `configure_external_child_command` Clean-Room 环境净化再拉起继任进程。
+  2. `crates/cbx-app/src/daemon/` 双进程管道严禁调用 `BufRead::read_line(&mut String)`，必须统一走原始字节流有界帧读取器 `read_next_ipc_frame`；无头 `--check-update-once` 必须通过 `load_existing_readonly_for_os` 保持零写盘、遇错不触网的隐私 Fail-Closed 语义。
+  3. 外部 `.7z` / `tar` / `ditto` 归档解压必须先通过只读清单闸门（`archive_gate.rs` / `preflight_audit_bundle_zip_archive`）拦截符号链接（`CVE-2025-55188`）、路径穿越与超限体积再落盘，Unix 可执行赋权掩码严格限定为 `0o0777`；GNOME Mutter `Meta.Selection.transfer_async` 必须传入正数 `transferCap` 限流并按 UTF-8 码点边界安全截断。
+- **原因**：占锁期间提前拉起新进程会导致继任者抢单实例锁失败立即自退、旧进程随后退出造成全进程树消失；Mesa/XIM 偶发向 `stdout` 输出单个非 UTF-8 字节即会让 `read_line` 返回 `InvalidData` 误判管道断开；先解压后扫描目录无法防御归档内目录符号链接跳板任意写，而 Mutter `transfer_async(..., -1, ...)` 会在合成器进程内无界分配内存。
+- **铁证**：全仓五维深度审查与三端官方规范交叉求证（2026-12-20；已固化为 `destructive_audit_invariants_lock_ipc_framing_archive_gates_relaunch_and_compositor_caps`）。
+- **Seen**：1（2026-12-20）
+
 ---
 
 ## 已晋升至 `docs/code-standards.md` / `architecture_axioms.rs` 的规则索引

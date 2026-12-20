@@ -93,6 +93,7 @@ pub(crate) fn is_update_handoff_launch(args: &[String]) -> bool {
 
 /// Handle immediate requests without acquiring the single-instance lock or initializing a GUI.
 pub(crate) fn startup_args() -> Option<Vec<String>> {
+    daemon::shared::record_initial_launch_executable();
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--native-ocr-worker")) {
         run_native_ocr_worker_and_exit();
     }
@@ -321,26 +322,33 @@ pub(crate) fn build_relaunch_args(args: &[String]) -> Vec<String> {
     kept
 }
 
-fn resolve_relaunch_executable() -> Option<PathBuf> {
+fn resolve_relaunch_executable(explicit_target: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(explicit) = explicit_target.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(daemon::shared::strip_cbx_prev_backup_suffix(explicit));
+    }
     if let Some(appimage) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
-        let candidate = PathBuf::from(appimage);
+        let candidate = daemon::shared::strip_cbx_prev_backup_suffix(PathBuf::from(appimage));
         if candidate.is_file() {
             return Some(candidate);
         }
     }
-    std::env::current_exe().ok()
+    daemon::shared::initial_launch_executable()
+        .or_else(|| std::env::current_exe().ok())
+        .map(daemon::shared::strip_cbx_prev_backup_suffix)
 }
 
-/// Both the log handle and single-instance lock must be released before this call.
-pub(crate) fn relaunch_if_requested(cli_args: &[String]) {
-    if !daemon::shared::take_relaunch_on_exit() {
+/// Startup-session, rolling-log, and single-instance locks MUST be dropped before this call so the
+/// successor acquires all locks cleanly and inherits a clean-room host loader environment.
+pub(crate) fn relaunch_if_requested(cli_args: &[String], system: &dyn SystemBackend) {
+    let Some(explicit_target) = daemon::shared::take_relaunch_request_on_exit() else {
         return;
-    }
-    let Some(exe) = resolve_relaunch_executable() else {
+    };
+    let Some(exe) = resolve_relaunch_executable(explicit_target) else {
         return;
     };
     let mut cmd = std::process::Command::new(exe);
     cmd.args(build_relaunch_args(cli_args));
+    system.configure_external_child_command(&mut cmd);
     let _ = cmd.spawn();
 }
 

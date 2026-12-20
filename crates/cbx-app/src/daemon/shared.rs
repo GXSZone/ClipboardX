@@ -1,22 +1,69 @@
 //! Zero-GUI shared runtime primitives reused verbatim by both `clipboardx-daemon` and `clipboardx`.
 
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use cbx_engine::{AppPaths, is_high_confidence_secret_text, matches_any_ignore_regex};
 use cbx_model::{AppConfig, ClipboardPayload, ClipboardXError};
 
-static RELAUNCH_ON_EXIT: AtomicBool = AtomicBool::new(false);
+static INITIAL_LAUNCH_EXE: OnceLock<PathBuf> = OnceLock::new();
+static PENDING_RELAUNCH_TARGET: Mutex<Option<Option<PathBuf>>> = Mutex::new(None);
 
-/// Arms a clean process relaunch to execute after the main loop exits and both rolling-log and
-/// single-instance handles have been dropped.
-pub fn request_relaunch_on_exit() {
-    RELAUNCH_ON_EXIT.store(true, Ordering::Release);
+/// Snapshots the initial executable path at startup before any in-place atomic self-update rename
+/// can redirect `/proc/self/exe` to a `.cbx-prev` backup inode.
+pub fn record_initial_launch_executable() {
+    let _ = INITIAL_LAUNCH_EXE.get_or_init(|| {
+        std::env::current_exe()
+            .map(strip_cbx_prev_backup_suffix)
+            .unwrap_or_default()
+    });
 }
 
-/// Atomically consumes the pending exit-relaunch flag.
-pub fn take_relaunch_on_exit() -> bool {
-    RELAUNCH_ON_EXIT.swap(false, Ordering::AcqRel)
+/// Returns the startup-snapshotted executable path if valid.
+pub fn initial_launch_executable() -> Option<PathBuf> {
+    INITIAL_LAUNCH_EXE
+        .get()
+        .filter(|p| !p.as_os_str().is_empty())
+        .cloned()
+}
+
+/// Strips a trailing `.cbx-prev` atomic-update backup suffix so relaunch resolution always targets
+/// the live installed executable path rather than a renamed backup inode.
+pub fn strip_cbx_prev_backup_suffix(candidate: PathBuf) -> PathBuf {
+    let Some(file_name) = candidate.file_name().and_then(|n| n.to_str()) else {
+        return candidate;
+    };
+    if let Some(live_name) = file_name.strip_suffix(".cbx-prev")
+        && !live_name.is_empty()
+    {
+        return candidate.with_file_name(live_name);
+    }
+    candidate
+}
+
+/// Arms a clean process relaunch to execute after the main loop exits and startup-session,
+/// rolling-log, and single-instance locks have all been dropped, optionally targeting a specific
+/// atomically replaced executable or AppImage path.
+pub fn request_relaunch_on_exit(target_exe: Option<PathBuf>) {
+    let cleaned = target_exe
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(strip_cbx_prev_backup_suffix);
+    if let Ok(mut slot) = PENDING_RELAUNCH_TARGET.lock() {
+        match (&*slot, cleaned) {
+            (_, Some(explicit)) => *slot = Some(Some(explicit)),
+            (Some(Some(_)), None) => {}
+            _ => *slot = Some(None),
+        }
+    }
+}
+
+/// Atomically consumes the pending exit-relaunch request, returning `Some(explicit_target)` when
+/// a relaunch is armed or `None` when exiting normally.
+pub fn take_relaunch_request_on_exit() -> Option<Option<PathBuf>> {
+    PENDING_RELAUNCH_TARGET
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
 }
 
 /// Evaluates whether a newly captured clipboard payload must be dropped before database
@@ -83,4 +130,36 @@ pub(crate) fn dir_size(dir: &Path) -> u64 {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counterexample_relaunch_target_strips_cbx_prev_inode_and_preserves_explicit_swap_target() {
+        let _ = take_relaunch_request_on_exit();
+        assert_eq!(take_relaunch_request_on_exit(), None);
+
+        assert_eq!(
+            strip_cbx_prev_backup_suffix(PathBuf::from("/opt/cbx/clipboardx.cbx-prev")),
+            PathBuf::from("/opt/cbx/clipboardx")
+        );
+        assert_eq!(
+            strip_cbx_prev_backup_suffix(PathBuf::from("C:\\ClipboardX\\ClipboardX.exe.cbx-prev")),
+            PathBuf::from("C:\\ClipboardX\\ClipboardX.exe")
+        );
+
+        request_relaunch_on_exit(None);
+        request_relaunch_on_exit(Some(PathBuf::from(
+            "/home/user/Apps/ClipboardX.AppImage.cbx-prev",
+        )));
+        // Generic request must never clobber an explicit swapped update target.
+        request_relaunch_on_exit(None);
+        assert_eq!(
+            take_relaunch_request_on_exit(),
+            Some(Some(PathBuf::from("/home/user/Apps/ClipboardX.AppImage")))
+        );
+        assert_eq!(take_relaunch_request_on_exit(), None);
+    }
 }

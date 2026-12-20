@@ -18,6 +18,8 @@ use super::maintenance_worker::MaintenanceSignal;
 use super::paste_executor::VaultAutofillRequest;
 use super::{PendingToastSlot, UiEvent, UiWakeupSlot, trigger_ui_wakeup};
 use crate::daemon::paste_worker::PasteExecutor;
+use std::path::PathBuf;
+
 use crate::daemon::shared::request_relaunch_on_exit;
 use crate::daemon::worker_bridge::WorkerIpcClient;
 use crate::host::confidential_scrubber::ConfidentialClipboardScrubber;
@@ -89,7 +91,10 @@ pub(crate) trait HostClient: Send + Sync {
     /// Arms a full relaunch after flushing state (in-process flag or remote daemon RPC).
     fn request_relaunch(&self);
 
-    /// Requests a remote daemon to quit cleanly so an update installer can replace binaries.
+    /// Arms a post-lock-release relaunch targeting an atomically replaced executable or AppImage.
+    fn request_relaunch_with_target(&self, target_exe: PathBuf);
+
+    /// Requests a remote daemon to quit cleanly so a detached installer helper can replace bundles.
     fn request_quit_for_update(&self);
 }
 
@@ -201,7 +206,11 @@ impl HostClient for DirectHostClient {
     fn request_quit_daemon(&self) {}
 
     fn request_relaunch(&self) {
-        request_relaunch_on_exit();
+        request_relaunch_on_exit(None);
+    }
+
+    fn request_relaunch_with_target(&self, target_exe: PathBuf) {
+        request_relaunch_on_exit(Some(target_exe));
     }
 
     fn request_quit_for_update(&self) {}
@@ -311,7 +320,11 @@ impl HostClient for PipeRpcHostClient {
     }
 
     fn request_relaunch(&self) {
-        self.ipc.relaunch_daemon();
+        self.ipc.relaunch_daemon(None);
+    }
+
+    fn request_relaunch_with_target(&self, target_exe: PathBuf) {
+        self.ipc.relaunch_daemon(Some(&target_exe));
     }
 
     fn request_quit_for_update(&self) {
