@@ -9,7 +9,8 @@ use std::sync::atomic::Ordering;
 
 use cbx_model::{ClipItem, ClipItemId, ClipKind, ClipSummary};
 use cbx_platform_shared::{
-    EncodedImageFormat, PreviewableImageFile, read_bounded_image_file_bytes,
+    EncodedImageFormat, PreviewableImageFile, dimensions_within_decode_budget,
+    read_bounded_image_file_bytes,
 };
 use cbx_storage::{decode_image_to_bgra_for_gpu, downscale_image_for_gpu_budget};
 use gpui_kit::{Image, ImageFormat, ImageSource, RenderImage};
@@ -323,6 +324,24 @@ const fn gpui_image_format(format: EncodedImageFormat) -> ImageFormat {
         EncodedImageFormat::Gif => ImageFormat::Gif,
         EncodedImageFormat::Bmp => ImageFormat::Bmp,
     }
+}
+
+/// Sniffs the container format and pixel dimensions directly from in-memory image bytes and
+/// validates them against anti-OOM decode bounds before handing bytes to GPUI or decoding.
+fn probe_encoded_image_header(bytes: &[u8]) -> Option<(EncodedImageFormat, u32, u32)> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let format = match reader.format()? {
+        image::ImageFormat::Png => EncodedImageFormat::Png,
+        image::ImageFormat::Jpeg => EncodedImageFormat::Jpeg,
+        image::ImageFormat::WebP => EncodedImageFormat::Webp,
+        image::ImageFormat::Gif => EncodedImageFormat::Gif,
+        image::ImageFormat::Bmp => EncodedImageFormat::Bmp,
+        _ => return None,
+    };
+    let (width, height) = reader.into_dimensions().ok()?;
+    dimensions_within_decode_budget(width, height).then_some((format, width, height))
 }
 
 impl AppRuntime {
@@ -666,19 +685,20 @@ impl AppRuntime {
         };
 
         let bytes = read_bounded_image_file_bytes(&file.path)?;
+        let (actual_format, actual_w, actual_h) = probe_encoded_image_header(&bytes)?;
         let raw_len = bytes.len();
-        let entry = if file.width <= max_edge && file.height <= max_edge {
-            let estimated_bytes = estimate_image_memory_bytes(&bytes, file.width, file.height);
+        let entry = if actual_w <= max_edge && actual_h <= max_edge {
+            let estimated_bytes = estimate_image_memory_bytes(&bytes, actual_w, actual_h);
             if estimated_bytes >= DEFERRED_RENDER_TRIM_THRESHOLD_BYTES {
                 self.mark_deferred_allocator_trim();
             }
             CachedImageThumb {
                 image: CachedGpuImage::Encoded(Arc::new(Image::from_bytes(
-                    gpui_image_format(file.format),
+                    gpui_image_format(actual_format),
                     bytes,
                 ))),
-                orig_w: file.width,
-                orig_h: file.height,
+                orig_w: actual_w,
+                orig_h: actual_h,
                 estimated_bytes,
                 is_full_res,
             }
@@ -687,12 +707,12 @@ impl AppRuntime {
             let orig_w = if bounded.orig_w > 0 {
                 bounded.orig_w
             } else {
-                file.width
+                actual_w
             };
             let orig_h = if bounded.orig_h > 0 {
                 bounded.orig_h
             } else {
-                file.height
+                actual_h
             };
             let estimated_bytes = bounded.bgra.len();
             let image =
@@ -1107,6 +1127,89 @@ mod tests {
         let drained = runtime.drain_full_image_cache();
         assert_eq!(drained.len(), 1);
         assert!(drained[0].ptr_eq(&normal_img.image));
+
+        runtime.shutdown_gracefully();
+        runtime.engine.shutdown();
+    }
+
+    #[test]
+    fn counterexample_file_image_revalidates_format_and_dimensions_after_probe_toctou() {
+        let dir = crate::headless_ui_tests::IsolatedTestDir::new("file_image_toctou");
+        let Some(runtime) = crate::headless_ui_tests::build_test_runtime(&dir) else {
+            return;
+        };
+
+        let target_path = dir.path().join("mutable-shot.png");
+        let small_png = RgbaImage::from_pixel(64, 64, image::Rgba([10, 20, 30, 255]));
+        assert!(
+            small_png
+                .save_with_format(&target_path, image::ImageFormat::Png)
+                .is_ok()
+        );
+        let Some(stale_probe) = cbx_platform_shared::probe_previewable_image_file(&target_path)
+        else {
+            panic!("initial 64x64 PNG probe should succeed");
+        };
+        assert_eq!((stale_probe.width, stale_probe.height), (64, 64));
+        assert_eq!(stale_probe.format, EncodedImageFormat::Png);
+
+        // Counterexample 1: file is overwritten with non-image text after probing -> reject cleanly.
+        assert!(std::fs::write(&target_path, b"not an image anymore").is_ok());
+        assert!(
+            runtime
+                .get_or_load_file_image_for_tier(
+                    ClipItemId(7101),
+                    &stale_probe,
+                    ImagePreviewLoadTier::ThumbnailCacheOnly,
+                )
+                .is_none()
+        );
+        assert!(runtime.cached_image_thumb(ClipItemId(7101)).is_none());
+
+        // Counterexample 2: file is overwritten with a 1024x1024 JPEG (different format and larger
+        // than THUMB_GPU_MAX_EDGE) -> must downscale instead of passing raw bytes with stale PNG tag.
+        let large_rgb = image::RgbImage::from_pixel(1024, 1024, image::Rgb([180, 90, 40]));
+        assert!(
+            large_rgb
+                .save_with_format(&target_path, image::ImageFormat::Jpeg)
+                .is_ok()
+        );
+        let Some(downscaled) = runtime.get_or_load_file_image_for_tier(
+            ClipItemId(7102),
+            &stale_probe,
+            ImagePreviewLoadTier::ThumbnailCacheOnly,
+        ) else {
+            panic!("valid replacement JPEG must still load via downscaled tier path");
+        };
+        assert_eq!((downscaled.orig_w, downscaled.orig_h), (1024, 1024));
+        assert!(
+            downscaled.estimated_bytes
+                <= (THUMB_GPU_MAX_EDGE as usize) * (THUMB_GPU_MAX_EDGE as usize) * 4,
+            "oversized replacement image must be downscaled to thumbnail budget"
+        );
+
+        // Counterexample 3: file is overwritten with a small 96x96 JPEG -> passthrough must tag
+        // actual JPEG format and updated dimensions rather than stale PNG metadata.
+        let small_rgb = image::RgbImage::from_pixel(96, 96, image::Rgb([40, 140, 220]));
+        assert!(
+            small_rgb
+                .save_with_format(&target_path, image::ImageFormat::Jpeg)
+                .is_ok()
+        );
+        let Some(retagged) = runtime.get_or_load_file_image_for_tier(
+            ClipItemId(7103),
+            &stale_probe,
+            ImagePreviewLoadTier::ThumbnailCacheOnly,
+        ) else {
+            panic!("small replacement JPEG must load cleanly");
+        };
+        assert_eq!((retagged.orig_w, retagged.orig_h), (96, 96));
+        match &retagged.image {
+            CachedGpuImage::Encoded(img) => assert_eq!(img.format(), ImageFormat::Jpeg),
+            CachedGpuImage::Render(_) => {
+                panic!("small replacement JPEG within max_edge should keep encoded passthrough")
+            }
+        }
 
         runtime.shutdown_gracefully();
         runtime.engine.shutdown();
