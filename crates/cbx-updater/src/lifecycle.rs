@@ -300,6 +300,7 @@ pub struct UpdateStartupGuard {
     abort_startup: bool,
     finalized: bool,
     previous_bundle: Option<PathBuf>,
+    pending_backup_cleanup_paths: Vec<PathBuf>,
     session_lock: Option<File>,
     started_at: Instant,
 }
@@ -351,11 +352,18 @@ impl UpdateStartupGuard {
     }
 
     /// Confirms that the desktop UI and core runtime finished initializing cleanly.
+    ///
+    /// On Windows and Linux, leftover `.old` executable backups from a prior in-place upgrade
+    /// are reclaimed only here—after storage, core engine, and UI/daemon initialization succeed—
+    /// so an early startup failure preserves `.old` intact for recovery.
     pub fn confirm_startup_ready(&mut self) {
         if self.finalized {
             return;
         }
         self.finalized = true;
+        for path in self.pending_backup_cleanup_paths.drain(..) {
+            cleanup_stale_backup(&path);
+        }
         if let Some(previous) = self.previous_bundle.as_deref()
             && let Err(err) =
                 macos_bundle::set_startup_state(previous, macos_bundle::StartupState::Ready)
@@ -408,23 +416,44 @@ impl Drop for UpdateStartupGuard {
 /// Initializes the updater startup session right after single-instance lock acquisition:
 ///
 /// - Acquires and retains the open `update-session.lock` file descriptor with RAII `File::unlock()`.
-/// - Windows / Linux: cleans up leftover `.old` executable and AppImage backups.
+/// - Windows / Linux: records current executable and AppImage paths so leftover `.old` backups
+///   are deferred for cleanup until [`UpdateStartupGuard::confirm_startup_ready`] succeeds.
 /// - macOS: reclaims abandoned download stages and dangling `active` references, discovers any
 ///   in-flight bundle replacement transaction, and validates `--start-macos-update` arguments.
 /// - All platforms: loads any persisted crash-recovery notice from `data_dir`.
 pub fn begin_startup_session(data_dir: &Path) -> UpdateStartupGuard {
+    let os = OsKind::from_std_env();
+    let current_exe = std::env::current_exe().ok();
+    let appimage_env = std::env::var_os("APPIMAGE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    begin_startup_session_with_paths(
+        data_dir,
+        os,
+        current_exe.as_deref(),
+        appimage_env.as_deref(),
+    )
+}
+
+fn begin_startup_session_with_paths(
+    data_dir: &Path,
+    os: OsKind,
+    current_exe: Option<&Path>,
+    appimage_env: Option<&Path>,
+) -> UpdateStartupGuard {
     let session_lock = open_and_lock_session_file(data_dir);
     let recovery_notice = load_recovery_notice(data_dir);
-    let os = OsKind::from_std_env();
 
     if !os.is_macos() {
-        if let Ok(current_exe) = std::env::current_exe() {
-            cleanup_stale_backup(&current_exe);
+        let mut pending_backup_cleanup_paths = Vec::new();
+        if let Some(exe) = current_exe {
+            pending_backup_cleanup_paths.push(exe.to_path_buf());
         }
         if os.is_linux()
-            && let Some(appimage) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty())
+            && let Some(appimage) = appimage_env
+            && !pending_backup_cleanup_paths.iter().any(|p| p == appimage)
         {
-            cleanup_stale_backup(Path::new(&appimage));
+            pending_backup_cleanup_paths.push(appimage.to_path_buf());
         }
 
         return UpdateStartupGuard {
@@ -433,6 +462,7 @@ pub fn begin_startup_session(data_dir: &Path) -> UpdateStartupGuard {
             abort_startup: false,
             finalized: false,
             previous_bundle: None,
+            pending_backup_cleanup_paths,
             session_lock,
             started_at: Instant::now(),
         };
@@ -441,9 +471,7 @@ pub fn begin_startup_session(data_dir: &Path) -> UpdateStartupGuard {
     let args: Vec<OsString> = std::env::args_os().collect();
     let requested_stage = macos_bundle::parse_start_cli_arg(&args);
 
-    let installed = std::env::current_exe()
-        .ok()
-        .and_then(|exe| macos_bundle::installed_bundle(&exe).ok());
+    let installed = current_exe.and_then(|exe| macos_bundle::installed_bundle(exe).ok());
 
     if let Some(installed) = installed.as_deref()
         && let Err(err) = macos_bundle::discard_abandoned_downloads(installed)
@@ -479,6 +507,7 @@ pub fn begin_startup_session(data_dir: &Path) -> UpdateStartupGuard {
         abort_startup,
         finalized: false,
         previous_bundle,
+        pending_backup_cleanup_paths: Vec::new(),
         session_lock,
         started_at: Instant::now(),
     }
@@ -1048,5 +1077,62 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn counterexample_non_macos_old_backup_survives_startup_failure_and_cleans_only_on_ready() {
+        for os in [OsKind::Windows, OsKind::Linux] {
+            let root = std::env::temp_dir().join(format!(
+                "cbx_updater_deferred_old_{}_{:?}_{}",
+                std::process::id(),
+                os,
+                rand::random::<u64>()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            let data_dir = root.join("data");
+            assert!(fs::create_dir_all(&data_dir).is_ok());
+
+            let exe_name = if os == OsKind::Windows {
+                "ClipboardX.exe"
+            } else {
+                "clipboardx"
+            };
+            let target_exe = root.join(exe_name);
+            let staged_exe = root.join("staged.bin");
+            assert!(fs::write(&target_exe, b"old-working-binary").is_ok());
+            assert!(fs::write(&staged_exe, b"new-updated-binary").is_ok());
+            let backup_path = apply_atomic_binary_replacement(&staged_exe, &target_exe)
+                .expect("atomic replacement creates .old backup");
+            assert!(backup_path.is_file());
+
+            // Startup begins, then fails before confirm_startup_ready() -> .old must stay intact.
+            {
+                let mut guard =
+                    begin_startup_session_with_paths(&data_dir, os, Some(&target_exe), None);
+                assert!(
+                    backup_path.is_file(),
+                    ".old backup must NOT be deleted inside begin_startup_session"
+                );
+                guard.mark_startup_failed("simulated storage migration failure");
+                assert!(
+                    backup_path.is_file(),
+                    ".old backup must remain available after startup failure"
+                );
+            }
+            assert!(backup_path.is_file());
+
+            // Control: subsequent healthy startup removes .old only when confirm_startup_ready runs.
+            let mut ready_guard =
+                begin_startup_session_with_paths(&data_dir, os, Some(&target_exe), None);
+            assert!(backup_path.is_file());
+            ready_guard.confirm_startup_ready();
+            assert!(
+                !backup_path.exists(),
+                ".old backup must be reclaimed once startup is confirmed ready"
+            );
+
+            drop(ready_guard);
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 }

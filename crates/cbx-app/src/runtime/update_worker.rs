@@ -62,8 +62,7 @@ pub(crate) fn load_fresh_pending_update(
         return None;
     }
     let clean_found = cached.info.version.trim().trim_start_matches(['v', 'V']);
-    let clean_current = current_version.trim().trim_start_matches(['v', 'V']);
-    if clean_found.eq_ignore_ascii_case(clean_current) {
+    if !cbx_updater::is_newer_semver(current_version, clean_found) {
         let _ = std::fs::remove_file(&path);
         return None;
     }
@@ -268,5 +267,92 @@ mod tests {
             avail.release_info().map(|i| i.version.as_str()),
             Some("0.8.0")
         );
+    }
+
+    #[test]
+    fn counterexample_stale_lower_version_pending_cache_is_rejected_and_removed() {
+        let dir = std::env::temp_dir().join(format!(
+            "cbx_pending_update_downgrade_{}_{}",
+            std::process::id(),
+            current_epoch_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+
+        let stale_b = UpdateReleaseInfo {
+            version: "0.8.21".into(),
+            published_at: "2026-12-20".into(),
+            release_url: "https://example.com/releases/v0.8.21".into(),
+            notes: "stale".into(),
+            download_url: "https://example.com/v0.8.21.zip".into(),
+            sha256_hex: "00".repeat(32),
+            signature_hex: "11".repeat(64),
+        };
+        save_or_clear_pending_update(&dir, Some(&stale_b));
+        assert!(dir.join(PENDING_UPDATE_CACHE_FILE).is_file());
+
+        // User externally upgraded to 0.9.0; cached 0.8.21 must be rejected and purged.
+        assert_eq!(load_fresh_pending_update(&dir, "0.9.0", None), None);
+        assert!(
+            !dir.join(PENDING_UPDATE_CACHE_FILE).exists(),
+            "stale lower-version pending cache must be removed from disk"
+        );
+
+        // Equal version is also rejected and purged.
+        save_or_clear_pending_update(&dir, Some(&stale_b));
+        assert_eq!(load_fresh_pending_update(&dir, "0.8.21", None), None);
+        assert!(!dir.join(PENDING_UPDATE_CACHE_FILE).exists());
+
+        // Control: strictly newer version 0.9.1 is surfaced when current is 0.9.0.
+        let newer = UpdateReleaseInfo {
+            version: "0.9.1".into(),
+            ..stale_b
+        };
+        save_or_clear_pending_update(&dir, Some(&newer));
+        assert_eq!(
+            load_fresh_pending_update(&dir, "0.9.0", None).map(|r| r.version),
+            Some("0.9.1".to_owned())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn property_pending_update_cache_only_accepts_strictly_newer_semver() {
+        let dir = std::env::temp_dir().join(format!(
+            "cbx_pending_update_prop_{}_{}",
+            std::process::id(),
+            current_epoch_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+
+        for (current, cached, expected_some) in [
+            ("0.8.21", "0.8.20", false),
+            ("0.8.21", "0.8.21", false),
+            ("0.8.21", "0.8.22-rc.1", true),
+            ("0.8.22", "0.8.22-rc.1", false),
+            ("1.0.0", "0.99.99", false),
+            ("0.8.21", "1.0.0", true),
+        ] {
+            let info = UpdateReleaseInfo {
+                version: cached.into(),
+                published_at: "2026-12-20".into(),
+                release_url: "https://example.com".into(),
+                notes: String::new(),
+                download_url: "https://example.com/a.zip".into(),
+                sha256_hex: "00".repeat(32),
+                signature_hex: "11".repeat(64),
+            };
+            save_or_clear_pending_update(&dir, Some(&info));
+            let loaded = load_fresh_pending_update(&dir, current, None);
+            assert_eq!(
+                loaded.is_some(),
+                expected_some,
+                "current={current} cached={cached}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

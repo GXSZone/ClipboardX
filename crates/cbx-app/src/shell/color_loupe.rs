@@ -183,6 +183,7 @@ fn loupe_drop_shadows(is_dark: bool) -> Vec<BoxShadow> {
 pub(crate) struct ColorLoupePopupView {
     runtime: Rc<AppRuntime>,
     grid: ScreenPixelGrid,
+    sample_valid: bool,
     window_scale: f32,
     capture_excluded: bool,
     last_cursor: Option<(i32, i32)>,
@@ -193,6 +194,56 @@ pub(crate) struct ColorLoupePopupView {
     on_finish: Rc<dyn Fn(ColorLoupeOutcome)>,
     focus_handle: FocusHandle,
     _poll_task: Option<Task<()>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoupeSampleTickResult {
+    Invalidated,
+    Unchanged,
+    Updated { moved_to: Option<(i32, i32)> },
+}
+
+fn apply_loupe_sample_tick(
+    grid: &mut ScreenPixelGrid,
+    sample_valid: &mut bool,
+    last_cursor: &mut Option<(i32, i32)>,
+    keyboard_locked: &mut bool,
+    sampled: Option<ScreenPixelGrid>,
+) -> LoupeSampleTickResult {
+    let Some(sampled) = sampled else {
+        if *sample_valid {
+            *sample_valid = false;
+            return LoupeSampleTickResult::Invalidated;
+        }
+        return LoupeSampleTickResult::Unchanged;
+    };
+    let next_valid = sampled.center_color().is_some();
+    let cur_pos = (sampled.center_x, sampled.center_y);
+    let moved = *last_cursor != Some(cur_pos);
+    let validity_changed = *sample_valid != next_valid;
+    *sample_valid = next_valid;
+
+    if moved {
+        *last_cursor = Some(cur_pos);
+        *keyboard_locked = false;
+        if *grid != sampled {
+            *grid = sampled;
+        }
+        LoupeSampleTickResult::Updated {
+            moved_to: Some(cur_pos),
+        }
+    } else if (!*keyboard_locked && *grid != sampled) || validity_changed {
+        if !*keyboard_locked && *grid != sampled {
+            *grid = sampled;
+        }
+        LoupeSampleTickResult::Updated { moved_to: None }
+    } else {
+        LoupeSampleTickResult::Unchanged
+    }
+}
+
+fn confirmable_loupe_color(sample_valid: bool, grid: &ScreenPixelGrid) -> Option<RgbColor> {
+    sample_valid.then(|| grid.center_color()).flatten()
 }
 
 impl Focusable for ColorLoupePopupView {
@@ -246,9 +297,11 @@ impl ColorLoupePopupView {
             }
         });
 
+        let sample_valid = initial_grid.center_color().is_some();
         Self {
             runtime,
             grid: initial_grid,
+            sample_valid,
             window_scale,
             capture_excluded: initial_excluded,
             last_cursor: Some(start_pos),
@@ -290,7 +343,7 @@ impl ColorLoupePopupView {
 
         if !self.capture_excluded {
             if left_down && !self.prev_left_down {
-                if let Some(color) = self.grid.center_color() {
+                if let Some(color) = confirmable_loupe_color(self.sample_valid, &self.grid) {
                     self.finish(ColorLoupeOutcome::Picked(color));
                     return LoupeTickOutcome::Stop;
                 }
@@ -303,26 +356,31 @@ impl ColorLoupePopupView {
         self.prev_right_down = right_or_other_down;
 
         let radius = self.grid.radius.max(DEFAULT_COLOR_PICKER_GRID_RADIUS);
-        let Some(sampled) = self.runtime.platform.sample_cursor_pixel_grid(radius) else {
-            return LoupeTickOutcome::Idle;
-        };
-        let cur_pos = (sampled.center_x, sampled.center_y);
-        let moved = self.last_cursor != Some(cur_pos);
-
-        if moved {
-            self.last_cursor = Some(cur_pos);
-            self.keyboard_locked = false;
-            if self.grid != sampled {
-                self.grid = sampled;
+        let sampled = self.runtime.platform.sample_cursor_pixel_grid(radius);
+        match apply_loupe_sample_tick(
+            &mut self.grid,
+            &mut self.sample_valid,
+            &mut self.last_cursor,
+            &mut self.keyboard_locked,
+            sampled,
+        ) {
+            LoupeSampleTickResult::Invalidated => {
+                cx.notify();
+                LoupeTickOutcome::Idle
             }
-            let placement = self.prepare_cursor_placement(cur_pos.0, cur_pos.1);
-            cx.notify();
-            return LoupeTickOutcome::Reposition(placement);
-        } else if !self.keyboard_locked && self.grid != sampled {
-            self.grid = sampled;
-            cx.notify();
+            LoupeSampleTickResult::Unchanged => LoupeTickOutcome::Idle,
+            LoupeSampleTickResult::Updated {
+                moved_to: Some(cur_pos),
+            } => {
+                let placement = self.prepare_cursor_placement(cur_pos.0, cur_pos.1);
+                cx.notify();
+                LoupeTickOutcome::Reposition(placement)
+            }
+            LoupeSampleTickResult::Updated { moved_to: None } => {
+                cx.notify();
+                LoupeTickOutcome::Idle
+            }
         }
-        LoupeTickOutcome::Idle
     }
 
     fn prepare_cursor_placement(&mut self, cursor_x: i32, cursor_y: i32) -> PendingLoupePlacement {
@@ -344,12 +402,21 @@ impl ColorLoupePopupView {
     fn nudge(&mut self, dx: i32, dy: i32, cx: &mut Context<'_, Self>) {
         let next_x = self.grid.center_x.saturating_add(dx);
         let next_y = self.grid.center_y.saturating_add(dy);
-        let next_grid = self
+        match self
             .runtime
             .platform
             .sample_screen_pixel_grid(next_x, next_y, self.grid.radius)
-            .unwrap_or_else(|| shift_static_pixel_grid(&self.grid, dx, dy));
-        self.grid = next_grid;
+        {
+            Some(next_grid) => {
+                self.sample_valid = next_grid.center_color().is_some();
+                self.grid = next_grid;
+            }
+            None => {
+                if self.sample_valid {
+                    self.grid = shift_static_pixel_grid(&self.grid, dx, dy);
+                }
+            }
+        }
         self.keyboard_locked = true;
         cx.notify();
     }
@@ -366,7 +433,7 @@ impl ColorLoupePopupView {
                 cx.stop_propagation();
             }
             "enter" => {
-                if let Some(c) = self.grid.center_color() {
+                if let Some(c) = confirmable_loupe_color(self.sample_valid, &self.grid) {
                     self.finish(ColorLoupeOutcome::Picked(c));
                 }
                 cx.stop_propagation();
@@ -400,8 +467,17 @@ impl Render for ColorLoupePopupView {
         let center_color = self.grid.center_color().unwrap_or_default();
         let center_hsla = rgb_to_hsla(center_color);
         let reticle_fg = reticle_contrast_color(center_color);
-        let hex_text = center_color.to_hex_uppercase();
-        let rgb_text = format!("{}, {}, {}", center_color.r, center_color.g, center_color.b);
+        let (hex_text, rgb_text) = if self.sample_valid {
+            (
+                center_color.to_hex_uppercase(),
+                format!("{}, {}, {}", center_color.r, center_color.g, center_color.b),
+            )
+        } else {
+            (
+                "--".to_owned(),
+                crate::t!("color_picker.sampling_interrupted_short").into_owned(),
+            )
+        };
 
         let r = self.grid.radius as i32;
         let inner_d = COLOR_LOUPE_DIAMETER - 10.0;
@@ -521,7 +597,7 @@ impl Render for ColorLoupePopupView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if let Some(c) = this.grid.center_color() {
+                    if let Some(c) = confirmable_loupe_color(this.sample_valid, &this.grid) {
                         this.finish(ColorLoupeOutcome::Picked(c));
                     }
                     cx.stop_propagation();
@@ -860,5 +936,52 @@ mod tests {
                 assert_eq!(p.vis_y + expected_dy, cy_pt);
             }
         }
+    }
+
+    #[test]
+    fn counterexample_sampling_failure_blocks_confirming_stale_color() {
+        let color_a = RgbColor::new(0x11, 0x22, 0x33);
+        let color_b = RgbColor::new(0xAA, 0xBB, 0xCC);
+        let Some(mut grid) = ScreenPixelGrid::new(100, 100, 1, vec![color_a; 9]) else {
+            panic!("valid 3x3 grid");
+        };
+        let mut sample_valid = true;
+        let mut last_cursor = Some((100, 100));
+        let mut keyboard_locked = false;
+
+        assert_eq!(confirmable_loupe_color(sample_valid, &grid), Some(color_a));
+
+        // Live sampling fails (returns None) while pointer moves away -> must invalidate and
+        // refuse confirming stale color A.
+        let outcome = apply_loupe_sample_tick(
+            &mut grid,
+            &mut sample_valid,
+            &mut last_cursor,
+            &mut keyboard_locked,
+            None,
+        );
+        assert_eq!(outcome, LoupeSampleTickResult::Invalidated);
+        assert!(!sample_valid);
+        assert_eq!(confirmable_loupe_color(sample_valid, &grid), None);
+
+        // Once live sampling resumes with color B, confirmation returns color B.
+        let Some(grid_b) = ScreenPixelGrid::new(200, 200, 1, vec![color_b; 9]) else {
+            panic!("valid 3x3 grid B");
+        };
+        let resumed = apply_loupe_sample_tick(
+            &mut grid,
+            &mut sample_valid,
+            &mut last_cursor,
+            &mut keyboard_locked,
+            Some(grid_b),
+        );
+        assert_eq!(
+            resumed,
+            LoupeSampleTickResult::Updated {
+                moved_to: Some((200, 200))
+            }
+        );
+        assert!(sample_valid);
+        assert_eq!(confirmable_loupe_color(sample_valid, &grid), Some(color_b));
     }
 }

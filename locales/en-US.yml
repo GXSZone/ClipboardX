@@ -797,6 +797,10 @@ color_picker:
   cancel_btn: "Cancel (Esc)"
   hint: "Move cursor for live 9×9 pixel grid · Arrow keys nudge 1px · Enter or click to save"
   picked_toast: "Sampled screen color %{hex} into history"
+  picked_clipboard_only_toast: "Copied %{hex} to clipboard, but failed to save to history: %{error}"
+  picked_history_only_toast: "Saved %{hex} to history, but failed to copy to clipboard: %{error}"
+  pick_failed_toast: "Failed to save sampled color %{hex} to clipboard or history"
+  sampling_interrupted_short: "Signal Lost"
   unavailable_toast: "Screen pixel sampling is unavailable in this desktop session"
 tags:
   section_title: "Multi-Tags (#tag exempts from auto-prune)"

@@ -981,6 +981,7 @@ impl AppRuntime {
         if let Ok(mut s) = self.update_status.lock() {
             *s = UpdateStatus::Idle;
         }
+        cbx_updater::clear_staged_update_protection(&self.updates_dir);
         self.update_banner_dismissed.store(true, Ordering::Release);
         self.notify_ui(UiEvent::UpdateStateChanged);
     }
@@ -1004,6 +1005,19 @@ impl AppRuntime {
     }
 
     pub fn download_update_async(&self, info: UpdateReleaseInfo) {
+        if !cbx_updater::is_newer_semver(env!("CARGO_PKG_VERSION"), &info.version) {
+            tracing::warn!(
+                current = env!("CARGO_PKG_VERSION"),
+                candidate = %info.version,
+                "refusing to download stale or older update release"
+            );
+            super::save_or_clear_pending_update(&self.data_dir, None);
+            if let Ok(mut s) = self.update_status.lock() {
+                *s = UpdateStatus::UpToDate;
+            }
+            self.notify_ui(UiEvent::UpdateStateChanged);
+            return;
+        }
         if let Ok(mut s) = self.update_status.lock() {
             if matches!(*s, UpdateStatus::Downloading(_)) {
                 return;
@@ -1027,6 +1041,15 @@ impl AppRuntime {
             UpdateStatus::ReadyToRestart { info, staged } => (info.version, staged),
             _ => return Ok(UpdateApplyOutcome::NoStagedUpdateReady),
         };
+        if !cbx_updater::is_newer_semver(env!("CARGO_PKG_VERSION"), &version) {
+            super::save_or_clear_pending_update(&self.data_dir, None);
+            cbx_updater::clear_staged_update_protection(&self.updates_dir);
+            if let Ok(mut s) = self.update_status.lock() {
+                *s = UpdateStatus::UpToDate;
+            }
+            self.notify_ui(UiEvent::UpdateStateChanged);
+            return Ok(UpdateApplyOutcome::NoStagedUpdateReady);
+        }
 
         let locale = self.snapshot_config().portable.locale.code().to_owned();
         let staged = staged.with_locale(locale);
@@ -1037,6 +1060,7 @@ impl AppRuntime {
         ) {
             Ok(outcome) => {
                 super::save_or_clear_pending_update(&self.data_dir, None);
+                cbx_updater::clear_staged_update_protection(&self.updates_dir);
                 if matches!(
                     outcome,
                     UpdateApplyOutcome::SwappedPendingExitRelaunch { .. }

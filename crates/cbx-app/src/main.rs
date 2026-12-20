@@ -578,9 +578,16 @@ fn main() -> ExitCode {
     let toggle_requested = daemon::has_flag(&cli_args, "--toggle");
     let start_minimized = daemon::is_start_minimized_requested(&cli_args, toggle_requested);
 
-    let Some(instance_guard) = launch::acquire_or_wake(platform, toggle_requested, paste_slot)
-    else {
-        return ExitCode::SUCCESS;
+    let instance_guard = match launch::acquire_or_wake(platform, toggle_requested, paste_slot) {
+        launch::SingleInstanceAttempt::Acquired(guard) => guard,
+        launch::SingleInstanceAttempt::SignaledExisting => return ExitCode::SUCCESS,
+        launch::SingleInstanceAttempt::SignalFailed(err) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "ClipboardX failed to deliver command to running instance: {err}"
+            );
+            return ExitCode::FAILURE;
+        }
     };
     if paste_slot.is_some() {
         let _ = writeln!(
@@ -669,7 +676,10 @@ fn main() -> ExitCode {
         drop(startup_guard);
         drop(log_guard);
         drop(instance_guard);
-        launch::relaunch_if_requested(&cli_args, platform.system.as_ref());
+        if let Err(err) = launch::relaunch_if_requested(&cli_args, platform.system.as_ref()) {
+            let _ = writeln!(std::io::stderr(), "ClipboardX relaunch failed: {err}");
+            return ExitCode::FAILURE;
+        }
         return exit_code;
     }
 
@@ -715,7 +725,10 @@ fn main() -> ExitCode {
     // relaunch process so the successor acquires the lock and migrates files with zero contention.
     drop(log_guard);
     drop(instance_guard);
-    launch::relaunch_if_requested(&cli_args, platform.system.as_ref());
+    if let Err(err) = launch::relaunch_if_requested(&cli_args, platform.system.as_ref()) {
+        let _ = writeln!(std::io::stderr(), "ClipboardX relaunch failed: {err}");
+        return ExitCode::FAILURE;
+    }
 
     ExitCode::SUCCESS
 }

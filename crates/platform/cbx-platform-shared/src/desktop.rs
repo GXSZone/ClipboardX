@@ -24,6 +24,7 @@ pub const TRAY_ICON_ID: &str = "clipboardx";
 pub const TRAY_APP_TITLE: &str = "ClipboardX";
 
 const WAKEUP_SIGNAL_FILE_NAME: &str = "wakeup.signal";
+const WAKEUP_QUEUE_DIR_NAME: &str = "wakeup_queue";
 /// Canonical single-instance lock filename when anchored inside a stable per-user directory.
 pub const SINGLE_INSTANCE_LOCK_FILE_NAME: &str = "clipboardx-instance.lock";
 
@@ -671,6 +672,10 @@ fn wakeup_signal_path(data_dir: &Path) -> PathBuf {
     data_dir.join(WAKEUP_SIGNAL_FILE_NAME)
 }
 
+fn wakeup_queue_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join(WAKEUP_QUEUE_DIR_NAME)
+}
+
 fn parse_wakeup_payload(raw: &str) -> Option<SingleInstanceWakeup> {
     let normalized = raw.trim_start_matches('\u{FEFF}').trim();
     if normalized.is_empty() {
@@ -691,8 +696,9 @@ pub fn send_single_instance_wakeup(
     data_dir: &Path,
     signal: SingleInstanceWakeup,
 ) -> io::Result<()> {
-    static WAKEUP_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    fs::create_dir_all(data_dir)?;
+    static WAKEUP_ENQUEUE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let queue_dir = wakeup_queue_dir(data_dir);
+    fs::create_dir_all(&queue_dir)?;
     let payload: String = match signal {
         SingleInstanceWakeup::Wake => "wake".to_owned(),
         SingleInstanceWakeup::Toggle => "toggle".to_owned(),
@@ -706,57 +712,84 @@ pub fn send_single_instance_wakeup(
             format!("paste-slot:{slot}")
         }
     };
-    let target = wakeup_signal_path(data_dir);
-    let seq = WAKEUP_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = data_dir.join(format!(
-        ".{WAKEUP_SIGNAL_FILE_NAME}.{}.{seq}.tmp",
-        std::process::id()
-    ));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let seq = WAKEUP_ENQUEUE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let entry_name = format!("{nanos:024}-{pid:010}-{seq:010}.cmd");
+    let target = queue_dir.join(&entry_name);
+    let tmp = queue_dir.join(format!(".{entry_name}.tmp"));
     if let Err(err) = fs::write(&tmp, payload) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
-    match fs::rename(&tmp, &target) {
-        Ok(()) => Ok(()),
-        Err(rename_err) => {
-            // On Windows, replacing an existing file via `rename` may collide briefly with a
-            // concurrent reader; remove target and retry atomically once before cleanup.
-            let _ = fs::remove_file(&target);
-            match fs::rename(&tmp, &target) {
-                Ok(()) => Ok(()),
-                Err(_) => {
-                    let _ = fs::remove_file(&tmp);
-                    Err(rename_err)
-                }
-            }
-        }
+    if let Err(rename_err) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(rename_err);
     }
+    Ok(())
 }
 
 pub fn clear_stale_single_instance_wakeup(data_dir: &Path) {
     let _ = fs::remove_file(wakeup_signal_path(data_dir));
+    let queue_dir = wakeup_queue_dir(data_dir);
+    if let Ok(entries) = fs::read_dir(&queue_dir) {
+        for entry in entries.flatten() {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn claim_and_read_wakeup_file(claim_dir: &Path, path: &Path, claim_tag: &str) -> Option<Vec<u8>> {
+    static CLAIM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = CLAIM_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let claim = claim_dir.join(format!(".{claim_tag}.claim.{}.{seq}", std::process::id()));
+    if fs::rename(path, &claim).is_ok() {
+        let bytes = fs::read(&claim).ok();
+        let _ = fs::remove_file(&claim);
+        bytes
+    } else if path.exists() {
+        let bytes = fs::read(path).ok();
+        let _ = fs::remove_file(path);
+        bytes
+    } else {
+        None
+    }
 }
 
 pub fn poll_single_instance_wakeup(data_dir: &Path) -> Option<SingleInstanceWakeup> {
-    static CLAIM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let path = wakeup_signal_path(data_dir);
-    if !path.exists() {
+    let queue_dir = wakeup_queue_dir(data_dir);
+    if let Ok(entries) = fs::read_dir(&queue_dir) {
+        let mut pending: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                if !name.starts_with('.') && name.ends_with(".cmd") {
+                    Some((name, entry.path()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        pending.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, entry_path) in pending {
+            if let Some(raw) = claim_and_read_wakeup_file(&queue_dir, &entry_path, "wakeup-cmd") {
+                let text = String::from_utf8_lossy(&raw);
+                if let Some(signal) = parse_wakeup_payload(&text) {
+                    return Some(signal);
+                }
+            }
+        }
+    }
+
+    // Legacy single-file fallback for older CLI invocations still writing `wakeup.signal`.
+    let legacy_path = wakeup_signal_path(data_dir);
+    if !legacy_path.exists() {
         return None;
     }
-    let seq = CLAIM_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let claim = data_dir.join(format!(
-        ".{WAKEUP_SIGNAL_FILE_NAME}.claim.{}.{seq}",
-        std::process::id()
-    ));
-    let raw = if fs::rename(&path, &claim).is_ok() {
-        let bytes = fs::read(&claim).ok();
-        let _ = fs::remove_file(&claim);
-        bytes?
-    } else {
-        let bytes = fs::read(&path).ok()?;
-        let _ = fs::remove_file(&path);
-        bytes
-    };
+    let raw = claim_and_read_wakeup_file(data_dir, &legacy_path, WAKEUP_SIGNAL_FILE_NAME)?;
     let text = String::from_utf8_lossy(&raw);
     parse_wakeup_payload(&text)
 }

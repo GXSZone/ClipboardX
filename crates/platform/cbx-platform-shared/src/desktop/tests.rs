@@ -32,6 +32,72 @@ fn single_instance_lock_and_wakeup_roundtrip() -> io::Result<()> {
 }
 
 #[test]
+fn counterexample_wakeup_file_queue_preserves_back_to_back_paste_slots() -> io::Result<()> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir =
+        std::env::temp_dir().join(format!("cbx-wakeup-fifo-ce-{}-{nanos}", std::process::id()));
+    send_single_instance_wakeup(&dir, SingleInstanceWakeup::PasteSlot(1))?;
+    send_single_instance_wakeup(&dir, SingleInstanceWakeup::PasteSlot(2))?;
+
+    assert_eq!(
+        poll_single_instance_wakeup(&dir),
+        Some(SingleInstanceWakeup::PasteSlot(1)),
+        "first queued paste-slot must not be clobbered by a second write before polling"
+    );
+    assert_eq!(
+        poll_single_instance_wakeup(&dir),
+        Some(SingleInstanceWakeup::PasteSlot(2))
+    );
+    assert_eq!(poll_single_instance_wakeup(&dir), None);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn property_wakeup_file_queue_delivers_arbitrary_sequences_in_fifo_order() -> io::Result<()> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "cbx-wakeup-fifo-prop-{}-{nanos}",
+        std::process::id()
+    ));
+    let sequences: &[&[SingleInstanceWakeup]] = &[
+        &[SingleInstanceWakeup::Wake, SingleInstanceWakeup::Toggle],
+        &[
+            SingleInstanceWakeup::PasteSlot(9),
+            SingleInstanceWakeup::PasteSlot(1),
+            SingleInstanceWakeup::Toggle,
+            SingleInstanceWakeup::PasteSlot(5),
+            SingleInstanceWakeup::Wake,
+        ],
+        &[
+            SingleInstanceWakeup::PasteSlot(1),
+            SingleInstanceWakeup::PasteSlot(2),
+            SingleInstanceWakeup::PasteSlot(3),
+            SingleInstanceWakeup::PasteSlot(4),
+        ],
+    ];
+    for seq in sequences {
+        clear_stale_single_instance_wakeup(&dir);
+        for &sig in *seq {
+            send_single_instance_wakeup(&dir, sig)?;
+        }
+        let mut drained = Vec::new();
+        while let Some(sig) = poll_single_instance_wakeup(&dir) {
+            drained.push(sig);
+        }
+        assert_eq!(drained.as_slice(), *seq);
+    }
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
 fn autostart_path_handles_appimage_translocation_and_spaces() {
     let current = Path::new("/tmp/.mount_cbx/usr/bin/clipboardx");
     let outer = "/home/u/Apps/ClipboardX.AppImage";
