@@ -29,6 +29,13 @@ pub struct RenderSnapshot {
     pub vault_unlocked: bool,
     pub total_clip_count: u64,
     pub hot_resident_count: usize,
+    /// Non-`None` when `search_query` contained an invalid `/regex/` expression so the UI can
+    /// distinguish syntax/size errors from genuine zero-hit searches.
+    pub invalid_regex: Option<Arc<str>>,
+    /// Non-`None` when publishing the snapshot for the current view filter encountered a storage
+    /// error; `clips` is always empty in that case so stale rows from a previous filter cannot be
+    /// displayed or activated by shortcuts.
+    pub query_error: Option<Arc<str>>,
 }
 
 impl Default for RenderSnapshot {
@@ -56,7 +63,22 @@ impl RenderSnapshot {
             vault_unlocked: false,
             total_clip_count: 0,
             hot_resident_count: 0,
+            invalid_regex: None,
+            query_error: None,
         }
+    }
+
+    /// Returns `true` when this snapshot was published for the exact filter coordinates requested
+    /// by the UI (`tab`, `group_id`, and raw `search_query`).
+    pub fn matches_query_filter(
+        &self,
+        tab: FilterTab,
+        group_id: Option<GroupId>,
+        search_query: &str,
+    ) -> bool {
+        self.active_tab == tab
+            && self.active_group_id == group_id
+            && &*self.search_query == search_query
     }
 }
 

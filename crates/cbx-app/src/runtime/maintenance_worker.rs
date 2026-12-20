@@ -203,16 +203,30 @@ pub(crate) fn spawn_event_driven_maintenance(deps: MaintenanceDeps) {
 
                 let max_items_now = cfg_now.portable.retention.max_items > 0;
                 if let Some(reason) = retention_tracker.due_reason(now, max_items_now) {
-                    let pruned = engine.prune_retention().unwrap_or(0);
-                    retention_tracker.mark_completed(now, reason);
-                    if pruned > 0 {
-                        let _ = ui_tx.send(UiEvent::HistoryUpdated);
-                        trigger_ui_wakeup(&ui_wakeup);
-                    }
-                    if reason == RetentionPruneReason::PeriodicMaintenance {
-                        let _ = prune_transient_disk_caches(&data_dir, &data_dir.join("updates"));
-                        engine.checkpoint_wal_passive();
-                        platform.system.trim_allocator_caches();
+                    match engine.prune_retention() {
+                        Ok(pruned) => {
+                            retention_tracker.mark_completed(now, reason);
+                            if pruned > 0 {
+                                let _ = ui_tx.send(UiEvent::HistoryUpdated);
+                                trigger_ui_wakeup(&ui_wakeup);
+                            }
+                            if reason == RetentionPruneReason::PeriodicMaintenance {
+                                let _ = prune_transient_disk_caches(
+                                    &data_dir,
+                                    &data_dir.join("updates"),
+                                );
+                                engine.checkpoint_wal_passive();
+                                platform.system.trim_allocator_caches();
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                ?reason,
+                                "background retention prune failed; scheduling retry"
+                            );
+                            retention_tracker.mark_failed(now);
+                        }
                     }
                 }
             }

@@ -11,8 +11,8 @@
 use std::collections::BTreeSet;
 
 use cbx_model::{
-    CANONICAL_MIME_TEXT_PLAIN, ClipItemId, ClipKind, META_KEY_SOURCE_WINDOW_TITLE, StorageError,
-    SyncOpKind, UuidV7,
+    CANONICAL_MIME_TEXT_PLAIN, ClipItemId, ClipKind, GroupId, META_KEY_SOURCE_WINDOW_TITLE,
+    StorageError, SyncOpKind, UuidV7,
 };
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -97,6 +97,18 @@ fn merge_source_window_title_meta_json(
 }
 
 impl ClipRepo<'_> {
+    /// Persists a record together with an optional non-empty alias and optional custom group
+    /// assignment inside a single `IMMEDIATE` SQLite transaction so any metadata/group failure
+    /// rolls back the entire write cleanly.
+    pub fn upsert_item_with_metadata(
+        &self,
+        rec: &NewClipRecord,
+        alias: Option<&str>,
+        group_id: Option<GroupId>,
+    ) -> Result<ClipItemId, StorageError> {
+        Ok(self.ingest_record_inner(rec, None, 0, alias, group_id)?.id)
+    }
+
     /// Persists an ingested clipboard record inside a single `IMMEDIATE` SQLite transaction,
     /// combining exact `content_hash` deduplication, short-window (`<= merge_window_ms`)
     /// progressive same-plain rich-format merging, tombstone resurrection, and fresh insertion.
@@ -105,6 +117,17 @@ impl ClipRepo<'_> {
         rec: &NewClipRecord,
         exact_plain: Option<&str>,
         merge_window_ms: i64,
+    ) -> Result<IngestWriteOutcome, StorageError> {
+        self.ingest_record_inner(rec, exact_plain, merge_window_ms, None, None)
+    }
+
+    fn ingest_record_inner(
+        &self,
+        rec: &NewClipRecord,
+        exact_plain: Option<&str>,
+        merge_window_ms: i64,
+        alias: Option<&str>,
+        group_id: Option<GroupId>,
     ) -> Result<IngestWriteOutcome, StorageError> {
         let effective_formats = resolve_effective_formats(rec);
         let hlc = self.next_hlc_sortable(rec.timestamp_ms);
@@ -367,6 +390,72 @@ impl ClipRepo<'_> {
                     }
                 }
             };
+
+            let trimmed_alias = alias.map(str::trim).filter(|s| !s.is_empty());
+            if trimmed_alias.is_some() || group_id.is_some() {
+                let sync_uuid: String = tx
+                    .query_row(
+                        "SELECT COALESCE(sync_uuid, '')
+                         FROM clip_items
+                         WHERE id = ?1 AND lifecycle_state = 'active'",
+                        params![outcome.id.0],
+                        |r| r.get(0),
+                    )
+                    .map_err(|err| {
+                        StorageError::Database(format!("metadata sync_uuid lookup failed: {err}"))
+                    })?;
+                if let Some(alias_val) = trimmed_alias {
+                    let meta_hlc = self.next_hlc_sortable(rec.timestamp_ms);
+                    tx.execute(
+                        "UPDATE clip_items SET alias = ?1, hlc_clock = ?2 WHERE id = ?3",
+                        params![alias_val, meta_hlc, outcome.id.0],
+                    )
+                    .map_err(|err| {
+                        StorageError::Database(format!("atomic update_alias failed: {err}"))
+                    })?;
+                    let payload = json!({ "field": "alias" }).to_string();
+                    append_sync_oplog_tx(
+                        &tx,
+                        &sync_uuid,
+                        SyncOpKind::Metadata,
+                        &meta_hlc,
+                        &payload,
+                        rec.timestamp_ms,
+                    )?;
+                }
+                if let Some(gid) = group_id {
+                    let group_exists: Option<i64> = tx
+                        .query_row(
+                            "SELECT id FROM clip_groups WHERE id = ?1",
+                            params![gid.0],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|err| {
+                            StorageError::Database(format!("verify group existence failed: {err}"))
+                        })?;
+                    if group_exists.is_none() {
+                        return Err(StorageError::NotFound(format!("group {}", gid.0)));
+                    }
+                    let meta_hlc = self.next_hlc_sortable(rec.timestamp_ms);
+                    tx.execute(
+                        "UPDATE clip_items SET group_id = ?1, hlc_clock = ?2 WHERE id = ?3",
+                        params![gid.0, meta_hlc, outcome.id.0],
+                    )
+                    .map_err(|err| {
+                        StorageError::Database(format!("atomic assign_group failed: {err}"))
+                    })?;
+                    let payload = json!({ "field": "group_id", "value": gid.0 }).to_string();
+                    append_sync_oplog_tx(
+                        &tx,
+                        &sync_uuid,
+                        SyncOpKind::Metadata,
+                        &meta_hlc,
+                        &payload,
+                        rec.timestamp_ms,
+                    )?;
+                }
+            }
 
             tx.commit()
                 .map_err(|err| StorageError::Database(format!("ingest_record commit: {err}")))?;

@@ -167,7 +167,7 @@ impl HistoryPanel {
             self.runtime.expand_hot_index_if_needed();
         }
 
-        let _ = self.runtime.engine.set_filter(ViewFilterState {
+        let filter_result = self.runtime.engine.set_filter(ViewFilterState {
             active_tab: tab,
             active_group_id: group,
             search_query: query.clone(),
@@ -176,7 +176,7 @@ impl HistoryPanel {
         });
         // Zero-I/O FIFO barrier ensuring the snapshot read below deterministically reflects any
         // preceding `SetFilter` or `LockVault` command without scanning CAS thumbnails on disk.
-        let _ = self.runtime.engine.sync_barrier();
+        let barrier_result = self.runtime.engine.sync_barrier();
 
         let snap = self.runtime.render_snapshot();
         self.groups = snap.groups.to_vec();
@@ -188,8 +188,29 @@ impl HistoryPanel {
             self.vault_ui.reveal_password = false;
         }
 
+        let snapshot_matches = snap.matches_query_filter(tab, group, &query);
+        self.list_invalid_regex = if snapshot_matches {
+            snap.invalid_regex.as_deref().map(str::to_owned)
+        } else {
+            None
+        };
+        self.list_query_error = if let Some(err) = snap.query_error.as_deref()
+            && snapshot_matches
+        {
+            Some(err.to_owned())
+        } else if let Err(err) = filter_result.or(barrier_result) {
+            tracing::warn!(error = %err, "refresh_items filter query failed");
+            Some(err.to_string())
+        } else if !snapshot_matches {
+            Some("snapshot filter mismatch".to_owned())
+        } else {
+            None
+        };
+
         let mut combined = Vec::new();
-        if tab == FilterTab::Accounts {
+        if self.list_query_error.is_some() {
+            self.total_count = 0;
+        } else if tab == FilterTab::Accounts {
             if vault_unlocked {
                 let filtered = filter_vault_rows_for_accounts_tab(
                     &snap.vault_rows,

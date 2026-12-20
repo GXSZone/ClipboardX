@@ -231,9 +231,11 @@ impl HistoryPanel {
             .runtime
             .engine
             .capture_undo_snapshot(id, UNDO_MAX_BLOB_BYTES)
-            .ok();
+            .ok()
+            .flatten();
         if let Err(err) = self.runtime.engine.delete_item(id) {
             tracing::warn!(error = %err, "delete clip item failed");
+            self.show_toast(err.to_string(), cx);
             return;
         }
         self.runtime.notify_clip_deleted_for_queue(id);
@@ -387,6 +389,7 @@ impl HistoryPanel {
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "restore deleted clip batch failed");
+                    panel.show_toast(err.to_string(), cx);
                 }
             });
         })

@@ -544,8 +544,16 @@ impl CoreEngine {
         &mut self,
         ditto_db_path: &Path,
     ) -> Result<DittoImportStats, ClipboardXError> {
-        let stats = import_ditto_database(&self.store, ditto_db_path)?;
-        self.reload_from_storage()?;
-        Ok(stats)
+        let outcome = import_ditto_database(&self.store, ditto_db_path);
+        // Always reload hot index and UI snapshots even when migration stopped partway so any
+        // already-committed groups or clips remain visible and synchronized with SQLite.
+        let reload_res = self.reload_from_storage();
+        match outcome {
+            Ok(stats) => {
+                reload_res?;
+                Ok(stats)
+            }
+            Err(err) => Err(err),
+        }
     }
 }

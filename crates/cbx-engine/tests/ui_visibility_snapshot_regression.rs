@@ -249,3 +249,72 @@ fn prop_background_deferral_never_blocks_interactive_filters_or_vault_mutations(
     }
     Ok(())
 }
+
+#[test]
+fn counterexample_failed_cold_search_clears_stale_rows_and_retries_same_query_after_recovery()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDirGuard::new("failed_cold_search_snapshot")?;
+    let db_path = dir.path().join("history.db");
+    let blobs = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+    let store = HistoryStore::open(&db_path, blobs)?;
+    let vault_store = VaultStore::new(dir.path().join("vault.db"));
+    vault_store.set_lock_config(VaultUnlockPolicy::OncePerSession, 15);
+    vault_store.init_with_passphrase(b"SearchGuard#2026", None)?;
+    let vault = VaultService::new(
+        vault_store,
+        Arc::new(OsSecretStore::local_file_only(dir.path().to_path_buf())),
+    );
+    // Use `hot_soft_cap = 1` with two entries so search executes via cold SQLite query.
+    let mut engine = CoreEngine::with_options(store, vault, AppConfig::default(), 1, None)?;
+    engine.create_text_item("alpha-only-needle", "", None)?;
+    engine.create_text_item("beta-only-needle", "", None)?;
+
+    // 1. Successful search for query A publishes A's result.
+    engine.set_search_query("alpha-only")?;
+    let snap_a = engine.current_snapshot();
+    assert_eq!(snap_a.clips.len(), 1);
+    assert!(snap_a.clips[0].preview_text.contains("alpha-only-needle"));
+    assert!(snap_a.query_error.is_none());
+    assert!(snap_a.invalid_regex.is_none());
+
+    // 2. Inject a transient SQLite failure while searching for query B.
+    let raw_conn = rusqlite::Connection::open(&db_path)?;
+    raw_conn.execute_batch("ALTER TABLE clip_items RENAME TO clip_items_hidden;")?;
+
+    let err = engine.set_search_query("beta-only");
+    assert!(
+        err.is_err(),
+        "cold search must fail when clip_items is unavailable"
+    );
+    let snap_err = engine.current_snapshot();
+    assert_eq!(&*snap_err.search_query, "beta-only");
+    assert!(
+        snap_err.clips.is_empty(),
+        "failed search must publish an empty snapshot instead of keeping query A's stale rows"
+    );
+    assert!(snap_err.query_error.is_some());
+
+    // 3. Restore SQLite and re-submit the exact same query B; `snapshot_dirty` must remain set
+    //    so retrying the identical query is never short-circuited.
+    raw_conn.execute_batch("ALTER TABLE clip_items_hidden RENAME TO clip_items;")?;
+    engine.set_search_query("beta-only")?;
+    let snap_b = engine.current_snapshot();
+    assert_eq!(&*snap_b.search_query, "beta-only");
+    assert!(snap_b.query_error.is_none());
+    assert_eq!(snap_b.clips.len(), 1);
+    assert!(snap_b.clips[0].preview_text.contains("beta-only-needle"));
+
+    // 4. Invalid regex `/[/` must set `invalid_regex` instead of masquerading as zero hits.
+    engine.set_search_query("/[/")?;
+    let snap_bad_re = engine.current_snapshot();
+    assert!(snap_bad_re.clips.is_empty());
+    assert!(snap_bad_re.invalid_regex.is_some());
+    assert!(snap_bad_re.query_error.is_none());
+
+    // Valid non-matching regex leaves `invalid_regex` empty.
+    engine.set_search_query("/zzz-never-matches/")?;
+    let snap_miss = engine.current_snapshot();
+    assert!(snap_miss.clips.is_empty());
+    assert!(snap_miss.invalid_regex.is_none());
+    Ok(())
+}

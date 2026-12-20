@@ -400,7 +400,9 @@ fn cold_storage_fts5_fallback_recalls_evicted_entries_with_zero_misses() -> Test
         }
     );
 
-    let undo_snap = actor.capture_undo_snapshot(oldest_id, 1024 * 1024)?;
+    let undo_snap = actor
+        .capture_undo_snapshot(oldest_id, 1024 * 1024)?
+        .ok_or("expected lossless undo snapshot for cold clip")?;
     actor.delete_item(oldest_id)?;
     assert_eq!(actor.current_snapshot().total_clip_count, 29);
 

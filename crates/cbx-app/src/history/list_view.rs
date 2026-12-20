@@ -461,7 +461,13 @@ impl HistoryPanel {
 
         let rows_snapshot = Rc::clone(&self.rows);
         if rows_snapshot.is_empty() {
-            let empty_view = render_list_empty_state(is_accounts, ui_scale, ctx.palette);
+            let empty_view = render_list_empty_state(
+                is_accounts,
+                self.list_invalid_regex.as_deref(),
+                self.list_query_error.as_deref(),
+                ui_scale,
+                ctx.palette,
+            );
             return if let Some(header) = category_header {
                 div()
                     .size_full()
@@ -1368,8 +1374,30 @@ fn render_clip_row_compact_single(
     )
 }
 
-fn render_list_empty_state(is_accounts: bool, ui_scale: f32, palette: &ThemePalette) -> AnyElement {
-    let (badge, badge_bg, badge_fg, title, hint) = if is_accounts {
+fn render_list_empty_state(
+    is_accounts: bool,
+    invalid_regex: Option<&str>,
+    query_error: Option<&str>,
+    ui_scale: f32,
+    palette: &ThemePalette,
+) -> AnyElement {
+    let (badge, badge_bg, badge_fg, title, hint) = if let Some(err) = query_error {
+        (
+            "ERR",
+            palette.accent_red_soft,
+            palette.accent_red,
+            crate::t!("search.query_error_title").to_string(),
+            err.to_owned(),
+        )
+    } else if invalid_regex.is_some() {
+        (
+            "/RE/",
+            palette.accent_amber_soft,
+            palette.accent_amber_ink,
+            crate::t!("search.invalid_regex_title").to_string(),
+            crate::t!("search.invalid_regex_hint").to_string(),
+        )
+    } else if is_accounts {
         (
             "KEY",
             palette.accent_amber_soft,

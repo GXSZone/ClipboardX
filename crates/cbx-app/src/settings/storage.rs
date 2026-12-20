@@ -162,17 +162,30 @@ impl SettingsView {
             move || rt_engine.import_ditto(&path),
             |view, result, cx| {
                 view.storage.ditto_importing = false;
+                // Always refresh metrics and history UI even on mid-stream errors because earlier
+                // groups or records may already have been committed into SQLite.
+                view.refresh_tab_metrics(SettingsTab::StorageBackup);
+                view.runtime.notify_ui(UiEvent::HistoryUpdated);
                 match result {
                     Ok(stats) => {
-                        let msg = crate::t!(
-                            "settings.storage.ditto_import_ok",
-                            imported = stats.imported_items,
-                            groups = stats.groups_created,
-                            skipped = stats.skipped_duplicates
-                        )
-                        .into_owned();
-                        view.refresh_tab_metrics(SettingsTab::StorageBackup);
-                        view.runtime.notify_ui(UiEvent::HistoryUpdated);
+                        let msg = if stats.skipped_unsupported > 0 {
+                            crate::t!(
+                                "settings.storage.ditto_import_ok_unsupported",
+                                imported = stats.imported_items,
+                                groups = stats.groups_created,
+                                skipped = stats.skipped_duplicates,
+                                unsupported = stats.skipped_unsupported
+                            )
+                            .into_owned()
+                        } else {
+                            crate::t!(
+                                "settings.storage.ditto_import_ok",
+                                imported = stats.imported_items,
+                                groups = stats.groups_created,
+                                skipped = stats.skipped_duplicates
+                            )
+                            .into_owned()
+                        };
                         view.set_storage_feedback(msg, false, false, cx);
                     }
                     Err(err) => view.set_storage_feedback(err.to_string(), true, false, cx),
@@ -688,19 +701,26 @@ impl SettingsView {
                         this.run_settings_background_job(
                             cx,
                             move || {
-                                let purged = engine.purge_pending_eviction_now().unwrap_or(0);
+                                let purged = engine.purge_pending_eviction_now()?;
                                 let _ = engine.reclaim_disk_space();
-                                purged
+                                Ok::<usize, cbx_model::ClipboardXError>(purged)
                             },
-                            move |view, purged, cx| {
-                                let msg = crate::t!(
-                                    "settings.storage.eviction_purged_msg",
-                                    count = purged
-                                )
-                                .into_owned();
+                            move |view, result, cx| {
                                 view.refresh_tab_metrics(SettingsTab::StorageBackup);
                                 rt_done.notify_ui(UiEvent::HistoryUpdated);
-                                view.set_storage_feedback(msg, false, false, cx);
+                                match result {
+                                    Ok(purged) => {
+                                        let msg = crate::t!(
+                                            "settings.storage.eviction_purged_msg",
+                                            count = purged
+                                        )
+                                        .into_owned();
+                                        view.set_storage_feedback(msg, false, false, cx);
+                                    }
+                                    Err(err) => {
+                                        view.set_storage_feedback(err.to_string(), true, false, cx);
+                                    }
+                                }
                             },
                         );
                     }),

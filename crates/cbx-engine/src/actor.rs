@@ -595,7 +595,7 @@ impl CoreEngineActor {
         &self,
         id: ClipItemId,
         max_blob_bytes: usize,
-    ) -> Result<DeletedClipSnapshot, ClipboardXError> {
+    ) -> Result<Option<DeletedClipSnapshot>, ClipboardXError> {
         self.exec(move |e| e.capture_undo_snapshot(id, max_blob_bytes))
     }
 

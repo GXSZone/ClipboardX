@@ -7,6 +7,9 @@ search:
   count_items: "%{count} items"
   empty_title: "No matching entries"
   empty_hint: "Copy any text, image, code, or files to capture securely offline"
+  invalid_regex_title: "Invalid regular expression"
+  invalid_regex_hint: "Check your /.../ regex syntax or length limit and try again"
+  query_error_title: "Search failed"
 filter:
   all: "All"
   accounts: "Accounts"
@@ -617,6 +620,7 @@ settings:
     ditto_choose_prompt: "Select Ditto SQLite database file (Ditto.db)"
     ditto_importing: "Migrating items from Ditto.db..."
     ditto_import_ok: "Ditto migrated: %{imported} items · %{groups} groups (skipped %{skipped})"
+    ditto_import_ok_unsupported: "Ditto migrated: %{imported} items · %{groups} groups (skipped %{skipped} duplicates, %{unsupported} unsupported)"
     eviction_pool_title: "Pending Eviction Buffer (72h Grace Pool)"
     eviction_pool_sub: "Auto-pruned ordinary clips wait here with full multi-format payloads intact for 72 hours before final GC."
     eviction_pool_empty: "Buffer pool is empty"
