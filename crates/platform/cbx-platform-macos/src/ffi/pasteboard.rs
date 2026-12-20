@@ -200,8 +200,7 @@ struct RawMainThreadSnapshot {
     native_formats: Vec<CapturedNativeFormat>,
 }
 
-enum RawMainThreadReadOutcome {
-    Snapshot(RawMainThreadSnapshot),
+enum RawMainThreadReadError {
     ConfidentialBlocked,
     TornChangeCount,
     Unavailable,
@@ -292,14 +291,14 @@ pub(crate) fn read_pasteboard_raw(
         unsafe {
             let pb = msg_ptr0(cls(c"NSPasteboard"), sel(c"generalPasteboard"));
             if pb.is_null() {
-                return RawMainThreadReadOutcome::Unavailable;
+                return Err(RawMainThreadReadError::Unavailable);
             }
             let change_sel = sel(c"changeCount");
             let change_before = u64::try_from(msg_isize0(pb, change_sel)).ok();
             let formats = read_types_from_pasteboard_ptr(pb);
             let plan = plan_macos_pasteboard_read(&formats, check_confidential, collect_native_raw);
             if plan.block_confidential {
-                return RawMainThreadReadOutcome::ConfidentialBlocked;
+                return Err(RawMainThreadReadError::ConfidentialBlocked);
             }
 
             let mut files = Vec::new();
@@ -499,10 +498,10 @@ pub(crate) fn read_pasteboard_raw(
 
             let change_after = u64::try_from(msg_isize0(pb, change_sel)).ok();
             if is_pasteboard_change_count_torn(change_before, change_after) {
-                return RawMainThreadReadOutcome::TornChangeCount;
+                return Err(RawMainThreadReadError::TornChangeCount);
             }
 
-            RawMainThreadReadOutcome::Snapshot(RawMainThreadSnapshot {
+            Ok(RawMainThreadSnapshot {
                 formats,
                 os_confidential: plan.os_confidential,
                 deferred_word_link_object: plan.deferred_word_link_object,
@@ -516,15 +515,15 @@ pub(crate) fn read_pasteboard_raw(
             })
         }
     })
-    .unwrap_or(RawMainThreadReadOutcome::Unavailable);
+    .unwrap_or(Err(RawMainThreadReadError::Unavailable));
 
     match outcome {
-        RawMainThreadReadOutcome::Unavailable => MacosPasteboardReadResult::Unavailable,
-        RawMainThreadReadOutcome::ConfidentialBlocked => {
+        Err(RawMainThreadReadError::Unavailable) => MacosPasteboardReadResult::Unavailable,
+        Err(RawMainThreadReadError::ConfidentialBlocked) => {
             MacosPasteboardReadResult::ConfidentialBlocked
         }
-        RawMainThreadReadOutcome::TornChangeCount => MacosPasteboardReadResult::TornChangeCount,
-        RawMainThreadReadOutcome::Snapshot(snap) => {
+        Err(RawMainThreadReadError::TornChangeCount) => MacosPasteboardReadResult::TornChangeCount,
+        Ok(snap) => {
             // Decode UTF-16 fallbacks and RTF UTF-8 off the AppKit main thread.
             let plain_text = snap
                 .plain_text
