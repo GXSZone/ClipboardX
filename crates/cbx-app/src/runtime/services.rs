@@ -1226,6 +1226,35 @@ impl AppRuntime {
         }
     }
 
+    /// Returns `true` when any supervised single-process background actor is awaiting respawn
+    /// after a transient OS thread-creation failure (`O(1)` lock-free atomic check).
+    pub fn has_degraded_background_supervisors(&self) -> bool {
+        self.maintenance_worker
+            .as_ref()
+            .is_some_and(|w| w.needs_respawn())
+            || self
+                .auto_sync_worker
+                .as_ref()
+                .is_some_and(|w| w.needs_respawn())
+    }
+
+    /// Polls supervised single-process background actors during idle UI heartbeats and respawns
+    /// any actor whose thread previously failed to start. Returns `true` if any actor recovered.
+    pub fn poll_background_supervisors(&self) -> bool {
+        let mut recovered = false;
+        if let Some(ref w) = self.maintenance_worker
+            && w.poll_health()
+        {
+            recovered = true;
+        }
+        if let Some(ref w) = self.auto_sync_worker
+            && w.poll_health()
+        {
+            recovered = true;
+        }
+        recovered
+    }
+
     /// Toggles OS launch-at-startup atomically across both single-process and dual-process modes.
     ///
     /// When the OS registration or resident daemon acknowledgement fails, the persisted and

@@ -60,7 +60,6 @@ use self::maintenance_worker::{MaintenanceDeps, MaintenanceSignal, MaintenanceWo
 use self::paste_executor::PasteExecutor;
 pub use self::services::{LoadedSyncCredentials, RuntimeEventSink};
 use self::sync_worker::{AutoSyncWorkerHandle, PeriodicWebDavSyncDeps};
-use self::update_worker::spawn_periodic_update_check;
 pub(crate) use self::update_worker::{load_fresh_pending_update, save_or_clear_pending_update};
 pub(crate) use crate::host::background_workers::prune_transient_disk_caches;
 use crate::host::background_workers::{
@@ -240,6 +239,7 @@ pub struct AppRuntime {
     pub(super) sync_in_flight_depth: Arc<AtomicUsize>,
     pub(super) last_webdav_sync_status: Arc<Mutex<Option<cbx_sync::WebDavSyncStatusRecord>>>,
     auto_sync_worker: Option<AutoSyncWorkerHandle>,
+    maintenance_worker: Option<MaintenanceWorkerHandle>,
     pub platform: Arc<PlatformBundle>,
     pub cached_capabilities: PlatformCapabilities,
     async_portal_hotkey_init: bool,
@@ -597,14 +597,6 @@ impl AppRuntime {
             );
             let has_native_wakeup_listener = guard.is_some();
 
-            spawn_periodic_update_check(
-                Arc::clone(&platform),
-                Arc::clone(&shared_config),
-                Arc::clone(&update_status),
-                ui_tx.clone(),
-                Arc::clone(&ui_wakeup),
-            );
-
             if let Some(ref worker) = auto_sync_worker {
                 worker.attach_and_start(PeriodicWebDavSyncDeps {
                     platform: Arc::clone(&platform),
@@ -625,11 +617,13 @@ impl AppRuntime {
                     engine: engine.clone(),
                     config: Arc::clone(&shared_config),
                     confidential_scrubber: confidential_scrubber.clone(),
+                    update_status: Arc::clone(&update_status),
                     data_dir: paths.data_dir.clone(),
                     has_native_wakeup_listener,
                     writes_since_prune,
                     ui_tx: ui_tx.clone(),
                     ui_wakeup: Arc::clone(&ui_wakeup),
+                    self_notify: Default::default(),
                 });
             }
             guard
@@ -652,7 +646,7 @@ impl AppRuntime {
                 engine: engine.clone(),
                 paste_executor: paste_executor.clone(),
                 confidential_scrubber: confidential_scrubber.clone(),
-                maintenance_worker,
+                maintenance_worker: maintenance_worker.clone(),
                 pending_toast: Arc::clone(&pending_toast),
                 ui_tx: ui_tx.clone(),
                 ui_wakeup: Arc::clone(&ui_wakeup),
@@ -687,6 +681,7 @@ impl AppRuntime {
             sync_in_flight_depth,
             last_webdav_sync_status,
             auto_sync_worker,
+            maintenance_worker,
             platform,
             cached_capabilities: caps,
             async_portal_hotkey_init,

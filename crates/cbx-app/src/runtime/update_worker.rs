@@ -4,7 +4,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
@@ -77,11 +76,9 @@ pub(crate) fn load_fresh_pending_update(
     Some(cached.info)
 }
 
-use crate::host::{
-    UPDATE_CHECK_PERIODIC_INTERVAL, UPDATE_CHECK_RETRY_DELAY, UPDATE_CHECK_STARTUP_DELAY,
-};
+use crate::host::{UPDATE_CHECK_PERIODIC_INTERVAL, UPDATE_CHECK_RETRY_DELAY};
 
-fn next_periodic_update_delay(is_first_attempt: bool, failed: bool) -> Duration {
+pub(super) fn next_periodic_update_delay(is_first_attempt: bool, failed: bool) -> Duration {
     if is_first_attempt && failed {
         UPDATE_CHECK_RETRY_DELAY
     } else {
@@ -89,82 +86,89 @@ fn next_periodic_update_delay(is_first_attempt: bool, failed: bool) -> Duration 
     }
 }
 
-pub(super) fn spawn_periodic_update_check(
+/// Dispatches a single on-demand background update check from the unified maintenance scheduler
+/// without keeping a dedicated sleeping thread alive between 6-hour intervals.
+pub(super) fn trigger_periodic_update_check_once<F>(
     platform: Arc<PlatformBundle>,
     config: Arc<ArcSwap<AppConfig>>,
     status_arc: Arc<Mutex<UpdateStatus>>,
     ui_tx: Sender<UiEvent>,
     ui_wakeup: UiWakeupSlot,
-) {
-    let _ = spawn_tracked_task(
+    on_done: F,
+) -> bool
+where
+    F: FnOnce(bool) + Send + 'static,
+{
+    let cfg = config.load();
+    let (enabled, channel, ignored_version) = (
+        cfg.local.background_auto_update,
+        cfg.local.update_channel,
+        cfg.local.ignored_update_version.clone(),
+    );
+
+    let already_actionable = status_arc.lock().is_ok_and(|s| {
+        matches!(
+            *s,
+            UpdateStatus::Checking
+                | UpdateStatus::Available(_)
+                | UpdateStatus::Downloading(_)
+                | UpdateStatus::ReadyToRestart { .. }
+        )
+    });
+
+    if !enabled || already_actionable {
+        on_done(false);
+        return false;
+    }
+
+    let on_done = Arc::new(Mutex::new(Some(on_done)));
+    let on_done_err = Arc::clone(&on_done);
+    spawn_tracked_task(
         "clipboardx-periodic-update",
         move || {
-            let mut next_sleep = UPDATE_CHECK_STARTUP_DELAY;
-            let mut is_first_attempt = true;
-
-            loop {
-                thread::sleep(next_sleep);
-
-                let cfg = config.load();
-                let (enabled, channel, ignored_version) = (
-                    cfg.local.background_auto_update,
-                    cfg.local.update_channel,
-                    cfg.local.ignored_update_version.clone(),
-                );
-
-                let already_actionable = status_arc.lock().is_ok_and(|s| {
-                    matches!(
-                        *s,
-                        UpdateStatus::Checking
-                            | UpdateStatus::Available(_)
-                            | UpdateStatus::Downloading(_)
-                            | UpdateStatus::ReadyToRestart { .. }
-                    )
-                });
-
-                if !enabled || already_actionable {
-                    is_first_attempt = false;
-                    next_sleep = UPDATE_CHECK_PERIODIC_INTERVAL;
-                    continue;
-                }
-
-                let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
-                let failed = match client.check_latest(channel) {
-                    Ok(Some(info)) => {
-                        let clean_found = info.version.trim().trim_start_matches(['v', 'V']);
-                        let is_ignored = ignored_version.as_deref().is_some_and(|ign| {
-                            ign.trim()
-                                .trim_start_matches(['v', 'V'])
-                                .eq_ignore_ascii_case(clean_found)
-                        });
-                        if !is_ignored {
-                            if let Ok(mut s) = status_arc.lock() {
-                                *s = UpdateStatus::Available(info);
-                            }
-                            let _ = ui_tx.send(UiEvent::UpdateStateChanged);
-                            trigger_ui_wakeup(&ui_wakeup);
+            let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
+            let failed = match client.check_latest(channel) {
+                Ok(Some(info)) => {
+                    let clean_found = info.version.trim().trim_start_matches(['v', 'V']);
+                    let is_ignored = ignored_version.as_deref().is_some_and(|ign| {
+                        ign.trim()
+                            .trim_start_matches(['v', 'V'])
+                            .eq_ignore_ascii_case(clean_found)
+                    });
+                    if !is_ignored {
+                        if let Ok(mut s) = status_arc.lock() {
+                            *s = UpdateStatus::Available(info);
                         }
-                        false
+                        let _ = ui_tx.send(UiEvent::UpdateStateChanged);
+                        trigger_ui_wakeup(&ui_wakeup);
                     }
-                    Ok(None) => false,
-                    Err(err) => {
-                        tracing::debug!(error = %err, "background update check skipped");
-                        true
-                    }
-                };
-
-                platform.system.trim_allocator_caches();
-                next_sleep = next_periodic_update_delay(is_first_attempt, failed);
-                is_first_attempt = false;
+                    false
+                }
+                Ok(None) => false,
+                Err(err) => {
+                    tracing::debug!(error = %err, "background update check skipped");
+                    true
+                }
+            };
+            platform.system.trim_allocator_caches();
+            if let Ok(mut cb) = on_done.lock()
+                && let Some(finish) = cb.take()
+            {
+                finish(failed);
             }
         },
-        |err| {
+        move |err| {
             tracing::warn!(
                 error = %err,
-                "periodic background update check thread unavailable"
+                "periodic background update check task spawn failed; scheduling retry"
             );
+            if let Ok(mut cb) = on_done_err.lock()
+                && let Some(finish) = cb.take()
+            {
+                finish(true);
+            }
         },
-    );
+    )
 }
 
 pub(super) fn spawn_manual_update_check(
@@ -280,6 +284,7 @@ fn spawn_update_download_with<F>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::UPDATE_CHECK_STARTUP_DELAY;
 
     #[test]
     fn periodic_update_check_delay_policy_retries_startup_failure_then_runs_every_six_hours() {

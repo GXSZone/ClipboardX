@@ -123,7 +123,7 @@ impl ShellController {
             || is_hotkey_held();
         let quiet = self.is_quiet_standby(cx);
         let base = compute_standby_poll_interval(active_gesture, quiet, self.idle_reclaim_tier);
-        if !active_gesture
+        let mut interval = if !active_gesture
             && self
                 .runtime
                 .snapshot_config()
@@ -135,7 +135,13 @@ impl ShellController {
             base.min(Duration::from_millis(60))
         } else {
             base
+        };
+        if !self.runtime.is_ephemeral_ui_worker()
+            && self.runtime.has_degraded_background_supervisors()
+        {
+            interval = interval.min(Duration::from_secs(2));
         }
+        interval
     }
 
     pub(super) fn enter_standby_for_config(&mut self, cx: &mut App) {

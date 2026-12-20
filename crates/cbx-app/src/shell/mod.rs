@@ -1174,6 +1174,7 @@ impl ShellController {
         let cfg = self.runtime.snapshot_config();
         if !self.runtime.is_ephemeral_ui_worker() {
             self.sync_tray_visibility_and_retry(cfg.portable.show_tray_icon, now, cx);
+            let _ = self.runtime.poll_background_supervisors();
         }
         self.sync_fullscreen_capsule_visibility(&cfg, now, cx);
         self.poll_mouse_hold_trigger(&cfg, now, cx);

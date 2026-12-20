@@ -119,6 +119,16 @@ impl AutoSyncWorkerHandle {
             move |deps, err| report_signal_auto_sync_spawn_error(deps, signal, err),
         )
     }
+
+    pub(super) fn needs_respawn(&self) -> bool {
+        self.actor.needs_respawn()
+    }
+
+    /// Respawns the auto-sync worker during idle UI heartbeats if a previous spawn failed.
+    pub(super) fn poll_health(&self) -> bool {
+        self.actor
+            .poll_health(AUTO_SYNC_WORKER_NAME, run_periodic_webdav_sync_loop)
+    }
 }
 
 fn report_initial_auto_sync_spawn_error(deps: &PeriodicWebDavSyncDeps, err: &std::io::Error) {

@@ -7,7 +7,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 
 /// Standard OS thread spawner used by all supervised background tasks in `cbx-app`.
@@ -57,6 +57,38 @@ where
     }
 }
 
+/// Non-owning notification handle back to a [`SelfHealingActor`] that never prevents clean
+/// channel disconnection when the owning actor handle is dropped.
+pub(crate) struct ActorWeakSender<Msg> {
+    tx: Weak<Mutex<Option<Sender<Msg>>>>,
+}
+
+impl<Msg> Clone for ActorWeakSender<Msg> {
+    fn clone(&self) -> Self {
+        Self {
+            tx: Weak::clone(&self.tx),
+        }
+    }
+}
+
+impl<Msg> Default for ActorWeakSender<Msg> {
+    fn default() -> Self {
+        Self { tx: Weak::new() }
+    }
+}
+
+impl<Msg: Send + 'static> ActorWeakSender<Msg> {
+    pub(crate) fn try_send(&self, msg: Msg) -> bool {
+        let Some(tx_arc) = self.tx.upgrade() else {
+            return false;
+        };
+        let Ok(slot) = tx_arc.lock() else {
+            return false;
+        };
+        slot.as_ref().is_some_and(|tx| tx.send(msg).is_ok())
+    }
+}
+
 /// Self-healing supervisor handle for a long-lived channel-backed background worker thread.
 ///
 /// Tracks `needs_respawn` atomically so idle UI heartbeats can check health in O(1) without
@@ -99,9 +131,15 @@ where
 
     /// Returns `true` when the actor has attached dependencies but its worker thread is not
     /// currently running and should be respawned by an idle heartbeat or next signal.
-    #[cfg(test)]
     pub(crate) fn needs_respawn(&self) -> bool {
         self.needs_respawn.load(Ordering::Acquire)
+    }
+
+    /// Returns a non-owning weak notification handle back to this actor.
+    pub(crate) fn weak_sender(&self) -> ActorWeakSender<Msg> {
+        ActorWeakSender {
+            tx: Arc::downgrade(&self.tx),
+        }
     }
 
     pub(crate) fn attach_and_start<L, E>(&self, name: &str, deps: Deps, run_loop: L, on_err: E)
@@ -253,7 +291,6 @@ where
 
     /// Attempts to respawn the actor during idle health polling when a previous spawn failed.
     /// Returns `true` when a newly respawned worker thread was successfully started.
-    #[cfg(test)]
     pub(crate) fn poll_health<L>(&self, name: &str, run_loop: L) -> bool
     where
         L: FnOnce(Deps, Receiver<Msg>) + Send + 'static,
@@ -261,7 +298,6 @@ where
         self.poll_health_with(run_loop, |boxed| spawn_named_worker(name, boxed))
     }
 
-    #[cfg(test)]
     pub(crate) fn poll_health_with<L, S>(&self, run_loop: L, spawn_worker: S) -> bool
     where
         L: FnOnce(Deps, Receiver<Msg>) + Send + 'static,
