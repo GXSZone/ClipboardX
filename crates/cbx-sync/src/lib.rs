@@ -34,8 +34,9 @@ pub use engine::{
 };
 pub use error::SyncError;
 pub use lan_drop::{
-    DEFAULT_LAN_DROP_TTL_SECS, LanDropConfig, LanDropServer, LanReceivedItem, LanSharedClip,
-    MAX_LAN_DROP_BODY_BYTES, constant_time_token_eq, detect_lan_ipv4,
+    DEFAULT_LAN_DROP_TTL_SECS, LanDropConfig, LanDropIngestError, LanDropReceiveCallback,
+    LanDropServer, LanReceivedItem, LanSharedClip, MAX_LAN_DROP_BODY_BYTES, constant_time_token_eq,
+    detect_lan_ipv4,
 };
 pub use qr::{
     DEFAULT_QR_QUIET_ZONE, QrEcLevel, QrMatrix, encode_bch_format_bits, encode_bch_version_bits,

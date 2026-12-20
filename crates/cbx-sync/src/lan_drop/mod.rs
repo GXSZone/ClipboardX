@@ -72,6 +72,50 @@ impl Default for LanDropConfig {
     }
 }
 
+/// Host ingestion failure returned by the [`LanDropServer`] receive callback so HTTP responses
+/// accurately report `413` / `422` / `500` instead of `200 OK` when the desktop drops or fails to
+/// persist a delivered item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LanDropIngestError {
+    /// Item exceeded the desktop host's configured single-item size ceiling (`413`).
+    PayloadTooLarge(String),
+    /// Item was rejected by desktop host policy or filtering rules (`422`).
+    Rejected(String),
+    /// Desktop storage or internal ingestion failed (`500`).
+    StorageFailed(String),
+}
+
+impl LanDropIngestError {
+    /// Maps this ingestion failure to its wire HTTP status code and reason phrase.
+    pub const fn http_status(&self) -> (u16, &'static str) {
+        match self {
+            Self::PayloadTooLarge(_) => (413, "Payload Too Large"),
+            Self::Rejected(_) => (422, "Unprocessable Entity"),
+            Self::StorageFailed(_) => (500, "Internal Server Error"),
+        }
+    }
+
+    /// Returns the human-readable failure reason returned to the paired mobile client.
+    pub fn message(&self) -> &str {
+        match self {
+            Self::PayloadTooLarge(msg) | Self::Rejected(msg) | Self::StorageFailed(msg) => msg,
+        }
+    }
+}
+
+impl std::fmt::Display for LanDropIngestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for LanDropIngestError {}
+
+/// Callback invoked synchronously for every verified LAN quick-drop item before sending the HTTP
+/// status response to the paired mobile client.
+pub type LanDropReceiveCallback =
+    Arc<dyn Fn(LanReceivedItem) -> Result<(), LanDropIngestError> + Send + Sync>;
+
 /// Verified item delivered from a paired mobile browser to the desktop host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LanReceivedItem {
@@ -83,6 +127,16 @@ pub enum LanReceivedItem {
         width: u32,
         height: u32,
     },
+}
+
+impl LanReceivedItem {
+    /// Returns the raw payload byte length of this received item.
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Text { plain } => plain.len(),
+            Self::Image { png_bytes, .. } => png_bytes.len(),
+        }
+    }
 }
 
 /// Optional desktop clipboard item snapshot shared for one-tap viewing/copying on the paired phone.
@@ -119,7 +173,7 @@ impl LanDropServer {
     /// and spawns the bounded-TTL background HTTP handler thread.
     pub fn start<F>(config: LanDropConfig, event_callback: F) -> Result<Self, SyncError>
     where
-        F: Fn(LanReceivedItem) + Send + Sync + 'static,
+        F: Fn(LanReceivedItem) -> Result<(), LanDropIngestError> + Send + Sync + 'static,
     {
         let bind_host = if config.bind_ip.trim().is_empty() {
             "0.0.0.0"
@@ -168,7 +222,7 @@ impl LanDropServer {
         let thread_running = Arc::clone(&running_flag);
         let thread_shared = Arc::clone(&shared_clip);
         let thread_token = token.clone();
-        let callback: Arc<dyn Fn(LanReceivedItem) + Send + Sync> = Arc::new(event_callback);
+        let callback: LanDropReceiveCallback = Arc::new(event_callback);
 
         let worker = thread::Builder::new()
             .name("cbx-lan-drop".to_owned())
@@ -287,7 +341,7 @@ fn run_accept_loop(
     stop_flag: Arc<AtomicBool>,
     running_flag: Arc<AtomicBool>,
     shared_clip: Arc<Mutex<Option<LanSharedClip>>>,
-    callback: Arc<dyn Fn(LanReceivedItem) + Send + Sync>,
+    callback: LanDropReceiveCallback,
 ) {
     let active_conns = Arc::new(AtomicUsize::new(0));
     while !stop_flag.load(Ordering::Acquire) && Instant::now() < expires_at {
@@ -409,6 +463,7 @@ mod tests {
             if let Ok(mut guard) = recv_sink.lock() {
                 guard.push(item);
             }
+            Ok(())
         })?;
 
         let addr = server.local_addr();
@@ -585,6 +640,7 @@ mod tests {
                 if let Ok(mut guard) = recv_sink.lock() {
                     guard.push(item);
                 }
+                Ok(())
             },
         )?;
         let addr = server.local_addr();
@@ -666,6 +722,7 @@ mod tests {
                 if let Ok(mut guard) = recv_sink.lock() {
                     guard.push(item);
                 }
+                Ok(())
             },
         )?;
         let addr = server.local_addr();
@@ -765,5 +822,91 @@ mod tests {
         drop(server);
         assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn counterexample_lan_drop_propagates_desktop_rejections_and_storage_errors_as_non_2xx()
+    -> TestResult {
+        let server = LanDropServer::start(
+            LanDropConfig {
+                bind_ip: "127.0.0.1".to_owned(),
+                port: 0,
+                advertise_host: None,
+                ttl: Duration::from_secs(60),
+                qr_module_px: 4,
+            },
+            move |item| match item {
+                LanReceivedItem::Text { plain } if plain.starts_with("too-big") => Err(
+                    LanDropIngestError::PayloadTooLarge("item exceeds 10 MiB limit".to_owned()),
+                ),
+                LanReceivedItem::Text { plain } if plain.starts_with("blocked") => Err(
+                    LanDropIngestError::Rejected("blocked by ignore filter".to_owned()),
+                ),
+                LanReceivedItem::Text { .. } => Err(LanDropIngestError::StorageFailed(
+                    "sqlite disk full".to_owned(),
+                )),
+                LanReceivedItem::Image { .. } => Err(LanDropIngestError::PayloadTooLarge(
+                    "image exceeds desktop size cap".to_owned(),
+                )),
+            },
+        )?;
+        let addr = server.local_addr();
+        let token = server.token().to_owned();
+
+        for (payload, expected_code, expected_substr) in [
+            ("too-big-payload", 413u16, "10 MiB"),
+            ("blocked-secret", 422u16, "ignore filter"),
+            ("db-failure", 500u16, "disk full"),
+        ] {
+            let req = format!(
+                "POST /d/{token}/text HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let resp = send_raw_http(addr, req.as_bytes())?;
+            let (code, body) = parse_http_status_and_body(&resp).ok_or("parse resp")?;
+            assert_eq!(code, expected_code, "payload={payload}");
+            let parsed: serde_json::Value = serde_json::from_slice(body)?;
+            assert_eq!(parsed["ok"], false);
+            assert!(
+                parsed["error"]
+                    .as_str()
+                    .is_some_and(|m| m.contains(expected_substr)),
+                "unexpected error body: {parsed}"
+            );
+        }
+
+        // Verify POST /image also propagates desktop rejection instead of returning 200 OK.
+        let mut img = RgbaImage::new(4, 4);
+        img.put_pixel(0, 0, Rgba([10, 20, 30, 255]));
+        let mut png_buf = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(img).write_to(&mut png_buf, ImageFormat::Png)?;
+        let png = png_buf.into_inner();
+        let mut img_req = format!(
+            "POST /d/{token}/image HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            png.len()
+        )
+        .into_bytes();
+        img_req.extend_from_slice(&png);
+        let img_resp = send_raw_http(addr, &img_req)?;
+        let (img_code, img_body) = parse_http_status_and_body(&img_resp).ok_or("parse img")?;
+        assert_eq!(img_code, 413);
+        let parsed: serde_json::Value = serde_json::from_slice(img_body)?;
+        assert_eq!(parsed["ok"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn property_lan_drop_ingest_errors_always_map_to_non_2xx_statuses_and_valid_messages() {
+        let cases = [
+            LanDropIngestError::PayloadTooLarge("exceeds \"10 MiB\"".to_owned()),
+            LanDropIngestError::Rejected("filtered\nrule".to_owned()),
+            LanDropIngestError::StorageFailed("io err".to_owned()),
+        ];
+        for err in &cases {
+            let (code, reason) = err.http_status();
+            assert!(code >= 400, "ingest error must never map to 2xx: {code}");
+            assert!(!reason.is_empty());
+            assert!(!err.message().is_empty());
+        }
     }
 }

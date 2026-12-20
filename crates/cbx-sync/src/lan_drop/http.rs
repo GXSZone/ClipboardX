@@ -15,8 +15,8 @@ use crate::error::SyncError;
 
 use super::network::constant_time_token_eq;
 use super::{
-    LanReceivedItem, LanSharedClip, MAX_LAN_DROP_BODY_BYTES, MAX_LAN_DROP_IMAGE_DECODE_ALLOC_BYTES,
-    MAX_LAN_DROP_IMAGE_DIM,
+    LanDropIngestError, LanDropReceiveCallback, LanReceivedItem, LanSharedClip,
+    MAX_LAN_DROP_BODY_BYTES, MAX_LAN_DROP_IMAGE_DECODE_ALLOC_BYTES, MAX_LAN_DROP_IMAGE_DIM,
 };
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
@@ -217,7 +217,7 @@ pub(super) fn handle_http_connection(
     stream: &mut TcpStream,
     expected_token: &str,
     shared_clip: &Arc<Mutex<Option<LanSharedClip>>>,
-    callback: &Arc<dyn Fn(LanReceivedItem) + Send + Sync>,
+    callback: &LanDropReceiveCallback,
     conn_deadline: Instant,
     stop_flag: &AtomicBool,
 ) {
@@ -299,10 +299,20 @@ pub(super) fn handle_http_connection(
     }
 }
 
+fn write_ingest_error_response(stream: &mut TcpStream, err: &LanDropIngestError) {
+    let (code, reason) = err.http_status();
+    let body = json!({
+        "ok": false,
+        "error": err.message(),
+    })
+    .to_string();
+    let _ = write_http_response(stream, code, reason, "application/json", body.as_bytes());
+}
+
 fn handle_post_text(
     stream: &mut TcpStream,
     head: &ParsedHttpHead,
-    callback: &Arc<dyn Fn(LanReceivedItem) + Send + Sync>,
+    callback: &LanDropReceiveCallback,
     conn_deadline: Instant,
     stop_flag: &AtomicBool,
 ) {
@@ -363,9 +373,12 @@ fn handle_post_text(
         return;
     }
 
-    callback(LanReceivedItem::Text {
+    if let Err(err) = callback(LanReceivedItem::Text {
         plain: decoded_text,
-    });
+    }) {
+        write_ingest_error_response(stream, &err);
+        return;
+    }
     let _ = write_http_response(
         stream,
         200,
@@ -378,7 +391,7 @@ fn handle_post_text(
 fn handle_post_image(
     stream: &mut TcpStream,
     head: &ParsedHttpHead,
-    callback: &Arc<dyn Fn(LanReceivedItem) + Send + Sync>,
+    callback: &LanDropReceiveCallback,
     conn_deadline: Instant,
     stop_flag: &AtomicBool,
 ) {
@@ -432,11 +445,14 @@ fn handle_post_image(
         return;
     };
 
-    callback(LanReceivedItem::Image {
+    if let Err(err) = callback(LanReceivedItem::Image {
         png_bytes,
         width,
         height,
-    });
+    }) {
+        write_ingest_error_response(stream, &err);
+        return;
+    }
     let resp_json = json!({
         "ok": true,
         "kind": "image",
