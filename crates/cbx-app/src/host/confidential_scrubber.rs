@@ -12,12 +12,17 @@ use cbx_platform::{PlatformBundle, payload_hash};
 
 /// Default lifetime before an unchanged vault secret copied to the OS clipboard is cleared.
 pub(crate) const CONFIDENTIAL_CLIPBOARD_TTL: Duration = Duration::from_secs(30);
+/// Backoff applied before retrying a transient clipboard read/clear failure.
+pub(crate) const CONFIDENTIAL_SCRUB_RETRY_BACKOFF: Duration = Duration::from_secs(2);
+/// Maximum bounded retry attempts after transient OS clipboard read/clear failures.
+pub(crate) const CONFIDENTIAL_SCRUB_MAX_RETRIES: u8 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingConfidentialScrub {
     pub(crate) expected_hash: String,
     pub(crate) expected_sequence: Option<u64>,
     pub(crate) deadline: Instant,
+    pub(crate) retry_count: u8,
 }
 
 #[derive(Default)]
@@ -61,6 +66,7 @@ impl ConfidentialClipboardScrubber {
                 expected_hash: digest,
                 expected_sequence: sequence_number,
                 deadline: now + ttl,
+                retry_count: 0,
             });
         }
     }
@@ -80,26 +86,76 @@ impl ConfidentialClipboardScrubber {
         if is_due { guard.pending.take() } else { None }
     }
 
+    /// Re-queues `pending` with bounded retry backoff unless a newer secret has already been armed
+    /// or the retry budget has been exhausted.
+    fn requeue_for_retry(&self, mut pending: PendingConfidentialScrub, now: Instant) -> bool {
+        if pending.retry_count >= CONFIDENTIAL_SCRUB_MAX_RETRIES {
+            return false;
+        }
+        pending.retry_count = pending.retry_count.saturating_add(1);
+        pending.deadline = now + CONFIDENTIAL_SCRUB_RETRY_BACKOFF;
+        if let Ok(mut guard) = self.state.lock()
+            && guard.pending.is_none()
+        {
+            guard.pending = Some(pending);
+            return true;
+        }
+        false
+    }
+
     /// Checks whether a previously armed confidential clipboard entry has expired and clears the
-    /// OS clipboard if and only if its sequence number and SHA-256 digest still match.
+    /// OS clipboard if and only if its sequence number and SHA-256 digest still match, retrying on
+    /// transient clipboard read or clear errors instead of dropping the pending scrub.
     pub(crate) fn poll_and_scrub_due(&self, platform: &PlatformBundle) -> bool {
-        let Some(pending) = self.take_due(Instant::now()) else {
+        self.poll_and_scrub_due_with(
+            Instant::now(),
+            || platform.clipboard.sequence_number(),
+            || platform.read_clipboard_snapshot(),
+            || platform.clear_clipboard(),
+        )
+    }
+
+    pub(crate) fn poll_and_scrub_due_with<E1, E2>(
+        &self,
+        now: Instant,
+        mut sequence_number: impl FnMut() -> Option<u64>,
+        mut read_snapshot: impl FnMut() -> Result<Option<ClipboardPayload>, E1>,
+        mut clear_clipboard: impl FnMut() -> Result<(), E2>,
+    ) -> bool
+    where
+        E1: std::fmt::Display,
+        E2: std::fmt::Display,
+    {
+        let Some(pending) = self.take_due(now) else {
             return false;
         };
 
-        let current_seq = platform.clipboard.sequence_number();
+        let current_seq = sequence_number();
         if sequence_diverged(pending.expected_sequence, current_seq) {
             return false;
         }
 
-        let current_payload = platform.read_clipboard_snapshot().ok().flatten();
+        let current_payload = match read_snapshot() {
+            Ok(payload) => payload,
+            Err(err) => {
+                let requeued = self.requeue_for_retry(pending, now);
+                tracing::warn!(
+                    error = %err,
+                    requeued,
+                    "transient clipboard read failure while scrubbing confidential secret"
+                );
+                return false;
+            }
+        };
         if !should_scrub_snapshot(&pending, current_seq, current_payload.as_ref()) {
             return false;
         }
 
-        if let Err(err) = platform.clear_clipboard() {
+        if let Err(err) = clear_clipboard() {
+            let requeued = self.requeue_for_retry(pending, now);
             tracing::warn!(
                 error = %err,
+                requeued,
                 "failed to auto-clear expired confidential clipboard secret"
             );
             return false;
@@ -250,5 +306,60 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn counterexample_transient_read_and_clear_errors_requeue_and_clear_after_recovery() {
+        let secret = "vault-transient-secret";
+        let secret_payload = ClipboardPayload::Text {
+            plain: secret.to_owned(),
+        };
+
+        // 1. Transient read failure must requeue and succeed once backend recovers.
+        let scrubber_read = ConfidentialClipboardScrubber::new();
+        let t0 = Instant::now();
+        scrubber_read.arm_with_ttl(secret, Some(42), t0, Duration::from_secs(30));
+
+        let t_due = t0 + Duration::from_secs(30);
+        let cleared_first = scrubber_read.poll_and_scrub_due_with(
+            t_due,
+            || Some(42),
+            || Err::<Option<ClipboardPayload>, _>("clipboard busy"),
+            || Ok::<(), &str>(()),
+        );
+        assert!(!cleared_first);
+        assert!(scrubber_read.time_until_due(t_due).is_some());
+
+        let t_retry = t_due + CONFIDENTIAL_SCRUB_RETRY_BACKOFF;
+        let cleared_retry = scrubber_read.poll_and_scrub_due_with(
+            t_retry,
+            || Some(42),
+            || Ok::<_, &str>(Some(secret_payload.clone())),
+            || Ok::<(), &str>(()),
+        );
+        assert!(cleared_retry);
+        assert!(scrubber_read.time_until_due(t_retry).is_none());
+
+        // 2. Transient clear failure must also requeue and clear once backend recovers.
+        let scrubber_clear = ConfidentialClipboardScrubber::new();
+        scrubber_clear.arm_with_ttl(secret, Some(43), t0, Duration::from_secs(30));
+
+        let failed_clear = scrubber_clear.poll_and_scrub_due_with(
+            t_due,
+            || Some(43),
+            || Ok::<_, &str>(Some(secret_payload.clone())),
+            || Err::<(), _>("clear denied temporarily"),
+        );
+        assert!(!failed_clear);
+        assert!(scrubber_clear.time_until_due(t_due).is_some());
+
+        let recovered_clear = scrubber_clear.poll_and_scrub_due_with(
+            t_retry,
+            || Some(43),
+            || Ok::<_, &str>(Some(secret_payload.clone())),
+            || Ok::<(), &str>(()),
+        );
+        assert!(recovered_clear);
+        assert!(scrubber_clear.time_until_due(t_retry).is_none());
     }
 }

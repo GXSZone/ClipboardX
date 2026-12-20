@@ -502,7 +502,9 @@ impl AppRuntime {
         let shutdown_persister = config_persister.clone();
         let shutdown_engine = engine.clone();
         let shutdown_flush_hook: ShutdownFlushHook = Arc::new(move || {
-            shutdown_persister.flush_now();
+            if let Err(err) = shutdown_persister.flush_now() {
+                tracing::warn!(error = %err, "shutdown config flush failed");
+            }
             if !ephemeral_ui_worker {
                 shutdown_engine.checkpoint_wal_truncate();
             }
@@ -547,7 +549,7 @@ impl AppRuntime {
 
         let paste_queue = Arc::new(Mutex::new(SequentialPasteQueue::new()));
         let watcher = if start_background_workers {
-            start_background_clipboard_watcher(ClipboardWatcherDeps {
+            let started = start_background_clipboard_watcher(ClipboardWatcherDeps {
                 platform: Arc::clone(&platform),
                 gate: gate.clone(),
                 engine: engine.clone(),
@@ -560,7 +562,13 @@ impl AppRuntime {
                 paste_queue: Arc::clone(&paste_queue),
                 on_queue_captured: None,
                 on_history_updated: history_updated_hook,
-            })
+            });
+            if !started.initially_active {
+                tracing::warn!(
+                    "clipboard watcher degraded at startup; background retry supervisor active"
+                );
+            }
+            Some(started.subscription)
         } else {
             None
         };
@@ -927,13 +935,17 @@ impl AppRuntime {
 
     /// Blocks until any queued serial `config.toml` write has finished persisting to disk.
     pub fn flush_pending_config(&self) {
-        self.config_persister.flush();
+        if let Err(err) = self.config_persister.flush() {
+            tracing::warn!(error = %err, "flush_pending_config failed");
+        }
     }
 
     /// Flushes pending config writes, checkpoints and truncates SQLite WAL files via the
     /// single-writer actor, and drops global OS hotkey and tray registrations before process exit.
     pub fn shutdown_gracefully(&self) {
-        self.config_persister.flush_now();
+        if let Err(err) = self.config_persister.flush_now() {
+            tracing::warn!(error = %err, "shutdown_gracefully config flush failed");
+        }
         self.host.flush_before_shutdown(&self.engine);
         if let Ok(mut guard) = self.hotkey_sub.lock() {
             *guard = None;
@@ -998,9 +1010,14 @@ impl AppRuntime {
     }
 
     /// Arms a one-shot privacy bypass that skips the next external clipboard copy.
+    /// In dual-process mode, updates local state only after the resident daemon acknowledges it.
     pub fn ignore_next_copy(&self) {
+        if let Err(err) = self.host.arm_ignore_next_copy() {
+            tracing::warn!(error = %err, "failed to arm ignore-next-copy on daemon");
+            self.push_toast(err.to_string());
+            return;
+        }
         self.capture_gate.ignore_next_once();
-        self.host.arm_ignore_next_copy();
         self.sync_tray_labels();
     }
 
@@ -1010,9 +1027,14 @@ impl AppRuntime {
     }
 
     pub fn toggle_pause(&self) -> bool {
-        let next = !self.paused.load(Ordering::Acquire);
+        let prev = self.paused.load(Ordering::Acquire);
+        let next = !prev;
+        if let Err(err) = self.host.set_paused(next) {
+            tracing::warn!(error = %err, "failed to synchronize capture pause state with daemon");
+            self.push_toast(err.to_string());
+            return prev;
+        }
         self.sync_remote_paused_state(next);
-        self.host.set_paused(next);
         next
     }
 
@@ -1069,14 +1091,28 @@ impl AppRuntime {
         snapshot
     }
 
-    fn save_config_and_sync_daemon(&self, sync_startup: Option<bool>) {
+    fn save_config_and_sync_daemon_checked(
+        &self,
+        sync_startup: Option<bool>,
+        required_hotkey_slot: Option<&str>,
+    ) -> Result<(), String> {
         self.config_persister.schedule_save(sync_startup);
-        self.host.sync_config_reloaded(&self.config_persister);
+        self.host
+            .sync_config_reloaded(&self.config_persister, required_hotkey_slot)
+    }
+
+    fn save_config_and_sync_daemon(&self, sync_startup: Option<bool>) {
+        if let Err(err) = self.save_config_and_sync_daemon_checked(sync_startup, None) {
+            tracing::warn!(error = %err, "failed to persist or synchronize configuration update");
+            self.push_toast(err);
+        }
     }
 
     pub(super) fn save_window_state_and_sync_daemon(&self) {
         self.config_persister.schedule_window_state_save();
-        self.host.sync_config_reloaded(&self.config_persister);
+        if let Err(err) = self.host.sync_config_reloaded(&self.config_persister, None) {
+            tracing::warn!(error = %err, "failed to persist or synchronize window state update");
+        }
     }
 
     /// Updates user-defined per-application paste rules, persists `config.toml`, and refreshes
@@ -1294,6 +1330,12 @@ impl AppRuntime {
         let next_slots = GlobalHotkeySlots::from_config(&next_cfg);
         let prev_slots = GlobalHotkeySlots::from_config(&prev);
 
+        let slot_token = match slot {
+            HotkeySlot::Toggle => "toggle",
+            HotkeySlot::Compact => "compact",
+            HotkeySlot::Pause => "pause",
+            HotkeySlot::QueueAdvance => "queue_advance",
+        };
         if !self.host.is_remote_daemon() {
             let mut guard = self
                 .hotkey_sub
@@ -1315,14 +1357,33 @@ impl AppRuntime {
                     return Err(err.to_string());
                 }
             }
+            self.update_config(|c| {
+                c.portable.toggle_hotkey = next_cfg.portable.toggle_hotkey;
+                c.portable.compact_hotkey = next_cfg.portable.compact_hotkey;
+                c.portable.pause_hotkey = next_cfg.portable.pause_hotkey;
+                c.portable.queue_paste_hotkey = next_cfg.portable.queue_paste_hotkey;
+            });
+            return Ok(());
         }
 
-        self.update_config(|c| {
-            c.portable.toggle_hotkey = next_cfg.portable.toggle_hotkey;
-            c.portable.compact_hotkey = next_cfg.portable.compact_hotkey;
-            c.portable.pause_hotkey = next_cfg.portable.pause_hotkey;
-            c.portable.queue_paste_hotkey = next_cfg.portable.queue_paste_hotkey;
+        let _ = self.mutate_config_locked(|c| {
+            c.portable.toggle_hotkey = next_cfg.portable.toggle_hotkey.clone();
+            c.portable.compact_hotkey = next_cfg.portable.compact_hotkey.clone();
+            c.portable.pause_hotkey = next_cfg.portable.pause_hotkey.clone();
+            c.portable.queue_paste_hotkey = next_cfg.portable.queue_paste_hotkey.clone();
         });
+        if let Err(err) = self.save_config_and_sync_daemon_checked(None, Some(slot_token)) {
+            let _ = self.mutate_config_locked(|c| {
+                c.portable.toggle_hotkey = prev.portable.toggle_hotkey.clone();
+                c.portable.compact_hotkey = prev.portable.compact_hotkey.clone();
+                c.portable.pause_hotkey = prev.portable.pause_hotkey.clone();
+                c.portable.queue_paste_hotkey = prev.portable.queue_paste_hotkey.clone();
+            });
+            self.notify_ui(UiEvent::ConfigUpdated);
+            return Err(err);
+        }
+        let _ = self.engine.update_config((*self.snapshot_config()).clone());
+        self.notify_ui(UiEvent::ConfigUpdated);
         Ok(())
     }
 

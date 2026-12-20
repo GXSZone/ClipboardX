@@ -151,11 +151,18 @@ pub enum WorkerToDaemonMsg {
     /// Renews the daemon vault DEK idle timeout strictly on explicit user vault interaction.
     TouchVaultActivity,
     LockVaultSession,
-    ReloadConfig,
+    ReloadConfig {
+        req_id: u64,
+        #[serde(default)]
+        required_hotkey_slot: Option<String>,
+    },
     SetPaused {
+        req_id: u64,
         paused: bool,
     },
-    ArmIgnoreNextCopy,
+    ArmIgnoreNextCopy {
+        req_id: u64,
+    },
     /// Synchronous FIFO flush barrier acknowledged only after the daemon has processed all
     /// preceding frames from this worker (including fire-and-forget paste/autofill/config ops).
     SyncBarrier {

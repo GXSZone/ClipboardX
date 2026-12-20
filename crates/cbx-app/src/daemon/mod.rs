@@ -2,6 +2,7 @@
 //! from an ephemeral GPUI UI worker process spawned on demand and exited upon panel dismissal.
 
 pub(crate) mod capsule_host;
+pub(crate) mod config_reload;
 pub mod host;
 pub mod ipc;
 pub(crate) mod launch;

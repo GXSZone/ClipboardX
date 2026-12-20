@@ -57,16 +57,20 @@ pub(crate) trait HostClient: Send + Sync {
     );
 
     /// Applies a locally initiated capture pause/resume state transition.
-    fn set_paused(&self, paused: bool);
+    fn set_paused(&self, paused: bool) -> Result<(), PlatformError>;
 
     /// Applies a daemon-pushed resume transition on the local capture gate without echoing back.
     fn resume_local_capture_gate(&self, gate: &CaptureGate);
 
     /// Propagates one-shot "ignore next copy" arming to the authoritative capture host.
-    fn arm_ignore_next_copy(&self);
+    fn arm_ignore_next_copy(&self) -> Result<(), PlatformError>;
 
     /// Flushes `config_persister` and notifies a remote daemon to reload `config.toml` / state.
-    fn sync_config_reloaded(&self, config_persister: &ConfigPersister);
+    fn sync_config_reloaded(
+        &self,
+        config_persister: &ConfigPersister,
+        required_hotkey_slot: Option<&str>,
+    ) -> Result<(), String>;
 
     /// Propagates continuous sequential paste-queue recording mode to the authoritative host.
     fn set_paste_queue_recording(&self, enabled: bool);
@@ -172,18 +176,27 @@ impl HostClient for DirectHostClient {
             });
     }
 
-    fn set_paused(&self, _paused: bool) {}
+    fn set_paused(&self, _paused: bool) -> Result<(), PlatformError> {
+        Ok(())
+    }
 
     fn resume_local_capture_gate(&self, gate: &CaptureGate) {
         self.platform.resume_capture(gate);
     }
 
-    fn arm_ignore_next_copy(&self) {}
+    fn arm_ignore_next_copy(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
 
-    fn sync_config_reloaded(&self, _config_persister: &ConfigPersister) {
+    fn sync_config_reloaded(
+        &self,
+        _config_persister: &ConfigPersister,
+        _required_hotkey_slot: Option<&str>,
+    ) -> Result<(), String> {
         if let Some(ref tx) = self.maintenance_tx {
             let _ = tx.send(MaintenanceSignal::ConfigChanged);
         }
+        Ok(())
     }
 
     fn set_paste_queue_recording(&self, _enabled: bool) {}
@@ -276,21 +289,27 @@ impl HostClient for PipeRpcHostClient {
             });
     }
 
-    fn set_paused(&self, paused: bool) {
-        self.ipc.set_paused(paused);
+    fn set_paused(&self, paused: bool) -> Result<(), PlatformError> {
+        self.ipc.set_paused(paused)
     }
 
     fn resume_local_capture_gate(&self, gate: &CaptureGate) {
         gate.resume();
     }
 
-    fn arm_ignore_next_copy(&self) {
-        self.ipc.arm_ignore_next_copy();
+    fn arm_ignore_next_copy(&self) -> Result<(), PlatformError> {
+        self.ipc.arm_ignore_next_copy()
     }
 
-    fn sync_config_reloaded(&self, config_persister: &ConfigPersister) {
-        config_persister.flush_now();
-        self.ipc.reload_config();
+    fn sync_config_reloaded(
+        &self,
+        config_persister: &ConfigPersister,
+        required_hotkey_slot: Option<&str>,
+    ) -> Result<(), String> {
+        config_persister.flush_now()?;
+        self.ipc
+            .reload_config(required_hotkey_slot)
+            .map_err(|err| err.to_string())
     }
 
     fn set_paste_queue_recording(&self, enabled: bool) {

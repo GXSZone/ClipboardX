@@ -786,13 +786,23 @@ fn build_win_menu_mask_inputs() -> [INPUT; 2] {
     ]
 }
 
+static MENU_MASK_SEND_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn send_win_menu_mask() {
     let inputs = build_win_menu_mask_inputs();
+    let expected = inputs.len() as u32;
     // SAFETY: `inputs` is a fully initialized paired `[KEYDOWN, KEYUP]` `INPUT_KEYBOARD` stack
     // array tagged with `CLIPBOARDX_MASK_EXTRA_INFO` so our hook passes it through while reliably
     // disarming Windows Start-menu and `Alt` (`SC_KEYMENU`) activation on modifier release.
-    unsafe {
-        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    if sent < expected {
+        let failures = MENU_MASK_SEND_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::debug!(
+            sent,
+            expected,
+            failures,
+            "Win32 SendInput did not inject full menu-mask sequence"
+        );
     }
 }
 

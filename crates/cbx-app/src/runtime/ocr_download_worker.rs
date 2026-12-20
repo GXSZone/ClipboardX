@@ -64,7 +64,9 @@ pub(super) fn spawn_rapidocr_download(deps: RapidOcrDownloadDeps) {
                     let _ = engine.update_config(updated);
                     ocr_registry.refresh(Some(&plugin_id));
                     config_persister.schedule_save(None);
-                    host.sync_config_reloaded(&config_persister);
+                    if let Err(err) = host.sync_config_reloaded(&config_persister, None) {
+                        tracing::warn!(error = %err, "failed to sync OCR plugin config to daemon");
+                    }
                     if let Ok(mut s) = status_arc.lock() {
                         *s = OcrDownloadStatus::Idle;
                     }

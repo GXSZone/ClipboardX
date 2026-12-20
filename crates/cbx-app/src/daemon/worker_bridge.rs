@@ -336,16 +336,20 @@ impl WorkerIpcClient {
         let _ = self.send_msg(&WorkerToDaemonMsg::LockVaultSession);
     }
 
-    pub fn reload_config(&self) {
-        let _ = self.send_msg(&WorkerToDaemonMsg::ReloadConfig);
+    pub fn reload_config(&self, required_hotkey_slot: Option<&str>) -> Result<(), PlatformError> {
+        let slot = required_hotkey_slot.map(str::to_owned);
+        self.request_ack(|req_id| WorkerToDaemonMsg::ReloadConfig {
+            req_id,
+            required_hotkey_slot: slot.clone(),
+        })
     }
 
-    pub fn set_paused(&self, paused: bool) {
-        let _ = self.send_msg(&WorkerToDaemonMsg::SetPaused { paused });
+    pub fn set_paused(&self, paused: bool) -> Result<(), PlatformError> {
+        self.request_ack(|req_id| WorkerToDaemonMsg::SetPaused { req_id, paused })
     }
 
-    pub fn arm_ignore_next_copy(&self) {
-        let _ = self.send_msg(&WorkerToDaemonMsg::ArmIgnoreNextCopy);
+    pub fn arm_ignore_next_copy(&self) -> Result<(), PlatformError> {
+        self.request_ack(|req_id| WorkerToDaemonMsg::ArmIgnoreNextCopy { req_id })
     }
 
     /// Blocks until the parent daemon acknowledges that all previously written FIFO frames
@@ -488,10 +492,17 @@ mod tests {
                                 log.push(format!("auto_paste:{label}"));
                             }
                         }
-                        WorkerToDaemonMsg::ReloadConfig => {
+                        WorkerToDaemonMsg::ReloadConfig { req_id, .. } => {
                             if let Ok(mut log) = daemon_log.lock() {
                                 log.push("reload_config".to_owned());
                             }
+                            let ack = encode_ipc_frame(&DaemonToWorkerMsg::Ack {
+                                req_id,
+                                ok: true,
+                                error: None,
+                            })
+                            .unwrap_or_default();
+                            let _ = writer.write_all(ack.as_bytes());
                         }
                         WorkerToDaemonMsg::CacheVaultDek { .. } => {
                             if let Ok(mut log) = daemon_log.lock() {
@@ -527,7 +538,7 @@ mod tests {
         );
 
         client.cache_vault_dek(&[0x5A; 32]);
-        client.reload_config();
+        assert!(client.reload_config(None).is_ok());
         client.auto_paste(Some(ForegroundWindowToken(77)), "paste-clip");
         assert!(client.sync_barrier().is_ok());
         drop(client);
@@ -543,7 +554,7 @@ mod tests {
                 "cache_dek".to_owned(),
                 "reload_config".to_owned(),
                 "auto_paste:paste-clip".to_owned(),
-                "barrier:1".to_owned(),
+                "barrier:2".to_owned(),
             ]
         );
     }
@@ -570,6 +581,9 @@ mod tests {
         drop(d2w_tx);
         let res = client.sync_barrier();
         assert!(res.is_err());
+        assert!(client.set_paused(true).is_err());
+        assert!(client.arm_ignore_next_copy().is_err());
+        assert!(client.reload_config(Some("pause")).is_err());
         assert!(disconnected.lock().map(|g| *g).unwrap_or(false));
     }
 

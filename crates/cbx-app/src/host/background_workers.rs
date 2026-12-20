@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use cbx_engine::{
-    ClipboardCoalescer, CoalesceDecision, CoreEngineActor, DEFAULT_IMAGE_STAGING_MAX_BYTES,
+    ClipboardCoalescer, CoreEngineActor, DEFAULT_IMAGE_STAGING_MAX_BYTES,
     DEFAULT_IMAGE_STAGING_MAX_FILES, DEFAULT_IMAGE_STAGING_MIN_AGE_SECS, ImagePasteStaging,
 };
 use cbx_model::{
@@ -270,12 +270,51 @@ pub(crate) struct ClipboardWatcherDeps {
     pub(crate) on_history_updated: HistoryUpdatedHook,
 }
 
+/// Supervised clipboard watcher subscription that automatically retries initial backend
+/// registration with bounded backoff if startup binding fails, preventing silent capture loss.
+struct SupervisedClipboardWatcher {
+    stop_flag: Arc<AtomicBool>,
+    active_sub: Arc<Mutex<Option<Box<dyn ClipboardWatchSubscription>>>>,
+    retry_thread: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl ClipboardWatchSubscription for SupervisedClipboardWatcher {
+    fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        if let Ok(mut sub_slot) = self.active_sub.lock()
+            && let Some(mut sub) = sub_slot.take()
+        {
+            sub.stop();
+        }
+        if let Ok(mut handle_slot) = self.retry_thread.lock()
+            && let Some(handle) = handle_slot.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for SupervisedClipboardWatcher {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Handle returned by [`start_background_clipboard_watcher`], exposing whether the initial
+/// platform watcher registration succeeded immediately or entered background recovery retries.
+pub(crate) struct StartedClipboardWatcher {
+    pub(crate) subscription: Box<dyn ClipboardWatchSubscription>,
+    pub(crate) initially_active: bool,
+}
+
+const WATCHER_INIT_RETRY_BACKOFFS_MS: [u64; 4] = [1_000, 2_000, 5_000, 10_000];
+
 /// Starts the background OS clipboard watcher with duplicate-burst coalescing, sensitive/regex
-/// skip evaluation, continuous paste-queue recording, automatic image OCR queueing, and post-image
-/// working-set trimming.
+/// skip evaluation, continuous paste-queue recording, automatic image OCR queueing, post-image
+/// working-set trimming, and bounded background retry if initial platform registration fails.
 pub(crate) fn start_background_clipboard_watcher(
     deps: ClipboardWatcherDeps,
-) -> Option<Box<dyn ClipboardWatchSubscription>> {
+) -> StartedClipboardWatcher {
     let ClipboardWatcherDeps {
         platform,
         gate,
@@ -290,84 +329,190 @@ pub(crate) fn start_background_clipboard_watcher(
         on_queue_captured,
         on_history_updated,
     } = deps;
-    let platform_for_watch = Arc::clone(&platform);
     let coalescer = Arc::new(Mutex::new(ClipboardCoalescer::default()));
 
-    match platform.start_clipboard_watcher(
-        gate,
-        Box::new(move |event| {
-            if paused.load(Ordering::Acquire) {
-                return;
-            }
-            let fingerprint = payload_coalesce_fingerprint(&event.payload);
-            if let Ok(mut guard) = coalescer.lock()
-                && matches!(
-                    guard.evaluate(
-                        &fingerprint,
-                        event.source_app_name.as_deref(),
-                        event.captured_at_ms
-                    ),
-                    CoalesceDecision::DropDuplicate
-                )
-            {
-                return;
-            }
-            let cfg_snap = config.load();
-            if should_skip_captured_payload(&event.payload, &cfg_snap) {
-                return;
-            }
-            let is_image_event = event.payload.kind() == ClipKind::Image;
-            let should_trim_capture =
-                should_trim_allocator_after_capture(&event.payload, &event.native_formats);
-            match engine.ingest_event(event) {
-                Ok(Some(id)) => {
-                    writes_since_prune.fetch_add(1, Ordering::Relaxed);
-                    let auto_enqueued = paste_queue
-                        .lock()
-                        .map(|mut q| q.on_captured_clip(id))
-                        .unwrap_or(false);
-                    if auto_enqueued {
-                        if let Some(cb) = on_queue_captured.as_ref() {
-                            cb(id);
+    let make_handler = {
+        let platform_for_watch = Arc::clone(&platform);
+        let coalescer = Arc::clone(&coalescer);
+        let engine = engine.clone();
+        let config = Arc::clone(&config);
+        let paused = Arc::clone(&paused);
+        let ocr_registry = Arc::clone(&ocr_registry);
+        let ocr_worker = ocr_worker.clone();
+        let ocr_in_flight = Arc::clone(&ocr_in_flight);
+        let writes_since_prune = Arc::clone(&writes_since_prune);
+        let paste_queue = Arc::clone(&paste_queue);
+        let on_queue_captured = on_queue_captured.clone();
+        let on_history_updated = Arc::clone(&on_history_updated);
+        move || -> cbx_model::ClipboardEventHandler {
+            let platform_for_watch = Arc::clone(&platform_for_watch);
+            let coalescer = Arc::clone(&coalescer);
+            let engine = engine.clone();
+            let config = Arc::clone(&config);
+            let paused = Arc::clone(&paused);
+            let ocr_registry = Arc::clone(&ocr_registry);
+            let ocr_worker = ocr_worker.clone();
+            let ocr_in_flight = Arc::clone(&ocr_in_flight);
+            let writes_since_prune = Arc::clone(&writes_since_prune);
+            let paste_queue = Arc::clone(&paste_queue);
+            let on_queue_captured = on_queue_captured.clone();
+            let on_history_updated = Arc::clone(&on_history_updated);
+            Box::new(move |event| {
+                if paused.load(Ordering::Acquire) {
+                    return;
+                }
+                let fingerprint = payload_coalesce_fingerprint(&event.payload);
+                let captured_at_ms = event.captured_at_ms;
+                let source_app = event.source_app_name.clone();
+                // Side-effect-free duplicate check before persistence so a transient DB write
+                // failure never suppresses an immediate healthy retry of the same content.
+                if let Ok(mut guard) = coalescer.lock()
+                    && guard.is_duplicate(&fingerprint, captured_at_ms)
+                {
+                    return;
+                }
+                let cfg_snap = config.load();
+                if should_skip_captured_payload(&event.payload, &cfg_snap) {
+                    return;
+                }
+                let is_image_event = event.payload.kind() == ClipKind::Image;
+                let should_trim_capture =
+                    should_trim_allocator_after_capture(&event.payload, &event.native_formats);
+                match engine.ingest_event(event) {
+                    Ok(Some(id)) => {
+                        if let Ok(mut guard) = coalescer.lock() {
+                            guard.record_observed(
+                                &fingerprint,
+                                source_app.as_deref(),
+                                captured_at_ms,
+                            );
                         }
-                        on_history_updated();
-                    }
-                    if is_image_event
-                        && cfg_snap.portable.auto_ocr_native
-                        && ocr_registry.is_available_fast()
-                    {
-                        if let Ok(mut set) = ocr_in_flight.lock() {
-                            set.insert(id);
+                        writes_since_prune.fetch_add(1, Ordering::Relaxed);
+                        let auto_enqueued = paste_queue
+                            .lock()
+                            .map(|mut q| q.on_captured_clip(id))
+                            .unwrap_or(false);
+                        if auto_enqueued {
+                            if let Some(cb) = on_queue_captured.as_ref() {
+                                cb(id);
+                            }
+                            on_history_updated();
                         }
-                        ocr_worker.enqueue(id);
+                        if is_image_event
+                            && cfg_snap.portable.auto_ocr_native
+                            && ocr_registry.is_available_fast()
+                        {
+                            if let Ok(mut set) = ocr_in_flight.lock() {
+                                set.insert(id);
+                            }
+                            ocr_worker.enqueue(id);
+                        }
+                        if should_trim_capture {
+                            platform_for_watch.system.trim_allocator_caches();
+                        }
+                        if cfg_snap.portable.sound_on_copy {
+                            platform_for_watch
+                                .system
+                                .play_sound_cue(SoundCue::CopyCaptured);
+                        }
                     }
-                    if should_trim_capture {
-                        platform_for_watch.system.trim_allocator_caches();
+                    Ok(None) => {
+                        if let Ok(mut guard) = coalescer.lock() {
+                            guard.record_observed(
+                                &fingerprint,
+                                source_app.as_deref(),
+                                captured_at_ms,
+                            );
+                        }
+                        if should_trim_capture {
+                            platform_for_watch.system.trim_allocator_caches();
+                        }
                     }
-                    if cfg_snap.portable.sound_on_copy {
-                        platform_for_watch
-                            .system
-                            .play_sound_cue(SoundCue::CopyCaptured);
+                    Err(err) => {
+                        if should_trim_capture {
+                            platform_for_watch.system.trim_allocator_caches();
+                        }
+                        tracing::warn!(error = %err, "clipboard event ingestion failed");
                     }
                 }
-                Ok(None) => {
-                    if should_trim_capture {
-                        platform_for_watch.system.trim_allocator_caches();
-                    }
-                }
-                Err(err) => {
-                    if should_trim_capture {
-                        platform_for_watch.system.trim_allocator_caches();
-                    }
-                    tracing::warn!(error = %err, "clipboard event ingestion failed");
-                }
+            })
+        }
+    };
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let active_sub: Arc<Mutex<Option<Box<dyn ClipboardWatchSubscription>>>> =
+        Arc::new(Mutex::new(None));
+
+    match platform.start_clipboard_watcher(gate.clone(), make_handler()) {
+        Ok(handle) => {
+            if let Ok(mut slot) = active_sub.lock() {
+                *slot = Some(handle);
             }
-        }),
-    ) {
-        Ok(handle) => Some(handle),
+            StartedClipboardWatcher {
+                subscription: Box::new(SupervisedClipboardWatcher {
+                    stop_flag,
+                    active_sub,
+                    retry_thread: Mutex::new(None),
+                }),
+                initially_active: true,
+            }
+        }
         Err(err) => {
-            tracing::warn!(error = %err, "clipboard watcher initialization failed");
-            None
+            tracing::error!(
+                error = %err,
+                "initial clipboard watcher registration failed; scheduling background retry"
+            );
+            let stop_worker = Arc::clone(&stop_flag);
+            let sub_worker = Arc::clone(&active_sub);
+            let retry_thread = thread::Builder::new()
+                .name("clipboardx-watcher-retry".to_owned())
+                .spawn(move || {
+                    let mut attempt = 0usize;
+                    while !stop_worker.load(Ordering::Acquire) {
+                        let delay_ms = WATCHER_INIT_RETRY_BACKOFFS_MS
+                            [attempt.min(WATCHER_INIT_RETRY_BACKOFFS_MS.len() - 1)];
+                        attempt = attempt.saturating_add(1);
+                        if !cbx_platform::sleep_interruptible(&stop_worker, delay_ms) {
+                            return;
+                        }
+                        if stop_worker.load(Ordering::Acquire) {
+                            return;
+                        }
+                        match platform.start_clipboard_watcher(gate.clone(), make_handler()) {
+                            Ok(handle) => {
+                                if let Ok(mut slot) = sub_worker.lock() {
+                                    if stop_worker.load(Ordering::Acquire) {
+                                        let mut cancel = handle;
+                                        cancel.stop();
+                                        return;
+                                    }
+                                    *slot = Some(handle);
+                                }
+                                tracing::info!(
+                                    attempt,
+                                    "recovered clipboard watcher registration on background retry"
+                                );
+                                return;
+                            }
+                            Err(retry_err) => {
+                                tracing::warn!(
+                                    error = %retry_err,
+                                    attempt,
+                                    "clipboard watcher retry failed"
+                                );
+                            }
+                        }
+                    }
+                })
+                .ok();
+            StartedClipboardWatcher {
+                subscription: Box::new(SupervisedClipboardWatcher {
+                    stop_flag,
+                    active_sub,
+                    retry_thread: Mutex::new(retry_thread),
+                }),
+                initially_active: false,
+            }
         }
     }
 }
@@ -764,15 +909,31 @@ fn process_ocr_item(
             Ok(ClipboardPayload::Image { png_bytes, .. }) => Some(png_bytes),
             Ok(payload) => single_image_file_path_from_payload(&payload)
                 .and_then(|path| load_image_file_as_png_bytes(&path)),
-            Err(_) => None,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    clip_id = item_id.0,
+                    "background OCR failed to load clip payload"
+                );
+                None
+            }
         };
         let recognized = if let Some(png_bytes) = ocr_png_bytes {
             touched_payload = true;
             match mode {
-                OcrDispatchMode::DirectProvider => resolved_provider
-                    .recognize_png(&png_bytes, lang_hint)
-                    .ok()
-                    .map(|out| out.full_text),
+                OcrDispatchMode::DirectProvider => {
+                    match resolved_provider.recognize_png(&png_bytes, lang_hint) {
+                        Ok(out) => Some(out.full_text),
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                clip_id = item_id.0,
+                                "background OCR provider failed"
+                            );
+                            None
+                        }
+                    }
+                }
                 OcrDispatchMode::Unavailable => None,
             }
         } else {
