@@ -48,6 +48,7 @@ pub struct CbxExportStats {
     pub groups_exported: usize,
     pub vault_exported: usize,
     pub vault_skipped_unencrypted: bool,
+    pub vault_skipped_locked: bool,
     pub blobs_exported: usize,
     pub encrypted: bool,
     pub config_exported: bool,
@@ -152,16 +153,28 @@ impl CbxArchive {
         }
         let blob_hashes: Vec<String> = blob_set.into_iter().collect();
 
-        let (vault_entries, vault_skipped_unencrypted) = if let Some(v) = vault {
-            if passphrase.is_some() {
-                (v.export_all_entries().unwrap_or_default(), false)
+        let (vault_entries, vault_skipped_unencrypted, vault_skipped_locked) =
+            if let Some(v) = vault {
+                if v.is_unlocked() {
+                    let entries = v.export_all_entries()?;
+                    if passphrase.is_some() {
+                        (entries, false, false)
+                    } else {
+                        let has_entries = !entries.is_empty();
+                        (Vec::new(), has_entries, false)
+                    }
+                } else if v.exists() {
+                    if passphrase.is_some() {
+                        (Vec::new(), false, true)
+                    } else {
+                        (Vec::new(), true, false)
+                    }
+                } else {
+                    (Vec::new(), false, false)
+                }
             } else {
-                let has_entries = !v.export_all_entries().unwrap_or_default().is_empty();
-                (Vec::new(), has_entries)
-            }
-        } else {
-            (Vec::new(), false)
-        };
+                (Vec::new(), false, false)
+            };
 
         let app_config = match config {
             Some(cfg) => Some(serde_json::to_value(&cfg.portable).map_err(|err| {
@@ -185,6 +198,7 @@ impl CbxArchive {
             groups_exported: bundle.groups.len(),
             vault_exported: bundle.vault_entries.len(),
             vault_skipped_unencrypted,
+            vault_skipped_locked,
             blobs_exported: bundle.blob_hashes.len(),
             encrypted: passphrase.is_some(),
             config_exported,

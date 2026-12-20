@@ -321,6 +321,7 @@ impl HistoryPanel {
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "{log_context}");
+                        panel.show_toast(err.to_string(), cx);
                     }
                 }
                 cx.notify();
