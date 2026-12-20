@@ -429,3 +429,73 @@ fn cbx_app_forbids_discarded_thread_spawns() {
         }
     }
 }
+
+#[test]
+fn ui_modules_forbid_discarding_critical_write_results() {
+    let root = workspace_root();
+    let ui_dirs = [
+        "crates/cbx-app/src/history",
+        "crates/cbx-app/src/settings",
+        "crates/cbx-app/src/vault",
+        "crates/cbx-app/src/shell",
+    ];
+    let forbidden_ops = [
+        "execute_paste(",
+        "execute_paste_with_mode(",
+        "execute_raw_text_paste(",
+        "execute_raw_text_copy_only(",
+        "write_clipboard_with_copy_cue(",
+        "write_vault_secret_to_clipboard(",
+        "write_clipboard_payload_checked(",
+        "assign_group(",
+        "add_item_tag(",
+        "add_item_tags(",
+        "delete_vault_entry(",
+        "toggle_vault_auto_submit(",
+        "reclaim_disk_space(",
+        "pin_item(",
+        "unpin_item(",
+        "set_launch_at_startup(",
+        "apply_staged_update_and_handoff(",
+    ];
+
+    for rel_dir in ui_dirs {
+        let dir = root.join(rel_dir);
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        collect_rs_files(&dir, &mut files);
+        for file in files {
+            let content = fs::read_to_string(&file).unwrap_or_default();
+            let prod = strip_production_code(&content);
+            let stripped = strip_rust_comments_and_strings(&prod);
+            let lines: Vec<&str> = stripped.lines().collect();
+            for (idx, line) in lines.iter().enumerate() {
+                let Some(pos) = line.find("let _ =") else {
+                    continue;
+                };
+                // Collect only up to the terminating `;` of this `let _ =` statement so sibling
+                // statements on following lines never trigger false positives.
+                let mut stmt = String::new();
+                for (offset, l) in lines[idx..].iter().take(6).enumerate() {
+                    let slice = if offset == 0 { &l[pos..] } else { l };
+                    if let Some(semi) = slice.find(';') {
+                        stmt.push_str(&slice[..=semi]);
+                        break;
+                    }
+                    stmt.push_str(slice);
+                    stmt.push(' ');
+                }
+                for op in forbidden_ops {
+                    assert!(
+                        !stmt.contains(op),
+                        "UI production code in {:?}:{} must handle `{op}` errors explicitly instead of discarding them with `let _ =`",
+                        file,
+                        idx + 1
+                    );
+                }
+            }
+        }
+    }
+}

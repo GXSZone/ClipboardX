@@ -172,6 +172,15 @@
 - **铁证**：全仓五维深度审查与三端官方规范交叉求证（2026-12-20；已固化为 `destructive_audit_invariants_lock_ipc_framing_archive_gates_relaunch_and_compositor_caps`）。
 - **Seen**：1（2026-12-20）
 
+### 22. 后台线程创建、双进程 IPC 状态变更与 UI 关键写操作严禁静默丢错
+- **规则**：
+  1. `cbx-app` 生产代码禁止 `let _ = thread::Builder::new()...` / `let _ = thread::spawn(...)` / `.spawn(...).ok()` 丢弃线程创建错误；一次性任务走 `runtime::worker_supervisor::spawn_tracked_task` 强约束错误处理，常驻任务走 `SelfHealingActor<Msg, Deps>` 并接入单进程 UI 自适应心跳自愈，机密剪贴板写入前必须通过 `ensure_running()` 门禁（fail-closed）。
+  2. 双进程 IPC 协议按类型隔离 `DaemonCommand`（经 `send_command` 强制等待宿主唯一出口回执 `Ack` 后才提交 UI 本地状态）与 `DaemonNotice`（纯单向通知），协议变更同步递增 `WORKER_IPC_PROTOCOL_VERSION`。
+  3. UI 层（`history/`、`settings/`、`vault/`、`shell/`）关键写操作禁止以 `let _ =` 丢弃 `Result`，失败时必须给出日志与用户反馈，且不得在失败分支误弹成功提示或关闭面板。
+- **原因**：瞬时 `EAGAIN` 或断管会导致 UI 卡在「检查中/下载中」、机密剪贴板到期未清理、守护进程与界面状态分歧，或失败后仍向用户展示「已复制」。
+- **铁证**：多轮 Linux/Windows 隔离故障注入审计与四波次重构（2026-12-21；已固化为 `cbx_app_forbids_discarded_thread_spawns`、`ui_modules_forbid_discarding_critical_write_results`）。
+- **Seen**：3（2026-12-20, 2026-12-21）
+
 ---
 
 ## 已晋升至 `docs/code-standards.md` / `architecture_axioms.rs` 的规则索引
@@ -188,3 +197,4 @@
 - **严禁提交过程性 AI 草稿目录（`docs/superpowers/`）** → `architecture_axioms.rs`
 - **中英文 i18n 100% 键对称与单文件 `<= 1,500` 行上限** → `architecture_axioms.rs`
 - **禁止常量 `chunks_exact(N)`（Rust 1.100+ CI 兼容）** → `architecture_axioms.rs`
+- **禁止 `cbx-app` 丢弃线程创建错误与 UI 关键写操作 `let _ =` 吞错** → `architecture_axioms.rs`

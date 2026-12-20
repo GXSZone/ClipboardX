@@ -132,7 +132,14 @@ impl HistoryPanel {
             self.show_toast(crate::t!("toast.merge_paste_empty").to_string(), cx);
             return;
         }
-        self.runtime.execute_raw_text_paste(merged);
+        if let Err(err) = self.runtime.execute_raw_text_paste(merged) {
+            tracing::warn!(error = %err, "multi-select merge paste failed");
+            self.show_toast(
+                crate::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
+                cx,
+            );
+            return;
+        }
         for id in used_ids {
             self.runtime.commit_clip_usage(id);
         }
@@ -157,7 +164,14 @@ impl HistoryPanel {
             self.show_toast(crate::t!("toast.merge_paste_empty").to_string(), cx);
             return;
         }
-        self.runtime.execute_raw_text_copy_only(merged);
+        if let Err(err) = self.runtime.execute_raw_text_copy_only(merged) {
+            tracing::warn!(error = %err, "multi-select merge copy-only failed");
+            self.show_toast(
+                crate::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
+                cx,
+            );
+            return;
+        }
         for id in used_ids {
             self.runtime.commit_clip_usage(id);
         }
@@ -289,7 +303,20 @@ impl HistoryPanel {
                 .spawn(async move {
                     let out = engine.delete_items_batch(ids, Some(budget))?;
                     if out.0 > 0 && out.1.is_empty() {
-                        let _ = engine.reclaim_disk_space();
+                        match engine.reclaim_disk_space() {
+                            Ok(outcome) if outcome.wal_checkpoint_busy => {
+                                tracing::info!(
+                                    "post-batch-delete WAL truncation deferred due to active reader"
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "post-batch-delete disk reclaim failed"
+                                );
+                            }
+                        }
                     }
                     Ok::<_, cbx_model::ClipboardXError>(out)
                 })
@@ -684,14 +711,31 @@ impl HistoryPanel {
         let transformed = apply_text_transform(&raw, kind);
         if copy_only {
             let payload = ClipboardPayload::Text { plain: transformed };
-            if self.runtime.write_clipboard_with_copy_cue(&payload).is_ok() {
-                self.runtime.commit_clip_usage(id);
-                self.record_copied_feedback("clean".to_owned(), cx);
-                self.show_toast(crate::t!("preview.copied").to_string(), cx);
+            match self.runtime.write_clipboard_with_copy_cue(&payload) {
+                Ok(()) => {
+                    self.runtime.commit_clip_usage(id);
+                    self.record_copied_feedback("clean".to_owned(), cx);
+                    self.show_toast(crate::t!("preview.copied").to_string(), cx);
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "clean-transform copy-only failed");
+                    self.show_toast(
+                        crate::t!("preview.copy_failed_toast", error = err.to_string())
+                            .into_owned(),
+                        cx,
+                    );
+                }
             }
             return;
         }
-        self.runtime.execute_raw_text_paste(transformed);
+        if let Err(err) = self.runtime.execute_raw_text_paste(transformed) {
+            tracing::warn!(error = %err, "clean-transform paste failed");
+            self.show_toast(
+                crate::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
+                cx,
+            );
+            return;
+        }
         self.runtime.commit_clip_usage(id);
         cx.notify();
         (self.on_request)(PanelRequest::AfterPaste);

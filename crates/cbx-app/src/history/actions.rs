@@ -193,26 +193,50 @@ impl HistoryPanel {
             self.activate_row_entry(RowEntry::Clip(summary), shift);
             return;
         }
-        if let Err(err) = self.runtime.execute_paste(clip_id, shift, false) {
-            tracing::warn!(error = %err, "clip activation by id failed");
+        match self.runtime.execute_paste(clip_id, shift, false) {
+            Ok(()) => (self.on_request)(PanelRequest::AfterPaste),
+            Err(err) => {
+                tracing::warn!(error = %err, "clip activation by id failed");
+                self.show_toast(
+                    crate::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
+                    cx,
+                );
+            }
         }
-        (self.on_request)(PanelRequest::AfterPaste);
     }
 
     pub(super) fn activate_row_entry(&self, row: RowEntry, shift: bool) {
         match row {
             RowEntry::Clip(summary) => {
                 if shift && summary.kind == ClipKind::Image && !summary.ocr_text.trim().is_empty() {
-                    self.runtime
-                        .execute_raw_text_paste(summary.ocr_text.trim().to_owned());
-                    self.runtime.commit_clip_usage(summary.id);
-                    (self.on_request)(PanelRequest::AfterPaste);
+                    match self
+                        .runtime
+                        .execute_raw_text_paste(summary.ocr_text.trim().to_owned())
+                    {
+                        Ok(()) => {
+                            self.runtime.commit_clip_usage(summary.id);
+                            (self.on_request)(PanelRequest::AfterPaste);
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "image OCR text paste failed");
+                            self.runtime.push_toast(
+                                crate::t!("preview.copy_failed_toast", error = err.to_string())
+                                    .into_owned(),
+                            );
+                        }
+                    }
                     return;
                 }
-                if let Err(err) = self.runtime.execute_paste(summary.id, shift, false) {
-                    tracing::warn!(error = %err, "paste execution failed");
+                match self.runtime.execute_paste(summary.id, shift, false) {
+                    Ok(()) => (self.on_request)(PanelRequest::AfterPaste),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "paste execution failed");
+                        self.runtime.push_toast(
+                            crate::t!("preview.copy_failed_toast", error = err.to_string())
+                                .into_owned(),
+                        );
+                    }
                 }
-                (self.on_request)(PanelRequest::AfterPaste);
             }
             RowEntry::Vault(entry) => {
                 let action = if shift {
@@ -245,16 +269,37 @@ impl HistoryPanel {
     ) {
         match action {
             ContextMenuAction::ClipPaste { id, plain } => {
-                if plain {
-                    let _ = self.runtime.execute_paste_with_mode(id, true, false);
+                let res = if plain {
+                    self.runtime.execute_paste_with_mode(id, true, false)
                 } else {
-                    let _ = self.runtime.execute_paste(id, false, false);
+                    self.runtime.execute_paste(id, false, false)
+                };
+                match res {
+                    Ok(()) => (self.on_request)(PanelRequest::AfterPaste),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "context menu clip paste failed");
+                        self.show_toast(
+                            crate::t!("preview.copy_failed_toast", error = err.to_string())
+                                .into_owned(),
+                            cx,
+                        );
+                    }
                 }
-                (self.on_request)(PanelRequest::AfterPaste);
             }
             ContextMenuAction::ClipCopyOnly(id) => {
-                let _ = self.runtime.execute_paste_with_mode(id, false, true);
-                cx.notify();
+                match self.runtime.execute_paste_with_mode(id, false, true) {
+                    Ok(()) => {
+                        self.record_copied_feedback("clip".to_owned(), cx);
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "context menu copy-only failed");
+                        self.show_toast(
+                            crate::t!("preview.copy_failed_toast", error = err.to_string())
+                                .into_owned(),
+                            cx,
+                        );
+                    }
+                }
             }
             ContextMenuAction::ClipCopyFilePaths(id) => {
                 self.copy_file_paths_for_clip(id, cx);
@@ -870,13 +915,26 @@ impl HistoryPanel {
                     match self.rows.get(idx).cloned() {
                         Some(RowEntry::Clip(summary)) => {
                             let id = summary.id;
-                            let _ = self.runtime.execute_paste_with_mode(id, false, true);
-                            self.record_copied_feedback("clip".to_owned(), cx);
+                            match self.runtime.execute_paste_with_mode(id, false, true) {
+                                Ok(()) => self.record_copied_feedback("clip".to_owned(), cx),
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "shortcut copy-only failed");
+                                    self.show_toast(
+                                        crate::t!(
+                                            "preview.copy_failed_toast",
+                                            error = err.to_string()
+                                        )
+                                        .into_owned(),
+                                        cx,
+                                    );
+                                }
+                            }
                             return true;
                         }
                         Some(RowEntry::Vault(entry)) => {
-                            self.copy_vault_password_by_id(entry.id, cx);
-                            self.record_copied_feedback("vault_password".to_owned(), cx);
+                            if self.copy_vault_password_by_id(entry.id, cx) {
+                                self.record_copied_feedback("vault_password".to_owned(), cx);
+                            }
                             return true;
                         }
                         None => {}
@@ -896,15 +954,33 @@ impl HistoryPanel {
                     match self.rows.get(idx).cloned() {
                         Some(RowEntry::Clip(summary)) => {
                             let id = summary.id;
-                            let _ = self.runtime.execute_paste_with_mode(id, false, true);
-                            self.record_copied_feedback("clip".to_owned(), cx);
-                            (self.on_request)(PanelRequest::AfterPaste);
+                            match self.runtime.execute_paste_with_mode(id, false, true) {
+                                Ok(()) => {
+                                    self.record_copied_feedback("clip".to_owned(), cx);
+                                    (self.on_request)(PanelRequest::AfterPaste);
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "shortcut copy-only-and-dismiss failed"
+                                    );
+                                    self.show_toast(
+                                        crate::t!(
+                                            "preview.copy_failed_toast",
+                                            error = err.to_string()
+                                        )
+                                        .into_owned(),
+                                        cx,
+                                    );
+                                }
+                            }
                             return true;
                         }
                         Some(RowEntry::Vault(entry)) => {
-                            self.copy_vault_password_by_id(entry.id, cx);
-                            self.record_copied_feedback("vault_password".to_owned(), cx);
-                            (self.on_request)(PanelRequest::AfterPaste);
+                            if self.copy_vault_password_by_id(entry.id, cx) {
+                                self.record_copied_feedback("vault_password".to_owned(), cx);
+                                (self.on_request)(PanelRequest::AfterPaste);
+                            }
                             return true;
                         }
                         None => {}

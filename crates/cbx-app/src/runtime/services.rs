@@ -1159,6 +1159,7 @@ impl AppRuntime {
     ///
     /// Returns `Ok(true)` only when the relaunch or update-quit handoff was acknowledged so the
     /// caller never exits the UI silently when the resident daemon did not confirm the request.
+    #[must_use = "only exit the UI when update handoff returns Ok(true)"]
     pub fn apply_staged_update_and_handoff(&self) -> Result<bool, ClipboardXError> {
         match self.apply_staged_update()? {
             UpdateApplyOutcome::SwappedPendingExitRelaunch { relaunch_target } => {
@@ -1260,6 +1261,7 @@ impl AppRuntime {
     /// When the OS registration or resident daemon acknowledgement fails, the persisted and
     /// in-memory `launch_at_startup` flag is rolled back to its prior value and the error is
     /// surfaced to the caller so the toggle never diverges from OS startup state.
+    #[must_use = "surface OS startup registration failure to the settings UI"]
     pub fn set_launch_at_startup(&self, enabled: bool) -> Result<(), String> {
         self.set_launch_at_startup_with_backend(enabled, self.platform.desktop.as_ref())
     }

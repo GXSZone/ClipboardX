@@ -109,8 +109,16 @@ impl HistoryPanel {
             });
         if let Some(username) = username_opt.filter(|u| !u.is_empty()) {
             let payload = ClipboardPayload::Text { plain: username };
-            if self.runtime.write_clipboard_with_copy_cue(&payload).is_ok() {
-                self.show_toast(crate::t!("preview.copied").to_string(), cx);
+            match self.runtime.write_clipboard_with_copy_cue(&payload) {
+                Ok(()) => self.show_toast(crate::t!("preview.copied").to_string(), cx),
+                Err(err) => {
+                    tracing::warn!(error = %err, "copy vault username failed");
+                    self.show_toast(
+                        crate::t!("preview.copy_failed_toast", error = err.to_string())
+                            .into_owned(),
+                        cx,
+                    );
+                }
             }
         }
     }
@@ -119,27 +127,75 @@ impl HistoryPanel {
         &mut self,
         id: VaultEntryId,
         cx: &mut Context<'_, Self>,
-    ) {
-        if let Ok(secret) = self.runtime.engine.load_vault_secret(id)
-            && !secret.password.is_empty()
-            && self
-                .runtime
-                .write_vault_secret_to_clipboard(&secret.password)
-                .is_ok()
-        {
-            self.show_toast(crate::t!("preview.copied").to_string(), cx);
+    ) -> bool {
+        match self.runtime.engine.load_vault_secret(id) {
+            Ok(secret) if !secret.password.is_empty() => {
+                match self
+                    .runtime
+                    .write_vault_secret_to_clipboard(&secret.password)
+                {
+                    Ok(()) => {
+                        self.show_toast(crate::t!("preview.copied").to_string(), cx);
+                        true
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "copy vault password failed");
+                        self.show_toast(
+                            crate::t!("preview.copy_failed_toast", error = err.to_string())
+                                .into_owned(),
+                            cx,
+                        );
+                        false
+                    }
+                }
+            }
+            Ok(_) => false,
+            Err(err) => {
+                tracing::warn!(error = %err, "load vault secret for password copy failed");
+                self.show_toast(
+                    crate::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
+                    cx,
+                );
+                false
+            }
         }
     }
 
-    pub(super) fn copy_vault_totp_by_id(&mut self, id: VaultEntryId, cx: &mut Context<'_, Self>) {
-        if let Ok(secret) = self.runtime.engine.load_vault_secret(id)
-            && let Some(totp) = evaluate_totp_at(&secret.totp_secret, current_unix_seconds())
-            && self
-                .runtime
-                .write_vault_secret_to_clipboard(&totp.digits)
-                .is_ok()
-        {
-            self.show_toast(crate::t!("preview.copied").to_string(), cx);
+    pub(super) fn copy_vault_totp_by_id(
+        &mut self,
+        id: VaultEntryId,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        match self.runtime.engine.load_vault_secret(id) {
+            Ok(secret) => {
+                let Some(totp) = evaluate_totp_at(&secret.totp_secret, current_unix_seconds())
+                else {
+                    return false;
+                };
+                match self.runtime.write_vault_secret_to_clipboard(&totp.digits) {
+                    Ok(()) => {
+                        self.show_toast(crate::t!("preview.copied").to_string(), cx);
+                        true
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "copy vault TOTP code failed");
+                        self.show_toast(
+                            crate::t!("preview.copy_failed_toast", error = err.to_string())
+                                .into_owned(),
+                            cx,
+                        );
+                        false
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "load vault secret for TOTP copy failed");
+                self.show_toast(
+                    crate::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
+                    cx,
+                );
+                false
+            }
         }
     }
 
@@ -743,7 +799,18 @@ impl HistoryPanel {
                 }
             }
             VaultAction::ToggleEntrySubmit(id) => {
-                let _ = self.runtime.engine.toggle_vault_auto_submit(id);
+                if let Err(err) = self.runtime.engine.toggle_vault_auto_submit(id) {
+                    tracing::warn!(error = %err, "toggle vault auto-submit failed");
+                    self.show_toast(
+                        crate::t!(
+                            "settings.about.diag_action_failed_toast",
+                            error = err.to_string()
+                        )
+                        .into_owned(),
+                        cx,
+                    );
+                    return;
+                }
                 self.refresh_items(cx);
             }
             VaultAction::EditEntry(id) => {
@@ -777,7 +844,19 @@ impl HistoryPanel {
                 if self.vault_ui.confirm_delete_id == Some(id) {
                     self.vault_ui.confirm_delete_id = None;
                     self.vault_delete_confirm_task = None;
-                    let _ = self.runtime.engine.delete_vault_entry(id);
+                    if let Err(err) = self.runtime.engine.delete_vault_entry(id) {
+                        tracing::warn!(error = %err, "delete vault entry failed");
+                        self.show_toast(
+                            crate::t!(
+                                "settings.about.diag_action_failed_toast",
+                                error = err.to_string()
+                            )
+                            .into_owned(),
+                            cx,
+                        );
+                        cx.notify();
+                        return;
+                    }
                     if self
                         .revealed_vault_secret
                         .as_ref()
@@ -831,8 +910,12 @@ impl HistoryPanel {
                 cx.notify();
             }
             VaultAction::CopyUsername(id) => self.copy_vault_username_by_id(id, cx),
-            VaultAction::CopyPassword(id) => self.copy_vault_password_by_id(id, cx),
-            VaultAction::CopyTotp(id) => self.copy_vault_totp_by_id(id, cx),
+            VaultAction::CopyPassword(id) => {
+                let _ = self.copy_vault_password_by_id(id, cx);
+            }
+            VaultAction::CopyTotp(id) => {
+                let _ = self.copy_vault_totp_by_id(id, cx);
+            }
         }
     }
 

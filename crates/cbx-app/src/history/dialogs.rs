@@ -182,22 +182,63 @@ impl HistoryPanel {
         let text = self.alias_input.read(cx).value().to_string();
         if let Err(err) = self.runtime.engine.update_alias(id, text) {
             tracing::warn!(error = %err, "update alias failed");
+            self.show_toast(
+                crate::t!("editor.save_failed_toast", error = err.to_string()).into_owned(),
+                cx,
+            );
+            return;
         }
         let pending_group = self.group_input.read(cx).value().trim().to_owned();
-        if !pending_group.is_empty()
-            && let Ok(gid) = self.runtime.engine.create_group(pending_group)
-        {
-            let _ = self.runtime.engine.assign_group(id, Some(gid));
+        if !pending_group.is_empty() {
+            match self.runtime.engine.create_group(pending_group) {
+                Ok(gid) => {
+                    if let Err(err) = self.runtime.engine.assign_group(id, Some(gid)) {
+                        tracing::warn!(error = %err, "assign newly created group failed");
+                        self.show_toast(
+                            crate::t!("editor.save_failed_toast", error = err.to_string())
+                                .into_owned(),
+                            cx,
+                        );
+                        self.item_cache.remove(&id);
+                        self.refresh_items(cx);
+                        return;
+                    }
+                    self.group_input
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "create group from alias dialog failed");
+                    self.show_toast(
+                        crate::t!("editor.save_failed_toast", error = err.to_string()).into_owned(),
+                        cx,
+                    );
+                    self.item_cache.remove(&id);
+                    self.refresh_items(cx);
+                    return;
+                }
+            }
         }
         let pending_tags = self.tag_input.read(cx).value().trim().to_owned();
         if !pending_tags.is_empty() {
-            self.tag_input
-                .update(cx, |s, cx| s.set_value("", window, cx));
-            for part in pending_tags.split([',', '，', ' ', '\t']) {
-                let clean = part.trim().trim_start_matches('#').trim();
-                if !clean.is_empty() {
-                    let _ = self.runtime.engine.add_item_tag(id, clean);
+            let clean_tags: Vec<String> = pending_tags
+                .split([',', '，', ' ', '\t'])
+                .map(|part| part.trim().trim_start_matches('#').trim())
+                .filter(|clean| !clean.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if !clean_tags.is_empty() {
+                if let Err(err) = self.runtime.engine.add_item_tags(id, clean_tags) {
+                    tracing::warn!(error = %err, "add tags from alias dialog failed");
+                    self.show_toast(
+                        crate::t!("tags.add_failed_toast", error = err.to_string()).into_owned(),
+                        cx,
+                    );
+                    self.item_cache.remove(&id);
+                    self.refresh_items(cx);
+                    return;
                 }
+                self.tag_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
             }
         }
         self.alias_editing_id = None;
@@ -219,6 +260,11 @@ impl HistoryPanel {
     ) {
         if let Err(err) = self.runtime.engine.assign_group(item_id, group_id) {
             tracing::warn!(error = %err, "assign group failed");
+            self.show_toast(
+                crate::t!("editor.save_failed_toast", error = err.to_string()).into_owned(),
+                cx,
+            );
+            return;
         }
         self.item_cache.remove(&item_id);
         self.refresh_items(cx);
@@ -433,8 +479,17 @@ impl HistoryPanel {
         self.refresh_items(cx);
 
         if paste_after {
-            let _ = self.runtime.execute_paste(saved_id, false, false);
-            (self.on_request)(PanelRequest::AfterPaste);
+            match self.runtime.execute_paste(saved_id, false, false) {
+                Ok(()) => (self.on_request)(PanelRequest::AfterPaste),
+                Err(err) => {
+                    tracing::warn!(error = %err, "paste after content edit failed");
+                    self.show_toast(
+                        crate::t!("preview.copy_failed_toast", error = err.to_string())
+                            .into_owned(),
+                        cx,
+                    );
+                }
+            }
         }
     }
 

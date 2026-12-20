@@ -426,7 +426,20 @@ impl SettingsView {
                                 cx,
                                 move || {
                                     let removed = engine.prune_retention()?;
-                                    let _ = engine.reclaim_disk_space();
+                                    match engine.reclaim_disk_space() {
+                                        Ok(outcome) if outcome.wal_checkpoint_busy => {
+                                            tracing::info!(
+                                                "post-prune WAL truncation deferred due to active reader"
+                                            );
+                                        }
+                                        Ok(_) => {}
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                error = %err,
+                                                "post-prune disk reclaim failed"
+                                            );
+                                        }
+                                    }
                                     let _ = crate::runtime::prune_transient_disk_caches(
                                         &data_dir,
                                         &updates_dir,
@@ -735,7 +748,20 @@ impl SettingsView {
                             cx,
                             move || {
                                 let purged = engine.purge_pending_eviction_now()?;
-                                let _ = engine.reclaim_disk_space();
+                                match engine.reclaim_disk_space() {
+                                    Ok(outcome) if outcome.wal_checkpoint_busy => {
+                                        tracing::info!(
+                                            "post-eviction-purge WAL truncation deferred due to active reader"
+                                        );
+                                    }
+                                    Ok(_) => {}
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            error = %err,
+                                            "post-eviction-purge disk reclaim failed"
+                                        );
+                                    }
+                                }
                                 Ok::<usize, cbx_model::ClipboardXError>(purged)
                             },
                             move |view, result, cx| {

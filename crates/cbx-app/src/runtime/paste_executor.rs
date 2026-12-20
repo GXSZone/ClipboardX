@@ -225,6 +225,7 @@ impl AppRuntime {
 
     /// Writes `id`'s payload to the OS clipboard respecting per-application paste rules, the global
     /// default-plain toggle, and `shift_held` XOR inversion, then queues Stage-2 verified paste.
+    #[must_use = "surface clipboard write failure to the user instead of dismissing silently"]
     pub fn execute_paste(
         &self,
         id: ClipItemId,
@@ -253,6 +254,7 @@ impl AppRuntime {
 
     /// Writes `id`'s canonical and same-OS native raw formats to the OS clipboard in a single
     /// lock acquisition with an explicit plain-text override.
+    #[must_use = "surface clipboard write failure to the user before showing copied feedback"]
     pub fn execute_paste_with_mode(
         &self,
         id: ClipItemId,
@@ -283,31 +285,30 @@ impl AppRuntime {
 
     /// Writes an ad-hoc plain-text string (such as extracted image OCR text or merged multi-select
     /// text) to the OS clipboard and queues Stage-2 verification + paste when `AutoPaste` is enabled.
-    pub fn execute_raw_text_paste(&self, plain: String) {
+    #[must_use = "handle raw text clipboard write failures before recording usage or dismissing"]
+    pub fn execute_raw_text_paste(&self, plain: String) -> Result<(), PlatformError> {
         let payload = ClipboardPayload::Text { plain };
-        if let Err(err) = self.write_clipboard_payload_checked(&payload) {
-            tracing::warn!(error = %err, "write raw text payload failed");
-            return;
-        }
+        self.write_clipboard_payload_checked(&payload)?;
         let cfg = self.snapshot_config();
         self.emit_paste_or_copy_sound_cue(&cfg, false);
         self.handle_auto_paste_dispatch(false, cfg.portable.paste_mode, "raw text auto-paste");
+        Ok(())
     }
 
     /// Writes an ad-hoc plain-text string to the OS clipboard without dispatching auto-paste.
-    pub fn execute_raw_text_copy_only(&self, plain: String) {
+    #[must_use = "handle raw text clipboard write failures before showing copied feedback"]
+    pub fn execute_raw_text_copy_only(&self, plain: String) -> Result<(), PlatformError> {
         let payload = ClipboardPayload::Text { plain };
-        if let Err(err) = self.write_clipboard_payload_checked(&payload) {
-            tracing::warn!(error = %err, "write raw text copy-only payload failed");
-            return;
-        }
+        self.write_clipboard_payload_checked(&payload)?;
         let cfg = self.snapshot_config();
         self.emit_paste_or_copy_sound_cue(&cfg, true);
+        Ok(())
     }
 
     /// Atomically writes sensitive vault text (password or TOTP code) to the OS clipboard with
     /// platform-standard confidential/history-exclusion markers, silent copy (no audio cue),
     /// and a 30-second auto-clear scrub if the clipboard content remains unchanged.
+    #[must_use = "surface confidential clipboard write failure (including fail-closed scrubber checks)"]
     pub fn write_vault_secret_to_clipboard(&self, secret: &str) -> Result<(), PlatformError> {
         self.host.write_confidential_text(secret)
     }
@@ -315,6 +316,7 @@ impl AppRuntime {
     /// Writes `payload` to the OS clipboard with internal loop-guard marking and plays
     /// [`SoundCue::CopyCaptured`] when `sound_on_copy` is enabled, unifying keyboard and mouse
     /// copy feedback across all panels, popups, and utility controls.
+    #[must_use = "handle clipboard write failures before showing copied feedback"]
     pub fn write_clipboard_with_copy_cue(
         &self,
         payload: &ClipboardPayload,
