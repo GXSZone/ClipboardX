@@ -191,6 +191,7 @@ impl HistoryPanel {
             }
             Err(err) => {
                 tracing::warn!(error = %err, "toggle favorite failed");
+                self.show_toast(err.to_string(), cx);
             }
         }
     }
@@ -201,10 +202,20 @@ impl HistoryPanel {
         is_top_pinned: bool,
         cx: &mut Context<'_, Self>,
     ) {
-        if is_top_pinned {
-            let _ = self.runtime.engine.unpin_item(id);
+        let result = if is_top_pinned {
+            self.runtime.engine.unpin_item(id).map(|_| ())
         } else {
-            let _ = self.runtime.engine.pin_item(id);
+            self.runtime.engine.pin_item(id).map(|_| ())
+        };
+        if let Err(err) = result {
+            tracing::warn!(
+                error = %err,
+                item_id = id.0,
+                is_top_pinned,
+                "toggle top pin failed"
+            );
+            self.show_toast(err.to_string(), cx);
+            return;
         }
         self.item_cache.remove(&id);
         self.refresh_items(cx);
@@ -217,10 +228,16 @@ impl HistoryPanel {
         direction: PinMoveDirection,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.runtime.engine.move_pinned_item(id, direction).is_ok() {
-            self.item_cache.clear();
-            self.refresh_items(cx);
-            self.select_clip_by_id(id, cx);
+        match self.runtime.engine.move_pinned_item(id, direction) {
+            Ok(_) => {
+                self.item_cache.clear();
+                self.refresh_items(cx);
+                self.select_clip_by_id(id, cx);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, item_id = id.0, "move pinned item failed");
+                self.show_toast(err.to_string(), cx);
+            }
         }
     }
 

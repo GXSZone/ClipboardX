@@ -428,8 +428,10 @@ fn discard_exact<R: Read>(reader: &mut R, mut remaining: u64) -> Result<(), Upda
 }
 
 /// Atomically replaces a paired `(target_primary, target_daemon)` installation with
-/// `(staged_primary, staged_daemon)` in two transactional phases (prepare permissions -> paired
-/// `.old` backups -> paired swap), rolling back both executables cleanly on any partial failure.
+/// `(staged_primary, staged_daemon)` while keeping both live launch paths continuously present
+/// on disk at every step (prepare permissions -> non-destructive `.old` snapshot backups ->
+/// atomic overwrite swap), rolling back the primary executable in place if installing the daemon
+/// fails.
 pub fn apply_atomic_dual_binary_replacement(
     staged_primary: &Path,
     staged_daemon: &Path,
@@ -458,15 +460,27 @@ pub fn apply_atomic_dual_binary_replacement(
             daemon_mode,
         },
         ensure_executable_permissions,
-        |from, to| fs::rename(from, to),
+        snapshot_live_binary_to_backup,
         |staged, target, mode| match fs::rename(staged, target) {
             Ok(()) => Ok(()),
             Err(_) => copy_then_atomic_rename(staged, target, mode),
         },
         |backup, target| fs::rename(backup, target),
-        |path| fs::remove_file(path),
+        |backup| fs::remove_file(backup),
     )?;
     Ok((primary_backup, daemon_backup))
+}
+
+/// Snapshots a live executable to its sibling `.old` backup path without ever unlinking or
+/// moving the live launch path. Prefers an instant zero-copy `hard_link` to the same inode and
+/// falls back to copying into a sibling temporary file followed by atomic rename when the
+/// underlying filesystem does not support hard links.
+fn snapshot_live_binary_to_backup(live: &Path, backup: &Path) -> io::Result<()> {
+    let _ = fs::remove_file(backup);
+    if fs::hard_link(live, backup).is_ok() {
+        return Ok(());
+    }
+    copy_then_atomic_rename(live, backup, existing_unix_mode(live))
 }
 
 fn validate_staged_binary_file(path: &Path, role: &str) -> Result<(), UpdaterError> {
@@ -500,95 +514,63 @@ struct DualSwapPaths<'a> {
 fn apply_atomic_dual_binary_replacement_with_ops(
     paths: DualSwapPaths<'_>,
     mut prepare_permissions: impl FnMut(&Path, Option<u32>) -> Result<(), UpdaterError>,
-    mut stage_backup: impl FnMut(&Path, &Path) -> io::Result<()>,
+    mut snapshot_backup: impl FnMut(&Path, &Path) -> io::Result<()>,
     mut install_replacement: impl FnMut(&Path, &Path, Option<u32>) -> io::Result<()>,
     mut restore_backup: impl FnMut(&Path, &Path) -> io::Result<()>,
-    mut remove_installed: impl FnMut(&Path) -> io::Result<()>,
+    mut cleanup_backup: impl FnMut(&Path) -> io::Result<()>,
 ) -> Result<(), UpdaterError> {
     // Verify and apply executable permissions on BOTH staged binaries before mutating live paths.
     prepare_permissions(paths.staged_primary, paths.primary_mode)?;
     prepare_permissions(paths.staged_daemon, paths.daemon_mode)?;
 
-    // Move both live binaries aside to `.old` backups before writing any replacement.
-    stage_backup(paths.target_primary, paths.primary_backup).map_err(|err| {
+    // Snapshot both live binaries to `.old` backups non-destructively so both normal launch paths
+    // remain continuously present on disk even if the process is terminated mid-update.
+    snapshot_backup(paths.target_primary, paths.primary_backup).map_err(|err| {
         UpdaterError::Install(format!(
-            "cannot move current primary executable aside (check folder write permissions): {err}"
+            "cannot snapshot current primary executable backup (check folder write permissions): {err}"
         ))
     })?;
-    if let Err(err) = stage_backup(paths.target_daemon, paths.daemon_backup) {
-        return match restore_backup(paths.primary_backup, paths.target_primary) {
-            Ok(()) => Err(UpdaterError::Install(format!(
-                "cannot move current daemon executable aside (restored primary executable): {err}"
-            ))),
-            Err(rb_err) => Err(UpdaterError::Install(format!(
-                "cannot move current daemon executable aside ({err}); rollback of primary from {} also failed ({rb_err})",
-                paths.primary_backup.display()
-            ))),
-        };
+    if let Err(err) = snapshot_backup(paths.target_daemon, paths.daemon_backup) {
+        let _ = cleanup_backup(paths.primary_backup);
+        return Err(UpdaterError::Install(format!(
+            "cannot snapshot current daemon executable backup (live executables unchanged): {err}"
+        )));
     }
 
-    // Install the updated primary executable; roll back both backups on failure.
+    // Atomically overwrite the primary executable in place. If this fails, both live executables
+    // are untouched so we only discard the `.old` snapshots.
     if let Err(err) = install_replacement(
         paths.staged_primary,
         paths.target_primary,
         paths.primary_mode,
     ) {
-        let rb_daemon = restore_backup(paths.daemon_backup, paths.target_daemon);
-        let rb_primary = restore_backup(paths.primary_backup, paths.target_primary);
-        return Err(format_dual_rollback_error(
-            "failed to install updated primary binary",
-            &err,
-            &paths,
-            rb_primary,
-            rb_daemon,
-        ));
+        let _ = cleanup_backup(paths.primary_backup);
+        let _ = cleanup_backup(paths.daemon_backup);
+        return Err(UpdaterError::Install(format!(
+            "failed to install updated primary binary (live executables unchanged): {err}"
+        )));
     }
 
-    // Install the updated daemon executable; on failure remove the newly installed
-    // primary binary and restore both `.old` backups so the pair stays version-locked.
+    // Atomically overwrite the daemon executable in place. If this fails, atomically rename
+    // `primary_backup` back over `target_primary` without unlinking `target_primary` first so
+    // both launch paths remain continuously present and version-locked on the previous release.
     if let Err(err) =
         install_replacement(paths.staged_daemon, paths.target_daemon, paths.daemon_mode)
     {
-        let _ = remove_installed(paths.target_primary);
         let rb_primary = restore_backup(paths.primary_backup, paths.target_primary);
-        let rb_daemon = restore_backup(paths.daemon_backup, paths.target_daemon);
-        return Err(format_dual_rollback_error(
-            "failed to install updated daemon binary",
-            &err,
-            &paths,
-            rb_primary,
-            rb_daemon,
-        ));
+        let _ = cleanup_backup(paths.daemon_backup);
+        return match rb_primary {
+            Ok(()) => Err(UpdaterError::Install(format!(
+                "failed to install updated daemon binary (restored previous primary executable; daemon unchanged): {err}"
+            ))),
+            Err(rb_err) => Err(UpdaterError::Install(format!(
+                "failed to install updated daemon binary ({err}); primary rollback from {} also failed ({rb_err})",
+                paths.primary_backup.display()
+            ))),
+        };
     }
 
     Ok(())
-}
-
-fn format_dual_rollback_error(
-    stage_msg: &str,
-    install_err: &io::Error,
-    paths: &DualSwapPaths<'_>,
-    rb_primary: io::Result<()>,
-    rb_daemon: io::Result<()>,
-) -> UpdaterError {
-    match (rb_primary, rb_daemon) {
-        (Ok(()), Ok(())) => UpdaterError::Install(format!(
-            "{stage_msg} (restored both previous executables): {install_err}"
-        )),
-        (Err(ep), Ok(())) => UpdaterError::Install(format!(
-            "{stage_msg} ({install_err}); daemon restored, but primary rollback from {} failed ({ep})",
-            paths.primary_backup.display()
-        )),
-        (Ok(()), Err(ed)) => UpdaterError::Install(format!(
-            "{stage_msg} ({install_err}); primary restored, but daemon rollback from {} failed ({ed})",
-            paths.daemon_backup.display()
-        )),
-        (Err(ep), Err(ed)) => UpdaterError::Install(format!(
-            "{stage_msg} ({install_err}); rollback failed for primary ({}: {ep}) and daemon ({}: {ed})",
-            paths.primary_backup.display(),
-            paths.daemon_backup.display()
-        )),
-    }
 }
 
 #[cfg(test)]
@@ -768,6 +750,85 @@ mod tests {
     }
 
     #[test]
+    fn counterexample_dual_binary_swap_never_removes_live_paths_before_replacement() {
+        let root = make_dual_tar_test_dir("dual-crash-window");
+        let target_ui = root.join("clipboardx");
+        let target_daemon = root.join("clipboardx-daemon");
+        let staged_ui = root.join("staged-ui");
+        let staged_daemon = root.join("staged-daemon");
+        let backup_ui = backup_path_for(&target_ui);
+        let backup_daemon = backup_path_for(&target_daemon);
+
+        assert!(fs::write(&target_ui, b"UI-V1").is_ok());
+        assert!(fs::write(&target_daemon, b"DAEMON-V1").is_ok());
+        assert!(fs::write(&staged_ui, b"UI-V2").is_ok());
+        assert!(fs::write(&staged_daemon, b"DAEMON-V2").is_ok());
+
+        // Simulate abrupt termination right after both `.old` snapshots complete and before the
+        // first replacement begins: both live launch paths must still exist with V1 intact.
+        let snapshot_count = std::cell::Cell::new(0usize);
+        let aborted = apply_atomic_dual_binary_replacement_with_ops(
+            DualSwapPaths {
+                staged_primary: &staged_ui,
+                staged_daemon: &staged_daemon,
+                target_primary: &target_ui,
+                target_daemon: &target_daemon,
+                primary_backup: &backup_ui,
+                daemon_backup: &backup_daemon,
+                primary_mode: None,
+                daemon_mode: None,
+            },
+            |_, _| Ok(()),
+            |live, backup| {
+                snapshot_live_binary_to_backup(live, backup)?;
+                let n = snapshot_count.get() + 1;
+                snapshot_count.set(n);
+                assert!(
+                    target_ui.is_file() && target_daemon.is_file(),
+                    "both live launch paths must remain present immediately after backup #{n}"
+                );
+                Ok(())
+            },
+            |_, _, _| {
+                assert_eq!(snapshot_count.get(), 2);
+                assert_eq!(
+                    fs::read(&target_ui).ok().as_deref(),
+                    Some(b"UI-V1".as_slice())
+                );
+                assert_eq!(
+                    fs::read(&target_daemon).ok().as_deref(),
+                    Some(b"DAEMON-V1".as_slice())
+                );
+                assert_eq!(
+                    fs::read(&backup_ui).ok().as_deref(),
+                    Some(b"UI-V1".as_slice())
+                );
+                assert_eq!(
+                    fs::read(&backup_daemon).ok().as_deref(),
+                    Some(b"DAEMON-V1".as_slice())
+                );
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "simulated crash before primary overwrite",
+                ))
+            },
+            |backup, target| fs::rename(backup, target),
+            |backup| fs::remove_file(backup),
+        );
+        assert!(aborted.is_err());
+        assert_eq!(
+            fs::read(&target_ui).ok().as_deref(),
+            Some(b"UI-V1".as_slice())
+        );
+        assert_eq!(
+            fs::read(&target_daemon).ok().as_deref(),
+            Some(b"DAEMON-V1".as_slice())
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn counterexample_dual_binary_swap_rolls_back_both_when_second_install_fails() {
         let root = make_dual_tar_test_dir("dual-rollback");
         let target_ui = root.join("clipboardx");
@@ -795,7 +856,7 @@ mod tests {
                 daemon_mode: None,
             },
             |_, _| Ok(()),
-            |from, to| fs::rename(from, to),
+            snapshot_live_binary_to_backup,
             |staged, target, _| {
                 install_calls += 1;
                 if install_calls == 2 {
@@ -807,12 +868,21 @@ mod tests {
                     fs::rename(staged, target)
                 }
             },
-            |backup, target| fs::rename(backup, target),
-            |path| fs::remove_file(path),
+            |backup, target| {
+                assert!(
+                    target.is_file(),
+                    "rollback must overwrite target atomically without unlinking it first"
+                );
+                fs::rename(backup, target)
+            },
+            |backup| fs::remove_file(backup),
         );
         assert!(err.is_err());
         let msg = format!("{err:?}");
-        assert!(msg.contains("restored both previous executables"), "{msg}");
+        assert!(
+            msg.contains("restored previous primary executable"),
+            "{msg}"
+        );
         assert_eq!(
             fs::read(&target_ui).ok().as_deref(),
             Some(b"UI-V1".as_slice())
@@ -840,6 +910,7 @@ mod tests {
         assert!(fs::write(&staged_ui, b"UI-V2").is_ok());
         assert!(fs::write(&staged_daemon, b"DAEMON-V2").is_ok());
 
+        let mut install_calls = 0usize;
         let err = apply_atomic_dual_binary_replacement_with_ops(
             DualSwapPaths {
                 staged_primary: &staged_ui,
@@ -852,20 +923,27 @@ mod tests {
                 daemon_mode: None,
             },
             |_, _| Ok(()),
-            |from, to| fs::rename(from, to),
-            |_, _, _| Err(io::Error::other("simulated primary install failure")),
+            snapshot_live_binary_to_backup,
+            |staged, target, _| {
+                install_calls += 1;
+                if install_calls == 1 {
+                    fs::rename(staged, target)
+                } else {
+                    Err(io::Error::other("simulated daemon install failure"))
+                }
+            },
             |_, _| {
                 Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "rollback denied",
                 ))
             },
-            |path| fs::remove_file(path),
+            |backup| fs::remove_file(backup),
         );
         let msg = format!("{err:?}");
-        assert!(msg.contains("rollback failed"), "{msg}");
+        assert!(msg.contains("primary rollback from"), "{msg}");
         assert!(msg.contains("clipboardx.old"), "{msg}");
-        assert!(msg.contains("clipboardx-daemon.old"), "{msg}");
+        assert!(msg.contains("rollback denied"), "{msg}");
 
         let _ = fs::remove_dir_all(&root);
     }

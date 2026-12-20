@@ -686,17 +686,22 @@ impl SettingsView {
                     false,
                     s,
                     cx.listener(move |this, _, _, cx| {
-                        let restored = rt_restore
-                            .engine
-                            .restore_all_pending_eviction()
-                            .unwrap_or(0);
-                        let _ = rt_restore.engine.sync_barrier();
-                        let msg =
-                            crate::t!("settings.storage.eviction_restored_msg", count = restored)
-                                .into_owned();
-                        this.refresh_tab_metrics(SettingsTab::StorageBackup);
-                        rt_restore.notify_ui(UiEvent::HistoryUpdated);
-                        this.set_storage_feedback(msg, false, false, cx);
+                        let engine = rt_restore.engine.clone();
+                        let rt_done = Rc::clone(&rt_restore);
+                        this.run_settings_background_job(
+                            cx,
+                            move || {
+                                let restored = engine.restore_all_pending_eviction()?;
+                                let _ = engine.sync_barrier();
+                                Ok::<usize, cbx_model::ClipboardXError>(restored)
+                            },
+                            move |view, result, cx| {
+                                view.refresh_tab_metrics(SettingsTab::StorageBackup);
+                                rt_done.notify_ui(UiEvent::HistoryUpdated);
+                                let (msg, is_error) = format_eviction_restore_feedback(result);
+                                view.set_storage_feedback(msg, is_error, false, cx);
+                            },
+                        );
                     }),
                 ))
                 .child(card_action_btn(
@@ -1186,6 +1191,18 @@ fn format_thousands_u64(n: u64) -> String {
     out.chars().rev().collect()
 }
 
+fn format_eviction_restore_feedback(
+    result: Result<usize, cbx_model::ClipboardXError>,
+) -> (String, bool) {
+    match result {
+        Ok(restored) => (
+            crate::t!("settings.storage.eviction_restored_msg", count = restored).into_owned(),
+            false,
+        ),
+        Err(err) => (err.to_string(), true),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1259,5 +1276,19 @@ mod tests {
                 assert!(!msg.trim().is_empty());
             }
         }
+    }
+
+    #[test]
+    fn counterexample_eviction_restore_error_surfaces_error_instead_of_zero_restored() {
+        let err = cbx_model::ClipboardXError::Storage(cbx_model::StorageError::Database(
+            "database is locked".to_owned(),
+        ));
+        let (msg, is_error) = format_eviction_restore_feedback(Err(err));
+        assert!(is_error);
+        assert!(msg.contains("database is locked"), "{msg}");
+
+        let (ok_msg, ok_is_error) = format_eviction_restore_feedback(Ok(3));
+        assert!(!ok_is_error);
+        assert!(ok_msg.contains('3'), "{ok_msg}");
     }
 }
