@@ -10,6 +10,20 @@ use cbx_platform_shared::{
     normalize_html_for_clipboard_write,
 };
 
+/// Terminal reason reported when a native Wayland data-control watcher thread exits.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeWatchExitReason {
+    /// Stopped explicitly by the caller via `stop()` / `Drop`.
+    Stopped,
+    /// Compositor revoked the data-control device via `finished` event.
+    Finished,
+    /// Wayland socket hangup, read error, or `poll(2)` I/O failure.
+    SocketError,
+    /// Wayland wire framing error or `wl_display.error` protocol abort.
+    ProtocolError,
+}
+
 /// Builds the complete ordered MIME -> bytes table to offer atomically on a single Wayland
 /// data-control source, including `x-kde-passwordManagerHint` when `confidential` is `true`.
 pub fn build_wayland_source_mime_entries(
