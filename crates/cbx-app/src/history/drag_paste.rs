@@ -343,20 +343,40 @@ pub(crate) fn build_native_drag_badge(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FilteredDraggablePaths {
+    existing: Vec<PathBuf>,
+    missing_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PreparedNativeDrag {
+    data: NativeDragData,
+    badge: NativeDragBadgeVisual,
+    missing_file_count: usize,
+}
+
 /// Filters file paths for native drag-out, retaining remote UNC paths without synchronous
 /// SMB `exists()` probes so dragging a network share entry never stalls the UI thread.
-fn filter_draggable_file_paths(raw_paths: Vec<String>) -> Vec<PathBuf> {
-    raw_paths
-        .into_iter()
-        .filter_map(|raw| {
-            if cbx_platform_shared::is_network_unc_path(&raw) {
-                Some(PathBuf::from(raw))
+fn filter_draggable_file_paths(raw_paths: Vec<String>) -> FilteredDraggablePaths {
+    let mut existing = Vec::with_capacity(raw_paths.len());
+    let mut missing_count = 0_usize;
+    for raw in raw_paths {
+        if cbx_platform_shared::is_network_unc_path(&raw) {
+            existing.push(PathBuf::from(raw));
+        } else {
+            let p = PathBuf::from(raw);
+            if p.exists() {
+                existing.push(p);
             } else {
-                let p = PathBuf::from(raw);
-                p.exists().then_some(p)
+                missing_count = missing_count.saturating_add(1);
             }
-        })
-        .collect()
+        }
+    }
+    FilteredDraggablePaths {
+        existing,
+        missing_count,
+    }
 }
 
 impl HistoryPanel {
@@ -367,10 +387,7 @@ impl HistoryPanel {
             .count()
     }
 
-    pub(super) fn build_native_drag_payload(
-        &self,
-        id: ClipItemId,
-    ) -> Option<(NativeDragData, NativeDragBadgeVisual)> {
+    pub(super) fn build_native_drag_payload(&self, id: ClipItemId) -> Option<PreparedNativeDrag> {
         let item = self.runtime.engine.load_cold_clip(id).ok()?;
         let badge = build_native_drag_badge(
             item.summary.kind,
@@ -380,13 +397,15 @@ impl HistoryPanel {
             &item.summary.meta_json,
             &self.palette,
         );
+        let mut missing_file_count = 0_usize;
         let data = match item.summary.kind {
             ClipKind::Files => {
-                let existing = filter_draggable_file_paths(extract_file_paths_from_item(&item));
-                if existing.is_empty() {
+                let filtered = filter_draggable_file_paths(extract_file_paths_from_item(&item));
+                missing_file_count = filtered.missing_count;
+                if filtered.existing.is_empty() {
                     NativeDragData::Text(item.full_text)
                 } else {
-                    NativeDragData::Files(existing)
+                    NativeDragData::Files(filtered.existing)
                 }
             }
             ClipKind::Image => {
@@ -399,7 +418,11 @@ impl HistoryPanel {
             }
             ClipKind::Text | ClipKind::RichText => NativeDragData::Text(item.full_text),
         };
-        Some((data, badge))
+        Some(PreparedNativeDrag {
+            data,
+            badge,
+            missing_file_count,
+        })
     }
 
     pub(super) fn launch_native_drag_for_clip(
@@ -414,11 +437,21 @@ impl HistoryPanel {
             cx.notify();
             return;
         };
-        let Some((drag_data, badge)) = self.build_native_drag_payload(id) else {
+        let Some(prepared) = self.build_native_drag_payload(id) else {
             drop(guard);
             cx.notify();
             return;
         };
+        if prepared.missing_file_count > 0 {
+            self.show_toast(
+                crate::t!(
+                    "toast.drag_skipped_missing_files",
+                    count = prepared.missing_file_count
+                )
+                .into_owned(),
+                cx,
+            );
+        }
         let drag_backend = Arc::clone(&self.runtime.platform.drag);
         let runtime_for_drag = std::rc::Rc::clone(&self.runtime);
         cx.notify();
@@ -427,11 +460,20 @@ impl HistoryPanel {
         cx.foreground_executor()
             .spawn(async move {
                 let _guard = guard;
-                if drag_backend.start_native_drag_with_badge(&drag_data, Some(&badge))
+                if drag_backend.start_native_drag_with_badge(&prepared.data, Some(&prepared.badge))
                     == NativeDragOutcome::Dropped
                 {
                     runtime_for_drag.commit_clip_usage(id);
                     runtime_for_drag.emit_paste_sound_cue_if_enabled();
+                    if prepared.missing_file_count > 0 {
+                        runtime_for_drag.push_toast(
+                            crate::t!(
+                                "toast.drag_skipped_missing_files",
+                                count = prepared.missing_file_count
+                            )
+                            .into_owned(),
+                        );
+                    }
                 }
             })
             .detach();
@@ -753,8 +795,62 @@ mod tests {
             r"C:\nonexistent_cbx_drag_test_998877\missing.pdf".to_owned(),
         ]);
         assert_eq!(
-            filtered,
+            filtered.existing,
             vec![PathBuf::from(r"\\nas-offline\share\spec.pdf")]
         );
+        assert_eq!(filtered.missing_count, 1);
+    }
+
+    #[test]
+    fn counterexample_draggable_file_filter_reports_partial_missing_local_files() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("cbx_drag_missing_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let present = tmp_dir.join("present.txt");
+        let missing = tmp_dir.join("removed.txt");
+        assert!(std::fs::write(&present, b"ok").is_ok());
+        let _ = std::fs::remove_file(&missing);
+
+        let filtered = filter_draggable_file_paths(vec![
+            present.to_string_lossy().into_owned(),
+            missing.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!(filtered.existing, vec![present.clone()]);
+        assert_eq!(filtered.missing_count, 1);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn property_draggable_file_filter_conserves_total_path_count() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("cbx_drag_prop_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let real_a = tmp_dir.join("a.txt");
+        let real_b = tmp_dir.join("b.txt");
+        assert!(std::fs::write(&real_a, b"a").is_ok());
+        assert!(std::fs::write(&real_b, b"b").is_ok());
+
+        let pool = [
+            real_a.to_string_lossy().into_owned(),
+            real_b.to_string_lossy().into_owned(),
+            tmp_dir.join("gone-1.txt").to_string_lossy().into_owned(),
+            tmp_dir.join("gone-2.txt").to_string_lossy().into_owned(),
+            r"\\server\share\remote.bin".to_owned(),
+        ];
+
+        for mask in 0..(1_usize << pool.len()) {
+            let input: Vec<String> = pool
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| ((mask >> *i) & 1) == 1)
+                .map(|(_, p)| p.clone())
+                .collect();
+            let total = input.len();
+            let filtered = filter_draggable_file_paths(input);
+            assert_eq!(filtered.existing.len() + filtered.missing_count, total);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

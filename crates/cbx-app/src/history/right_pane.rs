@@ -298,10 +298,23 @@ impl HistoryPanel {
                     return;
                 }
                 let payload = ClipboardPayload::Text { plain: text };
-                let _ = runtime_snippet.write_clipboard_with_copy_cue(&payload);
-                let _ = weak_snippet.update(cx, |panel, cx| {
-                    panel.record_copied_feedback(key.to_string(), cx);
-                });
+                match runtime_snippet.write_clipboard_with_copy_cue(&payload) {
+                    Ok(()) => {
+                        let _ = weak_snippet.update(cx, |panel, cx| {
+                            panel.record_copied_feedback(key.to_string(), cx);
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "preview snippet clipboard write failed");
+                        let _ = weak_snippet.update(cx, |panel, cx| {
+                            panel.show_toast(
+                                crate::t!("preview.copy_failed_toast", error = err.to_string())
+                                    .into_owned(),
+                                cx,
+                            );
+                        });
+                    }
+                }
             }),
             on_open_url: Rc::new(move |url| {
                 if was_blind_drag_consumed() {
