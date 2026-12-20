@@ -1081,6 +1081,24 @@ fn property_idle_sync_skips_manifest_rewrites_and_many_batches_compact_losslessl
 #[test]
 fn counterexample_steady_state_cached_sync_uses_single_propfind_and_zero_repeat_argon2()
 -> TestResult {
+    // The derivation counter is process-wide. Only this fixture should update it while measured.
+    const ISOLATED: &str = "CBX_STEADY_STATE_COUNTER_ISOLATED";
+    if std::env::var_os(ISOLATED).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "counterexample_steady_state_cached_sync_uses_single_propfind_and_zero_repeat_argon2",
+            ])
+            .env(ISOLATED, "1")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return Ok(());
+    }
     let dir_a = TempDirGuard::new("fast_a")?;
     let dir_b = TempDirGuard::new("fast_b")?;
     let store_a = open_device_store(&dir_a)?;
