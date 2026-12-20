@@ -834,6 +834,18 @@ mod tests {
             0,
             "failed group assignment must roll back clip row insertion"
         );
+
+        let valid_group = store.taxonomy().create_group("Engineering", 6_000)?;
+        let created_id = create_text_item(
+            &store,
+            "atomic note with alias and group",
+            "Design Doc",
+            Some(valid_group),
+        )?;
+        let saved = store.clips().get_item(created_id)?;
+        assert_eq!(saved.summary.alias, "Design Doc");
+        assert_eq!(saved.summary.group_id, Some(valid_group));
+
         let _ = fs::remove_dir_all(dir);
         Ok(())
     }

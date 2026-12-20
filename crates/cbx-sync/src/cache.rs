@@ -38,20 +38,33 @@ pub struct CachedNodeFingerprint {
 }
 
 impl CachedNodeFingerprint {
-    /// Returns `true` when at least one server-supplied change fingerprint field is populated.
+    /// Returns `true` when at least one RFC 9110 §8.8 HTTP validator (`ETag` or `Last-Modified`)
+    /// is populated. `Content-Length` alone is never a change validator because distinct encrypted
+    /// manifests may share the exact same byte length.
     pub fn has_any_signal(&self) -> bool {
-        self.etag.is_some() || self.last_modified.is_some() || self.content_length.is_some()
+        self.etag.is_some() || self.last_modified.is_some()
     }
 
-    /// Returns `true` when both fingerprints carry signals and every present field matches.
+    /// Returns `true` only when both fingerprints carry an RFC 9110 validator (`ETag` or
+    /// `Last-Modified`) and every present field matches without contradiction.
     pub fn matches(&self, other: &Self) -> bool {
         if !self.has_any_signal() || !other.has_any_signal() {
             return false;
         }
         if let (Some(a), Some(b)) = (&self.etag, &other.etag) {
-            return a == b;
+            if a != b {
+                return false;
+            }
+            if let (Some(len_a), Some(len_b)) = (self.content_length, other.content_length)
+                && len_a != len_b
+            {
+                return false;
+            }
+            return true;
         }
-        self.etag == other.etag
+        self.etag.is_none()
+            && other.etag.is_none()
+            && self.last_modified.is_some()
             && self.last_modified == other.last_modified
             && self.content_length == other.content_length
     }
@@ -437,5 +450,42 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn counterexample_content_length_alone_never_matches_or_skips_manifest_get() {
+        let len_only_a = CachedNodeFingerprint {
+            etag: None,
+            last_modified: None,
+            content_length: Some(512),
+        };
+        let len_only_b = CachedNodeFingerprint {
+            etag: None,
+            last_modified: None,
+            content_length: Some(512),
+        };
+        assert!(!len_only_a.has_any_signal());
+        assert!(!len_only_a.matches(&len_only_b));
+
+        let with_etag_a = CachedNodeFingerprint {
+            etag: Some("\"v1\"".to_owned()),
+            last_modified: None,
+            content_length: Some(512),
+        };
+        let with_etag_b = CachedNodeFingerprint {
+            etag: Some("\"v1\"".to_owned()),
+            last_modified: None,
+            content_length: Some(512),
+        };
+        assert!(with_etag_a.has_any_signal());
+        assert!(with_etag_a.matches(&with_etag_b));
+
+        let with_lm = CachedNodeFingerprint {
+            etag: None,
+            last_modified: Some("Sun, 20 Dec 2026 12:00:00 GMT".to_owned()),
+            content_length: Some(512),
+        };
+        assert!(with_lm.matches(&with_lm));
+        assert!(!with_lm.matches(&with_etag_a));
     }
 }

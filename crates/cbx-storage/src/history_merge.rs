@@ -425,11 +425,9 @@ impl ClipRepo<'_> {
                 }
                 if let Some(gid) = group_id {
                     let group_exists: Option<i64> = tx
-                        .query_row(
-                            "SELECT id FROM clip_groups WHERE id = ?1",
-                            params![gid.0],
-                            |r| r.get(0),
-                        )
+                        .query_row("SELECT id FROM groups WHERE id = ?1", params![gid.0], |r| {
+                            r.get(0)
+                        })
                         .optional()
                         .map_err(|err| {
                             StorageError::Database(format!("verify group existence failed: {err}"))

@@ -67,7 +67,7 @@ impl SyncOplogRepo<'_> {
         let _ = self.0.hlc_clock().observe_remote(remote_ts, now_ms);
 
         if let Some(ref group_op) = event.group_op {
-            return self.apply_remote_group_op(group_op, now_ms);
+            return self.apply_remote_group_op(group_op, &canonical_remote_hlc, now_ms);
         }
 
         if event.op_kind == SyncOpKind::Tombstone {
@@ -418,8 +418,11 @@ impl SyncOplogRepo<'_> {
     fn apply_remote_group_op(
         &self,
         group_op: &SyncGroupOp,
+        remote_hlc: &str,
         now_ms: i64,
     ) -> Result<bool, StorageError> {
+        use crate::history_maintenance::{group_clock_allows_tx, record_group_clock_tx};
+
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -428,12 +431,17 @@ impl SyncOplogRepo<'_> {
         let changed = match group_op {
             SyncGroupOp::Create { name } => {
                 let clean = validate_group_name(name)?;
-                tx.execute(
-                    "INSERT OR IGNORE INTO groups (name, created_at) VALUES (?1, ?2)",
-                    params![clean, now_ms],
-                )
-                .map_err(|err| StorageError::Database(format!("remote group create: {err}")))?
-                    > 0
+                if !group_clock_allows_tx(&tx, clean, remote_hlc)? {
+                    false
+                } else {
+                    record_group_clock_tx(&tx, clean, remote_hlc, false)?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO groups (name, created_at) VALUES (?1, ?2)",
+                        params![clean, now_ms],
+                    )
+                    .map_err(|err| StorageError::Database(format!("remote group create: {err}")))?
+                        > 0
+                }
             }
             SyncGroupOp::Rename { from_name, to_name } => {
                 let clean_from = validate_group_name(from_name)?;
@@ -441,98 +449,142 @@ impl SyncOplogRepo<'_> {
                 if clean_from == clean_to {
                     false
                 } else {
-                    let from_id: Option<i64> = tx
-                        .query_row(
-                            "SELECT id FROM groups WHERE name = ?1",
-                            params![clean_from],
-                            |r| r.get(0),
-                        )
-                        .optional()
-                        .map_err(|err| {
-                            StorageError::Database(format!(
-                                "remote group rename lookup from: {err}"
-                            ))
-                        })?;
-                    let to_id: Option<i64> = tx
-                        .query_row(
-                            "SELECT id FROM groups WHERE name = ?1",
-                            params![clean_to],
-                            |r| r.get(0),
-                        )
-                        .optional()
-                        .map_err(|err| {
-                            StorageError::Database(format!("remote group rename lookup to: {err}"))
-                        })?;
-
-                    match (from_id, to_id) {
-                        (Some(src), Some(dst)) if src != dst => {
-                            tx.execute(
-                                "UPDATE clip_items SET group_id = ?1 WHERE group_id = ?2",
-                                params![dst, src],
+                    let allow_from = group_clock_allows_tx(&tx, clean_from, remote_hlc)?;
+                    let allow_to = group_clock_allows_tx(&tx, clean_to, remote_hlc)?;
+                    if !allow_from && !allow_to {
+                        false
+                    } else {
+                        let from_id: Option<i64> = tx
+                            .query_row(
+                                "SELECT id FROM groups WHERE name = ?1",
+                                params![clean_from],
+                                |r| r.get(0),
                             )
-                            .map_err(|err| {
-                                StorageError::Database(format!("remote group merge items: {err}"))
-                            })?;
-                            tx.execute("DELETE FROM groups WHERE id = ?1", params![src])
-                                .map_err(|err| {
-                                    StorageError::Database(format!(
-                                        "remote group delete merged old name: {err}"
-                                    ))
-                                })?;
-                            true
-                        }
-                        (Some(src), None) => {
-                            tx.execute(
-                                "UPDATE groups SET name = ?1 WHERE id = ?2",
-                                params![clean_to, src],
-                            )
-                            .map_err(|err| {
-                                StorageError::Database(format!("remote group rename update: {err}"))
-                            })?;
-                            true
-                        }
-                        (None, None) => {
-                            tx.execute(
-                                "INSERT OR IGNORE INTO groups (name, created_at) VALUES (?1, ?2)",
-                                params![clean_to, now_ms],
-                            )
+                            .optional()
                             .map_err(|err| {
                                 StorageError::Database(format!(
-                                    "remote group rename ensure target: {err}"
+                                    "remote group rename lookup from: {err}"
                                 ))
-                            })? > 0
+                            })?;
+                        let to_id: Option<i64> = tx
+                            .query_row(
+                                "SELECT id FROM groups WHERE name = ?1",
+                                params![clean_to],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .map_err(|err| {
+                                StorageError::Database(format!(
+                                    "remote group rename lookup to: {err}"
+                                ))
+                            })?;
+
+                        if allow_from {
+                            record_group_clock_tx(&tx, clean_from, remote_hlc, true)?;
                         }
-                        _ => false,
+                        if allow_to {
+                            record_group_clock_tx(&tx, clean_to, remote_hlc, false)?;
+                        }
+
+                        match (allow_from, allow_to, from_id, to_id) {
+                            (true, true, Some(src), Some(dst)) if src != dst => {
+                                tx.execute(
+                                    "UPDATE clip_items SET group_id = ?1 WHERE group_id = ?2",
+                                    params![dst, src],
+                                )
+                                .map_err(|err| {
+                                    StorageError::Database(format!(
+                                        "remote group merge items: {err}"
+                                    ))
+                                })?;
+                                tx.execute("DELETE FROM groups WHERE id = ?1", params![src])
+                                    .map_err(|err| {
+                                        StorageError::Database(format!(
+                                            "remote group delete merged old name: {err}"
+                                        ))
+                                    })?;
+                                true
+                            }
+                            (true, true, Some(src), None) => {
+                                tx.execute(
+                                    "UPDATE groups SET name = ?1 WHERE id = ?2",
+                                    params![clean_to, src],
+                                )
+                                .map_err(|err| {
+                                    StorageError::Database(format!(
+                                        "remote group rename update: {err}"
+                                    ))
+                                })?;
+                                true
+                            }
+                            (_, true, _, None) => {
+                                tx.execute(
+                                    "INSERT OR IGNORE INTO groups (name, created_at) VALUES (?1, ?2)",
+                                    params![clean_to, now_ms],
+                                )
+                                .map_err(|err| {
+                                    StorageError::Database(format!(
+                                        "remote group rename ensure target: {err}"
+                                    ))
+                                })? > 0
+                            }
+                            (true, false, Some(src), _) => {
+                                tx.execute(
+                                    "UPDATE clip_items SET group_id = NULL WHERE group_id = ?1",
+                                    params![src],
+                                )
+                                .map_err(|err| {
+                                    StorageError::Database(format!(
+                                        "remote group rename ungroup stale source: {err}"
+                                    ))
+                                })?;
+                                tx.execute("DELETE FROM groups WHERE id = ?1", params![src])
+                                    .map_err(|err| {
+                                        StorageError::Database(format!(
+                                            "remote group delete stale source: {err}"
+                                        ))
+                                    })?;
+                                true
+                            }
+                            _ => false,
+                        }
                     }
                 }
             }
             SyncGroupOp::Delete { name } => {
                 let clean = validate_group_name(name)?;
-                let target_id: Option<i64> = tx
-                    .query_row(
-                        "SELECT id FROM groups WHERE name = ?1",
-                        params![clean],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|err| {
-                        StorageError::Database(format!("remote group delete lookup: {err}"))
-                    })?;
-                if let Some(gid) = target_id {
-                    tx.execute(
-                        "UPDATE clip_items SET group_id = NULL WHERE group_id = ?1",
-                        params![gid],
-                    )
-                    .map_err(|err| {
-                        StorageError::Database(format!("remote group delete ungroup items: {err}"))
-                    })?;
-                    tx.execute("DELETE FROM groups WHERE id = ?1", params![gid])
-                        .map_err(|err| {
-                            StorageError::Database(format!("remote group delete row: {err}"))
-                        })?;
-                    true
-                } else {
+                if !group_clock_allows_tx(&tx, clean, remote_hlc)? {
                     false
+                } else {
+                    record_group_clock_tx(&tx, clean, remote_hlc, true)?;
+                    let target_id: Option<i64> = tx
+                        .query_row(
+                            "SELECT id FROM groups WHERE name = ?1",
+                            params![clean],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|err| {
+                            StorageError::Database(format!("remote group delete lookup: {err}"))
+                        })?;
+                    if let Some(gid) = target_id {
+                        tx.execute(
+                            "UPDATE clip_items SET group_id = NULL WHERE group_id = ?1",
+                            params![gid],
+                        )
+                        .map_err(|err| {
+                            StorageError::Database(format!(
+                                "remote group delete ungroup items: {err}"
+                            ))
+                        })?;
+                        tx.execute("DELETE FROM groups WHERE id = ?1", params![gid])
+                            .map_err(|err| {
+                                StorageError::Database(format!("remote group delete row: {err}"))
+                            })?;
+                        true
+                    } else {
+                        false
+                    }
                 }
             }
         };
@@ -785,4 +837,169 @@ fn tombstone_item_silent_tx(
     .map_err(|err| StorageError::Database(format!("silent tombstone update row: {err}")))?;
 
     Ok(blobs.into_iter().collect())
+}
+
+#[cfg(test)]
+mod group_lww_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use cbx_model::HlcClock;
+
+    use super::*;
+    use crate::{BlobStore, HistoryStore};
+
+    fn open_temp_store(
+        tag: &str,
+    ) -> Result<(std::path::PathBuf, HistoryStore), Box<dyn std::error::Error>> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cbx_group_lww_{tag}_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let blobs = Arc::new(BlobStore::new(dir.join("blobs"))?);
+        let store = HistoryStore::open(&dir.join("history.db"), blobs)?;
+        Ok((dir, store))
+    }
+
+    fn make_group_event(uuid: &str, hlc: &str, op: SyncGroupOp) -> SyncBatchEvent {
+        SyncBatchEvent {
+            sync_uuid: uuid.to_owned(),
+            op_kind: SyncOpKind::Metadata,
+            hlc_clock: hlc.to_owned(),
+            created_at_ms: 1_000,
+            clip: None,
+            group_op: Some(op),
+        }
+    }
+
+    #[test]
+    fn counterexample_out_of_order_group_delete_and_recreate_converge_identically()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (dir_a, store_a) = open_temp_store("order_a")?;
+        let (dir_b, store_b) = open_temp_store("order_b")?;
+
+        // Both replicas start with the same group "Work" created at t = 1_000.
+        store_a.taxonomy().create_group("Work", 1_000)?;
+        store_b.taxonomy().create_group("Work", 1_000)?;
+
+        let clock = HlcClock::new(0xABCD);
+        let hlc_delete = clock.tick_local(2_000).encode_sortable();
+        let hlc_recreate = clock.tick_local(3_000).encode_sortable();
+
+        let ev_delete = make_group_event(
+            "group-del-1",
+            &hlc_delete,
+            SyncGroupOp::Delete {
+                name: "Work".to_owned(),
+            },
+        );
+        let ev_recreate = make_group_event(
+            "group-create-2",
+            &hlc_recreate,
+            SyncGroupOp::Create {
+                name: "Work".to_owned(),
+            },
+        );
+
+        // Replica A receives delete first, then newer recreate.
+        store_a
+            .sync_oplog()
+            .apply_remote_sync_event(&ev_delete, 4_000)?;
+        store_a
+            .sync_oplog()
+            .apply_remote_sync_event(&ev_recreate, 4_000)?;
+
+        // Replica B receives newer recreate first, then stale delete.
+        store_b
+            .sync_oplog()
+            .apply_remote_sync_event(&ev_recreate, 4_000)?;
+        store_b
+            .sync_oplog()
+            .apply_remote_sync_event(&ev_delete, 4_000)?;
+
+        let groups_a: Vec<String> = store_a
+            .taxonomy()
+            .list_groups()?
+            .into_iter()
+            .map(|g| g.name)
+            .collect();
+        let groups_b: Vec<String> = store_b
+            .taxonomy()
+            .list_groups()?
+            .into_iter()
+            .map(|g| g.name)
+            .collect();
+        assert_eq!(groups_a, vec!["Work".to_owned()]);
+        assert_eq!(groups_b, vec!["Work".to_owned()]);
+
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+        Ok(())
+    }
+
+    #[test]
+    fn property_group_create_delete_permutations_always_converge_to_latest_hlc()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = HlcClock::new(0x4242);
+        let h1 = clock.tick_local(10_000).encode_sortable();
+        let h2 = clock.tick_local(20_000).encode_sortable();
+        let h3 = clock.tick_local(30_000).encode_sortable();
+
+        let events = [
+            make_group_event(
+                "e1",
+                &h1,
+                SyncGroupOp::Create {
+                    name: "Alpha".to_owned(),
+                },
+            ),
+            make_group_event(
+                "e2",
+                &h2,
+                SyncGroupOp::Delete {
+                    name: "Alpha".to_owned(),
+                },
+            ),
+            make_group_event(
+                "e3",
+                &h3,
+                SyncGroupOp::Create {
+                    name: "Alpha".to_owned(),
+                },
+            ),
+        ];
+
+        // All 6 delivery orders of [e1, e2, e3] must converge to having "Alpha" present.
+        let orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for (idx, order) in orders.iter().enumerate() {
+            let (dir, store) = open_temp_store(&format!("perm_{idx}"))?;
+            for &i in order {
+                store
+                    .sync_oplog()
+                    .apply_remote_sync_event(&events[i], 40_000)?;
+            }
+            let names: Vec<String> = store
+                .taxonomy()
+                .list_groups()?
+                .into_iter()
+                .map(|g| g.name)
+                .collect();
+            assert_eq!(
+                names,
+                vec!["Alpha".to_owned()],
+                "diverged for order {order:?}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        Ok(())
+    }
 }

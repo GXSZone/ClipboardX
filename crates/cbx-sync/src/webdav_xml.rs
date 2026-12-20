@@ -25,21 +25,14 @@ pub fn extract_webdav_propfind_entries(xml: &str, current_dir_leaf: &str) -> Vec
         let Some(raw_href) = find_first_xml_text(block_raw, block_lower, "href") else {
             continue;
         };
-        if has_xml_local_tag(block_lower, "collection") {
+        let (is_collection, etag, last_modified, content_length) =
+            extract_ok_propstat_metadata(block_raw, block_lower);
+        if is_collection {
             continue;
         }
         let Some(name) = extract_child_filename_from_href(raw_href, current_dir_leaf) else {
             continue;
         };
-        let etag = find_first_xml_text(block_raw, block_lower, "getetag")
-            .map(decode_xml_basic_entities)
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let last_modified = find_first_xml_text(block_raw, block_lower, "getlastmodified")
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let content_length = find_first_xml_text(block_raw, block_lower, "getcontentlength")
-            .and_then(|s| s.trim().parse::<u64>().ok());
 
         by_name.insert(
             name.clone(),
@@ -219,5 +212,145 @@ const fn decode_hex_nibble(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+/// Parses an RFC 4918 `<status>` line (e.g. `HTTP/1.1 200 OK`) and returns `true` only for 2xx
+/// status codes so failed `<propstat>` sections (such as `404 Not Found` listing missing
+/// properties) never pollute file metadata.
+fn is_http_2xx_propstat_status(status_line: &str) -> bool {
+    let mut parts = status_line.split_whitespace();
+    let Some(proto) = parts.next() else {
+        return false;
+    };
+    if !proto.to_ascii_uppercase().starts_with("HTTP/") {
+        return false;
+    }
+    let Some(code_str) = parts.next() else {
+        return false;
+    };
+    code_str
+        .parse::<u16>()
+        .is_ok_and(|code| (200..=299).contains(&code))
+}
+
+fn extract_ok_propstat_metadata(
+    block_raw: &str,
+    block_lower: &str,
+) -> (bool, Option<String>, Option<String>, Option<u64>) {
+    let mut cursor = 0usize;
+    let mut saw_propstat = false;
+    let mut is_collection = false;
+    let mut etag: Option<String> = None;
+    let mut last_modified: Option<String> = None;
+    let mut content_length: Option<u64> = None;
+
+    while let Some((ps_start, ps_end, next_cursor)) =
+        find_next_xml_element(block_lower, cursor, "propstat")
+    {
+        saw_propstat = true;
+        cursor = next_cursor;
+        let ps_raw = &block_raw[ps_start..ps_end];
+        let ps_lower = &block_lower[ps_start..ps_end];
+
+        if let Some(status_text) = find_first_xml_text(ps_raw, ps_lower, "status")
+            && !is_http_2xx_propstat_status(status_text)
+        {
+            continue;
+        }
+
+        if has_xml_local_tag(ps_lower, "collection") {
+            is_collection = true;
+        }
+        if etag.is_none() {
+            etag = find_first_xml_text(ps_raw, ps_lower, "getetag")
+                .map(decode_xml_basic_entities)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+        }
+        if last_modified.is_none() {
+            last_modified = find_first_xml_text(ps_raw, ps_lower, "getlastmodified")
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+        }
+        if content_length.is_none() {
+            content_length = find_first_xml_text(ps_raw, ps_lower, "getcontentlength")
+                .and_then(|s| s.trim().parse::<u64>().ok());
+        }
+    }
+
+    if saw_propstat {
+        return (is_collection, etag, last_modified, content_length);
+    }
+
+    let fallback_collection = has_xml_local_tag(block_lower, "collection");
+    let fallback_etag = find_first_xml_text(block_raw, block_lower, "getetag")
+        .map(decode_xml_basic_entities)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let fallback_lm = find_first_xml_text(block_raw, block_lower, "getlastmodified")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let fallback_len = find_first_xml_text(block_raw, block_lower, "getcontentlength")
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    (
+        fallback_collection,
+        fallback_etag,
+        fallback_lm,
+        fallback_len,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counterexample_propfind_ignores_404_propstat_and_adopts_200_propstat_fields() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>/dav/nodes/peer-a.cxs</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:getetag/>
+        <D:getlastmodified>Thu, 01 Jan 1970 00:00:00 GMT</D:getlastmodified>
+        <D:resourcetype><D:collection/></D:resourcetype>
+      </D:prop>
+      <D:status>HTTP/1.1 404 Not Found</D:status>
+    </D:propstat>
+    <D:propstat>
+      <D:prop>
+        <D:getetag>&quot;etag-v2&quot;</D:getetag>
+        <D:getlastmodified>Sun, 20 Dec 2026 12:00:00 GMT</D:getlastmodified>
+        <D:getcontentlength>4096</D:getcontentlength>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>"#;
+
+        let entries = extract_webdav_propfind_entries(xml, "nodes");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "peer-a.cxs");
+        assert_eq!(entries[0].etag.as_deref(), Some("\"etag-v2\""));
+        assert_eq!(
+            entries[0].last_modified.as_deref(),
+            Some("Sun, 20 Dec 2026 12:00:00 GMT")
+        );
+        assert_eq!(entries[0].content_length, Some(4096));
+    }
+
+    #[test]
+    fn property_http_2xx_propstat_status_filter_accepts_only_200_to_299() {
+        for code in 100u16..600 {
+            let line = format!("HTTP/1.1 {code} Reason");
+            assert_eq!(
+                is_http_2xx_propstat_status(&line),
+                (200..=299).contains(&code)
+            );
+        }
+        assert!(!is_http_2xx_propstat_status(""));
+        assert!(!is_http_2xx_propstat_status("INVALID 200 OK"));
     }
 }

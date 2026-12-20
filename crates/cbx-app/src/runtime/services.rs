@@ -778,13 +778,18 @@ impl AppRuntime {
             .lock()
             .ok()
             .and_then(|g| g.clone());
-        let (record, rate_limit_secs) = cbx_sync::persist_webdav_sync_outcome(
+        let outcome = cbx_sync::persist_webdav_sync_outcome(
             &self.data_dir,
             prev.as_ref(),
             now_ms,
             cbx_sync::WebDavSyncTrigger::Manual,
             result,
         );
+        if let Some(ref persist_err) = outcome.persist_error {
+            tracing::warn!(error = %persist_err, "failed to persist manual WebDAV sync status");
+        }
+        let record = outcome.record;
+        let rate_limit_secs = outcome.rate_limit_secs;
         if let Ok(mut slot) = self.last_webdav_sync_status.lock() {
             *slot = Some(record.clone());
         }
@@ -843,13 +848,17 @@ impl AppRuntime {
                         let msg = crate::t!("sync.missing_e2ee_pass_err").into_owned();
                         let err = cbx_sync::SyncError::InvalidConfig(msg.clone());
                         let prev = last_status_slot.lock().ok().and_then(|g| g.clone());
-                        let (rec, _) = cbx_sync::persist_webdav_sync_outcome(
+                        let outcome = cbx_sync::persist_webdav_sync_outcome(
                             &data_dir,
                             prev.as_ref(),
                             now_ms,
                             cbx_sync::WebDavSyncTrigger::Manual,
                             Err(&err),
                         );
+                        if let Some(ref persist_err) = outcome.persist_error {
+                            tracing::warn!(error = %persist_err, "failed to persist WebDAV sync status");
+                        }
+                        let rec = outcome.record;
                         if let Ok(mut slot) = last_status_slot.lock() {
                             *slot = Some(rec);
                         }
@@ -879,13 +888,17 @@ impl AppRuntime {
                         }
                         if !exec.skipped_busy {
                             let report = exec.report;
-                            let (rec, _) = cbx_sync::persist_webdav_sync_outcome(
+                            let outcome = cbx_sync::persist_webdav_sync_outcome(
                                 &data_dir,
                                 None,
                                 now_ms,
                                 cbx_sync::WebDavSyncTrigger::Manual,
                                 Ok(report),
                             );
+                            if let Some(ref persist_err) = outcome.persist_error {
+                                tracing::warn!(error = %persist_err, "failed to persist WebDAV sync status");
+                            }
+                            let rec = outcome.record;
                             if let Ok(mut slot) = last_status_slot.lock() {
                                 *slot = Some(rec);
                             }
@@ -915,13 +928,18 @@ impl AppRuntime {
                     }
                     Err(err) => {
                         let prev = last_status_slot.lock().ok().and_then(|g| g.clone());
-                        let (rec, rl_secs) = cbx_sync::persist_webdav_sync_outcome(
+                        let outcome = cbx_sync::persist_webdav_sync_outcome(
                             &data_dir,
                             prev.as_ref(),
                             now_ms,
                             cbx_sync::WebDavSyncTrigger::Manual,
                             Err(&err),
                         );
+                        if let Some(ref persist_err) = outcome.persist_error {
+                            tracing::warn!(error = %persist_err, "failed to persist WebDAV sync status");
+                        }
+                        let rec = outcome.record;
+                        let rl_secs = outcome.rate_limit_secs;
                         if let Ok(mut slot) = last_status_slot.lock() {
                             *slot = Some(rec);
                         }

@@ -43,9 +43,10 @@ pub use qr::{
     encode_qr_code, encode_qr_code_with_level,
 };
 pub use status::{
-    WEBDAV_SYNC_STATUS_FILENAME, WebDavSyncStatusRecord, WebDavSyncTrigger,
-    extract_rate_limit_secs, load_webdav_sync_status, persist_webdav_sync_outcome,
-    sanitize_sync_error_summary, save_webdav_sync_status, webdav_sync_status_path,
+    PersistSyncStatusOutcome, WEBDAV_SYNC_STATUS_FILENAME, WebDavSyncStatusRecord,
+    WebDavSyncTrigger, extract_rate_limit_secs, load_webdav_sync_status,
+    persist_webdav_sync_outcome, sanitize_sync_error_summary, save_webdav_sync_status,
+    webdav_sync_status_path,
 };
 pub use webdav::{
     ConditionalGetResult, InMemorySyncTransport, RemoteFileMeta, SyncTransport, WebDavTransport,

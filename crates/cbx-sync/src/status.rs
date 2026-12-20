@@ -166,16 +166,30 @@ pub const fn extract_rate_limit_secs(err: &SyncError) -> Option<u64> {
     }
 }
 
-/// Builds and persists a sanitized [`WebDavSyncStatusRecord`] for either a succeeded or failed
-/// WebDAV sync attempt, returning `(persisted_record, rate_limit_secs)`.
+/// Result of recording and persisting a WebDAV sync outcome to `<data_dir>/webdav_sync_status.json`.
+#[derive(Debug, Clone)]
+pub struct PersistSyncStatusOutcome {
+    pub record: WebDavSyncStatusRecord,
+    pub rate_limit_secs: Option<u64>,
+    /// Populated when persisting the updated status file to disk failed so callers can log or
+    /// alert instead of silently leaving stale status files on disk.
+    pub persist_error: Option<String>,
+}
+
+/// Builds and atomically persists a sanitized [`WebDavSyncStatusRecord`] for either a succeeded
+/// or failed WebDAV sync attempt.
+///
+/// When saving a failure record fails, removes any stale prior status file if possible so a
+/// subsequent UI process never misreads an outdated previous success as the latest sync outcome.
 pub fn persist_webdav_sync_outcome(
     data_dir: &Path,
     previous: Option<&WebDavSyncStatusRecord>,
     now_ms: i64,
     trigger: WebDavSyncTrigger,
     result: Result<SyncRunReport, &SyncError>,
-) -> (WebDavSyncStatusRecord, Option<u64>) {
-    let (record, rl_secs) = match result {
+) -> PersistSyncStatusOutcome {
+    let is_failure = result.is_err();
+    let (record, rate_limit_secs) = match result {
         Ok(report) => (
             WebDavSyncStatusRecord::from_success(now_ms, trigger, report),
             None,
@@ -200,30 +214,36 @@ pub fn persist_webdav_sync_outcome(
             )
         }
     };
-    let _ = save_webdav_sync_status(data_dir, &record);
-    (record, rl_secs)
+    let persist_error = match save_webdav_sync_status(data_dir, &record) {
+        Ok(()) => None,
+        Err(err) => {
+            if is_failure {
+                // Best-effort clear stale success file so future UI launches do not display an
+                // obsolete success status after a failed sync whose status write also failed.
+                let _ = fs::remove_file(webdav_sync_status_path(data_dir));
+            }
+            Some(err.to_string())
+        }
+    };
+    PersistSyncStatusOutcome {
+        record,
+        rate_limit_secs,
+        persist_error,
+    }
 }
 
-/// Atomically persists `record` to `<data_dir>/webdav_sync_status.json`.
+/// Atomically persists `record` to `<data_dir>/webdav_sync_status.json` using crash-safe temp
+/// file sync and retryable replace semantics across Windows/macOS/Linux.
 pub fn save_webdav_sync_status(
     data_dir: &Path,
     record: &WebDavSyncStatusRecord,
 ) -> std::io::Result<()> {
     fs::create_dir_all(data_dir)?;
     let target = webdav_sync_status_path(data_dir);
-    let tmp = data_dir.join(format!(
-        ".{WEBDAV_SYNC_STATUS_FILENAME}.tmp.{}.{}",
-        std::process::id(),
-        record.last_attempt_at_ms
-    ));
     let bytes = serde_json::to_vec_pretty(record)
         .map_err(|err| std::io::Error::other(format!("serialize sync status: {err}")))?;
-    fs::write(&tmp, bytes)?;
-    if let Err(err) = fs::rename(&tmp, &target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
+    cbx_storage::write_bytes_atomic(&target, &bytes)
+        .map_err(|err| std::io::Error::other(err.to_string()))
 }
 
 #[cfg(test)]
@@ -277,6 +297,32 @@ mod tests {
             Some("HTTP 429 Too Many Requests")
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn counterexample_persist_outcome_reports_disk_write_failure() {
+        let file_blocker = std::env::temp_dir().join(format!(
+            "cbx_sync_status_blocker_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        assert!(fs::write(&file_blocker, b"not-a-dir").is_ok());
+
+        let err = SyncError::Transport("simulated webdav timeout".to_owned());
+        let outcome = persist_webdav_sync_outcome(
+            &file_blocker,
+            None,
+            1_700_000_000_123,
+            WebDavSyncTrigger::Manual,
+            Err(&err),
+        );
+        assert!(
+            outcome.persist_error.is_some(),
+            "status persistence error must be surfaced instead of discarded"
+        );
+        assert!(outcome.record.last_error.is_some());
+
+        let _ = fs::remove_file(&file_blocker);
     }
 
     proptest! {
