@@ -685,21 +685,28 @@ impl AppRuntime {
         }
     }
 
-    /// Silently persists the user's preferred hover preview card height without broadcasting `ConfigUpdated`.
-    pub fn persist_hover_preview_height(&self, height: Option<f32>) {
-        let normalized = height
-            .filter(|h| h.is_finite())
-            .map(cbx_model::AppConfig::clamp_hover_preview_height);
-        let unchanged = match (self.config.load().window.hover_preview_height, normalized) {
-            (None, None) => true,
-            (Some(a), Some(b)) => (a - b).abs() < 0.5,
-            _ => false,
+    /// Silently persists the user's preferred slim-mode hover preview zoom steps independently
+    /// for image cards (`is_image == true`) and non-image cards (`is_image == false`) without
+    /// broadcasting `ConfigUpdated`.
+    pub fn persist_hover_zoom_steps(&self, is_image: bool, steps: i32) {
+        let clamped = cbx_model::AppConfig::clamp_hover_zoom_steps(steps);
+        let unchanged = {
+            let cfg = self.config.load();
+            if is_image {
+                cfg.window.hover_image_zoom_steps == clamped
+            } else {
+                cfg.window.hover_text_zoom_steps == clamped
+            }
         };
         if unchanged {
             return;
         }
         let _ = self.mutate_config_locked(|cfg| {
-            cfg.window.hover_preview_height = normalized;
+            if is_image {
+                cfg.window.hover_image_zoom_steps = clamped;
+            } else {
+                cfg.window.hover_text_zoom_steps = clamped;
+            }
         });
         self.save_window_state_and_sync_daemon();
     }

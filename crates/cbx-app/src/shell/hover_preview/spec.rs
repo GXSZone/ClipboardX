@@ -1,8 +1,8 @@
-//! Adaptive card geometry, `80px` aspect-ratio image hover sizing, scroll-wheel zoom scaling
-//! across all smart card subtypes, CJK line-wrapping estimation, and selectable-text extraction
-//! for the pooled slim-mode hover preview popup.
+//! Adaptive card geometry, `160px` aspect-ratio image hover sizing, scroll-wheel zoom scaling
+//! with independent image/non-image step resolution, CJK line-wrapping estimation, and
+//! selectable-text extraction for the pooled slim-mode hover preview popup.
 
-use cbx_model::{ClipKind, SmartSubtype};
+use cbx_model::{AppConfig, ClipKind, SmartSubtype};
 pub use cbx_shell_fsm::HOVER_CARD_GAP;
 
 use crate::history::HoverPreviewContent;
@@ -16,22 +16,22 @@ pub const HOVER_POPUP_CANVAS_WIDTH: f32 = 480.0;
 pub const HOVER_POPUP_CANVAS_HEIGHT: f32 = 520.0;
 
 /// Minimum discrete scroll-wheel zoom step (`-2` -> `84%`).
-pub const HOVER_ZOOM_STEP_MIN: i32 = -2;
+pub const HOVER_ZOOM_STEP_MIN: i32 = AppConfig::HOVER_ZOOM_STEP_MIN;
 
 /// Maximum discrete scroll-wheel zoom step (`+5` -> `140%` typography/width + expanded height).
-pub const HOVER_ZOOM_STEP_MAX: i32 = 5;
+pub const HOVER_ZOOM_STEP_MAX: i32 = AppConfig::HOVER_ZOOM_STEP_MAX;
 
-/// Fixed default outer height of the compact borderless image hover card (`80px`).
-pub const HOVER_IMG_DEFAULT_HEIGHT: f32 = 80.0;
+/// Fixed default outer height of the compact borderless image hover card (`160px`).
+pub const HOVER_IMG_DEFAULT_HEIGHT: f32 = 160.0;
 
-/// Minimum outer width of the compact borderless image hover card (`56px` for tall portrait images).
-pub const HOVER_IMG_MIN_WIDTH: f32 = 56.0;
+/// Minimum outer width of the compact borderless image hover card (`96px` for tall portrait images).
+pub const HOVER_IMG_MIN_WIDTH: f32 = 96.0;
 
-/// Maximum outer width of the compact borderless image hover card (`260px` for ultra-wide panoramas).
-pub const HOVER_IMG_MAX_WIDTH: f32 = 260.0;
+/// Maximum outer width of the compact borderless image hover card (`320px`, aligned with text cards).
+pub const HOVER_IMG_MAX_WIDTH: f32 = 320.0;
 
 /// Maximum height constant retained for enlarged custom-height image hover cards.
-pub const HOVER_IMG_MAX_HEIGHT: f32 = 180.0;
+pub const HOVER_IMG_MAX_HEIGHT: f32 = 420.0;
 
 /// Minimum side fallback retained for degenerate image dimensions.
 pub const HOVER_IMG_MIN_SIDE: f32 = HOVER_IMG_MIN_WIDTH;
@@ -39,17 +39,40 @@ pub const HOVER_IMG_MIN_SIDE: f32 = HOVER_IMG_MIN_WIDTH;
 /// Outer corner radius of structured smart hover preview cards (`14px`).
 pub const HOVER_CARD_RADIUS: f32 = 14.0;
 
-/// Outer corner radius of the compact `80px` borderless image hover card (`10px`).
+/// Outer corner radius of the compact borderless image hover card (`10px`).
 pub const HOVER_IMAGE_CARD_RADIUS: f32 = 10.0;
 
-/// Inner image slot corner radius inside the compact `80px` image hover card (`7px`).
+/// Inner image slot corner radius inside the compact image hover card (`7px`).
 pub const HOVER_IMAGE_INNER_RADIUS: f32 = 7.0;
 
-/// Uniform frame padding around the image inside the compact `80px` image hover card (`6px`).
+/// Uniform frame padding around the image inside the compact image hover card (`6px`).
 pub const HOVER_IMAGE_CARD_PADDING: f32 = 6.0;
 
 /// Height threshold at which a wheel-enlarged image card with OCR text expands into split view.
 const HOVER_IMG_OCR_SPLIT_MIN_HEIGHT: f32 = 200.0;
+
+/// Returns `true` when `content` represents an image clip that tracks its own hover zoom step
+/// independently from text, file, color, URL, code, and vault preview cards.
+pub fn hover_content_is_image(content: &HoverPreviewContent) -> bool {
+    matches!(
+        content,
+        HoverPreviewContent::Clip { item, .. } if item.summary.kind == ClipKind::Image
+    )
+}
+
+/// Resolves the clamped persisted scroll-wheel zoom step for `content` from separate image and
+/// non-image preferences so resizing image hover cards never alters text card geometry and vice versa.
+pub fn resolve_hover_zoom_steps_for_content(
+    content: &HoverPreviewContent,
+    image_zoom_steps: i32,
+    text_zoom_steps: i32,
+) -> i32 {
+    if hover_content_is_image(content) {
+        clamp_hover_zoom_steps(image_zoom_steps)
+    } else {
+        clamp_hover_zoom_steps(text_zoom_steps)
+    }
+}
 
 /// Logical dimensions and frame styling mode of the active preview card inside the pooled canvas.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -199,14 +222,14 @@ pub fn compute_spec_geometry_with_zoom(
         && item.summary.kind == ClipKind::Image
     {
         let target_h = match steps {
-            i32::MIN..=-2 => 58.0,
-            -1 => 68.0,
+            i32::MIN..=-2 => 96.0,
+            -1 => 124.0,
             0 => HOVER_IMG_DEFAULT_HEIGHT,
-            1 => 118.0,
-            2 => 162.0,
-            3 => 214.0,
-            4 => 276.0,
-            _ => 348.0,
+            1 => 204.0,
+            2 => 252.0,
+            3 => 304.0,
+            4 => 360.0,
+            _ => HOVER_IMG_MAX_HEIGHT,
         };
         let has_ocr = !item.summary.ocr_text.trim().is_empty();
         if has_ocr && target_h >= HOVER_IMG_OCR_SPLIT_MIN_HEIGHT {
@@ -230,7 +253,7 @@ pub fn compute_spec_geometry_with_zoom(
         } else {
             HOVER_IMG_MAX_WIDTH
         };
-        let min_img_w = if steps < 0 { 44.0 } else { HOVER_IMG_MIN_WIDTH };
+        let min_img_w = if steps < 0 { 64.0 } else { HOVER_IMG_MIN_WIDTH };
         let scaled_w = (target_h * aspect).round().clamp(min_img_w, max_img_w);
         return HoverCardGeometry::compact_image(scaled_w, target_h);
     }
@@ -275,11 +298,11 @@ pub fn compute_spec_geometry_with_zoom(
     }
 }
 
-/// Computes `80px` fixed-height, aspect-ratio-adaptive dimensions for compact image hover cards
-/// (`16:9` -> `142x80`, `1:1` -> `80x80`, `9:16` -> `56x80`, clamped within `[56, 260]`).
+/// Computes `160px` fixed-height, aspect-ratio-adaptive dimensions for compact image hover cards
+/// (`16:9` -> `284x160`, `1:1` -> `160x160`, `9:16` -> `96x160`, clamped within `[96, 320]`).
 pub fn compute_hover_image_geometry(orig_w: u32, orig_h: u32) -> HoverCardGeometry {
     if orig_w == 0 || orig_h == 0 {
-        return HoverCardGeometry::compact_image(112.0, HOVER_IMG_DEFAULT_HEIGHT);
+        return HoverCardGeometry::compact_image(224.0, HOVER_IMG_DEFAULT_HEIGHT);
     }
     let aspect = orig_w as f32 / orig_h as f32;
     let fitted_w = (HOVER_IMG_DEFAULT_HEIGHT * aspect)
@@ -458,24 +481,24 @@ mod tests {
     }
 
     #[test]
-    fn computes_fixed_80px_aspect_ratio_image_hover_dimensions() {
+    fn computes_fixed_160px_aspect_ratio_image_hover_dimensions() {
         let g16_9 = compute_hover_image_geometry(1920, 1080);
-        assert_eq!(g16_9.card_w, 142.0);
-        assert_eq!(g16_9.card_h, 80.0);
+        assert_eq!(g16_9.card_w, 284.0);
+        assert_eq!(g16_9.card_h, 160.0);
         assert_eq!(g16_9.card_radius, 10.0);
         assert!(g16_9.compact_image);
 
         let g1_1 = compute_hover_image_geometry(1024, 1024);
-        assert_eq!(g1_1.card_w, 80.0);
-        assert_eq!(g1_1.card_h, 80.0);
+        assert_eq!(g1_1.card_w, 160.0);
+        assert_eq!(g1_1.card_h, 160.0);
 
         let g9_16 = compute_hover_image_geometry(1080, 1920);
-        assert_eq!(g9_16.card_w, 56.0);
-        assert_eq!(g9_16.card_h, 80.0);
+        assert_eq!(g9_16.card_w, 96.0);
+        assert_eq!(g9_16.card_h, 160.0);
 
         let g32_9 = compute_hover_image_geometry(3840, 1080);
-        assert_eq!(g32_9.card_w, 260.0);
-        assert_eq!(g32_9.card_h, 80.0);
+        assert_eq!(g32_9.card_w, 320.0);
+        assert_eq!(g32_9.card_h, 160.0);
     }
 
     #[test]
@@ -541,11 +564,11 @@ mod tests {
         };
 
         let default_geom = compute_spec_geometry_with_zoom(&img_content, 0);
-        assert_eq!(default_geom.card_w, 142.0);
-        assert_eq!(default_geom.card_h, 80.0);
+        assert_eq!(default_geom.card_w, 284.0);
+        assert_eq!(default_geom.card_h, 160.0);
         assert!(default_geom.compact_image);
 
-        let enlarged_img = compute_spec_geometry_with_zoom(&img_content, 3);
+        let enlarged_img = compute_spec_geometry_with_zoom(&img_content, 1);
         assert!(enlarged_img.card_h >= 200.0);
         assert!(!enlarged_img.compact_image);
 
@@ -696,6 +719,48 @@ mod tests {
             let zoomed = compute_spec_geometry_with_zoom(&long_content, step);
             assert!(zoomed.card_w <= HOVER_POPUP_CANVAS_WIDTH);
             assert!(zoomed.card_h <= HOVER_POPUP_CANVAS_HEIGHT);
+        }
+    }
+
+    #[test]
+    fn property_and_counterexample_image_and_text_hover_zoom_steps_are_isolated_and_clamped() {
+        let img_item = dummy_clip_item(ClipKind::Image, SmartSubtype::Plain, "");
+        let img_content = HoverPreviewContent::Clip {
+            prepared: Rc::new(PreparedPreview::from_item(&img_item)),
+            item: Rc::new(img_item),
+            image: None,
+            image_orig_dims: (1920, 1080),
+        };
+        let text_item = dummy_clip_item(ClipKind::Text, SmartSubtype::Plain, "hello");
+        let text_content = HoverPreviewContent::Clip {
+            prepared: Rc::new(PreparedPreview::from_item(&text_item)),
+            item: Rc::new(text_item),
+            image: None,
+            image_orig_dims: (0, 0),
+        };
+        let file_item = dummy_clip_item(ClipKind::Files, SmartSubtype::Plain, "/tmp/a.png");
+        let file_content = HoverPreviewContent::Clip {
+            prepared: Rc::new(PreparedPreview::from_item(&file_item)),
+            item: Rc::new(file_item),
+            image: None,
+            image_orig_dims: (0, 0),
+        };
+
+        // Counterexample for Issue #65: zooming images to +4 must leave text and file cards at 0.
+        assert!(hover_content_is_image(&img_content));
+        assert!(!hover_content_is_image(&text_content));
+        assert!(!hover_content_is_image(&file_content));
+        assert_eq!(resolve_hover_zoom_steps_for_content(&img_content, 4, 0), 4);
+        assert_eq!(resolve_hover_zoom_steps_for_content(&text_content, 4, 0), 0);
+        assert_eq!(resolve_hover_zoom_steps_for_content(&file_content, 4, 0), 0);
+
+        for raw_img in (HOVER_ZOOM_STEP_MIN - 4)..=(HOVER_ZOOM_STEP_MAX + 4) {
+            for raw_txt in (HOVER_ZOOM_STEP_MIN - 4)..=(HOVER_ZOOM_STEP_MAX + 4) {
+                let got_img = resolve_hover_zoom_steps_for_content(&img_content, raw_img, raw_txt);
+                let got_txt = resolve_hover_zoom_steps_for_content(&text_content, raw_img, raw_txt);
+                assert_eq!(got_img, clamp_hover_zoom_steps(raw_img));
+                assert_eq!(got_txt, clamp_hover_zoom_steps(raw_txt));
+            }
         }
     }
 }

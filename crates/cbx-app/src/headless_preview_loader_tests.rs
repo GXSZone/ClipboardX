@@ -885,3 +885,183 @@ fn counterexample_slim_and_dual_fit_use_thumb_cache_and_load_full_only_on_inspec
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
 }
+
+#[gpui_kit::test]
+fn counterexample_issue65_hover_preview_persists_independent_image_and_text_zoom_steps(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("issue65_hover_zoom_memory");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    runtime.update_config(|c| {
+        c.portable.smooth_collapse_animation = false;
+        c.window.is_compact_mode = true;
+    });
+
+    let mut png_bytes = Vec::new();
+    let img_buf = image::RgbaImage::from_fn(320, 180, |x, y| {
+        image::Rgba([(x % 256) as u8, (y % 256) as u8, 128, 255])
+    });
+    let encode_res = image::DynamicImage::ImageRgba8(img_buf).write_to(
+        &mut std::io::Cursor::new(&mut png_bytes),
+        image::ImageFormat::Png,
+    );
+    assert!(encode_res.is_ok());
+
+    let img_id = runtime
+        .engine
+        .ingest_event(CapturedClipboardEvent {
+            payload: ClipboardPayload::Image {
+                png_bytes,
+                width: 1920,
+                height: 1080,
+            },
+            native_formats: Vec::new(),
+            source_app_name: Some("Snipaste".to_owned()),
+            source_app_id: None,
+            source_window_title: None,
+            captured_at_ms: 1_700_010_000_000,
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("expected image clip id"));
+    let text_id = runtime
+        .engine
+        .ingest_event(CapturedClipboardEvent {
+            payload: ClipboardPayload::Text {
+                plain: "plain text hover preview sample".to_owned(),
+            },
+            native_formats: Vec::new(),
+            source_app_name: Some("Editor".to_owned()),
+            source_app_id: None,
+            source_window_title: None,
+            captured_at_ms: 1_700_010_001_000,
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("expected text clip id"));
+    let _ = runtime.engine.sync_barrier();
+
+    let img_item = runtime
+        .engine
+        .load_cold_clip(img_id)
+        .unwrap_or_else(|e| panic!("failed to load image clip: {e}"));
+    let text_item = runtime
+        .engine
+        .load_cold_clip(text_id)
+        .unwrap_or_else(|e| panic!("failed to load text clip: {e}"));
+
+    let img_content = crate::history::HoverPreviewContent::Clip {
+        prepared: Rc::new(crate::history::preview::PreparedPreview::from_item(
+            &img_item,
+        )),
+        item: Rc::new(img_item),
+        image: None,
+        image_orig_dims: (1920, 1080),
+    };
+    let text_content = crate::history::HoverPreviewContent::Clip {
+        prepared: Rc::new(crate::history::preview::PreparedPreview::from_item(
+            &text_item,
+        )),
+        item: Rc::new(text_item),
+        image: None,
+        image_orig_dims: (0, 0),
+    };
+
+    cx.update(gpui_kit::init);
+    let view_slot: Rc<
+        RefCell<Option<gpui_kit::Entity<crate::shell::hover_preview::HoverPreviewPopupView>>>,
+    > = Rc::new(RefCell::new(None));
+    let capture = Rc::clone(&view_slot);
+    let rt = Rc::clone(&runtime);
+    let initial_spec = crate::shell::hover_preview::HoverPreviewSpec {
+        content: img_content.clone(),
+        geometry: crate::shell::hover_preview::compute_spec_geometry(&img_content),
+        opened_on_left: false,
+        anchor_row_center_y: 200,
+    };
+    let handle = cx.open_window(size(px(500.0), px(540.0)), move |window, cx| {
+        let op_gen = Rc::new(std::cell::Cell::new(1_u64));
+        let view = cx.new(|cx| {
+            crate::shell::hover_preview::HoverPreviewPopupView::new(
+                rt,
+                initial_spec,
+                op_gen,
+                window,
+                cx,
+            )
+        });
+        *capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(popup) = view_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+
+    // 1. Default 16:9 image hover card uses the enlarged 160px height (284x160).
+    let base_geom = vcx.read(|cx| popup.read(cx).test_current_geometry());
+    assert_eq!(base_geom.card_w, 284.0);
+    assert_eq!(base_geom.card_h, 160.0);
+
+    // 2. Zooming the image card to +3 persists only `hover_image_zoom_steps`.
+    vcx.update(|window, cx| {
+        popup.update(cx, |v, cx| v.test_step_zoom(3, window, cx));
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(vcx.read(|cx| popup.read(cx).current_zoom_steps()), 3);
+    assert_eq!(runtime.snapshot_config().window.hover_image_zoom_steps, 3);
+    assert_eq!(runtime.snapshot_config().window.hover_text_zoom_steps, 0);
+
+    // 3. Switching to a text card keeps text zoom at 0 (no cross-contamination from image zoom).
+    vcx.update(|window, cx| {
+        popup.update(cx, |v, cx| {
+            let spec = crate::shell::hover_preview::HoverPreviewSpec {
+                content: text_content.clone(),
+                geometry: crate::shell::hover_preview::compute_spec_geometry(&text_content),
+                opened_on_left: false,
+                anchor_row_center_y: 240,
+            };
+            v.update_spec(spec, false, window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(vcx.read(|cx| popup.read(cx).current_zoom_steps()), 0);
+
+    // 4. Zooming text to +1, hiding/leaving/standby-clearing, and re-opening image card restores +3.
+    vcx.update(|window, cx| {
+        popup.update(cx, |v, cx| {
+            v.test_step_zoom(1, window, cx);
+            v.clear_pointer_inside();
+            let _ = v.clear_for_standby_or_lock(window, cx);
+            let spec = crate::shell::hover_preview::HoverPreviewSpec {
+                content: img_content.clone(),
+                geometry: crate::shell::hover_preview::compute_spec_geometry(&img_content),
+                opened_on_left: false,
+                anchor_row_center_y: 200,
+            };
+            v.update_spec(spec, true, window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(vcx.read(|cx| popup.read(cx).current_zoom_steps()), 3);
+    assert!(vcx.read(|cx| popup.read(cx).test_current_geometry().card_h) > 160.0);
+
+    // 5. Resetting image zoom resets only image steps while preserving text steps (+1).
+    vcx.update(|window, cx| {
+        popup.update(cx, |v, cx| v.test_reset_zoom(window, cx));
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(runtime.snapshot_config().window.hover_image_zoom_steps, 0);
+    assert_eq!(runtime.snapshot_config().window.hover_text_zoom_steps, 1);
+
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}

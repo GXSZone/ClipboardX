@@ -470,7 +470,8 @@ pub struct WindowGeometryState {
     pub remembered_window_height: Option<f32>,
     pub remembered_slim_width: Option<f32>,
     pub remembered_dual_width: Option<f32>,
-    pub hover_preview_height: Option<f32>,
+    pub hover_image_zoom_steps: i32,
+    pub hover_text_zoom_steps: i32,
     pub is_compact_mode: bool,
 }
 
@@ -481,13 +482,17 @@ impl WindowGeometryState {
         *self == Self::default()
     }
 
-    /// Normalizes invalid or obsolete pre-drawer dual-pane widths without overriding custom values.
+    /// Normalizes invalid or obsolete pre-drawer dual-pane widths and clamps remembered hover
+    /// preview zoom steps without overriding valid custom values.
     pub fn normalize_legacy_fields(&mut self) {
         if let Some(w) = self.remembered_dual_width
             && (!w.is_finite() || (w - 700.0).abs() <= 0.5)
         {
             self.remembered_dual_width = None;
         }
+        self.hover_image_zoom_steps =
+            AppConfig::clamp_hover_zoom_steps(self.hover_image_zoom_steps);
+        self.hover_text_zoom_steps = AppConfig::clamp_hover_zoom_steps(self.hover_text_zoom_steps);
     }
 }
 
@@ -706,8 +711,8 @@ impl AppConfig {
     pub const SLIM_WIDTH_MAX: f32 = 640.0;
     pub const DUAL_WIDTH_MIN: f32 = LayoutSpec::WINDOW_DUAL_MIN_WIDTH;
     pub const DUAL_WIDTH_MAX: f32 = 1280.0;
-    pub const HOVER_PREVIEW_HEIGHT_MIN: f32 = 80.0;
-    pub const HOVER_PREVIEW_HEIGHT_MAX: f32 = 560.0;
+    pub const HOVER_ZOOM_STEP_MIN: i32 = -2;
+    pub const HOVER_ZOOM_STEP_MAX: i32 = 5;
     pub const DEFAULT_HOLD_THRESHOLD_MS: u64 = 500;
     pub const MAX_CAPTURED_FILE_LIST_ENTRIES: usize = 256;
     const LEGACY_HOLD_THRESHOLD_MS: u64 = 260;
@@ -792,14 +797,13 @@ impl AppConfig {
         }
     }
 
-    pub fn clamp_hover_preview_height(height: f32) -> f32 {
-        if height.is_finite() {
-            height.round().clamp(
-                Self::HOVER_PREVIEW_HEIGHT_MIN,
-                Self::HOVER_PREVIEW_HEIGHT_MAX,
-            )
+    pub const fn clamp_hover_zoom_steps(steps: i32) -> i32 {
+        if steps < Self::HOVER_ZOOM_STEP_MIN {
+            Self::HOVER_ZOOM_STEP_MIN
+        } else if steps > Self::HOVER_ZOOM_STEP_MAX {
+            Self::HOVER_ZOOM_STEP_MAX
         } else {
-            240.0
+            steps
         }
     }
 

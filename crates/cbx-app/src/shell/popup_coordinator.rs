@@ -38,7 +38,7 @@ use crate::shell::effect_executor::{
 };
 use crate::shell::hover_preview::{
     HOVER_CARD_GAP, HOVER_POPUP_CANVAS_HEIGHT, HOVER_POPUP_CANVAS_WIDTH, HoverPreviewPopupView,
-    HoverPreviewSpec, compute_spec_geometry_for_scale,
+    HoverPreviewSpec, compute_spec_geometry_for_scale, resolve_hover_zoom_steps_for_content,
 };
 use crate::shell::pin_sticker::{
     PinStickerPayload, PinStickerView, compute_pin_base_size, decode_sticker_data_uri_image,
@@ -627,14 +627,13 @@ impl ShellController {
             return;
         };
 
-        let active_zoom_steps = if self.hover_preview_visible {
-            self.hover_preview_window
-                .as_ref()
-                .map_or(0, |(_, view)| view.read(cx).current_zoom_steps())
-        } else {
-            0
-        };
-        let global_ui_scale = self.runtime.snapshot_config().ui_scale_factor();
+        let cfg = self.runtime.snapshot_config();
+        let active_zoom_steps = resolve_hover_zoom_steps_for_content(
+            &content,
+            cfg.window.hover_image_zoom_steps,
+            cfg.window.hover_text_zoom_steps,
+        );
+        let global_ui_scale = cfg.ui_scale_factor();
         let geom = compute_spec_geometry_for_scale(&content, global_ui_scale, active_zoom_steps);
         let platform = Arc::clone(&self.runtime.platform);
         let main_rect_opt = platform.window_frame.main_window_visual_rect();

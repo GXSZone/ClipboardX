@@ -261,7 +261,8 @@ fn cbx_archive_roundtrips_portable_config_strips_machine_fields_and_is_fault_tol
     cfg.window.remembered_window_height = Some(680.0);
     cfg.window.remembered_slim_width = Some(380.0);
     cfg.window.remembered_dual_width = Some(860.0);
-    cfg.window.hover_preview_height = Some(300.0);
+    cfg.window.hover_image_zoom_steps = 3;
+    cfg.window.hover_text_zoom_steps = -1;
     cfg.local.ignored_update_version = Some("9.9.9".to_owned());
 
     // 1. Encrypted archive bundles PortablePreferences only and restores them cleanly.

@@ -165,7 +165,8 @@ fn counterexample_portable_preferences_json_never_contains_machine_local_or_wind
             "remembered_window_height",
             "remembered_slim_width",
             "remembered_dual_width",
-            "hover_preview_height",
+            "hover_image_zoom_steps",
+            "hover_text_zoom_steps",
             "is_compact_mode",
             "ui_font_scale",
         ] {

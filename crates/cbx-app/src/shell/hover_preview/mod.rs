@@ -46,7 +46,8 @@ pub use self::spec::{
     HOVER_ZOOM_STEP_MAX, HOVER_ZOOM_STEP_MIN, HoverCardGeometry, HoverPreviewSpec,
     clamp_hover_zoom_steps, compute_hover_image_geometry, compute_spec_geometry,
     compute_spec_geometry_for_scale, compute_spec_geometry_with_zoom, effective_hover_ui_scale,
-    hover_zoom_percent, hover_zoom_ui_scale,
+    hover_content_is_image, hover_zoom_percent, hover_zoom_ui_scale,
+    resolve_hover_zoom_steps_for_content,
 };
 
 /// Minimum cursor travel (physical pixels) required to release a post-wheel-zoom guard causally.
@@ -108,6 +109,17 @@ impl HoverPreviewPopupView {
                 .soft_wrap(true)
                 .default_value(initial_text)
         });
+        let initial_zoom_steps = resolve_hover_zoom_steps_for_content(
+            &spec.content,
+            cfg.window.hover_image_zoom_steps,
+            cfg.window.hover_text_zoom_steps,
+        );
+        let mut spec = spec;
+        spec.geometry = compute_spec_geometry_for_scale(
+            &spec.content,
+            cfg.ui_scale_factor(),
+            initial_zoom_steps,
+        );
         // Pre-focus the read-only textarea inside this popup window (in-window logical focus only)
         // so the very first pointer drag selects text immediately.
         let text_focus = selectable_text.read(cx).focus_handle(cx);
@@ -122,15 +134,46 @@ impl HoverPreviewPopupView {
             cached_palette: palette,
             entrance_started_at: Some(Instant::now()),
             pointer_inside: false,
-            zoom_steps: 0,
+            zoom_steps: initial_zoom_steps,
             resize_pointer_guard: None,
             copied_feedback: None,
             feedback_clear_task: None,
         }
     }
 
+    #[cfg(test)]
     pub fn current_zoom_steps(&self) -> i32 {
         self.zoom_steps
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_current_geometry(&self) -> HoverCardGeometry {
+        self.spec.geometry
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_step_zoom(
+        &mut self,
+        delta_step: i32,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let next_steps = clamp_hover_zoom_steps(self.zoom_steps + delta_step);
+        if next_steps != self.zoom_steps {
+            self.zoom_steps = next_steps;
+            self.runtime
+                .persist_hover_zoom_steps(hover_content_is_image(&self.spec.content), next_steps);
+            let global_scale = self.runtime.snapshot_config().ui_scale_factor();
+            self.spec.geometry =
+                compute_spec_geometry_for_scale(&self.spec.content, global_scale, next_steps);
+            self.sync_popup_hitbox(window, cx);
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reset_zoom(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.reset_zoom(window, cx);
     }
 
     pub(super) fn effective_ui_scale(&self) -> f32 {
@@ -151,9 +194,11 @@ impl HoverPreviewPopupView {
             self.cached_theme_sig = next_sig;
             self.cached_palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         }
-        if animate_entrance {
-            self.zoom_steps = 0;
-        }
+        self.zoom_steps = resolve_hover_zoom_steps_for_content(
+            &spec.content,
+            cfg.window.hover_image_zoom_steps,
+            cfg.window.hover_text_zoom_steps,
+        );
         spec.geometry =
             compute_spec_geometry_for_scale(&spec.content, cfg.ui_scale_factor(), self.zoom_steps);
         let next_text = extract_hover_selectable_text(&spec, cfg.portable.mask_sensitive_preview);
@@ -197,7 +242,6 @@ impl HoverPreviewPopupView {
 
     pub fn clear_pointer_inside(&mut self) {
         self.pointer_inside = false;
-        self.zoom_steps = 0;
         self.resize_pointer_guard = None;
     }
 
@@ -210,7 +254,6 @@ impl HoverPreviewPopupView {
         cx: &mut Context<'_, Self>,
     ) -> Option<CachedGpuImage> {
         self.pointer_inside = false;
-        self.zoom_steps = 0;
         self.resize_pointer_guard = None;
         self.copied_feedback = None;
         self.feedback_clear_task = None;
@@ -249,6 +292,8 @@ impl HoverPreviewPopupView {
     pub(super) fn reset_zoom(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.zoom_steps != 0 {
             self.zoom_steps = 0;
+            self.runtime
+                .persist_hover_zoom_steps(hover_content_is_image(&self.spec.content), 0);
             let cursor = self.runtime.platform.display.cursor_screen_pos();
             self.resize_pointer_guard = Some((cursor, Instant::now()));
             let global_scale = self.runtime.snapshot_config().ui_scale_factor();
@@ -281,6 +326,8 @@ impl HoverPreviewPopupView {
         let next_steps = clamp_hover_zoom_steps(self.zoom_steps + delta_step);
         if next_steps != self.zoom_steps {
             self.zoom_steps = next_steps;
+            self.runtime
+                .persist_hover_zoom_steps(hover_content_is_image(&self.spec.content), next_steps);
             let cursor = self.runtime.platform.display.cursor_screen_pos();
             self.resize_pointer_guard = Some((cursor, Instant::now()));
             let global_scale = self.runtime.snapshot_config().ui_scale_factor();

@@ -35,14 +35,15 @@ proptest! {
         raw_h in -5000.0f32..=5000.0f32,
         raw_slim_w in -5000.0f32..=5000.0f32,
         raw_dual_w in -5000.0f32..=5000.0f32,
-        raw_hover_h in -5000.0f32..=5000.0f32,
+        raw_hover_zoom in -100i32..=100i32,
     ) {
         let mut cfg = AppConfig::default();
         cfg.portable.ui_scale_percent = raw_scale;
         cfg.window.remembered_window_height = Some(raw_h);
         cfg.window.remembered_slim_width = Some(raw_slim_w);
         cfg.window.remembered_dual_width = Some(raw_dual_w);
-        cfg.window.hover_preview_height = Some(raw_hover_h);
+        cfg.window.hover_image_zoom_steps = raw_hover_zoom;
+        cfg.window.hover_text_zoom_steps = -raw_hover_zoom;
 
         let norm = cfg.normalized_ui_scale_percent();
         prop_assert!((AppConfig::UI_SCALE_MIN..=AppConfig::UI_SCALE_MAX).contains(&norm));
@@ -59,10 +60,19 @@ proptest! {
         let eff_dual = cfg.effective_dual_width();
         prop_assert!((AppConfig::DUAL_WIDTH_MIN..=AppConfig::DUAL_WIDTH_MAX).contains(&eff_dual));
 
-        let clamped_hover = AppConfig::clamp_hover_preview_height(raw_hover_h);
+        let clamped_hover = AppConfig::clamp_hover_zoom_steps(raw_hover_zoom);
         prop_assert!(
-            (AppConfig::HOVER_PREVIEW_HEIGHT_MIN..=AppConfig::HOVER_PREVIEW_HEIGHT_MAX)
+            (AppConfig::HOVER_ZOOM_STEP_MIN..=AppConfig::HOVER_ZOOM_STEP_MAX)
                 .contains(&clamped_hover)
+        );
+        cfg.window.normalize_legacy_fields();
+        prop_assert!(
+            (AppConfig::HOVER_ZOOM_STEP_MIN..=AppConfig::HOVER_ZOOM_STEP_MAX)
+                .contains(&cfg.window.hover_image_zoom_steps)
+        );
+        prop_assert!(
+            (AppConfig::HOVER_ZOOM_STEP_MIN..=AppConfig::HOVER_ZOOM_STEP_MAX)
+                .contains(&cfg.window.hover_text_zoom_steps)
         );
     }
 
