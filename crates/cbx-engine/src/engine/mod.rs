@@ -515,7 +515,7 @@ impl CoreEngine {
         &self,
         id: ClipItemId,
         max_blob_bytes: usize,
-    ) -> Result<DeletedClipSnapshot, ClipboardXError> {
+    ) -> Result<Option<DeletedClipSnapshot>, ClipboardXError> {
         clip_ops::capture_item_for_undo(&self.store, id, max_blob_bytes)
     }
 
@@ -685,23 +685,64 @@ impl CoreEngine {
         self.publish_snapshot()
     }
 
-    pub(super) fn publish_snapshot(&mut self) -> Result<(), ClipboardXError> {
-        self.snapshot_dirty = false;
+    fn publish_query_error_snapshot(&mut self, err: &ClipboardXError) {
+        self.snapshot_dirty = true;
+        self.revision = self.revision.saturating_add(1);
+        let next_revision = self.revision;
+        let snap = RenderSnapshot {
+            revision: next_revision,
+            active_tab: self.view_filter.active_tab,
+            active_group_id: self.view_filter.active_group_id,
+            search_query: Arc::from(self.view_filter.search_query.as_str()),
+            active_app: self.view_filter.active_app.as_deref().map(Arc::from),
+            clips: Arc::from([]),
+            groups: Arc::clone(&self.groups_cache),
+            all_tags: Arc::clone(&self.tags_cache),
+            pending_eviction: self.pending_eviction_cache,
+            vault_rows: Arc::from([]),
+            vault_exists: self.vault.exists(),
+            vault_has_passphrase: self.vault.has_passphrase_envelope(),
+            vault_unlocked: self.vault.is_unlocked(),
+            total_clip_count: self.hot_index.total_db_count(),
+            hot_resident_count: self.hot_index.len(),
+            invalid_regex: None,
+            query_error: Some(Arc::from(err.to_string())),
+        };
+        self.snapshot_cell.store(Arc::new(snap));
+        if let Some(cb) = &self.wakeup {
+            cb(next_revision);
+        }
+    }
 
-        let clips = self.query_summaries_hybrid(
-            self.view_filter.active_tab,
-            self.view_filter.active_group_id,
-            &self.view_filter.search_query,
-            self.view_filter.active_app.as_deref(),
-            self.view_filter.limit,
-        )?;
+    pub(super) fn publish_snapshot(&mut self) -> Result<(), ClipboardXError> {
+        let parsed = parse_query(&self.view_filter.search_query);
+        let invalid_regex = crate::search::validate_query_regex(&parsed)
+            .err()
+            .map(Arc::<str>::from);
+
+        let clips = if invalid_regex.is_some() {
+            Vec::new()
+        } else {
+            match self.query_summaries_hybrid(
+                self.view_filter.active_tab,
+                self.view_filter.active_group_id,
+                &self.view_filter.search_query,
+                self.view_filter.active_app.as_deref(),
+                self.view_filter.limit,
+            ) {
+                Ok(rows) => rows,
+                Err(err) => {
+                    self.publish_query_error_snapshot(&err);
+                    return Err(err);
+                }
+            }
+        };
 
         let vault_exists = self.vault.exists();
         let vault_has_passphrase = self.vault.has_passphrase_envelope();
         let mut vault_unlocked = self.vault.is_unlocked();
 
         let vault_rows: Arc<[VaultRowMeta]> = if vault_unlocked {
-            let parsed = parse_query(&self.view_filter.search_query);
             let vault_query = if self.view_filter.active_tab == FilterTab::Accounts
                 || parsed.type_filter == Some(FilterTab::Accounts)
             {
@@ -724,7 +765,10 @@ impl CoreEngine {
                         self.vault_rows_cache = Arc::from([]);
                         self.vault_cache_query = None;
                     }
-                    Err(err) => return Err(err),
+                    Err(err) => {
+                        self.publish_query_error_snapshot(&err);
+                        return Err(err);
+                    }
                 }
             }
             Arc::clone(&self.vault_rows_cache)
@@ -736,6 +780,7 @@ impl CoreEngine {
             Arc::clone(&self.vault_rows_cache)
         };
 
+        self.snapshot_dirty = false;
         self.revision = self.revision.saturating_add(1);
         let next_revision = self.revision;
         let snap = RenderSnapshot {
@@ -754,6 +799,8 @@ impl CoreEngine {
             vault_unlocked,
             total_clip_count: self.hot_index.total_db_count(),
             hot_resident_count: self.hot_index.len(),
+            invalid_regex,
+            query_error: None,
         };
         self.snapshot_cell.store(Arc::new(snap));
 

@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_model::{
     AppConfig, CANONICAL_MIME_TEXT_PLAIN, CapturedClipboardEvent, ClipItem, ClipItemId, ClipKind,
-    ClipboardPayload, ClipboardXError, GroupId,
+    ClipboardPayload, ClipboardXError, GroupId, StorageError,
 };
 use cbx_storage::{
     HistoryStore, ImportClipOptions, NewClipRecord, NewFormatRecord, SAME_PLAIN_MERGE_WINDOW_MS,
@@ -149,8 +149,8 @@ pub fn ingest_event_detailed(
     }))
 }
 
-/// Inserts a newly edited text entry as a fresh history item, optionally preserving an alias
-/// and group assignment.
+/// Inserts a newly edited text entry as a fresh history item together with its optional alias
+/// and group assignment inside a single atomic SQLite transaction.
 pub fn create_text_item(
     store: &HistoryStore,
     text: &str,
@@ -163,14 +163,10 @@ pub fn create_text_item(
         Some("ClipboardX".to_owned()),
         current_unix_ms(),
     )?;
-    let id = store.clips().upsert_item(&rec)?;
-    if !alias.trim().is_empty() {
-        let _ = store.clips().update_alias(id, alias.trim());
-    }
-    if let Some(gid) = group_id {
-        let _ = store.taxonomy().assign_group(id, Some(gid));
-    }
-    Ok(id)
+    let trimmed_alias = (!alias.trim().is_empty()).then_some(alias.trim());
+    Ok(store
+        .clips()
+        .upsert_item_with_metadata(&rec, trimmed_alias, group_id)?)
 }
 
 /// Updates an existing text item's content in place, recomputing subtype, clean preview,
@@ -204,15 +200,16 @@ pub fn purge_expired_otp_at(
 
 fn capture_single_item_blobs(
     store: &HistoryStore,
-    item: ClipItem,
+    mut item: ClipItem,
     formats: Vec<NewFormatRecord>,
     max_single_blob_bytes: usize,
     max_total_blob_bytes: Option<usize>,
     total_blob_bytes: &mut usize,
-) -> DeletedClipSnapshot {
+) -> Option<DeletedClipSnapshot> {
     let blobs = store.blobs();
     let mut format_blobs = Vec::new();
     let mut seen_hashes = BTreeSet::new();
+    let mut staged_total_bytes = *total_blob_bytes;
 
     let mut try_read_blob = |hash: &str| -> Option<Vec<u8>> {
         let len = blobs.blob_file_len(hash);
@@ -220,15 +217,17 @@ fn capture_single_item_blobs(
             return None;
         }
         if let Some(cap) = max_total_blob_bytes
-            && total_blob_bytes.saturating_add(len as usize) > cap
+            && staged_total_bytes.saturating_add(len as usize) > cap
         {
             return None;
         }
         let bytes = blobs.get_bytes(hash).ok()?;
-        *total_blob_bytes = total_blob_bytes.saturating_add(bytes.len());
+        staged_total_bytes = staged_total_bytes.saturating_add(bytes.len());
         Some(bytes)
     };
 
+    // Every referenced format blob must be captured losslessly; otherwise skip creating a broken
+    // undo snapshot that would later reinsert dangling blob references after GC.
     for fmt in &formats {
         let Some(hash) = fmt.blob_hash.as_deref() else {
             continue;
@@ -236,23 +235,35 @@ fn capture_single_item_blobs(
         if !seen_hashes.insert(hash.to_owned()) {
             continue;
         }
-        if let Some(bytes) = try_read_blob(hash) {
-            format_blobs.push((hash.to_owned(), bytes));
-        }
+        let bytes = try_read_blob(hash)?;
+        format_blobs.push((hash.to_owned(), bytes));
     }
 
-    let thumb_bytes = item.summary.thumb_ref.as_deref().and_then(try_read_blob);
+    let thumb_bytes = if let Some(thumb_hash) = item.summary.thumb_ref.clone() {
+        if let Some(bytes) = try_read_blob(&thumb_hash) {
+            Some(bytes)
+        } else if item.summary.kind == ClipKind::Image {
+            return None;
+        } else {
+            item.summary.thumb_ref = None;
+            None
+        }
+    } else {
+        None
+    };
 
-    DeletedClipSnapshot {
+    *total_blob_bytes = staged_total_bytes;
+    Some(DeletedClipSnapshot {
         item,
         formats,
         format_blobs,
         thumb_bytes,
-    }
+    })
 }
 
-/// Captures undo snapshots for `ids` only when `ids.len() <= budget.max_items`, enforcing both
-/// per-blob (`max_single_blob_bytes`) and aggregate (`max_total_blob_bytes`) byte caps.
+/// Captures lossless undo snapshots for `ids` only when `ids.len() <= budget.max_items`,
+/// enforcing both per-blob (`max_single_blob_bytes`) and aggregate (`max_total_blob_bytes`) byte
+/// caps and omitting any item whose referenced CAS blobs cannot be captured in full.
 pub fn capture_items_for_undo_bounded(
     store: &HistoryStore,
     ids: &[ClipItemId],
@@ -272,26 +283,31 @@ pub fn capture_items_for_undo_bounded(
         let Ok(item) = clips.get_item(id) else {
             continue;
         };
-        let formats = clips.load_item_formats(id).unwrap_or_default();
-        out.push(capture_single_item_blobs(
+        let Ok(formats) = clips.load_item_formats(id) else {
+            continue;
+        };
+        if let Some(snap) = capture_single_item_blobs(
             store,
             item,
             formats,
             budget.max_single_blob_bytes,
             Some(budget.max_total_blob_bytes),
             &mut total_blob_bytes,
-        ));
+        ) {
+            out.push(snap);
+        }
     }
     out
 }
 
 /// Captures a full [`ClipItem`] plus its `1:N` `item_formats` rows, CAS format blobs, and
 /// thumbnail payload (when within `max_blob_bytes`) immediately prior to deletion.
+/// Returns `Ok(None)` when any referenced blob exceeds `max_blob_bytes` or is unreadable.
 pub fn capture_item_for_undo(
     store: &HistoryStore,
     id: ClipItemId,
     max_blob_bytes: usize,
-) -> Result<DeletedClipSnapshot, ClipboardXError> {
+) -> Result<Option<DeletedClipSnapshot>, ClipboardXError> {
     let clips = store.clips();
     let item = clips.get_item(id)?;
     let formats = clips.load_item_formats(id)?;
@@ -308,6 +324,9 @@ pub fn capture_item_for_undo(
 
 /// Restores a previously deleted clip item (including `1:N` formats, alias, tags, `derived_text`,
 /// group, favorite/top-pin state, OCR text, timestamps, and captured CAS blobs).
+///
+/// Refuses to write dangling blob references when a format blob is neither captured in the
+/// snapshot nor still present in the CAS blob store.
 pub fn restore_deleted_item(
     store: &HistoryStore,
     snapshot: &DeletedClipSnapshot,
@@ -319,25 +338,37 @@ pub fn restore_deleted_item(
         let new_hash = blobs.put_bytes(bytes)?;
         blob_remap.insert(old_hash.clone(), new_hash);
     }
+
+    let mut restored_formats: Vec<NewFormatRecord> = Vec::with_capacity(snapshot.formats.len());
+    for fmt in &snapshot.formats {
+        let mut next = fmt.clone();
+        if let Some(old_hash) = next.blob_hash.as_ref() {
+            if let Some(new_hash) = blob_remap.get(old_hash) {
+                next.blob_hash = Some(new_hash.clone());
+            } else if blobs.blob_file_len(old_hash) == 0 {
+                return Err(ClipboardXError::Storage(StorageError::Database(format!(
+                    "cannot restore deleted clip: referenced format blob '{old_hash}' is missing"
+                ))));
+            }
+        }
+        restored_formats.push(next);
+    }
+
     let thumb_ref = if let Some(bytes) = snapshot.thumb_bytes.as_deref() {
         Some(blobs.put_bytes(bytes)?)
+    } else if let Some(existing_hash) = item.summary.thumb_ref.as_deref() {
+        if blobs.blob_file_len(existing_hash) > 0 {
+            Some(existing_hash.to_owned())
+        } else if item.summary.kind == ClipKind::Image {
+            return Err(ClipboardXError::Storage(StorageError::Database(format!(
+                "cannot restore deleted image clip: thumbnail blob '{existing_hash}' is missing"
+            ))));
+        } else {
+            None
+        }
     } else {
-        item.summary.thumb_ref.clone()
+        None
     };
-
-    let mut restored_formats: Vec<NewFormatRecord> = snapshot
-        .formats
-        .iter()
-        .cloned()
-        .map(|mut fmt| {
-            if let Some(old_hash) = fmt.blob_hash.as_ref()
-                && let Some(new_hash) = blob_remap.get(old_hash)
-            {
-                fmt.blob_hash = Some(new_hash.clone());
-            }
-            fmt
-        })
-        .collect();
     if restored_formats.is_empty() && !item.full_text.is_empty() {
         restored_formats.push(NewFormatRecord::canonical_inline(
             CANONICAL_MIME_TEXT_PLAIN,
@@ -716,7 +747,8 @@ mod tests {
             .clips()
             .set_derived_text(orig_id, Some("derived-override"), 5_200)?;
 
-        let snapshot = capture_item_for_undo(&store, orig_id, 16 * 1024 * 1024)?;
+        let snapshot = capture_item_for_undo(&store, orig_id, 16 * 1024 * 1024)?
+            .ok_or("expected lossless undo snapshot within byte budget")?;
         assert!(!snapshot.format_blobs.is_empty());
         store.clips().delete_item(orig_id)?;
         assert!(store.clips().get_item(orig_id).is_err());
@@ -780,6 +812,83 @@ mod tests {
                 plain: "飞书文档 纯 HTML 片段".to_owned()
             }
         );
+
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn counterexample_create_text_item_rolls_back_when_group_is_missing() -> TestResult {
+        let (dir, store) = make_test_store("create_text_atomic_group_rollback")?;
+        let missing_group = GroupId(999_999);
+        let err = create_text_item(
+            &store,
+            "should never persist",
+            "my alias",
+            Some(missing_group),
+        )
+        .expect_err("missing group must fail text creation atomically");
+        assert!(err.to_string().contains("group"));
+        assert_eq!(
+            store.clips().total_count()?,
+            0,
+            "failed group assignment must roll back clip row insertion"
+        );
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn counterexample_undo_skips_oversized_blobs_and_rejects_dangling_blob_restore() -> TestResult {
+        let (dir, store) = make_test_store("undo_oversized_blob_integrity")?;
+        let cfg = AppConfig::default();
+        let huge_text = "Large blob payload ".repeat(6_000);
+        assert!(huge_text.len() > INLINE_TEXT_LIMIT_BYTES);
+
+        let orig_id = ingest_event(
+            &store,
+            CapturedClipboardEvent {
+                payload: ClipboardPayload::Text {
+                    plain: huge_text.clone(),
+                },
+                native_formats: Vec::new(),
+                source_app_name: Some("Notes".to_owned()),
+                source_app_id: None,
+                source_window_title: None,
+                captured_at_ms: 9_000,
+            },
+            &cfg,
+        )?
+        .ok_or("expected ingested clip")?;
+
+        // 1. Tight budget smaller than the format blob must omit the item instead of creating an
+        //    incomplete undo snapshot.
+        let skipped = capture_item_for_undo(&store, orig_id, 1024)?;
+        assert!(
+            skipped.is_none(),
+            "oversized blob must not produce a partial undo snapshot"
+        );
+        let batch_skipped = capture_items_for_undo_bounded(
+            &store,
+            &[orig_id],
+            UndoCaptureBudget {
+                max_items: 10,
+                max_single_blob_bytes: 1024,
+                max_total_blob_bytes: 2048,
+            },
+        );
+        assert!(batch_skipped.is_empty());
+
+        // 2. Capture full snapshot, delete item (GC removes blob), strip blob bytes to simulate a
+        //    corrupted/incomplete snapshot, and verify restore refuses to write dangling refs.
+        let mut corrupt_snap = capture_item_for_undo(&store, orig_id, 16 * 1024 * 1024)?
+            .ok_or("expected valid undo snapshot")?;
+        store.clips().delete_item(orig_id)?;
+        corrupt_snap.format_blobs.clear();
+        let restore_err = restore_deleted_item(&store, &corrupt_snap)
+            .expect_err("restore must reject snapshots whose referenced blobs are missing");
+        assert!(restore_err.to_string().contains("missing"));
+        assert_eq!(store.clips().total_count()?, 0);
 
         let _ = fs::remove_dir_all(dir);
         Ok(())

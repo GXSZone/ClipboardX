@@ -324,15 +324,22 @@ impl HistoryPanel {
                 }
             }
             ContextMenuAction::VaultDelete(id) => {
-                let _ = self.runtime.engine.delete_vault_entry(id);
-                if self
-                    .revealed_vault_secret
-                    .as_ref()
-                    .is_some_and(|(vid, _)| *vid == id)
-                {
-                    self.revealed_vault_secret = None;
+                match self.runtime.engine.delete_vault_entry(id) {
+                    Ok(()) => {
+                        if self
+                            .revealed_vault_secret
+                            .as_ref()
+                            .is_some_and(|(vid, _)| *vid == id)
+                        {
+                            self.revealed_vault_secret = None;
+                        }
+                        self.refresh_items(cx);
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "delete vault entry from context menu failed");
+                        self.show_toast(err.to_string(), cx);
+                    }
                 }
-                self.refresh_items(cx);
             }
         }
     }

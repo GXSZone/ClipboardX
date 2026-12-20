@@ -11,6 +11,7 @@ pub(crate) const DAEMON_MIN_IDLE_WAIT: Duration = Duration::from_millis(50);
 pub(crate) const STARTUP_RETENTION_DELAY: Duration = Duration::from_secs(3);
 pub(crate) const RETENTION_WRITE_BATCH_THRESHOLD: usize = 32;
 pub(crate) const RETENTION_WRITE_MIN_INTERVAL: Duration = Duration::from_secs(2);
+pub(crate) const RETENTION_RETRY_BACKOFF: Duration = Duration::from_secs(60);
 pub(crate) const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) use crate::daemon::shared::should_poll_wakeup_fallback as should_poll_wakeup_signal_file;
 pub(crate) use crate::host::{
@@ -45,6 +46,7 @@ pub(crate) struct RetentionPruneTracker {
     started_at: Instant,
     last_prune: Instant,
     last_periodic_maintenance: Instant,
+    retry_after: Option<Instant>,
     startup_prune_done: bool,
     writes_since_prune: usize,
 }
@@ -55,6 +57,7 @@ impl RetentionPruneTracker {
             started_at: now,
             last_prune: now,
             last_periodic_maintenance: now,
+            retry_after: None,
             startup_prune_done: false,
             writes_since_prune: 0,
         }
@@ -66,6 +69,7 @@ impl RetentionPruneTracker {
 
     pub(crate) fn force_startup_or_config_sweep(&mut self) {
         self.startup_prune_done = false;
+        self.retry_after = None;
         self.started_at = Instant::now()
             .checked_sub(STARTUP_RETENTION_DELAY)
             .unwrap_or_else(Instant::now);
@@ -76,6 +80,9 @@ impl RetentionPruneTracker {
         now: Instant,
         max_items_enabled: bool,
     ) -> Option<RetentionPruneReason> {
+        if self.retry_after.is_some_and(|until| now < until) {
+            return None;
+        }
         if now.saturating_duration_since(self.last_periodic_maintenance) >= MAINTENANCE_INTERVAL {
             return Some(RetentionPruneReason::PeriodicMaintenance);
         }
@@ -106,16 +113,27 @@ impl RetentionPruneTracker {
                 .saturating_sub(now.saturating_duration_since(self.last_prune));
             next = next.min(burst_rem);
         }
+        if let Some(until) = self.retry_after {
+            let backoff_rem = until.saturating_duration_since(now);
+            next = next.max(backoff_rem);
+        }
         next
     }
 
     pub(crate) fn mark_completed(&mut self, now: Instant, reason: RetentionPruneReason) {
+        self.retry_after = None;
         self.startup_prune_done = true;
         self.writes_since_prune = 0;
         self.last_prune = now;
         if reason == RetentionPruneReason::PeriodicMaintenance {
             self.last_periodic_maintenance = now;
         }
+    }
+
+    /// Defers the next retry after a failed retention sweep without clearing pending startup,
+    /// write-burst, or periodic triggers.
+    pub(crate) fn mark_failed(&mut self, now: Instant) {
+        self.retry_after = Some(now + RETENTION_RETRY_BACKOFF);
     }
 }
 
@@ -1010,5 +1028,33 @@ mod tests {
             terminate_all_retiring_workers(&mut retiring);
             assert!(retiring.is_empty());
         }
+    }
+
+    #[test]
+    fn counterexample_retention_failure_preserves_pending_triggers_and_retries_after_backoff() {
+        let t0 = Instant::now();
+        let mut tracker = RetentionPruneTracker::new(t0);
+        tracker.record_writes(RETENTION_WRITE_BATCH_THRESHOLD);
+
+        let t_startup = t0 + STARTUP_RETENTION_DELAY;
+        assert_eq!(
+            tracker.due_reason(t_startup, true),
+            Some(RetentionPruneReason::StartupSweep)
+        );
+
+        // Failure must NOT mark startup done or clear accumulated writes.
+        tracker.mark_failed(t_startup);
+        assert_eq!(
+            tracker.due_reason(t_startup + Duration::from_secs(10), true),
+            None
+        );
+        assert!(tracker.next_due_in(t_startup + Duration::from_secs(10), true) > Duration::ZERO);
+
+        let t_retry = t_startup + RETENTION_RETRY_BACKOFF;
+        assert!(tracker.due_reason(t_retry, true).is_some());
+
+        // Only after an actual completion should pending triggers reset.
+        tracker.mark_completed(t_retry, RetentionPruneReason::PeriodicMaintenance);
+        assert_eq!(tracker.due_reason(t_retry, true), None);
     }
 }

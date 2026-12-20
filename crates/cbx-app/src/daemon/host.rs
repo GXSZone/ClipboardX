@@ -1391,22 +1391,30 @@ pub fn run_thin_daemon(
         }
         let max_items_enabled = shared_config.load().portable.retention.max_items > 0;
         if let Some(reason) = retention_tracker.due_reason(now, max_items_enabled) {
-            let pruned = engine.prune_retention().unwrap_or(0);
-            retention_tracker.mark_completed(now, reason);
-            if pruned > 0
-                && let Some(worker) = active_worker.as_mut()
-            {
-                let _ = worker.send(&DaemonToWorkerMsg::HistoryUpdated);
-            }
-            if reason == RetentionPruneReason::PeriodicMaintenance || pruned > 0 {
-                if reason == RetentionPruneReason::PeriodicMaintenance {
-                    let _ = prune_transient_disk_caches(&paths.data_dir, &paths.updates_dir);
+            match engine.prune_retention() {
+                Ok(pruned) => {
+                    retention_tracker.mark_completed(now, reason);
+                    if pruned > 0
+                        && let Some(worker) = active_worker.as_mut()
+                    {
+                        let _ = worker.send(&DaemonToWorkerMsg::HistoryUpdated);
+                    }
+                    if reason == RetentionPruneReason::PeriodicMaintenance || pruned > 0 {
+                        if reason == RetentionPruneReason::PeriodicMaintenance {
+                            let _ =
+                                prune_transient_disk_caches(&paths.data_dir, &paths.updates_dir);
+                        }
+                        if active_worker.is_none() {
+                            engine.checkpoint_wal_passive();
+                        }
+                        let _ = engine.shrink_memory();
+                        platform.system.trim_allocator_caches();
+                    }
                 }
-                if active_worker.is_none() {
-                    engine.checkpoint_wal_passive();
+                Err(err) => {
+                    tracing::warn!(error = %err, ?reason, "daemon retention prune failed; scheduling retry");
+                    retention_tracker.mark_failed(now);
                 }
-                let _ = engine.shrink_memory();
-                platform.system.trim_allocator_caches();
             }
         }
     }

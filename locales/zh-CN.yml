@@ -7,6 +7,9 @@ search:
   count_items: "%{count} 条"
   empty_title: "暂无匹配记录"
   empty_hint: "复制任意文本、图片、代码或文件即可自动安全入库"
+  invalid_regex_title: "正则表达式语法无效"
+  invalid_regex_hint: "请检查 /.../ 正则表达式语法或长度限制后重试"
+  query_error_title: "搜索暂时失败"
 filter:
   all: "全部"
   accounts: "账号"
@@ -617,6 +620,7 @@ settings:
     ditto_choose_prompt: "选择要迁移的 Ditto 数据库文件 (Ditto.db)"
     ditto_importing: "正在从 Ditto.db 迁移数据，请稍候..."
     ditto_import_ok: "Ditto 迁移完成：导入 %{imported} 条 · %{groups} 个分组（跳过重复 %{skipped} 条）"
+    ditto_import_ok_unsupported: "Ditto 迁移完成：导入 %{imported} 条 · %{groups} 个分组（跳过重复 %{skipped} 条 · 不支持格式 %{unsupported} 条）"
     eviction_pool_title: "待清理缓冲池（防误删 72h 暂存）"
     eviction_pool_sub: "自动淘汰的普通旧记录先暂存至此并完整保留原始多格式与图片，72 小时后再物理回收。"
     eviction_pool_empty: "当前缓冲池为空"

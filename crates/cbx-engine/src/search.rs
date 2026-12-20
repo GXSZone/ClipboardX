@@ -21,15 +21,32 @@ const MAX_REGEX_SIZE_LIMIT: usize = 256 * 1024;
 /// Maximum number of highlight ranges emitted for a single text entry to prevent UI layout stalls.
 pub const MAX_HIGHLIGHT_RANGES: usize = 256;
 
-pub(crate) fn compile_safe_regex(pattern: &str) -> Option<Regex> {
+pub(crate) fn compile_safe_regex_result(pattern: &str) -> Result<Regex, String> {
     if pattern.len() > MAX_REGEX_PATTERN_BYTES {
-        return None;
+        return Err(format!(
+            "regex pattern exceeds {MAX_REGEX_PATTERN_BYTES}-byte limit"
+        ));
     }
     RegexBuilder::new(pattern)
         .size_limit(MAX_REGEX_SIZE_LIMIT)
         .dfa_size_limit(MAX_REGEX_SIZE_LIMIT)
         .build()
-        .ok()
+        .map_err(|err| err.to_string())
+}
+
+pub(crate) fn compile_safe_regex(pattern: &str) -> Option<Regex> {
+    compile_safe_regex_result(pattern).ok()
+}
+
+/// Validates any `/pattern/` regex extracted into `parsed`, returning the concrete compilation or
+/// size-limit error when the expression cannot be evaluated so callers can distinguish invalid
+/// regex syntax from zero matching records.
+pub fn validate_query_regex(parsed: &ParsedQuery) -> Result<(), String> {
+    if let Some(pat) = parsed.regex_pattern.as_deref() {
+        compile_safe_regex_result(pat).map(|_| ())
+    } else {
+        Ok(())
+    }
 }
 
 /// Runtime ranking context for hybrid frecency and foreground-app contextual search fusion.
