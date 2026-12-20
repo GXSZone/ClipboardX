@@ -335,6 +335,17 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) {
         let screen_cursor = self.runtime.platform.display.cursor_screen_pos();
+        self.handle_row_hover_at(idx, entered, now, screen_cursor, cx);
+    }
+
+    fn handle_row_hover_at(
+        &mut self,
+        idx: usize,
+        entered: bool,
+        now: Instant,
+        screen_cursor: Option<(i32, i32)>,
+        cx: &mut Context<'_, Self>,
+    ) {
         if self.hover_deadzone.check_and_update(screen_cursor, now) {
             if !entered && self.pointer_hovered_index == Some(idx) {
                 self.pointer_hovered_index = None;
@@ -394,7 +405,7 @@ impl HistoryPanel {
         now: Instant,
         cx: &mut Context<'_, Self>,
     ) {
-        self.handle_row_hover_event(idx, entered, now, cx);
+        self.handle_row_hover_at(idx, entered, now, None, cx);
     }
 
     #[cfg(test)]
