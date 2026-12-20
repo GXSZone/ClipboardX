@@ -213,7 +213,12 @@ pub(crate) fn confirm_startup(
     guard.confirm_startup_ready();
     if let Some(notice) = recovery_notice {
         let system = Arc::clone(system);
-        std::thread::spawn(move || present_update_recovery_notice(&notice, system.as_ref()));
+        if let Err(err) = std::thread::Builder::new()
+            .name("clipboardx-update-recovery-notice".to_owned())
+            .spawn(move || present_update_recovery_notice(&notice, system.as_ref()))
+        {
+            tracing::warn!(error = %err, "failed to spawn update recovery notice thread");
+        }
     }
 }
 
@@ -398,7 +403,7 @@ pub(crate) fn smoke_dir(data_dir: Option<PathBuf>, prefix: &str) -> (PathBuf, Te
 pub(crate) fn smoke_watchdog(name: &str, seconds: u64, message: &'static str) -> Arc<AtomicBool> {
     let completed = Arc::new(AtomicBool::new(false));
     let watchdog_done = Arc::clone(&completed);
-    let _ = std::thread::Builder::new()
+    if let Err(err) = std::thread::Builder::new()
         .name(name.to_owned())
         .spawn(move || {
             std::thread::sleep(Duration::from_secs(seconds));
@@ -406,7 +411,13 @@ pub(crate) fn smoke_watchdog(name: &str, seconds: u64, message: &'static str) ->
                 let _ = writeln!(std::io::stderr(), "{message}");
                 std::process::exit(2);
             }
-        });
+        })
+    {
+        let _ = writeln!(
+            std::io::stderr(),
+            "smoke_watchdog({name}): failed to spawn watchdog thread: {err}"
+        );
+    }
     completed
 }
 

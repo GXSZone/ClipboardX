@@ -13,6 +13,7 @@ use cbx_platform::PlatformBundle;
 use cbx_updater::{GitHubUpdateClient, download_and_verify_release};
 use serde::{Deserialize, Serialize};
 
+use super::worker_supervisor::{spawn_named_worker, spawn_tracked_task, spawn_tracked_task_with};
 use super::{UiEvent, UiWakeupSlot, UpdateStatus, trigger_ui_wakeup};
 
 const PENDING_UPDATE_CACHE_FILE: &str = "pending_update.json";
@@ -95,9 +96,9 @@ pub(super) fn spawn_periodic_update_check(
     ui_tx: Sender<UiEvent>,
     ui_wakeup: UiWakeupSlot,
 ) {
-    thread::Builder::new()
-        .name("clipboardx-periodic-update".to_owned())
-        .spawn(move || {
+    let _ = spawn_tracked_task(
+        "clipboardx-periodic-update",
+        move || {
             let mut next_sleep = UPDATE_CHECK_STARTUP_DELAY;
             let mut is_first_attempt = true;
 
@@ -156,8 +157,14 @@ pub(super) fn spawn_periodic_update_check(
                 next_sleep = next_periodic_update_delay(is_first_attempt, failed);
                 is_first_attempt = false;
             }
-        })
-        .ok();
+        },
+        |err| {
+            tracing::warn!(
+                error = %err,
+                "periodic background update check thread unavailable"
+            );
+        },
+    );
 }
 
 pub(super) fn spawn_manual_update_check(
@@ -167,10 +174,7 @@ pub(super) fn spawn_manual_update_check(
     ui_wakeup: UiWakeupSlot,
 ) {
     spawn_manual_update_check_with(channel, status_arc, ui_tx, ui_wakeup, |task| {
-        thread::Builder::new()
-            .name("clipboardx-update-check".to_owned())
-            .spawn(task)
-            .map(|_| ())
+        spawn_named_worker("clipboardx-update-check", task)
     });
 }
 
@@ -186,27 +190,30 @@ fn spawn_manual_update_check_with<F>(
     let status_on_err = Arc::clone(&status_arc);
     let ui_tx_on_err = ui_tx.clone();
     let ui_wakeup_on_err = Arc::clone(&ui_wakeup);
-    let task: Box<dyn FnOnce() + Send> = Box::new(move || {
-        let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
-        let next = match client.check_latest(channel) {
-            Ok(Some(info)) => UpdateStatus::Available(info),
-            Ok(None) => UpdateStatus::UpToDate,
-            Err(err) => UpdateStatus::Error(err.to_string()),
-        };
-        if let Ok(mut s) = status_arc.lock() {
-            *s = next;
-        }
-        let _ = ui_tx.send(UiEvent::UpdateStateChanged);
-        trigger_ui_wakeup(&ui_wakeup);
-    });
-    if let Err(err) = spawn_worker(task) {
-        tracing::warn!(error = %err, "failed to spawn manual update check worker thread");
-        if let Ok(mut s) = status_on_err.lock() {
-            *s = UpdateStatus::Error(format!("failed to start update check worker: {err}"));
-        }
-        let _ = ui_tx_on_err.send(UiEvent::UpdateStateChanged);
-        trigger_ui_wakeup(&ui_wakeup_on_err);
-    }
+    let _ = spawn_tracked_task_with(
+        "clipboardx-update-check",
+        move || {
+            let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
+            let next = match client.check_latest(channel) {
+                Ok(Some(info)) => UpdateStatus::Available(info),
+                Ok(None) => UpdateStatus::UpToDate,
+                Err(err) => UpdateStatus::Error(err.to_string()),
+            };
+            if let Ok(mut s) = status_arc.lock() {
+                *s = next;
+            }
+            let _ = ui_tx.send(UiEvent::UpdateStateChanged);
+            trigger_ui_wakeup(&ui_wakeup);
+        },
+        spawn_worker,
+        move |err| {
+            if let Ok(mut s) = status_on_err.lock() {
+                *s = UpdateStatus::Error(format!("failed to start update check worker: {err}"));
+            }
+            let _ = ui_tx_on_err.send(UiEvent::UpdateStateChanged);
+            trigger_ui_wakeup(&ui_wakeup_on_err);
+        },
+    );
 }
 
 pub(super) fn spawn_update_download(
@@ -217,10 +224,7 @@ pub(super) fn spawn_update_download(
     ui_wakeup: UiWakeupSlot,
 ) {
     spawn_update_download_with(info, staging_dir, status_arc, ui_tx, ui_wakeup, |task| {
-        thread::Builder::new()
-            .name("clipboardx-update-download".to_owned())
-            .spawn(task)
-            .map(|_| ())
+        spawn_named_worker("clipboardx-update-download", task)
     });
 }
 
@@ -237,37 +241,40 @@ fn spawn_update_download_with<F>(
     let status_on_err = Arc::clone(&status_arc);
     let ui_tx_on_err = ui_tx.clone();
     let ui_wakeup_on_err = Arc::clone(&ui_wakeup);
-    let task: Box<dyn FnOnce() + Send> = Box::new(move || {
-        let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
-        let staged = std::env::current_exe()
-            .map_err(|err| cbx_model::UpdaterError::Install(err.to_string()))
-            .and_then(|current_exe| {
-                download_and_verify_release(
-                    &info,
-                    &staging_dir,
-                    client.public_key_hex(),
-                    client.platform_key(),
-                    &current_exe,
-                )
-            });
-        let next = match staged {
-            Ok(staged) => UpdateStatus::ReadyToRestart { info, staged },
-            Err(err) => UpdateStatus::Error(err.to_string()),
-        };
-        if let Ok(mut s) = status_arc.lock() {
-            *s = next;
-        }
-        let _ = ui_tx.send(UiEvent::UpdateStateChanged);
-        trigger_ui_wakeup(&ui_wakeup);
-    });
-    if let Err(err) = spawn_worker(task) {
-        tracing::warn!(error = %err, "failed to spawn update download worker thread");
-        if let Ok(mut s) = status_on_err.lock() {
-            *s = UpdateStatus::Error(format!("failed to start update download worker: {err}"));
-        }
-        let _ = ui_tx_on_err.send(UiEvent::UpdateStateChanged);
-        trigger_ui_wakeup(&ui_wakeup_on_err);
-    }
+    let _ = spawn_tracked_task_with(
+        "clipboardx-update-download",
+        move || {
+            let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
+            let staged = std::env::current_exe()
+                .map_err(|err| cbx_model::UpdaterError::Install(err.to_string()))
+                .and_then(|current_exe| {
+                    download_and_verify_release(
+                        &info,
+                        &staging_dir,
+                        client.public_key_hex(),
+                        client.platform_key(),
+                        &current_exe,
+                    )
+                });
+            let next = match staged {
+                Ok(staged) => UpdateStatus::ReadyToRestart { info, staged },
+                Err(err) => UpdateStatus::Error(err.to_string()),
+            };
+            if let Ok(mut s) = status_arc.lock() {
+                *s = next;
+            }
+            let _ = ui_tx.send(UiEvent::UpdateStateChanged);
+            trigger_ui_wakeup(&ui_wakeup);
+        },
+        spawn_worker,
+        move |err| {
+            if let Ok(mut s) = status_on_err.lock() {
+                *s = UpdateStatus::Error(format!("failed to start update download worker: {err}"));
+            }
+            let _ = ui_tx_on_err.send(UiEvent::UpdateStateChanged);
+            trigger_ui_wakeup(&ui_wakeup_on_err);
+        },
+    );
 }
 
 #[cfg(test)]

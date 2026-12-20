@@ -389,3 +389,43 @@ package = "libappindicator"
     assert!(parsed.all_deps.contains("libappindicator"));
     assert!(!parsed.unconditional_deps.contains("libappindicator"));
 }
+
+#[test]
+fn cbx_app_forbids_discarded_thread_spawns() {
+    let root = workspace_root();
+    let mut files = Vec::new();
+    collect_rs_files(&root.join("crates/cbx-app/src"), &mut files);
+
+    for file in files {
+        let content = fs::read_to_string(&file).unwrap_or_default();
+        let prod = strip_production_code(&content);
+        let stripped = strip_rust_comments_and_strings(&prod);
+
+        assert!(
+            !stripped.contains("let _ = thread::Builder::new()")
+                && !stripped.contains("let _ = std::thread::Builder::new()")
+                && !stripped.contains("let _ = thread::spawn(")
+                && !stripped.contains("let _ = std::thread::spawn("),
+            "production code in {:?} must handle OS thread spawn failures explicitly instead of discarding them with `let _ =`",
+            file
+        );
+
+        // Also forbid chaining `.spawn(...).ok()` in production code.
+        let lines: Vec<&str> = stripped.lines().collect();
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed == ".ok();" {
+                let start = idx.saturating_sub(40);
+                let window = lines[start..=idx].join("\n");
+                if window.contains("Builder::new()") || window.contains(".spawn(") {
+                    assert!(
+                        !window.contains("thread::Builder::new()"),
+                        "production code in {:?}:{} must not discard thread::Builder::spawn errors via `.ok()`",
+                        file,
+                        idx + 1
+                    );
+                }
+            }
+        }
+    }
+}

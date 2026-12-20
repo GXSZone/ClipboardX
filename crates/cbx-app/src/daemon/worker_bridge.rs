@@ -108,7 +108,9 @@ impl WorkerIpcClient {
         let pending: Arc<Mutex<PendingState>> = Arc::new(Mutex::new(PendingState::default()));
         let pending_reader = Arc::clone(&pending);
 
-        let _ = thread::Builder::new()
+        let pending_on_err = Arc::clone(&pending);
+        let on_push_on_err = Arc::clone(&on_push);
+        if let Err(err) = thread::Builder::new()
             .name("clipboardx-worker-ipc-rx".to_owned())
             .spawn(move || {
                 let mut scratch = Vec::with_capacity(1024);
@@ -200,7 +202,18 @@ impl WorkerIpcClient {
                         },
                     }
                 }
-            });
+            })
+        {
+            tracing::error!(
+                error = %err,
+                "failed to spawn worker IPC receiver thread; marking bridge disconnected"
+            );
+            if let Ok(mut state) = pending_on_err.lock() {
+                state.disconnected = true;
+                state.waiters.clear();
+            }
+            on_push_on_err(WorkerPushEvent::ParentDisconnected);
+        }
 
         Arc::new(Self {
             writer: Mutex::new(Box::new(writer)),

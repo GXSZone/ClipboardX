@@ -45,7 +45,7 @@ impl StorageInitWatchdog {
         on_timeout: impl FnOnce(&str, SecretStorePolicy, u64) + Send + 'static,
     ) -> Self {
         let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
-        let _ = thread::Builder::new()
+        if let Err(err) = thread::Builder::new()
             .name("clipboardx-storage-init-watchdog".to_owned())
             .spawn(move || {
                 if matches!(
@@ -55,7 +55,10 @@ impl StorageInitWatchdog {
                     let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
                     on_timeout(&redacted_data_dir, secret_policy, timeout_ms);
                 }
-            });
+            })
+        {
+            tracing::warn!(error = %err, "failed to spawn storage init watchdog thread");
+        }
         Self {
             done_tx: Some(done_tx),
         }

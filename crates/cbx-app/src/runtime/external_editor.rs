@@ -8,7 +8,6 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_engine::CoreEngineActor;
@@ -19,6 +18,7 @@ use cbx_platform::{
 };
 
 use super::config_persister::push_toast_to_slot;
+use super::worker_supervisor::{spawn_named_worker, spawn_tracked_task_with};
 use super::{
     AppRuntime, ModalDialogGuard, PendingToastSlot, UiEvent, UiWakeupSlot, trigger_ui_wakeup,
 };
@@ -365,22 +365,23 @@ where
     let toast_on_err = Arc::clone(&deps.toast_slot);
     let ui_tx_on_err = deps.ui_tx.clone();
     let ui_wakeup_on_err = Arc::clone(&deps.ui_wakeup);
-    let task: Box<dyn FnOnce() + Send> = Box::new(move || run_external_editor_session(deps));
-    if let Err(err) = spawn_worker(task) {
-        tracing::warn!(error = %err, "failed to spawn external editor session worker thread");
-        push_toast_to_slot(
-            &toast_on_err,
-            &ui_tx_on_err,
-            &ui_wakeup_on_err,
-            crate::t!(
-                "editor.external_launch_failed_toast",
-                error = err.to_string()
-            )
-            .into_owned(),
-        );
-        return false;
-    }
-    true
+    spawn_tracked_task_with(
+        "clipboardx-external-editor",
+        move || run_external_editor_session(deps),
+        spawn_worker,
+        move |err| {
+            push_toast_to_slot(
+                &toast_on_err,
+                &ui_tx_on_err,
+                &ui_wakeup_on_err,
+                crate::t!(
+                    "editor.external_launch_failed_toast",
+                    error = err.to_string()
+                )
+                .into_owned(),
+            );
+        },
+    )
 }
 
 impl AppRuntime {
@@ -406,10 +407,7 @@ impl AppRuntime {
             _session_guard: session_guard,
         };
         let _ = spawn_external_editor_session_with(deps, |task| {
-            thread::Builder::new()
-                .name("clipboardx-external-editor".to_owned())
-                .spawn(task)
-                .map(|_| ())
+            spawn_named_worker("clipboardx-external-editor", task)
         });
     }
 }

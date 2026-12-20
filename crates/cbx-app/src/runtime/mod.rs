@@ -12,6 +12,7 @@ mod paste_queue_runtime;
 pub(crate) mod services;
 mod sync_worker;
 mod update_worker;
+mod worker_supervisor;
 
 use std::cell::RefCell;
 use std::collections::HashSet;

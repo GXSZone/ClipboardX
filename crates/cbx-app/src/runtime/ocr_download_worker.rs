@@ -2,7 +2,6 @@
 
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -14,6 +13,7 @@ use super::host_client::HostClient;
 use crate::host::background_workers::LazyOcrWorker;
 
 use super::config_persister::ConfigPersister;
+use super::worker_supervisor::{spawn_named_worker, spawn_tracked_task_with};
 use super::{OcrDownloadStatus, UiEvent, UiWakeupSlot, trigger_ui_wakeup};
 
 pub(super) struct RapidOcrDownloadDeps {
@@ -32,10 +32,7 @@ pub(super) struct RapidOcrDownloadDeps {
 
 pub(super) fn spawn_rapidocr_download(deps: RapidOcrDownloadDeps) {
     spawn_rapidocr_download_with(deps, |task| {
-        thread::Builder::new()
-            .name("clipboardx-rapidocr-download".to_owned())
-            .spawn(task)
-            .map(|_| ())
+        spawn_named_worker("clipboardx-rapidocr-download", task)
     });
 }
 
@@ -59,52 +56,56 @@ where
     let status_on_err = Arc::clone(&status_arc);
     let ui_tx_on_err = ui_tx.clone();
     let ui_wakeup_on_err = Arc::clone(&ui_wakeup);
-    let task: Box<dyn FnOnce() + Send> = Box::new(move || {
-        ocr_registry.invalidate();
-        ocr_worker.release_warm_worker();
-        let result =
-            download_rapidocr_manifest_and_install(&manager, &status_arc, &ui_tx, &ui_wakeup);
-        match result {
-            Ok(installed) => {
-                let plugin_id = installed.manifest.id;
-                let updated = {
-                    let _guard = config_write_lock.lock();
-                    let mut next = (**config_arc.load()).clone();
-                    next.local.active_ocr_plugin = Some(plugin_id.clone());
-                    config_arc.store(Arc::new(next.clone()));
-                    next
-                };
-                let _ = engine.update_config(updated);
-                ocr_registry.refresh(Some(&plugin_id));
-                config_persister.schedule_save(None);
-                if let Err(err) = host.sync_config_reloaded(&config_persister, None) {
-                    tracing::warn!(error = %err, "failed to sync OCR plugin config to daemon");
+    let _ = spawn_tracked_task_with(
+        "clipboardx-rapidocr-download",
+        move || {
+            ocr_registry.invalidate();
+            ocr_worker.release_warm_worker();
+            let result =
+                download_rapidocr_manifest_and_install(&manager, &status_arc, &ui_tx, &ui_wakeup);
+            match result {
+                Ok(installed) => {
+                    let plugin_id = installed.manifest.id;
+                    let updated = {
+                        let _guard = config_write_lock.lock();
+                        let mut next = (**config_arc.load()).clone();
+                        next.local.active_ocr_plugin = Some(plugin_id.clone());
+                        config_arc.store(Arc::new(next.clone()));
+                        next
+                    };
+                    let _ = engine.update_config(updated);
+                    ocr_registry.refresh(Some(&plugin_id));
+                    config_persister.schedule_save(None);
+                    if let Err(err) = host.sync_config_reloaded(&config_persister, None) {
+                        tracing::warn!(error = %err, "failed to sync OCR plugin config to daemon");
+                    }
+                    if let Ok(mut s) = status_arc.lock() {
+                        *s = OcrDownloadStatus::Idle;
+                    }
+                    let _ = ui_tx.send(UiEvent::ConfigUpdated);
+                    trigger_ui_wakeup(&ui_wakeup);
                 }
-                if let Ok(mut s) = status_arc.lock() {
-                    *s = OcrDownloadStatus::Idle;
+                Err(err) => {
+                    let current_plugin = config_arc.load().local.active_ocr_plugin.clone();
+                    ocr_registry.refresh(current_plugin.as_deref());
+                    if let Ok(mut s) = status_arc.lock() {
+                        *s = OcrDownloadStatus::Error(err);
+                    }
+                    let _ = ui_tx.send(UiEvent::UpdateStateChanged);
+                    trigger_ui_wakeup(&ui_wakeup);
                 }
-                let _ = ui_tx.send(UiEvent::ConfigUpdated);
-                trigger_ui_wakeup(&ui_wakeup);
             }
-            Err(err) => {
-                let current_plugin = config_arc.load().local.active_ocr_plugin.clone();
-                ocr_registry.refresh(current_plugin.as_deref());
-                if let Ok(mut s) = status_arc.lock() {
-                    *s = OcrDownloadStatus::Error(err);
-                }
-                let _ = ui_tx.send(UiEvent::UpdateStateChanged);
-                trigger_ui_wakeup(&ui_wakeup);
+        },
+        spawn_worker,
+        move |err| {
+            if let Ok(mut s) = status_on_err.lock() {
+                *s =
+                    OcrDownloadStatus::Error(format!("failed to start OCR download worker: {err}"));
             }
-        }
-    });
-    if let Err(err) = spawn_worker(task) {
-        tracing::warn!(error = %err, "failed to spawn RapidOCR download worker thread");
-        if let Ok(mut s) = status_on_err.lock() {
-            *s = OcrDownloadStatus::Error(format!("failed to start OCR download worker: {err}"));
-        }
-        let _ = ui_tx_on_err.send(UiEvent::UpdateStateChanged);
-        trigger_ui_wakeup(&ui_wakeup_on_err);
-    }
+            let _ = ui_tx_on_err.send(UiEvent::UpdateStateChanged);
+            trigger_ui_wakeup(&ui_wakeup_on_err);
+        },
+    );
 }
 
 fn download_rapidocr_manifest_and_install(

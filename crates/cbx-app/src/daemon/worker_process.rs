@@ -131,7 +131,7 @@ where
         return None;
     };
 
-    let _ = thread::Builder::new()
+    if let Err(err) = thread::Builder::new()
         .name(format!("clipboardx-worker-rx-{worker_id}"))
         .spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -148,7 +148,18 @@ where
             }
             on_exit(worker_id);
             desktop.wake_resident_daemon_event_pump();
-        });
+        })
+    {
+        tracing::error!(
+            error = %err,
+            worker_id,
+            "failed to spawn UI worker stdout reader thread; terminating orphan child"
+        );
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
 
     Some(ActiveUiWorker {
         id: worker_id,

@@ -100,7 +100,7 @@ impl WorkerOwnedHotkeySubscription {
         let wakeup_worker = Arc::clone(&wakeup);
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerHotkeyCommand>();
 
-        let _ = thread::Builder::new()
+        if let Err(err) = thread::Builder::new()
             .name("clipboardx-portal-hotkey-init".to_owned())
             .spawn(move || {
                 let sub = match register_fn() {
@@ -166,7 +166,13 @@ impl WorkerOwnedHotkeySubscription {
                     }
                 }
                 drop(sub);
-            });
+            })
+        {
+            tracing::warn!(
+                error = %err,
+                "failed to spawn portal global hotkey registration worker thread"
+            );
+        }
 
         Self {
             ready,
