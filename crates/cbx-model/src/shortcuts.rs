@@ -598,6 +598,58 @@ fn shifted_us_printable_char(base: char, shift: bool) -> Option<char> {
     })
 }
 
+/// Returns `true` when `key` is an in-panel navigation, confirmation, filter-tab, or dismissal
+/// control key that must still route cleanly even while the user is finishing releasing a summon
+/// hotkey's modifier chord (e.g. `Alt+/` or `Win+V` under `SmartHybrid` mode).
+pub fn is_passive_navigation_or_control_key(key: &str) -> bool {
+    let k = key.trim();
+    k.eq_ignore_ascii_case("up")
+        || k.eq_ignore_ascii_case("arrowup")
+        || k.eq_ignore_ascii_case("down")
+        || k.eq_ignore_ascii_case("arrowdown")
+        || k.eq_ignore_ascii_case("pageup")
+        || k.eq_ignore_ascii_case("pagedown")
+        || k.eq_ignore_ascii_case("home")
+        || k.eq_ignore_ascii_case("end")
+        || k.eq_ignore_ascii_case("tab")
+        || k.eq_ignore_ascii_case("enter")
+        || k.eq_ignore_ascii_case("return")
+        || k.eq_ignore_ascii_case("escape")
+        || k.eq_ignore_ascii_case("esc")
+}
+
+/// Classifies a normalized key token observed while the history panel is in non-activating
+/// passive-overlay mode into either an in-panel [`ShortcutAction`] or a type-to-search character,
+/// stripping unreleased summon-chord residual modifiers (`residual_*`) for panel navigation and
+/// control keys so immediate `Down`/`Up`/`Tab` taps never leak to the background window.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit active and unreleased-summon modifier booleans keep domain routing zero-dependency"
+)]
+pub fn classify_passive_overlay_key_with_residual(
+    key: &str,
+    primary_modifier: bool,
+    shift: bool,
+    alt: bool,
+    meta: bool,
+    residual_primary: bool,
+    residual_shift: bool,
+    residual_alt: bool,
+    residual_meta: bool,
+) -> Option<PassivePanelKeyEvent> {
+    let has_residual = residual_primary || residual_shift || residual_alt || residual_meta;
+    if has_residual && is_passive_navigation_or_control_key(key) {
+        return classify_passive_overlay_key(
+            key,
+            primary_modifier && !residual_primary,
+            shift && !residual_shift,
+            alt && !residual_alt,
+            meta && !residual_meta,
+        );
+    }
+    classify_passive_overlay_key(key, primary_modifier, shift, alt, meta)
+}
+
 /// Classifies a normalized key token observed while the history panel is in non-activating
 /// passive-overlay mode into either an in-panel [`ShortcutAction`] or a type-to-search character,
 /// returning `None` for unrelated system/function keys so they pass through untouched.

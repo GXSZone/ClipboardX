@@ -31,8 +31,9 @@ use crate::history::overlays::{
     render_standalone_context_menu_card,
 };
 use crate::platform_bridge::{
-    apply_borderless_window_chrome, global_platform_bundle, mount_borderless_window_root,
-    resolve_window_role_app_id, uses_strict_os_foreground_focus, window_shadow_margin,
+    apply_borderless_window_chrome, bind_gpui_popup_window_role, global_platform_bundle,
+    mount_borderless_window_root, resolve_window_role_app_id, uses_strict_os_foreground_focus,
+    window_shadow_margin,
 };
 use crate::runtime::AppRuntime;
 use crate::shell::effect_executor::{bump_effect_gen, schedule_hover_popup_restore_main_focus};
@@ -737,8 +738,8 @@ impl ShellController {
             let _ = handle.update(cx, |_, window, _| {
                 window.remove_window();
             });
-            self.runtime.platform.window_focus.reset_tray_popup_window();
         }
+        self.unbind_context_popup_handle();
     }
 
     pub(super) fn dismiss_context_menu_and_switch_hover(
@@ -903,7 +904,7 @@ impl ShellController {
         let options = apply_borderless_window_chrome(
             WindowOptions {
                 window_bounds: Some(bounds),
-                app_id: resolve_window_role_app_id(compositor, WindowRole::TrayMenu),
+                app_id: resolve_window_role_app_id(compositor, WindowRole::ContextPopup),
                 focus: activate_popup,
                 show: true,
                 kind: WindowKind::PopUp,
@@ -927,10 +928,17 @@ impl ShellController {
 
         let exact_card_slot: Rc<Cell<Option<HoverCardRect>>> = Rc::new(Cell::new(None));
         let exact_card_writer = Rc::clone(&exact_card_slot);
+        let opened_native_slot: Rc<Cell<Option<cbx_model::NativeWindowHandle>>> =
+            Rc::new(Cell::new(None));
+        let opened_native_writer = Rc::clone(&opened_native_slot);
 
         cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
         let open_task = cx.open_window(options, move |window, cx| {
-            plat_register.window_focus.register_tray_popup_window();
+            opened_native_writer.set(bind_gpui_popup_window_role(
+                &plat_register,
+                WindowRole::ContextPopup,
+                window,
+            ));
             let scale = window.scale_factor().max(0.5);
             let pw = (vis_w_log * scale).round() as i32;
             let ph = (vis_h_log * scale).round() as i32;
@@ -1032,11 +1040,17 @@ impl ShellController {
         let weak_ctrl = self.weak_self.clone();
         cx.spawn(async move |cx| {
             let opened = open_task.await;
+            let opened_native = opened_native_slot.get();
             cx.update(|cx| {
                 let Some(ctrl) = weak_ctrl.upgrade() else {
                     if let Ok(handle) = opened {
                         let any: AnyWindowHandle = handle.into();
                         let _ = any.update(cx, |_, window, _| window.remove_window());
+                    }
+                    if let Some(h) = opened_native {
+                        platform
+                            .window_focus
+                            .unbind_popup_window_role(WindowRole::ContextPopup, Some(h));
                     }
                     return;
                 };
@@ -1046,11 +1060,22 @@ impl ShellController {
                         let any: AnyWindowHandle = handle.into();
                         let _ = any.update(cx, |_, window, _| window.remove_window());
                     }
+                    if let Some(h) = opened_native {
+                        platform
+                            .window_focus
+                            .unbind_popup_window_role(WindowRole::ContextPopup, Some(h));
+                    }
                     return;
                 }
                 shell.context_popup_opening = false;
                 if let Ok(handle) = opened {
                     let opened_now = Instant::now();
+                    if let Some(h) = opened_native {
+                        platform
+                            .window_focus
+                            .bind_popup_window_role(WindowRole::ContextPopup, h);
+                    }
+                    shell.context_popup_native_handle = opened_native;
                     if let Some(exact_card) = exact_card_slot.get() {
                         shell.context_hover_tracker.update_menu_card(
                             exact_card,
@@ -1061,6 +1086,11 @@ impl ShellController {
                     shell.last_any_mouse_down = platform.input.is_any_mouse_button_down();
                     shell.context_popup_window = Some((handle.into(), opened_now));
                 } else {
+                    if let Some(h) = opened_native {
+                        platform
+                            .window_focus
+                            .unbind_popup_window_role(WindowRole::ContextPopup, Some(h));
+                    }
                     shell.close_external_context_menu(cx);
                 }
             });
@@ -1117,7 +1147,7 @@ impl ShellController {
             None
         };
         let transient_target_alive = match self.passive_anchor_target {
-            Some(tok) => platform.window_focus.is_foreground_window(tok),
+            Some(tok) => platform.window_focus.is_anchor_context_foreground(tok),
             None => true,
         };
 

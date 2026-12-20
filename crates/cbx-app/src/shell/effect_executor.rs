@@ -12,7 +12,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cbx_model::{
-    BlindDragMoveDecision, BlindDragOrigin, HoverPopupPlacement, LayoutSpec, WindowPopupPosition,
+    BlindDragMoveDecision, BlindDragOrigin, HoverPopupPlacement, LayoutSpec, NativeWindowHandle,
+    WindowPopupPosition, WindowRole,
 };
 use cbx_shell_fsm::{
     DOCK_MARGIN_LOGICAL, LogicalRect, ResolvedPopupPlacement, TargetMonitorInput,
@@ -319,12 +320,13 @@ pub(super) enum MainWindowShowAction {
     ShowNoActivate {
         keep_topmost: bool,
         passive_epoch: cbx_platform_shared::PassiveOverlayEpoch,
+        main_native_handle: Option<NativeWindowHandle>,
     },
     /// Updates topmost state without changing visibility or focus.
     TopmostOnly(bool),
 }
 
-/// Arms a generation-bound passive-overlay summon lease when `arm` is `true`, or disarms any
+/// Arms a generation-bound passive-overlay summon session when `arm` is `true`, or disarms any
 /// active passive-overlay capture and returns `0` otherwise.
 pub(super) fn sync_passive_overlay_for_summon(
     platform: &PlatformBundle,
@@ -344,11 +346,13 @@ pub(super) fn passive_panel_show_action(
     keep_topmost: bool,
     from_hover: bool,
     passive_epoch: cbx_platform_shared::PassiveOverlayEpoch,
+    main_native_handle: Option<NativeWindowHandle>,
 ) -> MainWindowShowAction {
     if from_hover || static_capabilities().supports_passive_overlay_key_hook() {
         MainWindowShowAction::ShowNoActivate {
             keep_topmost,
             passive_epoch,
+            main_native_handle,
         }
     } else {
         MainWindowShowAction::ShowPassiveKey { keep_topmost }
@@ -386,7 +390,6 @@ pub(super) fn schedule_main_window_placement(
         let platform = global_platform_bundle();
         let mut applied_before_show = false;
         if run_placement && let Some(spec) = placement {
-            platform.window_frame.remember_main_window();
             platform
                 .window_frame
                 .set_main_window_min_visual_size(CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_WIDTH);
@@ -416,12 +419,15 @@ pub(super) fn schedule_main_window_placement(
                 Some(MainWindowShowAction::ShowNoActivate {
                     keep_topmost,
                     passive_epoch,
+                    main_native_handle,
                 }) => {
                     platform
                         .window_frame
                         .show_main_window_no_activate(keep_topmost);
                     if passive_epoch != 0 {
-                        platform.input.commit_passive_overlay_visible(passive_epoch);
+                        platform
+                            .input
+                            .commit_passive_overlay_visible(passive_epoch, main_native_handle);
                     }
                 }
                 Some(MainWindowShowAction::TopmostOnly(topmost)) => {
@@ -436,7 +442,6 @@ pub(super) fn schedule_main_window_placement(
                 .as_ref()
                 .is_some_and(|(cell, token)| cell.get() == *token)
         {
-            platform.window_frame.remember_main_window();
             let actual_rect = platform.window_frame.main_window_visual_rect();
             if !applied_before_show
                 || needs_post_show_bounds_reconciliation(spec.phys_w, spec.phys_h, actual_rect)
@@ -699,7 +704,7 @@ pub(super) fn schedule_main_window_hide(
                     if shell.main_window_hidden {
                         shell.active_window = None;
                         shell.main_window_hidden = false;
-                        shell.runtime.platform.window_frame.reset_main_window();
+                        shell.unbind_main_window_handle();
                     }
                 }
             });
@@ -837,12 +842,18 @@ pub(super) fn schedule_transient_tray_popup_config(
     .detach();
 }
 
-/// Defers floating desktop pin-sticker window chrome and topmost setup outside active GPUI borrows.
-pub(super) fn schedule_pin_sticker_window_config(cx: &mut App) {
+/// Defers explicit floating desktop pin-sticker role binding and topmost setup outside active GPUI borrows.
+pub(super) fn schedule_pin_sticker_window_bind(
+    native_handle: Option<NativeWindowHandle>,
+    cx: &mut App,
+) {
+    let Some(handle) = native_handle else {
+        return;
+    };
     cx.spawn(async move |_| {
         global_platform_bundle()
             .window_frame
-            .configure_pin_sticker_window();
+            .bind_window_role(WindowRole::PinSticker, handle);
     })
     .detach();
 }

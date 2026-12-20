@@ -7,7 +7,7 @@
 //! operations degrade cleanly to `None`, `false`, or `Err(PlatformError::Unsupported)` without
 //! panicking or reporting false success.
 
-use cbx_model::{ActiveWindowInfo, BASE_DPI, WindowRole};
+use cbx_model::{ActiveWindowInfo, BASE_DPI, NativeWindowHandle, WindowRole};
 use cbx_platform_shared::{WindowFocusBackend, WindowFrameBackend};
 use cbx_platform_shared::{global_window_chrome, global_window_roles};
 
@@ -32,8 +32,21 @@ impl LinuxWaylandWindowFocusBackend {
 }
 
 impl WindowFrameBackend for LinuxWaylandWindowFrameBackend {
-    fn reset_main_window(&self) {
-        global_window_roles().unregister(WindowRole::Main);
+    fn bind_window_role(&self, role: WindowRole, handle: NativeWindowHandle) {
+        if let NativeWindowHandle::WaylandSurface(nz) = handle
+            && matches!(role, WindowRole::Main | WindowRole::PinSticker)
+        {
+            global_window_roles().register(role, nz.get());
+        }
+    }
+
+    fn unbind_window_role(&self, role: WindowRole, expected: Option<NativeWindowHandle>) {
+        let exp = match expected {
+            None => None,
+            Some(NativeWindowHandle::WaylandSurface(nz)) => Some(nz.get()),
+            Some(_) => return,
+        };
+        let _ = global_window_roles().unbind_role(role, exp);
     }
 
     fn set_main_window_capture_protection(&self, enabled: bool) -> bool {
@@ -82,14 +95,30 @@ impl WindowFocusBackend for LinuxWaylandWindowFocusBackend {
         false
     }
 
-    fn reset_hover_preview_window(&self) {
-        global_window_roles().unregister(WindowRole::HoverPreview);
-        global_window_chrome().set_hover_card_rect_phys(None);
+    fn bind_popup_window_role(&self, role: WindowRole, handle: NativeWindowHandle) {
+        if let NativeWindowHandle::WaylandSurface(nz) = handle
+            && (role == WindowRole::HoverPreview || role.is_transient_popup())
+        {
+            global_window_roles().register(role, nz.get());
+        }
     }
 
-    fn reset_tray_popup_window(&self) {
-        global_window_roles().unregister(WindowRole::TrayMenu);
-        global_window_chrome().set_tray_shadow_margin_phys(0);
+    fn unbind_popup_window_role(&self, role: WindowRole, expected: Option<NativeWindowHandle>) {
+        let exp = match expected {
+            None => None,
+            Some(NativeWindowHandle::WaylandSurface(nz)) => Some(nz.get()),
+            Some(_) => return,
+        };
+        let roles = global_window_roles();
+        if !roles.unbind_role(role, exp) {
+            return;
+        }
+        if role == WindowRole::HoverPreview {
+            global_window_chrome().set_hover_card_rect_phys(None);
+        } else if role.is_transient_popup() && roles.active_transient_popup() == 0 {
+            global_window_chrome().set_tray_shadow_margin_phys(0);
+            global_window_chrome().set_transient_popup_hit_rects_phys(None);
+        }
     }
 
     fn configure_transient_popup_window(

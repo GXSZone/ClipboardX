@@ -2,7 +2,7 @@
 //! with floating `#RRGGBB` swatch pill), transforming the pointer position directly into a circular
 //! eyedropper reticle with single-click ingestion.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,8 +21,8 @@ use gpui_kit::{
 use crate::focus_driver::focus_raw_handle;
 use crate::history::color_picker::shift_static_pixel_grid;
 use crate::platform_bridge::{
-    apply_borderless_window_chrome, capture_protection_supported, global_platform_bundle,
-    mount_borderless_window_root, resolve_window_role_app_id,
+    apply_borderless_window_chrome, bind_gpui_popup_window_role, capture_protection_supported,
+    global_platform_bundle, mount_borderless_window_root, resolve_window_role_app_id,
 };
 use crate::runtime::AppRuntime;
 use crate::shell::effect_executor::bump_effect_gen;
@@ -560,8 +560,8 @@ impl ShellController {
             let _ = handle.update(cx, |_, window, _| {
                 window.remove_window();
             });
-            self.runtime.platform.window_focus.reset_tray_popup_window();
         }
+        self.unbind_color_loupe_handle();
     }
 
     pub(super) fn start_color_loupe_picker(&mut self, cx: &mut App) {
@@ -634,7 +634,7 @@ impl ShellController {
         let options = apply_borderless_window_chrome(
             WindowOptions {
                 window_bounds: Some(bounds),
-                app_id: resolve_window_role_app_id(compositor, WindowRole::TrayMenu),
+                app_id: resolve_window_role_app_id(compositor, WindowRole::ColorLoupe),
                 focus: true,
                 show: true,
                 kind: WindowKind::PopUp,
@@ -654,10 +654,17 @@ impl ShellController {
         let view_slot: Rc<RefCell<Option<Entity<ColorLoupePopupView>>>> =
             Rc::new(RefCell::new(None));
         let view_slot_cap = Rc::clone(&view_slot);
+        let opened_native_slot: Rc<Cell<Option<cbx_model::NativeWindowHandle>>> =
+            Rc::new(Cell::new(None));
+        let opened_native_writer = Rc::clone(&opened_native_slot);
 
         cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
         let open_task = cx.open_window(options, move |window, cx| {
-            plat_reg.window_focus.register_tray_popup_window();
+            opened_native_writer.set(bind_gpui_popup_window_role(
+                &plat_reg,
+                WindowRole::ColorLoupe,
+                window,
+            ));
             let scale = window.scale_factor().max(0.5);
             let pw = (COLOR_LOUPE_VISUAL_WIDTH * scale).round() as i32;
             let ph = (COLOR_LOUPE_VISUAL_HEIGHT * scale).round() as i32;
@@ -715,11 +722,17 @@ impl ShellController {
         let weak_ctrl = self.weak_self.clone();
         cx.spawn(async move |cx| {
             let opened = open_task.await;
+            let opened_native = opened_native_slot.get();
             cx.update(|cx| {
                 let Some(ctrl) = weak_ctrl.upgrade() else {
                     if let Ok(handle) = opened {
                         let any: AnyWindowHandle = handle.into();
                         let _ = any.update(cx, |_, window, _| window.remove_window());
+                    }
+                    if let Some(h) = opened_native {
+                        platform
+                            .window_focus
+                            .unbind_popup_window_role(WindowRole::ColorLoupe, Some(h));
                     }
                     return;
                 };
@@ -729,11 +742,26 @@ impl ShellController {
                         let any: AnyWindowHandle = handle.into();
                         let _ = any.update(cx, |_, window, _| window.remove_window());
                     }
+                    if let Some(h) = opened_native {
+                        platform
+                            .window_focus
+                            .unbind_popup_window_role(WindowRole::ColorLoupe, Some(h));
+                    }
                     return;
                 }
                 shell.color_loupe_opening = false;
                 if let Ok(handle) = opened {
+                    if let Some(h) = opened_native {
+                        platform
+                            .window_focus
+                            .bind_popup_window_role(WindowRole::ColorLoupe, h);
+                    }
+                    shell.color_loupe_native_handle = opened_native;
                     shell.color_loupe_window = Some(handle.into());
+                } else if let Some(h) = opened_native {
+                    platform
+                        .window_focus
+                        .unbind_popup_window_role(WindowRole::ColorLoupe, Some(h));
                 }
             });
         })

@@ -222,37 +222,6 @@ impl X11Conn {
         if focus_win > 1 { Some(focus_win) } else { None }
     }
 
-    /// Lists direct children of the root window in topmost-first stacking order.
-    fn root_children_topmost_first(&mut self) -> Vec<c_ulong> {
-        let root = self.root();
-        let mut root_ret: c_ulong = 0;
-        let mut parent_ret: c_ulong = 0;
-        let mut children: *mut c_ulong = null_mut();
-        let mut nchildren: c_uint = 0;
-        // SAFETY: `XQueryTree` allocates `children` on success and requires `XFree`.
-        let status = unsafe {
-            (self.api.query_tree)(
-                self.dpy,
-                root,
-                &mut root_ret,
-                &mut parent_ret,
-                &mut children,
-                &mut nchildren,
-            )
-        };
-        if status == 0 || children.is_null() || nchildren == 0 {
-            return Vec::new();
-        }
-        // SAFETY: The X server guarantees `children` holds `nchildren` valid window IDs.
-        let raw: Vec<c_ulong> =
-            unsafe { std::slice::from_raw_parts(children, nchildren as usize).to_vec() };
-        // SAFETY: Releases the array allocated by `XQueryTree`.
-        unsafe {
-            let _ = (self.api.free)(children.cast());
-        }
-        raw.into_iter().rev().collect()
-    }
-
     pub(crate) fn window_pid(&mut self, win: c_ulong) -> Option<u32> {
         let atom = self.atom("_NET_WM_PID");
         self.read_u64_prop(win, atom, XA_CARDINAL)
@@ -756,52 +725,41 @@ impl X11Conn {
         )
     }
 
-    pub(crate) fn find_own_window_for_role(&mut self, role: WindowRole) -> Option<c_ulong> {
-        let self_pid = std::process::id();
-        let roles = global_window_roles();
-        if let Some(active) = self.active_window()
-            && self.window_pid(active) == Some(self_pid)
-            && !roles.is_reserved_for_other_role(ulong_to_usize(active), role)
-        {
-            return Some(active);
-        }
-        let client_list_atom = self.atom("_NET_CLIENT_LIST");
-        let clients = self.read_u64_prop(self.root(), client_list_atom, XA_WINDOW);
-        for &raw in clients.iter().rev() {
-            let win = u64_to_ulong(raw);
-            if win != 0
-                && self.window_pid(win) == Some(self_pid)
-                && !roles.is_reserved_for_other_role(ulong_to_usize(win), role)
-            {
-                return Some(win);
-            }
-        }
-        // Fallback for freshly created windows before the WM updates `_NET_CLIENT_LIST`,
-        // bare X11 sessions without an EWMH WM, or override-redirect popups.
-        self.root_children_topmost_first().into_iter().find(|&win| {
-            win != 0
-                && self.window_pid(win) == Some(self_pid)
-                && !roles.is_reserved_for_other_role(ulong_to_usize(win), role)
-        })
-    }
-
     pub(crate) fn resolve_main_window(&mut self) -> Option<c_ulong> {
         let roles = global_window_roles();
-        let cached = usize_to_ulong(roles.get(WindowRole::Main));
-        if cached != 0 && self.window_rect(cached).is_some() {
-            return Some(cached);
+        let raw = roles.main_handle_lock_free();
+        if raw == 0 {
+            return None;
         }
-        let found = self.find_own_window_for_role(WindowRole::Main)?;
-        roles.register(WindowRole::Main, ulong_to_usize(found));
-        Some(found)
+        let win = usize_to_ulong(raw);
+        if self.window_rect(win).is_some() {
+            Some(win)
+        } else {
+            let _ = roles.unbind_role(WindowRole::Main, Some(raw));
+            None
+        }
     }
 
     pub(crate) fn resolve_role_window(&mut self, role: WindowRole) -> Option<c_ulong> {
         if role == WindowRole::Main {
             return self.resolve_main_window();
         }
-        let cached = usize_to_ulong(global_window_roles().get(role));
-        (cached != 0 && self.window_rect(cached).is_some()).then_some(cached)
+        let roles = global_window_roles();
+        let raw = if role.is_transient_popup() {
+            roles.active_transient_popup()
+        } else {
+            roles.get(role)
+        };
+        if raw == 0 {
+            return None;
+        }
+        let win = usize_to_ulong(raw);
+        if self.window_rect(win).is_some() {
+            Some(win)
+        } else {
+            roles.unregister_handle(raw);
+            None
+        }
     }
 
     pub(crate) fn read_keymap(&self) -> [u8; 32] {

@@ -49,6 +49,12 @@ pub struct HotkeyModifiers {
 }
 
 impl HotkeyModifiers {
+    pub const NONE: Self = Self {
+        ctrl: false,
+        alt: false,
+        shift: false,
+        meta: false,
+    };
     pub const fn is_empty(self) -> bool {
         !self.ctrl && !self.alt && !self.shift && !self.meta
     }

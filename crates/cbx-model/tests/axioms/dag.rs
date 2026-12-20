@@ -476,8 +476,9 @@ fn thin_daemon_host_forbids_gpu_and_ui_toolkit_imports() {
         app_cargo.contains("cbx-ocr = { workspace = true, default-features = false }")
             && app_cargo.contains("cbx-updater = { workspace = true, default-features = false }")
             && app_cargo.contains("cbx-engine = { workspace = true, default-features = false }")
-            && app_cargo.contains("cbx-sync = { workspace = true, optional = true }"),
-        "clipboardx-daemon must exclude HTTP/TLS/sync features by default to keep static segments minimal"
+            && app_cargo.contains("cbx-sync = { workspace = true, optional = true }")
+            && app_cargo.contains("raw-window-handle = { workspace = true, optional = true }"),
+        "clipboardx-daemon must exclude HTTP/TLS/sync/window-handle features by default to keep static segments minimal"
     );
 
     let daemon_dir = root.join("crates/cbx-app/src/daemon");

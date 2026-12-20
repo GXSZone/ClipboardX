@@ -1,20 +1,11 @@
-//! Windows Win32 and DWM window framing backend for the main floating panel, pin-sticker windows,
-//! rounded-corner hit-test pass-through, capture exclusion, and zero-tear atomic transitions.
+//! Windows Win32 and DWM window framing backend for the explicitly bound main floating panel and
+//! pin-sticker windows, rounded-corner hit-test pass-through, capture exclusion, and zero-tear
+//! atomic transitions.
 
-use cbx_model::{AppConfig, BASE_DPI, ScreenPoint, ScreenRect, WindowResizeEdge};
+use cbx_model::{AppConfig, BASE_DPI, NativeWindowHandle, WindowRole};
+#[cfg(target_os = "windows")]
+use cbx_model::{ScreenPoint, ScreenRect, WindowResizeEdge};
 use cbx_platform_shared::WindowFrameBackend;
-
-const WIN32_WS_POPUP: u32 = 0x8000_0000;
-const WIN32_WS_CAPTION: u32 = 0x00C0_0000;
-const WIN32_WS_THICKFRAME: u32 = 0x0004_0000;
-const WIN32_WS_DLGFRAME: u32 = 0x0040_0000;
-
-/// Returns `true` when a Win32 window style describes a borderless popup candidate suitable
-/// for pin-sticker chrome (popup without titlebar, dialog frame, or resizable thick frame).
-pub const fn is_win32_pin_sticker_window_style(style: u32) -> bool {
-    (style & WIN32_WS_POPUP) != 0
-        && (style & (WIN32_WS_CAPTION | WIN32_WS_THICKFRAME | WIN32_WS_DLGFRAME)) == 0
-}
 
 /// Computes the outer Win32 `(min_track, max_track)` sizes for `WM_GETMINMAXINFO`, ensuring
 /// `max_track` bounds the main panel to `AppConfig` ceilings scaled by `dpi` and never falls
@@ -90,8 +81,8 @@ pub const fn compute_win32_outer_frame_for_visual(
 mod frame {
     use crate::ffi::subclass_table::global_subclass_chain_table;
     use cbx_model::{
-        BASE_DPI, RoundedBox, ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole,
-        clamp_origin_in_work_area,
+        BASE_DPI, NativeWindowHandle, RoundedBox, ScreenPoint, ScreenRect, WindowResizeEdge,
+        WindowRole, clamp_origin_in_work_area,
     };
     use cbx_platform_shared::{
         compute_min_track_outer_size, global_window_chrome, global_window_roles,
@@ -100,10 +91,9 @@ mod frame {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, ReleaseCapture};
+    use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GWL_STYLE, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
-        GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT,
+        GetCursorPos, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT,
         HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST,
         ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED,
         LoadImageW, MA_NOACTIVATE, MINMAXINFO, PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOW,
@@ -112,16 +102,16 @@ mod frame {
         WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_MOUSEACTIVATE,
         WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETICON,
     };
-    use windows::core::{BOOL, PCWSTR};
+    use windows::core::PCWSTR;
 
     use crate::ffi::layered_curtain;
     use crate::ffi::win32_hwnd::{
-        apply_capture_protection_to_hwnd, compute_visual_rect_for_main_hwnd,
+        apply_capture_protection_to_hwnd, bind_main_hwnd, compute_visual_rect_for_main_hwnd,
         corner_radius_for_hwnd, forward_to_original_wndproc, install_wndproc_subclass,
-        is_hwnd_live, is_layered_window, is_no_activate_click_mode, is_substantial_visible_hwnd,
-        monitor_work_area_at_point, monitor_work_area_for_window, non_client_size_delta,
-        query_window_dpi, remember_main_window_hwnd, resize_hit_slop_for_hwnd, resolve_main_hwnd,
-        set_no_activate_click_mode, shadow_margin_for_hwnd, suppress_dwm_frame_and_shadow,
+        is_hwnd_live, is_no_activate_click_mode, monitor_work_area_at_point,
+        monitor_work_area_for_window, non_client_size_delta, query_window_dpi,
+        resize_hit_slop_for_hwnd, resolve_main_hwnd, set_no_activate_click_mode,
+        shadow_margin_for_hwnd, suppress_dwm_frame_and_shadow,
     };
 
     pub(super) fn set_main_window_capture_protection(enabled: bool) -> bool {
@@ -152,17 +142,91 @@ mod frame {
         set_no_activate_click_mode(enabled);
     }
 
-    pub(super) fn reset_main_window() {
-        set_no_activate_click_mode(false);
-        global_window_chrome().set_main_os_size_move_active(false);
-        layered_curtain::hide_freeze_curtain();
-        // Unregister only the active role binding; keep pending-destroy HWND entries in
-        // `global_subclass_chain_table()` until `WM_NCDESTROY` finishes propagating to GPUI.
-        global_window_roles().unregister(WindowRole::Main);
+    fn ensure_main_hwnd_chrome_installed(hwnd: HWND) {
+        let hwnd_raw = hwnd.0 as usize;
+        let wrapper_addr = shadow_passthrough_wndproc as *const () as usize as isize;
+        global_subclass_chain_table().register_wrapper_proc(wrapper_addr);
+        if global_subclass_chain_table().lookup(hwnd_raw).is_some() {
+            return;
+        }
+
+        // SAFETY: `hwnd` was validated by `is_hwnd_live`; disables DWM non-client shadow/border/rounding,
+        // chains `GWLP_WNDPROC` once per HWND, and binds the embedded executable brand icon.
+        unsafe {
+            suppress_dwm_frame_and_shadow(hwnd);
+            install_wndproc_subclass(hwnd, wrapper_addr);
+
+            if let Ok(hmod) = GetModuleHandleW(None)
+                && let Ok(hicon) = LoadImageW(
+                    Some(hmod.into()),
+                    PCWSTR(std::ptr::without_provenance::<u16>(1)),
+                    IMAGE_ICON,
+                    0,
+                    0,
+                    LR_DEFAULTSIZE | LR_SHARED,
+                )
+            {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_BIG as usize)),
+                    Some(LPARAM(hicon.0 as isize)),
+                );
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_SMALL as usize)),
+                    Some(LPARAM(hicon.0 as isize)),
+                );
+            }
+        }
     }
 
-    pub(super) fn remember_main_window() {
-        remember_main_window_hwnd();
+    pub(super) fn bind_window_role(role: WindowRole, handle: NativeWindowHandle) {
+        let NativeWindowHandle::Win32Hwnd(nz) = handle else {
+            return;
+        };
+        let raw = nz.get() as usize;
+        match role {
+            WindowRole::Main => {
+                bind_main_hwnd(raw);
+                if is_hwnd_live(raw) {
+                    let hwnd = HWND(raw as *mut core::ffi::c_void);
+                    ensure_main_hwnd_chrome_installed(hwnd);
+                }
+            }
+            WindowRole::PinSticker => {
+                global_window_roles().register_with_liveness(
+                    WindowRole::PinSticker,
+                    raw,
+                    is_hwnd_live,
+                );
+                if is_hwnd_live(raw) {
+                    let hwnd = HWND(raw as *mut core::ffi::c_void);
+                    // SAFETY: `hwnd` was validated by `is_hwnd_live(raw)`.
+                    unsafe {
+                        apply_pin_sticker_chrome(hwnd);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn unbind_window_role(role: WindowRole, expected: Option<NativeWindowHandle>) {
+        let exp_raw = match expected {
+            None => None,
+            Some(NativeWindowHandle::Win32Hwnd(nz)) => Some(nz.get() as usize),
+            Some(_) => return,
+        };
+        // Unregister only the active role binding; keep pending-destroy HWND entries in
+        // `global_subclass_chain_table()` until `WM_NCDESTROY` finishes propagating to GPUI.
+        let removed = global_window_roles().unbind_role(role, exp_raw);
+        if removed && role == WindowRole::Main {
+            set_no_activate_click_mode(false);
+            global_window_chrome().set_main_os_size_move_active(false);
+            layered_curtain::hide_freeze_curtain();
+        }
     }
 
     fn point_inside_visual_rounded_rect(
@@ -248,44 +312,7 @@ mod frame {
         };
         let dpi = query_window_dpi(hwnd);
         global_window_chrome().record_main_chrome(phys_shadow_margin, phys_corner_radius, dpi);
-
-        let hwnd_raw = hwnd.0 as usize;
-        let wrapper_addr = shadow_passthrough_wndproc as *const () as usize as isize;
-        global_subclass_chain_table().register_wrapper_proc(wrapper_addr);
-        if global_subclass_chain_table().lookup(hwnd_raw).is_some() {
-            return;
-        }
-
-        // SAFETY: `hwnd` was validated by `IsWindow`; disables DWM non-client shadow/border/rounding,
-        // chains `GWLP_WNDPROC` once per HWND, and binds the embedded executable brand icon.
-        unsafe {
-            suppress_dwm_frame_and_shadow(hwnd);
-            install_wndproc_subclass(hwnd, wrapper_addr);
-
-            if let Ok(hmod) = GetModuleHandleW(None)
-                && let Ok(hicon) = LoadImageW(
-                    Some(hmod.into()),
-                    PCWSTR(std::ptr::without_provenance::<u16>(1)),
-                    IMAGE_ICON,
-                    0,
-                    0,
-                    LR_DEFAULTSIZE | LR_SHARED,
-                )
-            {
-                let _ = SendMessageW(
-                    hwnd,
-                    WM_SETICON,
-                    Some(WPARAM(ICON_BIG as usize)),
-                    Some(LPARAM(hicon.0 as isize)),
-                );
-                let _ = SendMessageW(
-                    hwnd,
-                    WM_SETICON,
-                    Some(WPARAM(ICON_SMALL as usize)),
-                    Some(LPARAM(hicon.0 as isize)),
-                );
-            }
-        }
+        ensure_main_hwnd_chrome_installed(hwnd);
     }
 
     unsafe extern "system" fn pin_sticker_wndproc(
@@ -350,74 +377,6 @@ mod frame {
             if global_window_chrome().desired_capture_protection() {
                 let _ = apply_capture_protection_to_hwnd(hwnd, true);
             }
-        }
-    }
-
-    unsafe fn is_pin_sticker_hwnd_candidate(hwnd: HWND, self_pid: u32) -> bool {
-        let raw = hwnd.0 as usize;
-        if global_window_roles().is_reserved_for_other_role(raw, WindowRole::PinSticker) {
-            return false;
-        }
-        let mut pid: u32 = 0;
-        // SAFETY: `pid` is a valid stack mutable u32; style and bounds checks are read-only.
-        unsafe {
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid != self_pid
-                || is_layered_window(hwnd)
-                || is_substantial_visible_hwnd(hwnd).is_none()
-            {
-                return false;
-            }
-            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-            super::is_win32_pin_sticker_window_style(style)
-        }
-    }
-
-    pub(super) fn configure_pin_sticker_window() {
-        let self_pid = std::process::id();
-        let roles = global_window_roles();
-
-        // SAFETY: Validates process ownership, role mutual exclusion, and borderless popup style
-        // before applying idempotent DWM frame suppression, outer-margin hit-test pass-through,
-        // and topmost elevation. Prefer the newly activated popup window so unrelated process
-        // windows (dialogs or secondary framed windows) are never hijacked.
-        unsafe {
-            let active = GetActiveWindow();
-            if !active.0.is_null() && is_pin_sticker_hwnd_candidate(active, self_pid) {
-                let raw = active.0 as usize;
-                roles.register_with_liveness(WindowRole::PinSticker, raw, is_hwnd_live);
-                apply_pin_sticker_chrome(active);
-                return;
-            }
-
-            struct StickerSuppressor {
-                self_pid: u32,
-            }
-
-            unsafe extern "system" fn enum_stickers(hwnd: HWND, lparam: LPARAM) -> BOOL {
-                // SAFETY: `lparam` points to stack-pinned `StickerSuppressor` for `EnumWindows`.
-                let ctx = unsafe { &*(lparam.0 as *const StickerSuppressor) };
-                // SAFETY: `hwnd` is enumerated by Win32; candidate filter checks PID, role, and style.
-                if unsafe { is_pin_sticker_hwnd_candidate(hwnd, ctx.self_pid) } {
-                    let raw = hwnd.0 as usize;
-                    global_window_roles().register_with_liveness(
-                        WindowRole::PinSticker,
-                        raw,
-                        is_hwnd_live,
-                    );
-                    // SAFETY: `hwnd` is a validated live borderless popup owned by this process.
-                    unsafe {
-                        apply_pin_sticker_chrome(hwnd);
-                    }
-                }
-                BOOL(1)
-            }
-
-            let ctx = StickerSuppressor { self_pid };
-            let _ = EnumWindows(
-                Some(enum_stickers),
-                LPARAM(&ctx as *const StickerSuppressor as isize),
-            );
         }
     }
 
@@ -810,8 +769,7 @@ mod frame {
     #[cfg(test)]
     mod tests {
         use crate::ffi::subclass_table::SubclassChainTable;
-        use cbx_platform_shared::WindowFrameBackend;
-        use cbx_platform_shared::WindowRoleRegistry;
+        use cbx_platform_shared::{WindowFrameBackend, WindowRoleRegistry};
         use windows::Win32::UI::WindowsAndMessaging::{WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
 
         use super::*;
@@ -819,7 +777,7 @@ mod frame {
         use crate::window::WinWindowFrameBackend;
 
         #[test]
-        fn shared_window_role_registry_enforces_five_role_mutual_exclusion() {
+        fn shared_window_role_registry_enforces_seven_role_mutual_exclusion() {
             let reg = WindowRoleRegistry::new();
             reg.register_with_liveness(WindowRole::Main, 1001, |_| true);
             reg.register_with_liveness(WindowRole::HoverPreview, 2002, |_| true);
@@ -847,7 +805,7 @@ mod frame {
             assert_eq!(display_affinity_for_capture_protection(false), WDA_NONE);
 
             let backend = WinWindowFrameBackend::new();
-            backend.reset_main_window();
+            backend.unbind_window_role(WindowRole::Main, None);
             assert!(!backend.set_main_window_capture_protection(true));
             assert!(global_window_chrome().desired_capture_protection());
             assert!(!backend.set_main_window_capture_protection(false));
@@ -857,7 +815,7 @@ mod frame {
         #[test]
         fn configure_custom_shadow_records_shared_chrome_metrics() {
             let backend = WinWindowFrameBackend::new();
-            backend.reset_main_window();
+            backend.unbind_window_role(WindowRole::Main, None);
             backend.configure_custom_shadow_window(52, 14);
             assert_eq!(global_window_chrome().main_shadow_margin_phys(96), 52);
             assert_eq!(global_window_chrome().main_corner_radius_phys(96), 14);
@@ -865,7 +823,7 @@ mod frame {
         }
 
         #[test]
-        fn subclass_chain_table_retains_entries_across_reset_until_ncdestroy() {
+        fn subclass_chain_table_retains_entries_across_unbind_until_ncdestroy() {
             let table = SubclassChainTable::new();
             let wrapper_a = shadow_passthrough_wndproc as *const () as usize as isize;
             let wrapper_b = 0x2000_isize;
@@ -879,8 +837,8 @@ mod frame {
             assert!(table.try_begin_install(0x202, 0x6000, wrapper_b));
             table.finalize_install(0x202, 0x6000, 0x6000);
 
-            // Resetting main window role never touches active subclass forwarding entries.
-            reset_main_window();
+            // Unbinding main window role never touches active subclass forwarding entries.
+            unbind_window_role(WindowRole::Main, None);
             assert_eq!(table.lookup(0x101), Some(0x5000));
             assert_eq!(table.lookup(0x202), Some(0x6000));
 
@@ -893,12 +851,12 @@ mod frame {
 
 #[cfg(target_os = "windows")]
 impl WindowFrameBackend for WinWindowFrameBackend {
-    fn remember_main_window(&self) {
-        frame::remember_main_window();
+    fn bind_window_role(&self, role: WindowRole, handle: NativeWindowHandle) {
+        frame::bind_window_role(role, handle);
     }
 
-    fn reset_main_window(&self) {
-        frame::reset_main_window();
+    fn unbind_window_role(&self, role: WindowRole, expected: Option<NativeWindowHandle>) {
+        frame::unbind_window_role(role, expected);
     }
 
     fn set_main_window_topmost(&self, topmost: bool) {
@@ -927,10 +885,6 @@ impl WindowFrameBackend for WinWindowFrameBackend {
 
     fn configure_custom_shadow_window(&self, phys_shadow_margin: i32, phys_corner_radius: i32) {
         frame::configure_custom_shadow_window(phys_shadow_margin, phys_corner_radius);
-    }
-
-    fn configure_pin_sticker_window(&self) {
-        frame::configure_pin_sticker_window();
     }
 
     fn begin_native_window_drag(&self) {
@@ -1024,88 +978,28 @@ impl WindowFrameBackend for WinWindowFrameBackend {
 
 #[cfg(not(target_os = "windows"))]
 impl WindowFrameBackend for WinWindowFrameBackend {
-    fn remember_main_window(&self) {}
-
-    fn reset_main_window(&self) {}
-
-    fn set_main_window_topmost(&self, _topmost: bool) {}
-
-    fn set_main_window_visible(&self, _visible: bool) -> bool {
-        false
+    fn bind_window_role(&self, role: WindowRole, handle: NativeWindowHandle) {
+        if let NativeWindowHandle::Win32Hwnd(nz) = handle
+            && matches!(role, WindowRole::Main | WindowRole::PinSticker)
+        {
+            cbx_platform_shared::global_window_roles().register(role, nz.get() as usize);
+        }
     }
 
-    fn set_main_window_capture_protection(&self, _enabled: bool) -> bool {
-        false
+    fn unbind_window_role(&self, role: WindowRole, expected: Option<NativeWindowHandle>) {
+        let exp_raw = match expected {
+            None => None,
+            Some(NativeWindowHandle::Win32Hwnd(nz)) => Some(nz.get() as usize),
+            Some(_) => return,
+        };
+        let _ = cbx_platform_shared::global_window_roles().unbind_role(role, exp_raw);
     }
-
-    fn bring_main_window_to_front(&self, _keep_topmost: bool) {}
-
-    fn configure_custom_shadow_window(&self, _phys_shadow_margin: i32, _phys_corner_radius: i32) {}
-
-    fn configure_pin_sticker_window(&self) {}
-
-    fn begin_native_window_drag(&self) {}
-
-    fn begin_native_window_resize(&self, _edge: WindowResizeEdge) {}
-
-    fn main_window_visual_rect(&self) -> Option<ScreenRect> {
-        None
-    }
-
-    fn move_main_window_visual_to(&self, _phys_visual_x: i32, _phys_visual_y: i32) -> bool {
-        false
-    }
-
-    fn apply_main_window_visual_bounds(
-        &self,
-        _phys_vis_x: i32,
-        _phys_vis_y: i32,
-        _phys_vis_w: i32,
-        _phys_vis_h: i32,
-        _topmost: Option<bool>,
-    ) -> bool {
-        false
-    }
-
-    fn predict_clamped_visual_origin(
-        &self,
-        _phys_visual_width: i32,
-        _phys_visual_height: i32,
-        _preferred_visual_origin: Option<ScreenPoint>,
-        _phys_edge_margin: i32,
-    ) -> Option<ScreenPoint> {
-        None
-    }
-
-    fn resize_main_window_clamped(
-        &self,
-        _phys_visual_width: i32,
-        _phys_visual_height: i32,
-        _preferred_visual_origin: Option<ScreenPoint>,
-        _phys_edge_margin: i32,
-    ) -> Option<ScreenPoint> {
-        None
-    }
-
-    fn flush_main_window_paint(&self) {}
-
-    fn begin_atomic_window_transition(
-        &self,
-        _phys_vis_x: i32,
-        _phys_vis_y: i32,
-        _phys_vis_w: i32,
-        _phys_vis_h: i32,
-        _flush_before_capture: bool,
-    ) -> bool {
-        false
-    }
-
-    fn finish_atomic_window_transition(&self, _wait_vsync: bool) {}
 }
 
 #[cfg(test)]
 mod tests {
     use cbx_model::BASE_DPI;
+    use cbx_platform_shared::global_window_roles;
 
     use super::*;
 
@@ -1116,8 +1010,6 @@ mod tests {
         assert!(should_realign_win32_mixed_dpi(96, 192));
         assert!(should_realign_win32_mixed_dpi(192, 96));
 
-        // Moving a 700x500 visual card from 100% DPI (14px shadow) to 200% DPI (28px shadow)
-        // must re-expand the outer frame by 28px on each side so the visual rect stays pinned.
         let pre = compute_win32_outer_frame_for_visual(1920, 100, 700, 500, 14, 0, 0);
         let post = compute_win32_outer_frame_for_visual(1920, 100, 700, 500, 28, 0, 0);
         assert_eq!(pre, (1906, 86, 728, 528));
@@ -1153,20 +1045,26 @@ mod tests {
     }
 
     #[test]
-    fn counterexample_pin_sticker_style_filter_rejects_framed_dialogs_and_resizable_windows() {
-        // Pure borderless WS_POPUP sticker passes.
-        assert!(is_win32_pin_sticker_window_style(WIN32_WS_POPUP));
-        // Standard overlapped / file-dialog / resizable window styles are rejected.
-        assert!(!is_win32_pin_sticker_window_style(0));
-        assert!(!is_win32_pin_sticker_window_style(
-            WIN32_WS_POPUP | WIN32_WS_CAPTION
-        ));
-        assert!(!is_win32_pin_sticker_window_style(
-            WIN32_WS_POPUP | WIN32_WS_DLGFRAME
-        ));
-        assert!(!is_win32_pin_sticker_window_style(
-            WIN32_WS_POPUP | WIN32_WS_THICKFRAME
-        ));
+    fn counterexample_issue63_explicit_main_hwnd_bind_and_cas_unbind_never_clobber_successor() {
+        let backend = WinWindowFrameBackend::new();
+        let Some(old_h) = NativeWindowHandle::from_win32_isize(0x7010) else {
+            return;
+        };
+        let Some(new_h) = NativeWindowHandle::from_win32_isize(0x7020) else {
+            return;
+        };
+        backend.bind_window_role(WindowRole::Main, old_h);
+        assert_eq!(global_window_roles().main_handle_lock_free(), 0x7010);
+
+        backend.bind_window_role(WindowRole::Main, new_h);
+        assert_eq!(global_window_roles().main_handle_lock_free(), 0x7020);
+
+        // Stale unbind for `old_h` must NOT clear `new_h`.
+        backend.unbind_window_role(WindowRole::Main, Some(old_h));
+        assert_eq!(global_window_roles().main_handle_lock_free(), 0x7020);
+
+        backend.unbind_window_role(WindowRole::Main, Some(new_h));
+        assert_eq!(global_window_roles().main_handle_lock_free(), 0);
     }
 
     #[test]

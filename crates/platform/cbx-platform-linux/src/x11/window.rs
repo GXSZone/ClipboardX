@@ -5,7 +5,9 @@
 //! `_NET_WM_MOVERESIZE`, `XMapRaised`, `XUnmapWindow`, and `XMoveResizeWindow`, coordinating
 //! handles and chrome metrics through `cbx_platform_shared::{global_window_roles, global_window_chrome}`.
 
-use cbx_model::{BASE_DPI, ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole};
+use cbx_model::{
+    BASE_DPI, NativeWindowHandle, ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole,
+};
 use cbx_platform_shared::WindowFrameBackend;
 use cbx_platform_shared::{global_window_chrome, global_window_roles};
 pub use cbx_platform_shared::{parse_net_workarea_quads, x11_moveresize_direction};
@@ -59,22 +61,31 @@ mod imp {
         BASE_DPI, ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole, clamp_origin_in_work_area,
         select_work_area_for_point,
     };
-    use cbx_platform_shared::{global_window_chrome, global_window_roles};
+    use cbx_platform_shared::global_window_chrome;
 
     use super::{
         motif_borderless_hints, outer_to_visual_rect, visual_to_outer_frame,
         x11_moveresize_direction,
     };
     use crate::ffi::x11::{
-        NET_WM_MOVERESIZE_MOVE, cint_to_clong, i64_to_clong, ulong_to_usize, usize_to_ulong,
-        with_x11,
+        NET_WM_MOVERESIZE_MOVE, cint_to_clong, i64_to_clong, usize_to_ulong, with_x11,
     };
 
-    pub(super) fn remember_main_window() {
+    pub(super) fn apply_bound_role_chrome(role: WindowRole, raw: usize) {
+        let win = usize_to_ulong(raw);
         let _ = with_x11(|conn| {
-            if let Some(win) = conn.find_own_window_for_role(WindowRole::Main) {
-                global_window_roles().register(WindowRole::Main, ulong_to_usize(win));
-                conn.apply_borderless_floating_chrome(win, motif_borderless_hints());
+            if conn.window_rect(win).is_none() {
+                return;
+            }
+            match role {
+                WindowRole::Main => {
+                    conn.apply_borderless_floating_chrome(win, motif_borderless_hints());
+                }
+                WindowRole::PinSticker => {
+                    conn.set_window_above(win, true);
+                    conn.set_window_skip_taskbar_and_pager(win);
+                }
+                _ => {}
             }
         });
     }
@@ -126,20 +137,6 @@ mod imp {
                 conn.map_raised(win);
                 conn.set_window_skip_taskbar_and_pager(win);
                 conn.set_window_above(win, keep_topmost);
-            }
-        });
-    }
-
-    pub(super) fn configure_pin_sticker_window() {
-        let _ = with_x11(|conn| {
-            if let Some(win) = conn.find_own_window_for_role(WindowRole::PinSticker) {
-                global_window_roles().register_with_liveness(
-                    WindowRole::PinSticker,
-                    ulong_to_usize(win),
-                    |h| conn.window_rect(usize_to_ulong(h)).is_some(),
-                );
-                conn.set_window_above(win, true);
-                conn.set_window_skip_taskbar_and_pager(win);
             }
         });
     }
@@ -296,13 +293,26 @@ mod imp {
 }
 
 impl WindowFrameBackend for LinuxX11WindowFrameBackend {
-    fn remember_main_window(&self) {
+    fn bind_window_role(&self, role: WindowRole, handle: NativeWindowHandle) {
+        let NativeWindowHandle::X11Window(nz) = handle else {
+            return;
+        };
+        if !matches!(role, WindowRole::Main | WindowRole::PinSticker) {
+            return;
+        }
+        let raw = nz.get() as usize;
+        global_window_roles().register(role, raw);
         #[cfg(target_os = "linux")]
-        imp::remember_main_window();
+        imp::apply_bound_role_chrome(role, raw);
     }
 
-    fn reset_main_window(&self) {
-        global_window_roles().unregister(WindowRole::Main);
+    fn unbind_window_role(&self, role: WindowRole, expected: Option<NativeWindowHandle>) {
+        let exp_raw = match expected {
+            None => None,
+            Some(NativeWindowHandle::X11Window(nz)) => Some(nz.get() as usize),
+            Some(_) => return,
+        };
+        let _ = global_window_roles().unbind_role(role, exp_raw);
     }
 
     fn set_main_window_topmost(&self, topmost: bool) {
@@ -351,11 +361,6 @@ impl WindowFrameBackend for LinuxX11WindowFrameBackend {
 
     fn configure_custom_shadow_window(&self, phys_shadow_margin: i32, phys_corner_radius: i32) {
         global_window_chrome().record_main_chrome(phys_shadow_margin, phys_corner_radius, BASE_DPI);
-    }
-
-    fn configure_pin_sticker_window(&self) {
-        #[cfg(target_os = "linux")]
-        imp::configure_pin_sticker_window();
     }
 
     fn begin_native_window_drag(&self) {
@@ -533,9 +538,12 @@ mod tests {
         assert!(global_window_chrome().desired_capture_protection());
         assert!(!backend.begin_atomic_window_transition(0, 0, 400, 500, false));
 
-        global_window_roles().register(WindowRole::Main, 0xABCD);
-        backend.reset_main_window();
-        assert_eq!(global_window_roles().get(WindowRole::Main), 0);
+        if let Some(h) = NativeWindowHandle::from_x11_window(0xABCD) {
+            backend.bind_window_role(WindowRole::Main, h);
+            assert_eq!(global_window_roles().get(WindowRole::Main), 0xABCD);
+            backend.unbind_window_role(WindowRole::Main, Some(h));
+            assert_eq!(global_window_roles().get(WindowRole::Main), 0);
+        }
         assert_eq!(motif_borderless_hints(), [2, 0, 0, 0, 0]);
     }
 }

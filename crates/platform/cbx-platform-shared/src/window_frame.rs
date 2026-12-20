@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use cbx_model::{ScreenPoint, ScreenRect, WindowResizeEdge};
+use cbx_model::{NativeWindowHandle, ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole};
 
 /// Optional extension for zero-tear atomic window reposition/resize transitions
 /// (for example Windows DWM cloaking and macOS/X11 freeze curtains).
@@ -30,12 +30,13 @@ pub trait WindowFrameBackend: Send + Sync {
         None
     }
 
-    /// Captures and registers the active native window handle under `WindowRole::Main`.
-    fn remember_main_window(&self) {}
+    /// Deterministically binds an explicit `NativeWindowHandle` to `role` (`WindowRole::Main` or
+    /// `WindowRole::PinSticker`), applying native borderless chrome and role exclusivity in O(1).
+    fn bind_window_role(&self, _role: WindowRole, _handle: NativeWindowHandle) {}
 
-    /// Unregisters the cached `WindowRole::Main` handle without prematurely dropping active
-    /// asynchronous teardown forwarding entries.
-    fn reset_main_window(&self) {}
+    /// Unbinds `role` (conditionally matching `expected` when provided so delayed teardown of a
+    /// superseded window never clears a newer handle).
+    fn unbind_window_role(&self, _role: WindowRole, _expected: Option<NativeWindowHandle>) {}
 
     /// Updates the always-on-top z-order of the main floating window without stealing focus.
     fn set_main_window_topmost(&self, _topmost: bool) {}
@@ -87,9 +88,6 @@ pub trait WindowFrameBackend: Send + Sync {
         crate::global_window_chrome()
             .set_main_max_visual_size_logical(max_logical_w, max_logical_h);
     }
-
-    /// Configures an active desktop pin-sticker window without touching other window roles.
-    fn configure_pin_sticker_window(&self) {}
 
     /// Initiates an OS-native borderless window drag on the currently active window.
     fn begin_native_window_drag(&self) {}

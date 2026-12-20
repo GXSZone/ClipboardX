@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicI32, Ordering};
 
 #[cfg(not(target_os = "macos"))]
-use cbx_model::{ActiveWindowInfo, HoverPopupPlacement};
+use cbx_model::{ActiveWindowInfo, HoverPopupPlacement, NativeWindowHandle, WindowRole};
 use cbx_model::{ForegroundWindowToken, PlatformError, ScreenRect};
 #[cfg(any(not(target_os = "macos"), test))]
 use cbx_platform_shared::WindowFocusBackend;
@@ -70,31 +70,6 @@ pub const fn effective_macos_popup_capture_exclusion(
     global_hide_from_capture: bool,
 ) -> bool {
     explicit_exclude || global_hide_from_capture
-}
-
-/// Selects the next pin-sticker handle to register from `(key_window, visible_windows)` while
-/// avoiding clobbering already-registered stickers when multiple desktop stickers coexist.
-pub fn select_next_pin_sticker_handle(
-    key_window: Option<usize>,
-    visible_windows_top_to_bottom: &[usize],
-    existing_stickers: &[usize],
-) -> Option<usize> {
-    if let Some(key) = key_window
-        && key != 0
-        && !existing_stickers.contains(&key)
-    {
-        return Some(key);
-    }
-    if let Some(&fresh) = visible_windows_top_to_bottom
-        .iter()
-        .find(|&&h| h != 0 && !existing_stickers.contains(&h))
-    {
-        return Some(fresh);
-    }
-    visible_windows_top_to_bottom
-        .iter()
-        .copied()
-        .find(|&h| h != 0)
 }
 
 /// Filters degenerate or whole-container Accessibility `AXBoundsForRange` rectangles so only
@@ -219,9 +194,9 @@ mod macos_impl {
     use std::ptr::null_mut;
 
     use cbx_model::{
-        ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement, PlatformError, ScreenRect,
-        WindowRole, compute_hover_popup_layout, compute_transient_popup_origin, point_in_rect,
-        rect_covers_display,
+        ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement, NativeWindowHandle,
+        PlatformError, ScreenRect, WindowRole, compute_hover_popup_layout,
+        compute_transient_popup_origin, point_in_rect, rect_covers_display,
     };
     use cbx_platform_shared::WindowFocusBackend;
     use cbx_platform_shared::{
@@ -239,14 +214,14 @@ mod macos_impl {
         NS_APPLICATION_ACTIVATE_ALL_WINDOWS, NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS,
         NS_APPLICATION_ACTIVATION_POLICY_REGULAR, NS_FLOATING_WINDOW_LEVEL, NS_WINDOW_SHARING_NONE,
         NS_WINDOW_SHARING_READ_ONLY, apply_transparent_custom_shadow_chrome,
-        apply_window_sharing_type, capture_active_window_for_role, cursor_screen_pos_phys,
+        apply_window_sharing_type, bind_role_handle, cursor_screen_pos_phys,
         expand_bounds_by_margin, inset_rect_by_margin, main_window_corner_radius_phys_at,
         main_window_resize_hit_slop_phys_at, main_window_visual_rect_phys,
         monitor_work_area_at_phys, order_panel_front_and_make_key, own_panel_holds_key,
         preserve_capture_protection_if_enabled, relinquish_all_own_key_windows,
         resolve_role_window, run_on_main_thread_sync, set_window_becomes_key_only_if_needed,
         set_window_frame_phys, shared_application, shared_workspace, snapshot_display_space,
-        window_frame_rect_phys,
+        unbind_role_handle, window_frame_rect_phys,
     };
     use crate::ffi::ax_cg::{
         AXUIElementCopyAttributeValue, AXUIElementCopyParameterizedAttributeValue,
@@ -755,33 +730,30 @@ mod macos_impl {
                 || query_cg_window_list_fullscreen(pid, &frames_pts)
         }
 
-        fn register_hover_preview_window(&self) {
-            capture_active_window_for_role(WindowRole::HoverPreview);
+        fn bind_popup_window_role(&self, role: WindowRole, handle: NativeWindowHandle) {
+            if role != WindowRole::HoverPreview && !role.is_transient_popup() {
+                return;
+            }
+            let _ = bind_role_handle(role, handle);
             // SAFETY: Runs on the main thread during GPUI window creation; clears native shadow
             // without changing window frame or triggering resize callbacks.
             unsafe {
-                apply_transparent_popup_chrome_for_role(WindowRole::HoverPreview);
+                apply_transparent_popup_chrome_for_role(role);
             }
         }
 
-        fn reset_hover_preview_window(&self) {
-            global_window_roles().unregister(WindowRole::HoverPreview);
-            global_window_chrome().set_hover_card_rect_phys(None);
-        }
-
-        fn register_tray_popup_window(&self) {
-            capture_active_window_for_role(WindowRole::TrayMenu);
-            // SAFETY: Runs on the main thread during GPUI window creation; clears native shadow
-            // without changing window frame or triggering resize callbacks.
-            unsafe {
-                apply_transparent_popup_chrome_for_role(WindowRole::TrayMenu);
+        fn unbind_popup_window_role(&self, role: WindowRole, expected: Option<NativeWindowHandle>) {
+            if !unbind_role_handle(role, expected) {
+                return;
             }
-        }
-
-        fn reset_tray_popup_window(&self) {
-            global_window_roles().unregister(WindowRole::TrayMenu);
-            global_window_chrome().set_tray_shadow_margin_phys(0);
-            global_window_chrome().set_transient_popup_hit_rects_phys(None);
+            if role == WindowRole::HoverPreview {
+                global_window_chrome().set_hover_card_rect_phys(None);
+            } else if role.is_transient_popup()
+                && global_window_roles().active_transient_popup() == 0
+            {
+                global_window_chrome().set_tray_shadow_margin_phys(0);
+                global_window_chrome().set_transient_popup_hit_rects_phys(None);
+            }
         }
 
         fn configure_transient_popup_window(
@@ -1066,19 +1038,30 @@ impl WindowFocusBackend for MacosWindowFocusBackend {
         None
     }
 
-    fn register_hover_preview_window(&self) {}
-
-    fn reset_hover_preview_window(&self) {
-        cbx_platform_shared::global_window_roles().unregister(cbx_model::WindowRole::HoverPreview);
-        cbx_platform_shared::global_window_chrome().set_hover_card_rect_phys(None);
+    fn bind_popup_window_role(&self, role: WindowRole, handle: NativeWindowHandle) {
+        if let NativeWindowHandle::AppKitNsView(nz) = handle
+            && (role == WindowRole::HoverPreview || role.is_transient_popup())
+        {
+            cbx_platform_shared::global_window_roles().register(role, nz.get());
+        }
     }
 
-    fn register_tray_popup_window(&self) {}
-
-    fn reset_tray_popup_window(&self) {
-        cbx_platform_shared::global_window_roles().unregister(cbx_model::WindowRole::TrayMenu);
-        cbx_platform_shared::global_window_chrome().set_tray_shadow_margin_phys(0);
-        cbx_platform_shared::global_window_chrome().set_transient_popup_hit_rects_phys(None);
+    fn unbind_popup_window_role(&self, role: WindowRole, expected: Option<NativeWindowHandle>) {
+        let exp = match expected {
+            None => None,
+            Some(NativeWindowHandle::AppKitNsView(nz)) => Some(nz.get()),
+            Some(_) => return,
+        };
+        let roles = cbx_platform_shared::global_window_roles();
+        if !roles.unbind_role(role, exp) {
+            return;
+        }
+        if role == WindowRole::HoverPreview {
+            cbx_platform_shared::global_window_chrome().set_hover_card_rect_phys(None);
+        } else if role.is_transient_popup() && roles.active_transient_popup() == 0 {
+            cbx_platform_shared::global_window_chrome().set_tray_shadow_margin_phys(0);
+            cbx_platform_shared::global_window_chrome().set_transient_popup_hit_rects_phys(None);
+        }
     }
 
     fn configure_transient_popup_window(
@@ -1237,16 +1220,19 @@ mod tests {
         );
 
         let backend = MacosWindowFocusBackend::new();
-        cbx_platform_shared::global_window_chrome().set_tray_shadow_margin_phys(28);
-        assert_eq!(
-            cbx_platform_shared::global_window_chrome().tray_shadow_margin_phys(),
-            28
-        );
-        backend.reset_tray_popup_window();
-        assert_eq!(
-            cbx_platform_shared::global_window_chrome().tray_shadow_margin_phys(),
-            0
-        );
+        if let Some(tray_h) = cbx_model::NativeWindowHandle::from_appkit_ns_view(0x9001) {
+            backend.bind_popup_window_role(cbx_model::WindowRole::TrayMenu, tray_h);
+            cbx_platform_shared::global_window_chrome().set_tray_shadow_margin_phys(28);
+            assert_eq!(
+                cbx_platform_shared::global_window_chrome().tray_shadow_margin_phys(),
+                28
+            );
+            backend.unbind_popup_window_role(cbx_model::WindowRole::TrayMenu, Some(tray_h));
+            assert_eq!(
+                cbx_platform_shared::global_window_chrome().tray_shadow_margin_phys(),
+                0
+            );
+        }
     }
 
     #[test]
@@ -1320,31 +1306,32 @@ mod tests {
     }
 
     #[test]
-    fn counterexample_second_pin_sticker_is_selected_even_when_first_sticker_is_still_key() {
-        let existing = [0x1001];
-        // Older sticker 0x1001 still reports as keyWindow while newly opened 0x2002 is visible.
-        let picked = select_next_pin_sticker_handle(Some(0x1001), &[0x2002, 0x1001], &existing);
-        assert_eq!(picked, Some(0x2002));
+    fn counterexample_macos_popup_cas_unbind_preserves_superseded_transient_popup() {
+        let backend = MacosWindowFocusBackend::new();
+        let Some(old_h) = cbx_model::NativeWindowHandle::from_appkit_ns_view(0x1001) else {
+            return;
+        };
+        let Some(new_h) = cbx_model::NativeWindowHandle::from_appkit_ns_view(0x2002) else {
+            return;
+        };
+        backend.bind_popup_window_role(cbx_model::WindowRole::ContextPopup, old_h);
+        cbx_platform_shared::global_window_chrome().set_tray_shadow_margin_phys(22);
+        backend.bind_popup_window_role(cbx_model::WindowRole::ColorLoupe, new_h);
+        backend.unbind_popup_window_role(cbx_model::WindowRole::ContextPopup, Some(old_h));
+        assert_eq!(
+            cbx_platform_shared::global_window_roles().active_transient_popup(),
+            0x2002
+        );
+        assert_eq!(
+            cbx_platform_shared::global_window_chrome().tray_shadow_margin_phys(),
+            22
+        );
+        backend.unbind_popup_window_role(cbx_model::WindowRole::ColorLoupe, Some(new_h));
+        assert_eq!(
+            cbx_platform_shared::global_window_chrome().tray_shadow_margin_phys(),
+            0
+        );
         assert!(effective_macos_popup_capture_exclusion(false, true));
         assert!(!effective_macos_popup_capture_exclusion(false, false));
-    }
-
-    #[test]
-    fn property_pin_sticker_selection_prefers_unregistered_handles_and_never_returns_zero() {
-        for key in [None, Some(0), Some(0x10), Some(0x20), Some(0x30)] {
-            for existing in [&[][..], &[0x10][..], &[0x10, 0x20][..]] {
-                let visible = [0x30, 0x20, 0x10, 0];
-                let picked = select_next_pin_sticker_handle(key, &visible, existing);
-                assert_ne!(picked, Some(0));
-                if let Some(k) = key
-                    && k != 0
-                    && !existing.contains(&k)
-                {
-                    assert_eq!(picked, Some(k));
-                } else {
-                    assert_eq!(picked, Some(0x30));
-                }
-            }
-        }
     }
 }

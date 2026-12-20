@@ -2,13 +2,16 @@
 //! `NSScreen` coordinate mapping, and `NSPasteboard` / `NSBitmapImageRep` FFI helpers.
 
 use std::ffi::c_void;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ffi::cocoa_display::{
     CocoaMultiDisplaySpace, CocoaScreenMetrics, cocoa_rect_to_top_left, sanitize_backing_scale,
     top_left_to_cocoa_origin,
 };
-use cbx_model::{ScreenPoint, ScreenRect, SoundCue, WindowRole, select_work_area_for_point};
+use cbx_model::{
+    NativeWindowHandle, ScreenPoint, ScreenRect, SoundCue, WindowRole, select_work_area_for_point,
+};
 use cbx_platform_shared::{
     expand_visual_bounds_by_shadow_margin, global_window_chrome, global_window_roles,
     inset_visual_rect_by_shadow_margin,
@@ -155,7 +158,7 @@ pub(crate) fn own_panel_holds_key() -> bool {
                 let key_addr = key as usize;
                 let registered_role = roles.get(WindowRole::Main) == key_addr
                     || roles.get(WindowRole::HoverPreview) == key_addr
-                    || roles.get(WindowRole::TrayMenu) == key_addr;
+                    || roles.active_transient_popup() == key_addr;
                 is_own_visible_panel_key_with_role(is_key, is_vis, style, registered_role)
             };
             Some(holds)
@@ -351,26 +354,6 @@ pub(crate) unsafe fn configure_all_live_pin_stickers(visible_collection_behavior
     }
 }
 
-unsafe fn register_role_window(role: WindowRole, win: *mut c_void) {
-    if win.is_null() {
-        return;
-    }
-    let roles = global_window_roles();
-    if role == WindowRole::PinSticker {
-        roles.register_with_liveness(role, win as usize, |h| {
-            // SAFETY: Validates cached sticker `NSWindow*` against `[NSApp windows]`.
-            unsafe { is_nswindow_live(h as *mut c_void) }
-        });
-    } else {
-        roles.register(role, win as usize);
-    }
-    // SAFETY: `win` is a newly registered live `NSWindow*`; immediately apply capture exclusion
-    // whenever global screen-capture hiding is active.
-    unsafe {
-        preserve_capture_protection_if_enabled(win);
-    }
-}
-
 // GPUI creates the ClipboardX main window as a nonactivating NSPanel.
 const NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL: usize = 1 << 7;
 
@@ -378,42 +361,64 @@ pub(crate) const fn is_main_panel_style(style: usize) -> bool {
     style & NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL != 0
 }
 
-/// Tests unregistered AppKit windows before treating them as a ClipboardX window role.
-unsafe fn is_role_window_candidate(win: *mut c_void, role: WindowRole) -> bool {
-    if win.is_null() || global_window_roles().is_reserved_for_other_role(win as usize, role) {
+static VIEW_TO_WINDOW_MAP: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+unsafe fn view_tree_contains(root_view: *mut c_void, target_view: *mut c_void, depth: u8) -> bool {
+    if root_view.is_null() || target_view.is_null() {
         return false;
     }
-    // SAFETY: The caller obtained this live NSWindow from NSApplication. The style mask
-    // distinguishes the main panel from native status-item and utility windows.
-    role != WindowRole::Main || unsafe { is_main_panel_style(msg_usize0(win, sel(c"styleMask"))) }
+    if root_view == target_view {
+        return true;
+    }
+    if depth >= 6 {
+        return false;
+    }
+    // SAFETY: `root_view` is a live `NSView*` obtained from a live `[NSApp windows]` entry.
+    unsafe {
+        let subviews = msg_ptr0(root_view, sel(c"subviews"));
+        if subviews.is_null() {
+            return false;
+        }
+        let count = msg_usize0(subviews, sel(c"count"));
+        let obj_at = sel(c"objectAtIndex:");
+        for i in 0..count {
+            let child = msg_ptr1_usize(subviews, obj_at, i);
+            if view_tree_contains(child, target_view, depth + 1) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
-pub(crate) unsafe fn resolve_role_window(role: WindowRole) -> Option<*mut c_void> {
-    let roles = global_window_roles();
-    let cached = roles.get(role) as *mut c_void;
-    // SAFETY: Checks whether the cached `NSWindow*` is still live inside `[NSApp windows]`.
-    if !cached.is_null() && unsafe { is_nswindow_live(cached) } {
-        return Some(cached);
-    }
-    if role != WindowRole::Main {
+unsafe fn find_live_nswindow_for_nsview(ns_view: *mut c_void) -> Option<*mut c_void> {
+    if ns_view.is_null() || !is_appkit_main_runloop_active() {
         return None;
     }
-    // SAFETY: Falls back to key or first visible `NSWindow` not reserved for another role.
+    // SAFETY: Iterates only live `[NSApp windows]` entries and matches `ns_view` by pointer
+    // address equality without sending Objective-C messages directly to `ns_view`.
     unsafe {
         let app = shared_application();
-        let key = msg_ptr0(app, sel(c"keyWindow"));
-        if is_role_window_candidate(key, role) {
-            register_role_window(role, key);
-            return Some(key);
+        if app.is_null() {
+            return None;
         }
         let windows = msg_ptr0(app, sel(c"windows"));
+        if windows.is_null() {
+            return None;
+        }
         let count = msg_usize0(windows, sel(c"count"));
         let obj_at = sel(c"objectAtIndex:");
-        let is_visible = sel(c"isVisible");
-        for i in 0..count {
+        let content_sel = sel(c"contentView");
+        for i in (0..count).rev() {
             let win = msg_ptr1_usize(windows, obj_at, i);
-            if is_role_window_candidate(win, role) && msg_bool0(win, is_visible) {
-                register_role_window(role, win);
+            if win.is_null() {
+                continue;
+            }
+            if win == ns_view {
+                return Some(win);
+            }
+            let content = msg_ptr0(win, content_sel);
+            if view_tree_contains(content, ns_view, 0) {
                 return Some(win);
             }
         }
@@ -421,46 +426,87 @@ pub(crate) unsafe fn resolve_role_window(role: WindowRole) -> Option<*mut c_void
     }
 }
 
-pub(crate) fn capture_active_window_for_role(role: WindowRole) {
-    let _pool = AutoreleasePool::new();
-    let existing_stickers = if role == WindowRole::PinSticker {
-        global_window_roles().pin_stickers()
-    } else {
-        Vec::new()
+/// Deterministically binds an explicit `NativeWindowHandle::AppKitNsView` to `role`, resolving its
+/// owning `NSWindow*` via `[NSApp windows]` and recording the view-to-window mapping so CAS unbind
+/// never dereferences post-close `NSView*` pointers.
+pub(crate) fn bind_role_handle(
+    role: WindowRole,
+    handle: NativeWindowHandle,
+) -> Option<*mut c_void> {
+    let NativeWindowHandle::AppKitNsView(nz) = handle else {
+        return None;
     };
-    // SAFETY: Captures the currently key or most recently added visible unreserved `NSWindow`.
-    // For multi-instance `PinSticker`, prefer a newly opened window not already registered in
-    // `pin_stickers` so opening a second sticker never overwrites or misses registration when an
-    // older sticker still holds key status.
-    unsafe {
-        let app = shared_application();
-        let key = msg_ptr0(app, sel(c"keyWindow"));
-        let key_is_new_sticker =
-            role != WindowRole::PinSticker || !existing_stickers.contains(&(key as usize));
-        if key_is_new_sticker && is_role_window_candidate(key, role) {
-            register_role_window(role, key);
-            return;
+    let view_addr = nz.get();
+    let _pool = AutoreleasePool::new();
+    // SAFETY: `find_live_nswindow_for_nsview` only messages live `[NSApp windows]` objects.
+    let live_win = unsafe { find_live_nswindow_for_nsview(view_addr as *mut c_void) };
+    let reg_token = live_win.map_or(view_addr, |w| w as usize);
+    if let Ok(mut map) = VIEW_TO_WINDOW_MAP.lock() {
+        map.retain(|&(v, _)| v != view_addr);
+        if map.len() >= 64 {
+            map.remove(0);
         }
-        let windows = msg_ptr0(app, sel(c"windows"));
-        let count = msg_usize0(windows, sel(c"count"));
-        let obj_at = sel(c"objectAtIndex:");
-        let is_visible = sel(c"isVisible");
-        let mut fallback: *mut c_void = std::ptr::null_mut();
-        for i in (0..count).rev() {
-            let win = msg_ptr1_usize(windows, obj_at, i);
-            if is_role_window_candidate(win, role) && msg_bool0(win, is_visible) {
-                if role != WindowRole::PinSticker || !existing_stickers.contains(&(win as usize)) {
-                    register_role_window(role, win);
-                    return;
-                }
-                if fallback.is_null() {
-                    fallback = win;
-                }
-            }
+        map.push((view_addr, reg_token));
+    }
+    let roles = global_window_roles();
+    if role == WindowRole::PinSticker && live_win.is_some() {
+        roles.register_with_liveness(role, reg_token, |h| {
+            // SAFETY: Validates cached sticker `NSWindow*` against `[NSApp windows]`.
+            unsafe { is_nswindow_live(h as *mut c_void) }
+        });
+    } else {
+        roles.register(role, reg_token);
+    }
+    if let Some(win) = live_win {
+        // SAFETY: `win` was resolved from `[NSApp windows]` inside an active autorelease pool.
+        unsafe {
+            preserve_capture_protection_if_enabled(win);
         }
-        if !fallback.is_null() {
-            register_role_window(role, fallback);
+    }
+    live_win
+}
+
+/// Conditionally unbinds `role` using pure integer lookup (zero Objective-C messaging on `expected`).
+pub(crate) fn unbind_role_handle(role: WindowRole, expected: Option<NativeWindowHandle>) -> bool {
+    let exp_token = match expected {
+        None => None,
+        Some(NativeWindowHandle::AppKitNsView(nz)) => {
+            let v = nz.get();
+            let mapped = VIEW_TO_WINDOW_MAP
+                .lock()
+                .ok()
+                .and_then(|mut map| {
+                    map.iter()
+                        .position(|&(k, _)| k == v)
+                        .map(|idx| map.swap_remove(idx).1)
+                })
+                .unwrap_or(v);
+            Some(mapped)
         }
+        Some(_) => return false,
+    };
+    global_window_roles().unbind_role(role, exp_token)
+}
+
+pub(crate) unsafe fn resolve_role_window(role: WindowRole) -> Option<*mut c_void> {
+    let roles = global_window_roles();
+    let raw = if role.is_transient_popup() {
+        roles.active_transient_popup()
+    } else {
+        roles.get(role)
+    };
+    if raw == 0 {
+        return None;
+    }
+    let ptr = raw as *mut c_void;
+    // SAFETY: Verifies `ptr` is still live inside `[NSApp windows]` before returning it.
+    if unsafe { is_nswindow_live(ptr) } {
+        Some(ptr)
+    } else {
+        if is_appkit_main_runloop_active() {
+            roles.unregister_handle(raw);
+        }
+        None
     }
 }
 

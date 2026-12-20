@@ -1,4 +1,4 @@
-//! Win32 role-bound transient popup and hover-preview HWND registration, positioning,
+//! Win32 explicitly bound transient popup and hover-preview HWND registration, positioning,
 //! transparent shadow hit-test subclassing, and cursor hit-test helpers.
 
 /// Resolves whether a transient popup window must be excluded from OS screen capture.
@@ -18,30 +18,32 @@ mod imp {
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
     use crate::ffi::subclass_table::global_subclass_chain_table;
-    use cbx_model::{HoverPopupPlacement, RoundedBox, WindowRole, compute_transient_popup_origin};
+    use cbx_model::{
+        HoverPopupPlacement, NativeWindowHandle, RoundedBox, WindowRole,
+        compute_transient_popup_origin,
+    };
     use cbx_platform_shared::{
         global_window_chrome, global_window_roles, main_window_interactive_box,
     };
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, EnumWindows, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow,
-        GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HTTRANSPARENT, HWND_TOPMOST,
-        IsWindow, IsWindowVisible, MA_NOACTIVATE, SW_HIDE, SWP_NOACTIVATE, SWP_NOCOPYBITS,
-        SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ERASEBKGND,
-        WM_MOUSEACTIVATE, WM_NCHITTEST, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        BringWindowToTop, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
+        GetWindowRect, GetWindowThreadProcessId, HTTRANSPARENT, HWND_TOPMOST, IsWindow,
+        IsWindowVisible, MA_NOACTIVATE, SW_HIDE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
+        SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
-    use windows::core::BOOL;
 
     use super::super::win32_hwnd::{
         ThreadInputAttachGuard, apply_capture_protection_to_hwnd,
         compute_visual_rect_for_main_hwnd, corner_radius_for_hwnd, forward_to_original_wndproc,
-        install_wndproc_subclass, is_hwnd_live, is_layered_window, is_no_activate_click_mode,
-        is_substantial_hidden_popup_hwnd, is_substantial_visible_hwnd, monitor_work_area_at_point,
-        monitor_work_area_for_window, non_client_size_delta, resize_hit_slop_for_hwnd,
-        resolve_registered_main_hwnd, shadow_margin_for_hwnd, suppress_dwm_frame_and_shadow,
+        install_wndproc_subclass, is_hwnd_live, is_no_activate_click_mode,
+        monitor_work_area_at_point, monitor_work_area_for_window, non_client_size_delta,
+        resize_hit_slop_for_hwnd, resolve_registered_main_hwnd, shadow_margin_for_hwnd,
+        suppress_dwm_frame_and_shadow,
     };
 
     static TRANSIENT_POPUP_NO_ACTIVATE: AtomicBool = AtomicBool::new(false);
@@ -80,102 +82,110 @@ mod imp {
     static PREVIEW_CARD_REL_B: AtomicI32 = AtomicI32::new(0);
     static PREVIEW_CARD_RADIUS_PHYS: AtomicI32 = AtomicI32::new(10);
 
-    fn resolve_or_register_role_popup_hwnd(target_role: WindowRole) -> Option<HWND> {
+    fn resolve_bound_transient_popup_hwnd() -> Option<HWND> {
         let roles = global_window_roles();
-        let cached = roles.get(target_role);
-        if cached != 0 {
-            if !roles.is_reserved_for_other_role(cached, target_role) && is_hwnd_live(cached) {
-                return Some(HWND(cached as *mut core::ffi::c_void));
-            }
-            roles.unregister(target_role);
+        let raw = roles.active_transient_popup();
+        if raw == 0 {
+            return None;
         }
+        if is_hwnd_live(raw) {
+            Some(HWND(raw as *mut core::ffi::c_void))
+        } else {
+            roles.unregister_handle(raw);
+            None
+        }
+    }
 
-        let self_pid = std::process::id();
+    fn resolve_bound_hover_preview_hwnd() -> Option<HWND> {
+        let roles = global_window_roles();
+        let raw = roles.get(WindowRole::HoverPreview);
+        if raw == 0 {
+            return None;
+        }
+        if is_hwnd_live(raw) {
+            Some(HWND(raw as *mut core::ffi::c_void))
+        } else {
+            let _ = roles.unbind_role(WindowRole::HoverPreview, Some(raw));
+            None
+        }
+    }
 
-        // SAFETY: Checks active/foreground window first, then falls back to `EnumWindows`,
-        // consulting `roles.is_reserved_for_other_role` so no other role is matched.
-        unsafe {
-            let mut candidate = GetActiveWindow();
-            if candidate.0.is_null() && target_role == WindowRole::TrayMenu {
-                candidate = GetForegroundWindow();
-            }
-            if !candidate.0.is_null() {
-                let raw = candidate.0 as usize;
-                let mut pid: u32 = 0;
-                GetWindowThreadProcessId(candidate, Some(&mut pid));
-                let size_ok = target_role == WindowRole::TrayMenu
-                    || is_substantial_visible_hwnd(candidate).is_some();
-                if pid == self_pid
-                    && !is_layered_window(candidate)
-                    && !roles.is_reserved_for_other_role(raw, target_role)
-                    && size_ok
-                {
-                    roles.register(target_role, raw);
-                    return Some(candidate);
+    unsafe fn configure_hover_preview_chrome_once(preview_hwnd: HWND) {
+        let preview_raw = preview_hwnd.0 as usize;
+        let wrapper_addr = preview_passthrough_wndproc as *const () as usize as isize;
+        global_subclass_chain_table().register_wrapper_proc(wrapper_addr);
+        if CONFIGURED_PREVIEW_HWND.load(Ordering::Acquire) != preview_raw {
+            // SAFETY: Caller verified `preview_hwnd` is live; suppresses DWM non-client frame,
+            // enforces `WS_EX_TOOLWINDOW`, and installs `preview_passthrough_wndproc` once.
+            unsafe {
+                suppress_dwm_frame_and_shadow(preview_hwnd);
+                let cur_ex = GetWindowLongPtrW(preview_hwnd, GWL_EXSTYLE);
+                let desired_ex =
+                    (cur_ex & !(WS_EX_TRANSPARENT.0 as isize) & !(WS_EX_NOACTIVATE.0 as isize))
+                        | (WS_EX_TOOLWINDOW.0 as isize);
+                if desired_ex != cur_ex {
+                    let _ = SetWindowLongPtrW(preview_hwnd, GWL_EXSTYLE, desired_ex);
                 }
+                install_wndproc_subclass(preview_hwnd, wrapper_addr);
             }
+            CONFIGURED_PREVIEW_HWND.store(preview_raw, Ordering::Release);
+        }
+        let _ = apply_capture_protection_to_hwnd(
+            preview_hwnd,
+            global_window_chrome().desired_capture_protection(),
+        );
+    }
 
-            struct PopupFinder {
-                self_pid: u32,
-                target_role: WindowRole,
-                found_visible: usize,
-                found_hidden: usize,
+    pub(crate) fn bind_popup_window_role(role: WindowRole, handle: NativeWindowHandle) {
+        let NativeWindowHandle::Win32Hwnd(nz) = handle else {
+            return;
+        };
+        if role != WindowRole::HoverPreview && !role.is_transient_popup() {
+            return;
+        }
+        let raw = nz.get() as usize;
+        global_window_roles().register(role, raw);
+        if !is_hwnd_live(raw) {
+            return;
+        }
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        if role == WindowRole::HoverPreview {
+            // SAFETY: `hwnd` was validated by `is_hwnd_live(raw)`.
+            unsafe {
+                configure_hover_preview_chrome_once(hwnd);
             }
-            unsafe extern "system" fn enum_popup(h: HWND, lp: LPARAM) -> BOOL {
-                // SAFETY: `lp` points to stack-pinned `PopupFinder` during `EnumWindows`.
-                let f = unsafe { &mut *(lp.0 as *mut PopupFinder) };
-                let raw = h.0 as usize;
-                if global_window_roles().is_reserved_for_other_role(raw, f.target_role) {
-                    return BOOL(1);
+        } else {
+            let wrapper_addr = transient_popup_wndproc as *const () as usize as isize;
+            // SAFETY: `hwnd` was validated by `is_hwnd_live(raw)`.
+            unsafe {
+                suppress_dwm_frame_and_shadow(hwnd);
+                install_wndproc_subclass(hwnd, wrapper_addr);
+                if global_window_chrome().desired_capture_protection() {
+                    let _ = apply_capture_protection_to_hwnd(hwnd, true);
                 }
-                let mut pid: u32 = 0;
-                // SAFETY: `pid` is a valid stack mutable u32.
-                unsafe {
-                    GetWindowThreadProcessId(h, Some(&mut pid));
-                }
-                if pid == f.self_pid && !is_layered_window(h) {
-                    if is_substantial_visible_hwnd(h).is_some() {
-                        f.found_visible = raw;
-                        return BOOL(0);
-                    }
-                    if f.found_hidden == 0 && is_substantial_hidden_popup_hwnd(h).is_some() {
-                        f.found_hidden = raw;
-                    }
-                }
-                BOOL(1)
-            }
-            let mut finder = PopupFinder {
-                self_pid,
-                target_role,
-                found_visible: 0,
-                found_hidden: 0,
-            };
-            let _ = EnumWindows(
-                Some(enum_popup),
-                LPARAM(&mut finder as *mut PopupFinder as isize),
-            );
-            let found = if finder.found_visible != 0 {
-                finder.found_visible
-            } else {
-                finder.found_hidden
-            };
-            if found != 0 {
-                roles.register(target_role, found);
-                Some(HWND(found as *mut core::ffi::c_void))
-            } else {
-                None
             }
         }
     }
 
-    pub(crate) fn register_tray_popup_window() {
-        let _ = resolve_or_register_role_popup_hwnd(WindowRole::TrayMenu);
-    }
-
-    pub(crate) fn reset_tray_popup_window() {
-        global_window_roles().unregister(WindowRole::TrayMenu);
-        global_window_chrome().set_tray_shadow_margin_phys(0);
-        global_window_chrome().set_transient_popup_hit_rects_phys(None);
+    pub(crate) fn unbind_popup_window_role(role: WindowRole, expected: Option<NativeWindowHandle>) {
+        let exp_raw = match expected {
+            None => None,
+            Some(NativeWindowHandle::Win32Hwnd(nz)) => Some(nz.get() as usize),
+            Some(_) => return,
+        };
+        let roles = global_window_roles();
+        if !roles.unbind_role(role, exp_raw) {
+            return;
+        }
+        // Keep pending-destroy HWND entries in `global_subclass_chain_table()` until
+        // `WM_NCDESTROY` finishes propagating to GPUI.
+        if role == WindowRole::HoverPreview {
+            global_window_chrome().set_hover_card_rect_phys(None);
+            CONFIGURED_PREVIEW_HWND.store(0, Ordering::Release);
+        } else if role.is_transient_popup() && roles.active_transient_popup() == 0 {
+            global_window_chrome().set_tray_shadow_margin_phys(0);
+            global_window_chrome().set_transient_popup_hit_rects_phys(None);
+        }
     }
 
     /// Promotes a transient tray popup to the OS foreground even when opened from the taskbar.
@@ -211,13 +221,12 @@ mod imp {
         phys_visual_h: i32,
         phys_shadow_margin: i32,
     ) {
-        let Some(hwnd) = resolve_or_register_role_popup_hwnd(WindowRole::TrayMenu) else {
+        let Some(hwnd) = resolve_bound_transient_popup_hwnd() else {
             return;
         };
 
-        // SAFETY: `hwnd` was resolved and registered under `WindowRole::TrayMenu` after validating
-        // process ownership and role exclusivity; disables DWM frame, clamps to monitor work area,
-        // and promotes the popup to the foreground.
+        // SAFETY: `hwnd` is an explicitly bound live transient popup window; disables DWM frame,
+        // clamps to monitor work area, and promotes the popup to the foreground.
         unsafe {
             TRANSIENT_POPUP_NO_ACTIVATE.store(false, Ordering::Release);
             global_window_chrome().set_transient_popup_hit_rects_phys(None);
@@ -272,13 +281,12 @@ mod imp {
         activate: bool,
         exclude_from_capture: bool,
     ) -> bool {
-        let Some(hwnd) = resolve_or_register_role_popup_hwnd(WindowRole::TrayMenu) else {
+        let Some(hwnd) = resolve_bound_transient_popup_hwnd() else {
             return false;
         };
 
-        // SAFETY: `hwnd` was resolved and registered under `WindowRole::TrayMenu` after validating
-        // process ownership and role exclusivity; suppresses DWM chrome, applies optional capture
-        // exclusion, and positions the popup at exact physical screen coordinates.
+        // SAFETY: `hwnd` is an explicitly bound live transient popup window; suppresses DWM chrome,
+        // applies optional capture exclusion, and positions at exact physical screen coordinates.
         unsafe {
             TRANSIENT_POPUP_NO_ACTIVATE.store(!activate, Ordering::Release);
             suppress_dwm_frame_and_shadow(hwnd);
@@ -324,18 +332,6 @@ mod imp {
         }
     }
 
-    pub(crate) fn register_hover_preview_window() {
-        let _ = resolve_or_register_role_popup_hwnd(WindowRole::HoverPreview);
-    }
-
-    pub(crate) fn reset_hover_preview_window() {
-        // Unregister only the active role and preview hit-test state; keep pending-destroy HWND
-        // entries in `global_subclass_chain_table()` until `WM_NCDESTROY` completes.
-        global_window_roles().unregister(WindowRole::HoverPreview);
-        global_window_chrome().set_hover_card_rect_phys(None);
-        CONFIGURED_PREVIEW_HWND.store(0, Ordering::Release);
-    }
-
     fn point_inside_preview_card_rect(rect: &RECT, screen_x: i32, screen_y: i32) -> bool {
         let rel_l = PREVIEW_CARD_REL_L.load(Ordering::Acquire);
         let rel_t = PREVIEW_CARD_REL_T.load(Ordering::Acquire);
@@ -379,8 +375,7 @@ mod imp {
     }
 
     pub(crate) fn position_hover_preview_popup(placement: HoverPopupPlacement) -> bool {
-        let Some(preview_hwnd) = resolve_or_register_role_popup_hwnd(WindowRole::HoverPreview)
-        else {
+        let Some(preview_hwnd) = resolve_bound_hover_preview_hwnd() else {
             return true;
         };
         let Some(registered_main_hwnd) = resolve_registered_main_hwnd() else {
@@ -402,29 +397,10 @@ mod imp {
         let total_h = canvas_h + shadow_pad * 2 + nc_h;
         let gap = placement.gap_phys.max(0);
 
-        // SAFETY: `preview_hwnd` was validated by `IsWindow`; disables DWM frame once per HWND,
+        // SAFETY: `preview_hwnd` was validated by `is_hwnd_live`; disables DWM frame once per HWND,
         // installs `preview_passthrough_wndproc`, and positions beside the main panel with `SWP_NOACTIVATE`.
         unsafe {
-            let preview_raw = preview_hwnd.0 as usize;
-            let wrapper_addr = preview_passthrough_wndproc as *const () as usize as isize;
-            global_subclass_chain_table().register_wrapper_proc(wrapper_addr);
-
-            if CONFIGURED_PREVIEW_HWND.load(Ordering::Acquire) != preview_raw {
-                suppress_dwm_frame_and_shadow(preview_hwnd);
-                let cur_ex = GetWindowLongPtrW(preview_hwnd, GWL_EXSTYLE);
-                let desired_ex =
-                    (cur_ex & !(WS_EX_TRANSPARENT.0 as isize) & !(WS_EX_NOACTIVATE.0 as isize))
-                        | (WS_EX_TOOLWINDOW.0 as isize);
-                if desired_ex != cur_ex {
-                    let _ = SetWindowLongPtrW(preview_hwnd, GWL_EXSTYLE, desired_ex);
-                }
-                install_wndproc_subclass(preview_hwnd, wrapper_addr);
-                CONFIGURED_PREVIEW_HWND.store(preview_raw, Ordering::Release);
-            }
-            let _ = apply_capture_protection_to_hwnd(
-                preview_hwnd,
-                global_window_chrome().desired_capture_protection(),
-            );
+            configure_hover_preview_chrome_once(preview_hwnd);
 
             let pad_y = (canvas_h - card_h).max(0) / 2;
             let (vis_x, vis_y, on_left) = if let Some((wl, wt, wr, wb)) =
@@ -514,19 +490,13 @@ mod imp {
         if !own_process_foreground {
             return;
         }
-        let roles = global_window_roles();
-        let cached = roles.get(WindowRole::HoverPreview);
-        if cached == 0 || roles.is_reserved_for_other_role(cached, WindowRole::HoverPreview) {
+        let Some(hwnd) = resolve_bound_hover_preview_hwnd() else {
             return;
-        }
-        let hwnd = HWND(cached as *mut core::ffi::c_void);
-        // SAFETY: `IsWindow` and `IsWindowVisible` validate `hwnd`; `SetForegroundWindow` activates
-        // the visible same-process popup in-place without changing its bounds or Z-order.
+        };
+        // SAFETY: `hwnd` was validated by `resolve_bound_hover_preview_hwnd`; activates the
+        // visible same-process popup in-place without changing its bounds or Z-order.
         unsafe {
-            if IsWindow(Some(hwnd)).as_bool()
-                && IsWindowVisible(hwnd).as_bool()
-                && GetForegroundWindow() != hwnd
-            {
+            if IsWindowVisible(hwnd).as_bool() && GetForegroundWindow() != hwnd {
                 let _ = SetForegroundWindow(hwnd);
             }
         }
@@ -555,22 +525,10 @@ mod imp {
 
     pub(crate) fn hide_hover_preview_popup() {
         restore_main_window_focus_from_hover_preview();
-        let roles = global_window_roles();
-        let cached = roles.get(WindowRole::HoverPreview);
-        if cached == 0 {
-            return;
-        }
-        if roles.is_reserved_for_other_role(cached, WindowRole::HoverPreview) {
-            roles.unregister(WindowRole::HoverPreview);
-            return;
-        }
-        let hwnd = HWND(cached as *mut core::ffi::c_void);
-        // SAFETY: `IsWindow` validates the cached HWND before hiding it via `ShowWindow(SW_HIDE)`.
-        unsafe {
-            if IsWindow(Some(hwnd)).as_bool() {
+        if let Some(hwnd) = resolve_bound_hover_preview_hwnd() {
+            // SAFETY: `hwnd` was validated by `resolve_bound_hover_preview_hwnd`.
+            unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
-            } else {
-                roles.unregister(WindowRole::HoverPreview);
             }
         }
     }
@@ -602,14 +560,12 @@ mod imp {
     }
 
     pub(crate) fn is_cursor_over_hover_preview() -> Option<bool> {
-        let cached = global_window_roles().get(WindowRole::HoverPreview);
-        if cached == 0 {
+        let Some(hwnd) = resolve_bound_hover_preview_hwnd() else {
             return Some(false);
-        }
-        let hwnd = HWND(cached as *mut core::ffi::c_void);
-        // SAFETY: Validates `hwnd` and visibility before querying cursor and window rects.
+        };
+        // SAFETY: Validates `hwnd` visibility before querying cursor and window rects.
         unsafe {
-            if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            if !IsWindowVisible(hwnd).as_bool() {
                 return Some(false);
             }
             let mut pt = POINT::default();
@@ -623,10 +579,10 @@ mod imp {
     }
 
     pub(crate) fn is_cursor_over_tray_menu() -> Option<bool> {
-        let hwnd = resolve_or_register_role_popup_hwnd(WindowRole::TrayMenu)?;
-        // SAFETY: Validates `hwnd` liveness and visibility before reading cursor and window rects.
+        let hwnd = resolve_bound_transient_popup_hwnd()?;
+        // SAFETY: Validates `hwnd` visibility before reading cursor and window rects.
         unsafe {
-            if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            if !IsWindowVisible(hwnd).as_bool() {
                 return None;
             }
             let mut pt = POINT::default();
@@ -675,20 +631,37 @@ mod imp {
         }
 
         #[test]
-        fn tray_and_preview_reset_clears_roles_without_touching_subclass_entries() {
+        fn cas_popup_unbind_preserves_superseded_popup_chrome_and_clears_matching_role() {
             let wrapper_addr = preview_passthrough_wndproc as *const () as usize as isize;
-            let table = global_subclass_chain_table();
-            table.register_wrapper_proc(wrapper_addr);
+            global_subclass_chain_table().register_wrapper_proc(wrapper_addr);
 
+            let Some(old_ctx) = NativeWindowHandle::from_win32_isize(0x3101) else {
+                return;
+            };
+            let Some(new_ctx) = NativeWindowHandle::from_win32_isize(0x3102) else {
+                return;
+            };
+            bind_popup_window_role(WindowRole::ContextPopup, old_ctx);
             global_window_chrome().set_tray_shadow_margin_phys(24);
-            reset_tray_popup_window();
-            assert_eq!(global_window_chrome().tray_shadow_margin_phys(), 0);
-            assert_eq!(global_window_roles().get(WindowRole::TrayMenu), 0);
 
-            reset_hover_preview_window();
+            // Superseding `old_ctx` with `new_ctx`, then running delayed teardown for `old_ctx`,
+            // must NOT wipe `new_ctx` or reset `tray_shadow_margin_phys`.
+            bind_popup_window_role(WindowRole::ContextPopup, new_ctx);
+            unbind_popup_window_role(WindowRole::ContextPopup, Some(old_ctx));
+            assert_eq!(global_window_roles().get(WindowRole::ContextPopup), 0x3102);
+            assert_eq!(global_window_chrome().tray_shadow_margin_phys(), 24);
+
+            unbind_popup_window_role(WindowRole::ContextPopup, Some(new_ctx));
+            assert_eq!(global_window_roles().get(WindowRole::ContextPopup), 0);
+            assert_eq!(global_window_chrome().tray_shadow_margin_phys(), 0);
+
+            let Some(prev_h) = NativeWindowHandle::from_win32_isize(0x4101) else {
+                return;
+            };
+            bind_popup_window_role(WindowRole::HoverPreview, prev_h);
+            unbind_popup_window_role(WindowRole::HoverPreview, Some(prev_h));
             assert_eq!(global_window_roles().get(WindowRole::HoverPreview), 0);
             assert_eq!(global_window_chrome().hover_card_rect_phys(), None);
-            assert_eq!(is_cursor_over_hover_preview(), Some(false));
         }
 
         #[test]

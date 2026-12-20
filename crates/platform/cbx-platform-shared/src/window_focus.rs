@@ -5,8 +5,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cbx_model::{
-    ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement, PlatformCapabilities,
-    PlatformError, ScreenRect,
+    ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement, NativeWindowHandle,
+    PlatformCapabilities, PlatformError, ScreenRect, WindowRole,
 };
 
 /// Default foreground verification timing budget before emitting synthetic paste keystrokes.
@@ -52,6 +52,13 @@ pub trait WindowFocusBackend: Send + Sync {
         false
     }
 
+    /// Evaluates whether the external application context represented by `anchor` still owns the
+    /// active desktop session for passive-overlay lifetime tracking (tolerating same-process
+    /// browser omnibox child popups, same root-owner windows, and transient OS IME candidate hosts).
+    fn is_anchor_context_foreground(&self, anchor: ForegroundWindowToken) -> bool {
+        self.is_foreground_window(anchor)
+    }
+
     /// Returns `true` when `token` belongs to a higher-privilege (UAC-elevated) process.
     fn is_foreground_target_elevated(&self, _token: ForegroundWindowToken) -> bool {
         false
@@ -86,17 +93,13 @@ pub trait WindowFocusBackend: Send + Sync {
         false
     }
 
-    /// Registers the active native window handle under `WindowRole::HoverPreview`.
-    fn register_hover_preview_window(&self) {}
+    /// Deterministically binds an auxiliary popup handle (`HoverPreview`, `TrayMenu`,
+    /// `ContextPopup`, or `ColorLoupe`) without `EnumWindows` or toolkit active-window guessing.
+    fn bind_popup_window_role(&self, _role: WindowRole, _handle: NativeWindowHandle) {}
 
-    /// Clears the cached hover preview popup handle when the preview window is destroyed.
-    fn reset_hover_preview_window(&self) {}
-
-    /// Registers the active native window handle under `WindowRole::TrayMenu`.
-    fn register_tray_popup_window(&self) {}
-
-    /// Clears the cached transient tray popup handle when the tray menu closes.
-    fn reset_tray_popup_window(&self) {}
+    /// Conditionally unbinds an auxiliary popup handle (matching `expected` when provided) and
+    /// clears associated popup hit-test state only when the active handle was removed.
+    fn unbind_popup_window_role(&self, _role: WindowRole, _expected: Option<NativeWindowHandle>) {}
 
     /// Configures and positions a transient popup window (e.g. tray menu) beside an anchor point.
     fn configure_transient_popup_window(

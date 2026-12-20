@@ -1,9 +1,12 @@
-//! Windows Win32 foreground focus tracking, UAC target elevation probing, native text caret
-//! discovery, fullscreen app detection, and hover-preview / custom tray popup coordination.
+//! Windows Win32 foreground focus tracking, root-owner/PID/IME anchor context equivalence,
+//! UAC target elevation probing, native text caret discovery, fullscreen app detection, and
+//! explicitly bound hover-preview / transient popup coordination.
 
-use cbx_model::{
-    ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement, PlatformError, ScreenRect,
-};
+#[cfg(any(target_os = "windows", test))]
+use cbx_model::ScreenRect;
+#[cfg(target_os = "windows")]
+use cbx_model::{ActiveWindowInfo, HoverPopupPlacement};
+use cbx_model::{ForegroundWindowToken, NativeWindowHandle, PlatformError, WindowRole};
 use cbx_platform_shared::WindowFocusBackend;
 
 /// Windows native implementation of [`WindowFocusBackend`].
@@ -59,6 +62,95 @@ pub const fn should_capture_win32_foreground_token(
     }
 }
 
+/// Returns `true` when Win32 `style` / `exstyle` flags identify an auxiliary borderless popup or
+/// tool surface (such as Edge Omnibox/Autofill/Extension popups or IDE IntelliSense popups) rather
+/// than an independent captioned top-level application window.
+pub const fn is_win32_auxiliary_popup_style(style: u32, exstyle: u32) -> bool {
+    const WS_POPUP_BIT: u32 = 0x8000_0000;
+    const WS_CAPTION_BITS: u32 = 0x00C0_0000;
+    const WS_EX_TOOLWINDOW_BIT: u32 = 0x0000_0080;
+    const WS_EX_NOACTIVATE_BIT: u32 = 0x0800_0000;
+    ((style & WS_POPUP_BIT) != 0 && (style & WS_CAPTION_BITS) == 0)
+        || (exstyle & (WS_EX_TOOLWINDOW_BIT | WS_EX_NOACTIVATE_BIT)) != 0
+}
+
+/// Returns `true` when `(class_name, exe_stem)` identifies a transient Windows IME / text-input
+/// candidate host (`IME`, `MSCTFIME UI`, or `TextInputHost.exe`).
+pub fn is_windows_ime_auxiliary_window(class_name: &str, exe_stem: Option<&str>) -> bool {
+    let cls = class_name.trim();
+    cls.eq_ignore_ascii_case("IME")
+        || cls.eq_ignore_ascii_case("MSCTFIME UI")
+        || exe_stem.is_some_and(|stem| {
+            let s = stem.trim();
+            s.eq_ignore_ascii_case("TextInputHost")
+                || s.eq_ignore_ascii_case("chsime")
+                || s.eq_ignore_ascii_case("imjp15k")
+        })
+}
+
+/// Snapshot comparing a captured external anchor `HWND` with the live Win32 foreground `HWND`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Win32AnchorContextSample {
+    pub anchor_raw: usize,
+    pub anchor_is_live: bool,
+    pub anchor_root_owner: usize,
+    pub anchor_pid: u32,
+    pub fg_raw: usize,
+    pub fg_root_owner: usize,
+    pub fg_pid: u32,
+    pub self_pid: u32,
+    pub fg_is_own_role: bool,
+    pub fg_is_same_pid_popup_or_tool: bool,
+    pub fg_is_ime_auxiliary: bool,
+}
+
+/// Evaluates whether the external editing context represented by `anchor_raw` remains active on
+/// screen for passive-overlay lifetime tracking.
+///
+/// Tolerates:
+/// 1. Exact foreground `HWND` identity;
+/// 2. Sub-millisecond transient `NULL` `GetForegroundWindow()` handoffs while `anchor_is_live`;
+/// 3. Owned child/popup dialogs sharing the same `GA_ROOTOWNER`;
+/// 4. Unowned auxiliary popups (`WS_POPUP` without `WS_CAPTION` or `WS_EX_TOOLWINDOW`, such as
+///    Chromium/Edge Omnibox & extension popups) belonging to the same external PID, while still
+///    treating a second independent captioned browser window in the same PID as a context switch;
+/// 5. Transient Windows IME / `TextInputHost.exe` candidate popups while `anchor_is_live`.
+pub const fn is_win32_anchor_context_active(s: Win32AnchorContextSample) -> bool {
+    if s.anchor_raw == 0 || !s.anchor_is_live {
+        return false;
+    }
+    if s.fg_raw == 0 {
+        return true;
+    }
+    if s.fg_raw == s.anchor_raw {
+        return true;
+    }
+    if s.fg_is_own_role || (s.fg_pid != 0 && s.fg_pid == s.self_pid) {
+        return false;
+    }
+    let anchor_root = if s.anchor_root_owner != 0 {
+        s.anchor_root_owner
+    } else {
+        s.anchor_raw
+    };
+    let fg_root = if s.fg_root_owner != 0 {
+        s.fg_root_owner
+    } else {
+        s.fg_raw
+    };
+    if fg_root == anchor_root || fg_root == s.anchor_raw || s.fg_raw == anchor_root {
+        return true;
+    }
+    if s.fg_pid != 0
+        && s.fg_pid == s.anchor_pid
+        && s.anchor_pid != s.self_pid
+        && s.fg_is_same_pid_popup_or_tool
+    {
+        return true;
+    }
+    s.fg_is_ime_auxiliary
+}
+
 /// Returns `true` when `class_name` identifies a Windows desktop host or taskbar shell surface
 /// whose bounds span the monitor without constituting a user fullscreen application.
 #[cfg(any(target_os = "windows", test))]
@@ -96,17 +188,15 @@ mod foreground {
         SHQueryUserNotificationState,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, EnumWindows, GUITHREADINFO, GWL_STYLE, GetClassNameW,
-        GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_RESTORE,
-        SetForegroundWindow, ShowWindow, WS_CAPTION, WS_MAXIMIZE,
+        BringWindowToTop, EnumWindows, GA_ROOTOWNER, GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE,
+        GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW,
+        GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindow, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow, WS_CAPTION,
+        WS_MAXIMIZE,
     };
     use windows::core::{BOOL, PWSTR};
 
-    use crate::ffi::win32_hwnd::{
-        OwnedHandle, ThreadInputAttachGuard, is_layered_window, is_substantial_visible_hwnd,
-        register_main_hwnd, set_no_activate_click_mode,
-    };
+    use crate::ffi::win32_hwnd::{OwnedHandle, ThreadInputAttachGuard, set_no_activate_click_mode};
 
     fn read_window_title(hwnd: HWND) -> Option<String> {
         const MAX_TITLE_UNITS: usize = 512;
@@ -132,6 +222,45 @@ mod foreground {
         }
     }
 
+    fn read_window_class_name(hwnd: HWND) -> String {
+        let mut class_buf = [0u16; 64];
+        // SAFETY: `class_buf` provides space for 64 UTF-16 code units; `GetClassNameW` returns
+        // the number of characters copied excluding the terminating NUL.
+        let copied = unsafe { GetClassNameW(hwnd, &mut class_buf) };
+        if copied <= 0 {
+            String::new()
+        } else {
+            String::from_utf16_lossy(&class_buf[..(copied as usize).min(63)])
+        }
+    }
+
+    fn query_process_exe_path(pid: u32) -> Option<String> {
+        if pid == 0 {
+            return None;
+        }
+        // SAFETY: Requests read-only limited process information for `pid`; closed via `OwnedHandle`.
+        let proc_handle = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+            .ok()
+            .and_then(OwnedHandle::from_raw)?;
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        // SAFETY: `proc_handle` is an open process handle and `buf` holds `len` writable UTF-16 units.
+        let ok = unsafe {
+            QueryFullProcessImageNameW(
+                proc_handle.as_raw(),
+                PROCESS_NAME_WIN32,
+                PWSTR::from_raw(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok()
+        };
+        if ok && len > 0 {
+            Some(String::from_utf16_lossy(&buf[..len as usize]))
+        } else {
+            None
+        }
+    }
+
     fn is_exclusive_fullscreen_notification_state(state: QUERY_USER_NOTIFICATION_STATE) -> bool {
         state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE
     }
@@ -149,15 +278,7 @@ mod foreground {
         if fg_pid != 0 && fg_pid == own_pid {
             return true;
         }
-
-        let mut class_buf = [0u16; 64];
-        // SAFETY: `class_buf` provides space for 64 UTF-16 code units; `GetClassNameW` returns
-        // the number of characters copied excluding the terminating NUL.
-        let copied = unsafe { GetClassNameW(hwnd, &mut class_buf) };
-        if copied <= 0 {
-            return false;
-        }
-        let class_name = String::from_utf16_lossy(&class_buf[..(copied as usize).min(63)]);
+        let class_name = read_window_class_name(hwnd);
         super::is_windows_desktop_or_shell_class(&class_name)
     }
 
@@ -238,50 +359,13 @@ mod foreground {
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
         }
-        if pid == 0 {
-            return ActiveWindowInfo {
-                app_name: None,
-                app_id: None,
-                window_title,
-            };
-        }
-
-        // SAFETY: Requests read-only limited process information for `pid`; closed via `OwnedHandle`.
-        let Some(proc_handle) =
-            (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
-                .ok()
-                .and_then(OwnedHandle::from_raw)
-        else {
+        let Some(exe_path) = query_process_exe_path(pid) else {
             return ActiveWindowInfo {
                 app_name: None,
                 app_id: None,
                 window_title,
             };
         };
-
-        let mut buf = vec![0u16; 512];
-        let mut len = buf.len() as u32;
-        // SAFETY: `proc_handle` is an open process handle and `buf` is a writable UTF-16 buffer of `len`.
-        let ok = unsafe {
-            QueryFullProcessImageNameW(
-                proc_handle.as_raw(),
-                PROCESS_NAME_WIN32,
-                PWSTR::from_raw(buf.as_mut_ptr()),
-                &mut len,
-            )
-            .is_ok()
-        };
-        drop(proc_handle);
-
-        if !ok || len == 0 {
-            return ActiveWindowInfo {
-                app_name: None,
-                app_id: None,
-                window_title,
-            };
-        }
-
-        let exe_path = String::from_utf16_lossy(&buf[..len as usize]);
         let app_name = Path::new(&exe_path)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -359,6 +443,75 @@ mod foreground {
         // SAFETY: `GetForegroundWindow` is a read-only Win32 query returning the current foreground HWND.
         let fg = unsafe { GetForegroundWindow() };
         !fg.0.is_null() && (fg.0 as isize) == token.0
+    }
+
+    pub(super) fn is_anchor_context_foreground(token: ForegroundWindowToken) -> bool {
+        if token.0 == 0 {
+            return false;
+        }
+        let anchor_raw = token.0 as usize;
+        let anchor_hwnd = HWND(anchor_raw as *mut core::ffi::c_void);
+        // SAFETY: `IsWindow` and `GetForegroundWindow` are read-only Win32 queries.
+        let (anchor_is_live, fg) = unsafe {
+            let live = IsWindow(Some(anchor_hwnd)).as_bool();
+            let fg = GetForegroundWindow();
+            (live, fg)
+        };
+        if !anchor_is_live {
+            return false;
+        }
+        let fg_raw = fg.0 as usize;
+        if fg_raw == 0 || fg_raw == anchor_raw {
+            return true;
+        }
+
+        let self_pid = std::process::id();
+        let fg_is_own_role = global_window_roles().role_of(fg_raw).is_some();
+        // SAFETY: Read-only Win32 ancestor, thread/process ID, and window-style queries on
+        // validated `anchor_hwnd` and current foreground `fg`.
+        let (anchor_root_owner, anchor_pid, fg_root_owner, fg_pid, style, exstyle) = unsafe {
+            let a_root = GetAncestor(anchor_hwnd, GA_ROOTOWNER).0 as usize;
+            let mut a_pid: u32 = 0;
+            GetWindowThreadProcessId(anchor_hwnd, Some(&mut a_pid));
+
+            let f_root = GetAncestor(fg, GA_ROOTOWNER).0 as usize;
+            let mut f_pid: u32 = 0;
+            GetWindowThreadProcessId(fg, Some(&mut f_pid));
+            let st = GetWindowLongW(fg, GWL_STYLE) as u32;
+            let ex = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
+            (a_root, a_pid, f_root, f_pid, st, ex)
+        };
+
+        let fg_is_same_pid_popup_or_tool = super::is_win32_auxiliary_popup_style(style, exstyle);
+        let class_name = read_window_class_name(fg);
+        let fg_is_ime_auxiliary = if super::is_windows_ime_auxiliary_window(&class_name, None) {
+            true
+        } else if class_name.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow")
+            || class_name.eq_ignore_ascii_case("ApplicationFrameWindow")
+        {
+            let exe = query_process_exe_path(fg_pid);
+            let stem = exe
+                .as_deref()
+                .and_then(|p| Path::new(p).file_stem())
+                .and_then(|s| s.to_str());
+            super::is_windows_ime_auxiliary_window(&class_name, stem)
+        } else {
+            false
+        };
+
+        super::is_win32_anchor_context_active(super::Win32AnchorContextSample {
+            anchor_raw,
+            anchor_is_live,
+            anchor_root_owner,
+            anchor_pid,
+            fg_raw,
+            fg_root_owner,
+            fg_pid,
+            self_pid,
+            fg_is_own_role,
+            fg_is_same_pid_popup_or_tool,
+            fg_is_ime_auxiliary,
+        })
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -511,18 +664,12 @@ mod foreground {
             ) {
                 return false;
             }
+            if roles.role_of(raw).is_some() {
+                return true;
+            }
             let mut pid: u32 = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            let is_own = pid == std::process::id();
-            if is_own
-                && roles.get(WindowRole::Main) == 0
-                && !roles.is_reserved_for_other_role(raw, WindowRole::Main)
-                && !is_layered_window(hwnd)
-                && is_substantial_visible_hwnd(hwnd).is_some()
-            {
-                register_main_hwnd(raw);
-            }
-            is_own
+            pid == std::process::id()
         }
     }
 
@@ -547,40 +694,17 @@ mod foreground {
             if pid == 0 || pid == collector.self_pid {
                 return BOOL(1);
             }
-            // SAFETY: Request limited read-only query access to inspect executable name.
-            let Some(proc_handle) =
-                (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
-                    .ok()
-                    .and_then(OwnedHandle::from_raw)
-            else {
-                return BOOL(1);
-            };
-            let mut buf = [0u16; 512];
-            let mut len = buf.len() as u32;
-            // SAFETY: `proc_handle` is open and `buf` holds `len` writable UTF-16 code units.
-            let ok = unsafe {
-                QueryFullProcessImageNameW(
-                    proc_handle.as_raw(),
-                    PROCESS_NAME_WIN32,
-                    PWSTR::from_raw(buf.as_mut_ptr()),
-                    &mut len,
-                )
-                .is_ok()
-            };
-            drop(proc_handle);
-
-            if ok && len > 0 {
-                let exe_path = String::from_utf16_lossy(&buf[..len as usize]);
-                if let Some(stem) = Path::new(&exe_path).file_stem().and_then(|s| s.to_str()) {
-                    let trimmed = stem.trim();
-                    if !trimmed.is_empty()
-                        && !trimmed.eq_ignore_ascii_case("ApplicationFrameHost")
-                        && !trimmed.eq_ignore_ascii_case("TextInputHost")
-                        && !trimmed.eq_ignore_ascii_case("ShellExperienceHost")
-                        && !trimmed.eq_ignore_ascii_case("explorer")
-                    {
-                        collector.names.insert(trimmed.to_owned());
-                    }
+            if let Some(exe_path) = query_process_exe_path(pid)
+                && let Some(stem) = Path::new(&exe_path).file_stem().and_then(|s| s.to_str())
+            {
+                let trimmed = stem.trim();
+                if !trimmed.is_empty()
+                    && !trimmed.eq_ignore_ascii_case("ApplicationFrameHost")
+                    && !trimmed.eq_ignore_ascii_case("TextInputHost")
+                    && !trimmed.eq_ignore_ascii_case("ShellExperienceHost")
+                    && !trimmed.eq_ignore_ascii_case("explorer")
+                {
+                    collector.names.insert(trimmed.to_owned());
                 }
             }
             BOOL(1)
@@ -694,6 +818,8 @@ mod foreground {
             let backend = WinWindowFocusBackend::new();
             assert!(!backend.is_foreground_window(ForegroundWindowToken(0)));
             assert!(!backend.is_foreground_window(ForegroundWindowToken(-1)));
+            assert!(!backend.is_anchor_context_foreground(ForegroundWindowToken(0)));
+            assert!(!backend.is_anchor_context_foreground(ForegroundWindowToken(-1)));
             assert!(
                 backend
                     .restore_foreground_window(ForegroundWindowToken(0))
@@ -800,6 +926,10 @@ impl WindowFocusBackend for WinWindowFocusBackend {
         foreground::is_foreground_window(token)
     }
 
+    fn is_anchor_context_foreground(&self, anchor: ForegroundWindowToken) -> bool {
+        foreground::is_anchor_context_foreground(anchor)
+    }
+
     fn is_foreground_target_elevated(&self, token: ForegroundWindowToken) -> bool {
         foreground::is_foreground_target_elevated(token)
     }
@@ -824,20 +954,12 @@ impl WindowFocusBackend for WinWindowFocusBackend {
         foreground::is_fullscreen_app_active()
     }
 
-    fn register_hover_preview_window(&self) {
-        crate::ffi::popup_hwnd::register_hover_preview_window();
+    fn bind_popup_window_role(&self, role: WindowRole, handle: NativeWindowHandle) {
+        crate::ffi::popup_hwnd::bind_popup_window_role(role, handle);
     }
 
-    fn reset_hover_preview_window(&self) {
-        crate::ffi::popup_hwnd::reset_hover_preview_window();
-    }
-
-    fn register_tray_popup_window(&self) {
-        crate::ffi::popup_hwnd::register_tray_popup_window();
-    }
-
-    fn reset_tray_popup_window(&self) {
-        crate::ffi::popup_hwnd::reset_tray_popup_window();
+    fn unbind_popup_window_role(&self, role: WindowRole, expected: Option<NativeWindowHandle>) {
+        crate::ffi::popup_hwnd::unbind_popup_window_role(role, expected);
     }
 
     fn configure_transient_popup_window(
@@ -911,14 +1033,6 @@ impl WindowFocusBackend for WinWindowFocusBackend {
 
 #[cfg(not(target_os = "windows"))]
 impl WindowFocusBackend for WinWindowFocusBackend {
-    fn query_active_window_info(&self) -> ActiveWindowInfo {
-        ActiveWindowInfo::default()
-    }
-
-    fn capture_foreground_window(&self) -> Option<ForegroundWindowToken> {
-        None
-    }
-
     fn restore_foreground_window(
         &self,
         _token: ForegroundWindowToken,
@@ -928,68 +1042,21 @@ impl WindowFocusBackend for WinWindowFocusBackend {
         ))
     }
 
-    fn is_foreground_window(&self, _token: ForegroundWindowToken) -> bool {
-        false
+    fn bind_popup_window_role(&self, role: WindowRole, handle: NativeWindowHandle) {
+        if let NativeWindowHandle::Win32Hwnd(nz) = handle
+            && (role == WindowRole::HoverPreview || role.is_transient_popup())
+        {
+            cbx_platform_shared::global_window_roles().register(role, nz.get() as usize);
+        }
     }
 
-    fn is_foreground_target_elevated(&self, _token: ForegroundWindowToken) -> bool {
-        false
-    }
-
-    fn is_own_process_foreground(&self) -> bool {
-        false
-    }
-
-    fn list_running_desktop_apps(&self) -> Vec<String> {
-        Vec::new()
-    }
-
-    fn foreground_caret_screen_rect(&self) -> Option<ScreenRect> {
-        None
-    }
-
-    fn is_fullscreen_app_active(&self) -> bool {
-        false
-    }
-
-    fn register_hover_preview_window(&self) {}
-
-    fn reset_hover_preview_window(&self) {}
-
-    fn register_tray_popup_window(&self) {}
-
-    fn reset_tray_popup_window(&self) {}
-
-    fn configure_transient_popup_window(
-        &self,
-        _phys_anchor_x: i32,
-        _phys_anchor_y: i32,
-        _phys_visual_w: i32,
-        _phys_visual_h: i32,
-        _phys_shadow_margin: i32,
-    ) {
-    }
-
-    fn position_hover_preview_popup(&self, _placement: HoverPopupPlacement) -> bool {
-        false
-    }
-
-    fn hide_hover_preview_popup(&self) {}
-
-    fn activate_hover_preview_popup(&self) {}
-
-    fn restore_main_window_focus_from_hover_preview(&self) {}
-
-    fn is_cursor_over_main_window(&self) -> Option<bool> {
-        None
-    }
-
-    fn is_cursor_over_hover_preview(&self) -> Option<bool> {
-        None
-    }
-
-    fn is_cursor_over_tray_menu(&self) -> Option<bool> {
-        None
+    fn unbind_popup_window_role(&self, role: WindowRole, expected: Option<NativeWindowHandle>) {
+        let exp_raw = match expected {
+            None => None,
+            Some(NativeWindowHandle::Win32Hwnd(nz)) => Some(nz.get() as usize),
+            Some(_) => return,
+        };
+        let _ = cbx_platform_shared::global_window_roles().unbind_role(role, exp_raw);
     }
 }
 
@@ -998,10 +1065,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn counterexample_issue63_edge_omnibox_root_owner_and_ime_keep_anchor_context_active() {
+        let base = Win32AnchorContextSample {
+            anchor_raw: 0x1000,
+            anchor_is_live: true,
+            anchor_root_owner: 0x1000,
+            anchor_pid: 4242,
+            fg_raw: 0x1000,
+            fg_root_owner: 0x1000,
+            fg_pid: 4242,
+            self_pid: 9001,
+            fg_is_own_role: false,
+            fg_is_same_pid_popup_or_tool: false,
+            fg_is_ime_auxiliary: false,
+        };
+        assert!(is_win32_anchor_context_active(base));
+
+        // 1. Edge Omnibox / Autofill borderless popup (`WS_POPUP` without `WS_CAPTION`) in same PID:
+        assert!(is_win32_auxiliary_popup_style(0x8000_0000, 0));
+        assert!(!is_win32_auxiliary_popup_style(0x80C0_0000, 0));
+        let omnibox = Win32AnchorContextSample {
+            fg_raw: 0x2008,
+            fg_root_owner: 0x2008,
+            fg_is_same_pid_popup_or_tool: true,
+            ..base
+        };
+        assert!(is_win32_anchor_context_active(omnibox));
+
+        // 2. Owned modal/find popup sharing `GA_ROOTOWNER == 0x1000`:
+        let owned_popup = Win32AnchorContextSample {
+            fg_raw: 0x2010,
+            fg_root_owner: 0x1000,
+            fg_is_same_pid_popup_or_tool: false,
+            ..base
+        };
+        assert!(is_win32_anchor_context_active(owned_popup));
+
+        // 3. Second independent captioned Edge browser window in the same PID MUST count as a switch:
+        let second_browser_window = Win32AnchorContextSample {
+            fg_raw: 0x3000,
+            fg_root_owner: 0x3000,
+            fg_is_same_pid_popup_or_tool: false,
+            ..base
+        };
+        assert!(!is_win32_anchor_context_active(second_browser_window));
+
+        // 4. Windows 11 `TextInputHost.exe` / `MSCTFIME UI` candidate popup keeps anchor active:
+        assert!(is_windows_ime_auxiliary_window("MSCTFIME UI", None));
+        assert!(is_windows_ime_auxiliary_window(
+            "Windows.UI.Core.CoreWindow",
+            Some("TextInputHost"),
+        ));
+        let ime_fg = Win32AnchorContextSample {
+            fg_raw: 0x5500,
+            fg_root_owner: 0x5500,
+            fg_pid: 7788,
+            fg_is_ime_auxiliary: true,
+            ..base
+        };
+        assert!(is_win32_anchor_context_active(ime_fg));
+
+        // 5. Destroyed anchor HWND always returns false even if IME or transient NULL fg occurs:
+        assert!(!is_win32_anchor_context_active(Win32AnchorContextSample {
+            anchor_is_live: false,
+            fg_raw: 0,
+            ..base
+        }));
+    }
+
+    #[test]
     fn counterexample_quns_busy_with_maximized_or_desktop_window_never_hides_capsule() {
         let monitor: ScreenRect = (0, 0, 2560, 1440);
 
-        // Maximized office window above a standard 48px bottom taskbar (`rcWork` height 1392).
         let maximized_with_taskbar: ScreenRect = (-8, -8, 2568, 1400);
         assert!(!is_true_fullscreen_foreground(
             false,
@@ -1012,7 +1147,6 @@ mod tests {
             monitor,
         ));
 
-        // Maximized captioned window with auto-hidden taskbar (covers full monitor + 8px DWM frame).
         let maximized_autohide_taskbar: ScreenRect = (-8, -8, 2568, 1448);
         assert!(!is_true_fullscreen_foreground(
             false,
@@ -1023,7 +1157,6 @@ mod tests {
             monitor,
         ));
 
-        // Windows desktop (`Progman` / `WorkerW`) or taskbar covering the full monitor.
         assert!(is_windows_desktop_or_shell_class("Progman"));
         assert!(is_windows_desktop_or_shell_class("WorkerW"));
         assert!(is_windows_desktop_or_shell_class("Shell_TrayWnd"));
@@ -1032,12 +1165,10 @@ mod tests {
             false, true, true, false, monitor, monitor,
         ));
 
-        // True borderless fullscreen video / F11 browser / borderless game hides the capsule.
         assert!(is_true_fullscreen_foreground(
             false, false, true, false, monitor, monitor,
         ));
 
-        // Exclusive D3D fullscreen or presentation mode hides the capsule immediately.
         assert!(is_true_fullscreen_foreground(
             true,
             false,

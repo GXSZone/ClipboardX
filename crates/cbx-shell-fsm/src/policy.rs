@@ -260,19 +260,27 @@ pub const fn evaluate_unfocused_panel_dismiss(
     }
 }
 
-/// Two-state OS focus ownership mode for the floating ClipboardX panel.
+/// Three-state keyboard authority and OS focus ownership mode for the floating ClipboardX panel.
 ///
+/// Enforces the **Keyboard Ownership Completeness Axiom**: whenever `FullPanel` is visibly open,
+/// keyboard ownership must belong to exactly one explicit authority—never leaving an unpinned
+/// visible panel with its passive hook disarmed while OS foreground focus still lives in an
+/// external application:
 /// - [`PanelFocusMode::PassiveOverlay`]: Default state for every history summon (`Win+V`,
-///   `Cmd+Shift+V`, mouse hold, capsule hover/click). ClipboardX never steals OS foreground
-///   application activation, keeping focus-sensitive external popups (such as IntelliJ IDEA
-///   `Search Everywhere`, VS Code Quick Open, and browser extension popups) alive and undisturbed.
-/// - [`PanelFocusMode::ActiveInput`]: Opt-in state promoted immediately when the user opens
-///   Settings, clicks the search bar or an inline editor, presses `Ctrl/Cmd+F` / `F2` / `Ctrl/Cmd+E`,
-///   or types a search character, attaching full OS foreground focus and native IME composition.
+///   `Alt+/`, `Cmd+Shift+V`, mouse hold, capsule hover/click). ClipboardX never steals OS
+///   foreground activation while routing panel navigation keys deterministically.
+/// - [`PanelFocusMode::ActiveInput`]: Promoted when the user opens Settings, clicks the search bar
+///   or an inline editor, presses `Ctrl/Cmd+F` / `F2` / `Ctrl/Cmd+E`, or types a search character,
+///   requesting genuine OS foreground focus (`bring_main_window_to_front`) and native IME input.
+/// - [`PanelFocusMode::PinnedBystander`]: Entered **exclusively** when the user has explicitly
+///   pinned the panel (`window_pinned == true`) and subsequently clicks into or switches to an
+///   external application window—keeping the pinned reference panel visibly afloat while yielding
+///   unrestricted typing back to the external app until the user clicks the panel or re-summons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PanelFocusMode {
     PassiveOverlay,
     ActiveInput,
+    PinnedBystander,
 }
 
 /// Resolves the initial [`PanelFocusMode`] when summoning or expanding the main window.
@@ -291,14 +299,20 @@ pub const PASSIVE_OVERLAY_OUTSIDE_CLICK_GRACE_MS: u64 = 160;
 /// switching (`Alt+Tab` to a different external window) dismisses it.
 pub const PASSIVE_OVERLAY_ANCHOR_SWITCH_GRACE_MS: u64 = 260;
 
-/// Inputs deciding whether a visible panel running in [`PanelFocusMode::PassiveOverlay`] should
-/// dismiss into standby.
+/// Inputs evaluating periodic keyboard-authority transitions for a visible panel running in
+/// [`PanelFocusMode::PassiveOverlay`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PassiveOverlayDismissInput {
+pub struct PassiveOverlayPollInput {
     pub in_capsule: bool,
     pub closing_to_idle: bool,
     pub hover_expanded: bool,
-    pub blur_exempt: bool,
+    /// Explicit user window-pin toggle (`ws.is_window_pinned()`). Only an explicit user pin may
+    /// transition into [`PanelFocusMode::PinnedBystander`].
+    pub window_pinned: bool,
+    /// Transient blur exemptions (native modal dialog, active borderless resize, open context menu,
+    /// held summon trigger). These keep the panel alive in [`PanelFocusMode::PassiveOverlay`]
+    /// without ever disarming passive keyboard capture into a split-brain unfocused state.
+    pub transient_blur_exempt: bool,
     pub on_settings: bool,
     pub in_open_blur_suppress_window: bool,
     pub clicked_outside: bool,
@@ -308,28 +322,48 @@ pub struct PassiveOverlayDismissInput {
     pub anchor_switch_grace_elapsed: bool,
 }
 
-/// Evaluates whether a panel in [`PanelFocusMode::PassiveOverlay`] should dismiss immediately.
-pub const fn should_dismiss_passive_overlay(input: PassiveOverlayDismissInput) -> bool {
-    if !should_dismiss_on_blur(input.blur_exempt, input.on_settings) {
-        return false;
-    }
-    if input.in_capsule || input.closing_to_idle || input.in_open_blur_suppress_window {
-        return false;
-    }
-    if input.clicked_outside && (input.hover_expanded || input.outside_click_grace_elapsed) {
-        return true;
-    }
-    // Hover-expanded panels remain governed by pointer-leave dwell unless clicked outside;
-    // hotkey/mouse-summoned passive overlays dismiss cleanly if the user switches to a different
-    // external foreground window (e.g. via Alt+Tab or closing the target popup).
-    if !input.hover_expanded
-        && input.has_anchor_target
-        && input.anchor_switch_grace_elapsed
-        && !input.anchor_still_foreground
+/// Exhaustive periodic decision for a panel running in [`PanelFocusMode::PassiveOverlay`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassiveOverlayPollDecision {
+    /// Keep the panel visible and retain passive keyboard hook capture.
+    KeepPassiveHooked,
+    /// Disarm passive keyboard capture and immediately dismiss the panel into standby/hide.
+    DismissToStandby,
+    /// User explicitly pinned the panel (`window_pinned == true`) and interacted with an external
+    /// window: disarm passive keyboard capture and enter [`PanelFocusMode::PinnedBystander`].
+    YieldPinnedToBystander,
+}
+
+/// Evaluates the periodic poll transition for a visible panel in [`PanelFocusMode::PassiveOverlay`],
+/// guaranteeing zero split-brain states where an unpinned panel stays visible without keyboard routing.
+pub const fn evaluate_passive_overlay_poll(
+    input: PassiveOverlayPollInput,
+) -> PassiveOverlayPollDecision {
+    if input.on_settings
+        || input.in_capsule
+        || input.closing_to_idle
+        || input.in_open_blur_suppress_window
+        || input.transient_blur_exempt
     {
-        return true;
+        return PassiveOverlayPollDecision::KeepPassiveHooked;
     }
-    false
+
+    let external_activity = (input.clicked_outside
+        && (input.hover_expanded || input.outside_click_grace_elapsed))
+        || (!input.hover_expanded
+            && input.has_anchor_target
+            && input.anchor_switch_grace_elapsed
+            && !input.anchor_still_foreground);
+
+    if !external_activity {
+        return PassiveOverlayPollDecision::KeepPassiveHooked;
+    }
+
+    if input.window_pinned {
+        PassiveOverlayPollDecision::YieldPinnedToBystander
+    } else {
+        PassiveOverlayPollDecision::DismissToStandby
+    }
 }
 
 /// Decides whether the visible main window should remain in the OS floating-topmost layer
@@ -356,30 +390,6 @@ pub const fn resolve_visible_panel_topmost(
         return window_pinned;
     }
     true
-}
-
-/// Evaluates whether a blur-exempt panel (such as a temporarily pinned window or active inline
-/// editor) running in [`PanelFocusMode::PassiveOverlay`] must release passive keyboard hook
-/// interception once the user clicks into or switches to an external application window, keeping
-/// the panel visibly open while returning unrestricted typing to the external app.
-pub const fn should_release_passive_overlay_key_on_external_activity(
-    input: PassiveOverlayDismissInput,
-) -> bool {
-    if !input.blur_exempt
-        || input.on_settings
-        || input.in_capsule
-        || input.closing_to_idle
-        || input.in_open_blur_suppress_window
-    {
-        return false;
-    }
-    if input.clicked_outside && (input.hover_expanded || input.outside_click_grace_elapsed) {
-        return true;
-    }
-    !input.hover_expanded
-        && input.has_anchor_target
-        && input.anchor_switch_grace_elapsed
-        && !input.anchor_still_foreground
 }
 
 /// Grace period (milliseconds) suppressing transient blur-dismissal ticks while asynchronous OS
@@ -1057,11 +1067,12 @@ mod tests {
 
         // While IDEA's Search Everywhere remains the foreground anchor, the passive overlay stays
         // open without stealing focus, then dismisses on outside click or external window switch.
-        let steady = PassiveOverlayDismissInput {
+        let steady = PassiveOverlayPollInput {
             in_capsule: false,
             closing_to_idle: false,
             hover_expanded: false,
-            blur_exempt: false,
+            window_pinned: false,
+            transient_blur_exempt: false,
             on_settings: false,
             in_open_blur_suppress_window: false,
             clicked_outside: false,
@@ -1070,95 +1081,132 @@ mod tests {
             anchor_still_foreground: true,
             anchor_switch_grace_elapsed: true,
         };
-        assert!(!should_dismiss_passive_overlay(steady));
+        assert_eq!(
+            evaluate_passive_overlay_poll(steady),
+            PassiveOverlayPollDecision::KeepPassiveHooked
+        );
 
-        assert!(should_dismiss_passive_overlay(PassiveOverlayDismissInput {
-            clicked_outside: true,
-            ..steady
-        }));
-        assert!(should_dismiss_passive_overlay(PassiveOverlayDismissInput {
-            anchor_still_foreground: false,
-            ..steady
-        }));
+        assert_eq!(
+            evaluate_passive_overlay_poll(PassiveOverlayPollInput {
+                clicked_outside: true,
+                ..steady
+            }),
+            PassiveOverlayPollDecision::DismissToStandby
+        );
+        assert_eq!(
+            evaluate_passive_overlay_poll(PassiveOverlayPollInput {
+                anchor_still_foreground: false,
+                ..steady
+            }),
+            PassiveOverlayPollDecision::DismissToStandby
+        );
     }
 
     #[test]
-    fn property_passive_overlay_dismiss_never_deadlocks_and_honors_exemptions() {
-        for mask in 0u32..2048 {
-            let input = PassiveOverlayDismissInput {
+    fn property_passive_overlay_poll_never_enters_unpinned_split_brain_and_honors_exemptions() {
+        for mask in 0u32..4096 {
+            let input = PassiveOverlayPollInput {
                 in_capsule: (mask & 1) != 0,
                 closing_to_idle: (mask & 2) != 0,
                 hover_expanded: (mask & 4) != 0,
-                blur_exempt: (mask & 8) != 0,
-                on_settings: (mask & 16) != 0,
-                in_open_blur_suppress_window: (mask & 32) != 0,
-                clicked_outside: (mask & 64) != 0,
-                outside_click_grace_elapsed: (mask & 128) != 0,
-                has_anchor_target: (mask & 256) != 0,
-                anchor_still_foreground: (mask & 512) != 0,
-                anchor_switch_grace_elapsed: (mask & 1024) != 0,
+                window_pinned: (mask & 8) != 0,
+                transient_blur_exempt: (mask & 16) != 0,
+                on_settings: (mask & 32) != 0,
+                in_open_blur_suppress_window: (mask & 64) != 0,
+                clicked_outside: (mask & 128) != 0,
+                outside_click_grace_elapsed: (mask & 256) != 0,
+                has_anchor_target: (mask & 512) != 0,
+                anchor_still_foreground: (mask & 1024) != 0,
+                anchor_switch_grace_elapsed: (mask & 2048) != 0,
             };
-            let dismiss = should_dismiss_passive_overlay(input);
+            let decision = evaluate_passive_overlay_poll(input);
 
-            if input.blur_exempt
+            // Axiom: unpinned panels can NEVER yield to PinnedBystander (no split-brain leak).
+            if !input.window_pinned {
+                assert_ne!(
+                    decision,
+                    PassiveOverlayPollDecision::YieldPinnedToBystander,
+                    "unpinned panel must never release passive hook while remaining visible: {input:?}"
+                );
+            }
+
+            // Transient exemptions (held summon chord, context menu, resize, modal) must retain
+            // passive keyboard authority instead of disarming into a dead unfocused state.
+            if input.transient_blur_exempt
                 || input.on_settings
                 || input.in_capsule
                 || input.closing_to_idle
                 || input.in_open_blur_suppress_window
             {
-                assert!(
-                    !dismiss,
-                    "exempt or hidden state must never dismiss: {input:?}"
+                assert_eq!(
+                    decision,
+                    PassiveOverlayPollDecision::KeepPassiveHooked,
+                    "transiently exempt or suppressed state must retain passive hook: {input:?}"
                 );
                 continue;
             }
             if input.clicked_outside && input.outside_click_grace_elapsed {
-                assert!(
-                    dismiss,
-                    "outside click past grace must always dismiss passive overlay: {input:?}"
-                );
+                let expected = if input.window_pinned {
+                    PassiveOverlayPollDecision::YieldPinnedToBystander
+                } else {
+                    PassiveOverlayPollDecision::DismissToStandby
+                };
+                assert_eq!(decision, expected, "outside click mismatch: {input:?}");
             }
         }
     }
 
     #[test]
-    fn counterexample_pinned_passive_overlay_stays_open_but_releases_key_hook_on_external_activity()
-    {
-        let pinned_steady = PassiveOverlayDismissInput {
+    fn counterexample_issue63_transient_exemption_keeps_hook_while_explicit_pin_enters_bystander() {
+        let base = PassiveOverlayPollInput {
             in_capsule: false,
             closing_to_idle: false,
             hover_expanded: false,
-            blur_exempt: true,
+            window_pinned: false,
+            transient_blur_exempt: true,
             on_settings: false,
             in_open_blur_suppress_window: false,
             clicked_outside: false,
             outside_click_grace_elapsed: true,
             has_anchor_target: true,
-            anchor_still_foreground: true,
+            anchor_still_foreground: false,
             anchor_switch_grace_elapsed: true,
         };
-        assert!(!should_dismiss_passive_overlay(pinned_steady));
-        assert!(!should_release_passive_overlay_key_on_external_activity(
-            pinned_steady
-        ));
+        // Issue #63 split-brain prevention: transient exemption + transient foreground child change
+        // must KEEP passive keyboard hook armed, never disarming silently!
+        assert_eq!(
+            evaluate_passive_overlay_poll(base),
+            PassiveOverlayPollDecision::KeepPassiveHooked
+        );
 
-        let outside_click = PassiveOverlayDismissInput {
+        let pinned_steady = PassiveOverlayPollInput {
+            window_pinned: true,
+            transient_blur_exempt: false,
+            anchor_still_foreground: true,
+            ..base
+        };
+        assert_eq!(
+            evaluate_passive_overlay_poll(pinned_steady),
+            PassiveOverlayPollDecision::KeepPassiveHooked
+        );
+
+        let outside_click = PassiveOverlayPollInput {
             clicked_outside: true,
             ..pinned_steady
         };
-        assert!(!should_dismiss_passive_overlay(outside_click));
-        assert!(should_release_passive_overlay_key_on_external_activity(
-            outside_click
-        ));
+        assert_eq!(
+            evaluate_passive_overlay_poll(outside_click),
+            PassiveOverlayPollDecision::YieldPinnedToBystander
+        );
 
-        let external_window_switch = PassiveOverlayDismissInput {
+        let external_window_switch = PassiveOverlayPollInput {
             anchor_still_foreground: false,
             ..pinned_steady
         };
-        assert!(!should_dismiss_passive_overlay(external_window_switch));
-        assert!(should_release_passive_overlay_key_on_external_activity(
-            external_window_switch
-        ));
+        assert_eq!(
+            evaluate_passive_overlay_poll(external_window_switch),
+            PassiveOverlayPollDecision::YieldPinnedToBystander
+        );
     }
 
     #[test]
