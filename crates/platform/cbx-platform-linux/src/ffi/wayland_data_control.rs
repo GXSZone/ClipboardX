@@ -31,6 +31,7 @@ mod linux_imp {
     use cbx_model::{ClipboardWriteBatch, PlatformError};
     use cbx_platform_shared::trim_utf8_bytes_to_char_boundary;
 
+    use super::super::wayland_mime::build_wayland_source_batch_mime_entries;
     use super::super::wayland_wire::{
         DC_DEVICE_EVT_DATA_OFFER, DC_DEVICE_EVT_FINISHED, DC_DEVICE_EVT_PRIMARY_SELECTION,
         DC_DEVICE_EVT_SELECTION, DC_DEVICE_REQ_DESTROY, DC_DEVICE_REQ_SET_SELECTION,
@@ -41,8 +42,8 @@ mod linux_imp {
         WL_DISPLAY_EVT_DELETE_ID, WL_DISPLAY_EVT_ERROR, WL_DISPLAY_ID, WL_DISPLAY_REQ_GET_REGISTRY,
         WL_DISPLAY_REQ_SYNC, WL_REGISTRY_EVT_GLOBAL, WL_REGISTRY_REQ_BIND, WL_SEAT_IFACE,
         WaylandSourceSendDisposition, WlFrame, WlGlobal, WlPayloadBuilder, WlPayloadCursor,
-        build_wayland_source_batch_mime_entries, classify_wayland_source_send, encode_wl_frame,
-        index_mime_entries, is_wayland_source_server_send_frame, next_wayland_client_object_id,
+        classify_wayland_source_send, encode_wl_frame, index_mime_entries,
+        is_wayland_source_server_send_frame, next_wayland_client_object_id,
         resolve_wayland_socket_path, select_data_control_globals, try_decode_wl_frame,
     };
     use super::state::{BoundedLiveSourceTracker, PersistentNativeReader};

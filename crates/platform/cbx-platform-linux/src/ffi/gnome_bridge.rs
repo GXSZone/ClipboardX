@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use cbx_model::{ActiveWindowInfo, ClipboardPayload, ClipboardWriteBatch};
 
 use super::gnome_extension::GNOME_BRIDGE_PROTOCOL_VERSION;
-use super::wayland_wire::build_wayland_source_batch_mime_entries;
+use super::wayland_mime::build_wayland_source_batch_mime_entries;
 
 const MAX_SANITARY_MIME_COUNT: usize = 256;
 const MAX_SANITARY_MIME_LEN: usize = 256;

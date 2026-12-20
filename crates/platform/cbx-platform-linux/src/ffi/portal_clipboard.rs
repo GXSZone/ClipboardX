@@ -182,7 +182,8 @@ mod linux_imp {
         next_portal_token, register_portal_app_id_best_effort, subscribe_portal_signals,
         wait_for_portal_response,
     };
-    use crate::ffi::wayland_wire::{build_wayland_source_batch_mime_entries, index_mime_entries};
+    use crate::ffi::wayland_mime::build_wayland_source_batch_mime_entries;
+    use crate::ffi::wayland_wire::index_mime_entries;
 
     const PORTAL_REMOTE_DESKTOP_IFACE: &str = "org.freedesktop.portal.RemoteDesktop";
     const PORTAL_CLIPBOARD_IFACE: &str = "org.freedesktop.portal.Clipboard";
