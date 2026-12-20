@@ -24,12 +24,14 @@ pub(crate) const CURRENT_TIME: c_ulong = 0;
 pub(crate) const NONE: c_ulong = 0;
 pub(crate) const ANY_PROPERTY_TYPE: c_ulong = 0;
 pub(crate) const PROP_MODE_REPLACE: c_int = 0;
+pub(crate) const PROP_MODE_APPEND: c_int = 2;
 pub(crate) const GRAB_MODE_ASYNC: c_int = 1;
 pub(crate) const PROPERTY_NEW_VALUE: c_int = 0;
 pub(crate) const PROPERTY_DELETE: c_int = 1;
 
 pub(crate) const XA_ATOM: c_ulong = 4;
 pub(crate) const XA_CARDINAL: c_ulong = 6;
+pub(crate) const XA_INTEGER: c_ulong = 19;
 pub(crate) const XA_STRING: c_ulong = 31;
 pub(crate) const XA_WINDOW: c_ulong = 33;
 
@@ -374,7 +376,7 @@ pub(crate) struct XPropertyEvent {
     pub(crate) _display: *mut c_void,
     pub(crate) window: c_ulong,
     pub(crate) atom: c_ulong,
-    pub(crate) _time: c_ulong,
+    pub(crate) time: c_ulong,
     pub(crate) state: c_int,
 }
 

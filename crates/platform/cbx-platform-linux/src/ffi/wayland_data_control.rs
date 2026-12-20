@@ -34,7 +34,9 @@ mod linux_imp {
     use super::super::unix_ancillary::{
         BoundedOfferRing, close_transferred_raw_fd, unpack_scm_rights_transactional,
     };
-    use super::super::wayland_mime::build_wayland_source_batch_mime_entries;
+    use super::super::wayland_mime::{
+        NativeWatchExitReason, build_wayland_source_batch_mime_entries,
+    };
     use super::super::wayland_wire::{
         DC_DEVICE_EVT_DATA_OFFER, DC_DEVICE_EVT_FINISHED, DC_DEVICE_EVT_PRIMARY_SELECTION,
         DC_DEVICE_EVT_SELECTION, DC_DEVICE_REQ_DESTROY, DC_DEVICE_REQ_SET_SELECTION,
@@ -1255,12 +1257,16 @@ mod linux_imp {
     }
 
     /// Starts a zero-subprocess native Wayland data-control event watcher that blocks on `poll(2)`
-    /// at 0% idle CPU and invokes `on_selection(mimes)` on every compositor selection change.
-    pub(crate) fn start_native_watcher<F>(
+    /// at 0% idle CPU, invokes `on_selection(mimes)` on compositor selection changes, and reports
+    /// its terminal [`NativeWatchExitReason`] via `on_exit` so a supervisor can reconnect or
+    /// failover cleanly instead of silently losing clipboard updates.
+    pub(crate) fn start_native_watcher<F, D>(
         mut on_selection: F,
+        on_exit: D,
     ) -> Result<NativeWaylandWatcher, NativeDataControlAvailability>
     where
         F: FnMut(Vec<String>) + Send + 'static,
+        D: FnOnce(NativeWatchExitReason) + Send + 'static,
     {
         let mut client = WlWireClient::connect_and_bind()?;
         let (wake_read, wake_write) = create_nonblocking_pipe()
@@ -1277,7 +1283,10 @@ mod linux_imp {
             .name("cbx-wl-native-watcher".to_owned())
             .spawn(move || {
                 let mut offers: BoundedOfferRing<Vec<String>> = BoundedOfferRing::with_capacity(64);
-                while !stop_worker.load(Ordering::Acquire) {
+                let exit_reason = 'watch: loop {
+                    if stop_worker.load(Ordering::Acquire) {
+                        break NativeWatchExitReason::Stopped;
+                    }
                     let mut pfds = [
                         PollFd {
                             fd: wake_read.as_raw_fd(),
@@ -1296,19 +1305,19 @@ mod linux_imp {
                         if io::Error::last_os_error().raw_os_error() == Some(EINTR) {
                             continue;
                         }
-                        break;
+                        break NativeWatchExitReason::SocketError;
                     }
                     if stop_worker.load(Ordering::Acquire) || (pfds[0].revents & POLLIN) != 0 {
-                        break;
+                        break NativeWatchExitReason::Stopped;
                     }
                     if (pfds[1].revents & POLLIN) == 0 {
                         if (pfds[1].revents & (POLLHUP | POLLERR)) != 0 {
-                            break;
+                            break NativeWatchExitReason::SocketError;
                         }
                         continue;
                     }
                     if client.read_more_bytes(Duration::from_millis(0)).is_err() {
-                        break;
+                        break NativeWatchExitReason::SocketError;
                     }
                     loop {
                         let frame = match try_decode_wl_frame(&client.read_buf) {
@@ -1317,7 +1326,7 @@ mod linux_imp {
                                 frame
                             }
                             Ok(None) => break,
-                            Err(_) => return,
+                            Err(_) => break 'watch NativeWatchExitReason::ProtocolError,
                         };
                         if frame.object_id == client.device_id {
                             let mut cur = WlPayloadCursor::new(&frame.payload);
@@ -1356,13 +1365,15 @@ mod linux_imp {
                                         client.destroy_offer(primary_id);
                                     }
                                 }
-                                DC_DEVICE_EVT_FINISHED => return,
+                                DC_DEVICE_EVT_FINISHED => {
+                                    break 'watch NativeWatchExitReason::Finished;
+                                }
                                 _ => {}
                             }
                         } else if frame.object_id == WL_DISPLAY_ID
                             && frame.opcode == WL_DISPLAY_EVT_ERROR
                         {
-                            return;
+                            break 'watch NativeWatchExitReason::ProtocolError;
                         } else if frame.opcode == DC_OFFER_EVT_OFFER
                             && let Some(mimes) = offers.get_mut(&frame.object_id)
                         {
@@ -1374,7 +1385,8 @@ mod linux_imp {
                             }
                         }
                     }
-                }
+                };
+                on_exit(exit_reason);
             })
             .map_err(|_| NativeDataControlAvailability::NoWaylandSocket)?;
 

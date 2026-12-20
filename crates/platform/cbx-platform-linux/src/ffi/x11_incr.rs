@@ -270,8 +270,12 @@ impl<W: Copy + Ord, P: Copy + Ord, T: Copy + Ord> X11IncrWriteTable<W, P, T> {
         unsub
     }
 
-    /// Drops all active transfers (e.g. on `Claim`, `Clear`, or `SelectionClear`) and returns
-    /// every subscribed external requestor window for immediate `XSelectInput(..., 0)` cleanup.
+    /// Drops all active transfers and returns every subscribed external requestor window for
+    /// `XSelectInput(..., 0)` cleanup.
+    ///
+    /// Per ICCCM section 2.2, `SelectionClear` and new ownership claims must NOT invoke this
+    /// method; already-started `INCR` transfers carry owned snapshots and must finish serving
+    /// until the requestor deletes the final property or the transfer expires.
     pub fn clear_all(&mut self) -> Vec<W> {
         self.entries.clear();
         let windows: Vec<W> = self.subscribed_counts.keys().copied().collect();
@@ -437,8 +441,105 @@ impl X11IncrReadAccumulator {
     }
 }
 
+/// Builds the ICCCM `TARGETS` atom list, always advertising `TARGETS`, `TIMESTAMP` (when
+/// interned), and every currently offered content target without duplicate atoms.
+#[cfg(any(target_os = "linux", test))]
+pub fn build_advertised_target_atoms<A: Copy + Eq>(
+    targets_atom: A,
+    timestamp_atom: Option<A>,
+    content_targets: impl IntoIterator<Item = A>,
+) -> Vec<A> {
+    let mut out = Vec::new();
+    out.push(targets_atom);
+    if let Some(ts) = timestamp_atom
+        && !out.contains(&ts)
+    {
+        out.push(ts);
+    }
+    for atom in content_targets {
+        if !out.contains(&atom) {
+            out.push(atom);
+        }
+    }
+    out
+}
+
 /// Returns `true` when the X11 `CLIPBOARD` selection owner window changed between the start and
 /// end of a multi-target read transaction, indicating a torn cross-application read.
 pub const fn is_x11_selection_owner_torn(owner_before: u64, owner_after: u64) -> bool {
     owner_before != 0 && owner_before != owner_after
+}
+
+#[cfg(test)]
+mod icccm_protocol_tests {
+    use super::*;
+
+    #[test]
+    fn counterexample_incr_transfer_completes_after_ownership_loss_without_dropping_chunks() {
+        let mut table: X11IncrWriteTable<u64, u64, u64> = X11IncrWriteTable::new(100, 8);
+        let payload = vec![0x5Au8; 250 * 1024];
+        let effects = table.begin_transfer(
+            200,
+            42,
+            31,
+            X11IncrWriteTransfer::new(payload.clone(), 64 * 1024),
+            10,
+        );
+        assert_eq!(effects.subscribe_window, Some(200));
+
+        // Receive first chunk, then simulate another application taking selection ownership
+        // (`SelectionClear` clears only `active_map`, leaving `table` intact per ICCCM §2.2).
+        let mut received = Vec::new();
+        let mut terminated = false;
+        let first_unsub = table.on_property_delete(200, 42, 11, |_ty, chunk| {
+            assert!(!chunk.is_empty());
+            received.extend_from_slice(chunk);
+        });
+        assert_eq!(first_unsub, None);
+        assert_eq!(table.len(), 1);
+
+        // Requestor resumes deleting property after ownership was lost; all remaining chunks plus
+        // the zero-byte terminator must still be delivered before unsubscribing.
+        let mut final_unsub = None;
+        for step in 12..30 {
+            let unsub = table.on_property_delete(200, 42, step, |_ty, chunk| {
+                if chunk.is_empty() {
+                    terminated = true;
+                } else {
+                    received.extend_from_slice(chunk);
+                }
+            });
+            if unsub.is_some() {
+                final_unsub = unsub;
+                break;
+            }
+        }
+
+        assert!(terminated, "zero-length ICCCM INCR terminator must be sent");
+        assert_eq!(received, payload);
+        assert_eq!(final_unsub, Some(200));
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn property_advertised_targets_always_include_targets_and_timestamp_without_duplicates() {
+        for targets in [
+            vec![],
+            vec![100],
+            vec![100, 200, 100],
+            vec![1, 2, 100, 200, 2],
+        ] {
+            let list = build_advertised_target_atoms(1u64, Some(2u64), targets.iter().copied());
+            assert_eq!(list[0], 1);
+            assert!(
+                list.contains(&2),
+                "TIMESTAMP atom must always be advertised"
+            );
+            for t in &targets {
+                assert!(list.contains(t));
+            }
+            let unique_count = list.iter().collect::<std::collections::BTreeSet<_>>().len();
+            assert_eq!(unique_count, list.len());
+        }
+    }
 }

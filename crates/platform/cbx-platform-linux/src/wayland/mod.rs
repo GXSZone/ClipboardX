@@ -2,4 +2,6 @@
 
 pub mod clipboard;
 pub mod input_drag;
+#[cfg(any(target_os = "linux", test))]
+mod watch_supervisor;
 pub mod window;

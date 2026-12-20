@@ -16,9 +16,16 @@ use std::sync::Mutex;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "linux")]
+use std::sync::mpsc;
+#[cfg(target_os = "linux")]
 use std::thread;
 #[cfg(target_os = "linux")]
 use std::thread::JoinHandle;
+
+#[cfg(target_os = "linux")]
+use super::watch_supervisor::SupervisedWaylandWatchSubscription;
+#[cfg(target_os = "linux")]
+use crate::ffi::wayland_mime::NativeWatchExitReason;
 
 #[cfg(target_os = "linux")]
 use crate::ffi::gnome_bridge::{
@@ -620,6 +627,180 @@ struct PortalClipboardWatchSubscription {
 }
 
 #[cfg(target_os = "linux")]
+fn spawn_native_wayland_watch_once(
+    processor: &Arc<NativeChangeProcessor>,
+    exit_tx: mpsc::Sender<NativeWatchExitReason>,
+) -> Option<Box<dyn ClipboardWatchSubscription>> {
+    let proc_native = Arc::clone(processor);
+    let watcher = start_native_watcher(
+        move |mimes| {
+            if mimes.is_empty() {
+                return;
+            }
+            let check_confidential = proc_native.gate.ignores_confidential();
+            if check_confidential && mimes.iter().any(|m| is_linux_confidential_target_name(m)) {
+                return;
+            }
+            proc_native.process_change(0, probe_wayland_transaction);
+        },
+        move |reason| {
+            let _ = exit_tx.send(reason);
+        },
+    )
+    .ok()?;
+    Some(Box::new(NativeWaylandWatchSubscription { watcher }))
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_wayland_fallback_watcher(
+    processor: Arc<NativeChangeProcessor>,
+) -> Result<Box<dyn ClipboardWatchSubscription>, PlatformError> {
+    // Secondary path: GNOME Shell Wayland companion D-Bus bridge (0Hz event-driven).
+    if let Ok(watcher) = {
+        let proc_bridge = Arc::clone(&processor);
+        spawn_gnome_bridge_watcher(move |generation, mimes| {
+            if mimes.is_empty() {
+                return;
+            }
+            let check_confidential = proc_bridge.gate.ignores_confidential();
+            if check_confidential && mimes.iter().any(|m| is_linux_confidential_target_name(m)) {
+                return;
+            }
+            proc_bridge.process_change(generation, probe_wayland_transaction);
+        })
+    } {
+        return Ok(Box::new(GnomeBridgeWatchSubscription { watcher }));
+    }
+
+    // Tertiary path: extension-free XDG Portal Clipboard fallback (opt-in or restored token).
+    if let Ok(watcher) = {
+        let proc_portal = Arc::clone(&processor);
+        spawn_portal_clipboard_watcher(move |ev| {
+            if ev.session_is_owner || ev.mime_types.is_empty() {
+                return;
+            }
+            let check_confidential = proc_portal.gate.ignores_confidential();
+            if check_confidential
+                && ev
+                    .mime_types
+                    .iter()
+                    .any(|m| is_linux_confidential_target_name(m))
+            {
+                return;
+            }
+            proc_portal.process_change(0, probe_wayland_transaction);
+        })
+    } {
+        return Ok(Box::new(PortalClipboardWatchSubscription { watcher }));
+    }
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop_flag);
+    let watch_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+    let watch_child_worker = Arc::clone(&watch_child);
+
+    let initial_stream = try_spawn_wl_paste_watch_child();
+    let stdout_stream = if let Some((child, stdout)) = initial_stream {
+        if let Ok(mut slot) = watch_child.lock() {
+            *slot = Some(child);
+        }
+        Some(stdout)
+    } else {
+        None
+    };
+
+    let handle = thread::Builder::new()
+        .name("cbx-wayland-clipboard-watcher".to_owned())
+        .spawn(move || {
+            if let Some(stdout) = stdout_stream {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                let mut throttle = WaylandImagePollThrottle::default();
+                let initial_paused = processor.gate.is_paused();
+                let initial_epoch = processor.gate.resume_baseline_epoch();
+                let mut tracker = if initial_paused {
+                    WaylandWatchStreamTracker::new_paused(initial_epoch)
+                } else {
+                    let initial_snapshot = probe_wayland_snapshot(
+                        None,
+                        &mut throttle,
+                        processor.gate.ignores_confidential(),
+                    );
+                    WaylandWatchStreamTracker::new_active(initial_snapshot, initial_epoch)
+                };
+
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if stop_worker.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let is_paused = processor.gate.is_paused();
+                            let resume_epoch = processor.gate.resume_baseline_epoch();
+                            let check_confidential = processor.gate.ignores_confidential();
+                            let event_state = parse_wayland_watch_event_state(&line);
+                            let should_probe = should_probe_wayland_watch_event(
+                                event_state,
+                                check_confidential,
+                            );
+                            let should_capture = tracker.on_stream_event(
+                                is_paused,
+                                resume_epoch,
+                                || {
+                                    if !should_probe {
+                                        return None;
+                                    }
+                                    throttle.reset();
+                                    probe_wayland_snapshot(
+                                        None,
+                                        &mut throttle,
+                                        check_confidential,
+                                    )
+                                },
+                            );
+                            if should_capture {
+                                processor.process_change(0, probe_wayland_transaction);
+                            }
+                        }
+                    }
+                }
+
+                if let Ok(mut slot) = watch_child_worker.lock()
+                    && let Some(mut exited_child) = slot.take()
+                {
+                    let _ = exited_child.kill();
+                    let _ = exited_child.wait();
+                }
+                if stop_worker.load(Ordering::Acquire) {
+                    return;
+                }
+                tracing::debug!(
+                    "wl-paste --watch stream exited unexpectedly; falling back to Wayland polling watcher"
+                );
+            }
+
+            run_polling_wayland_watcher(&processor, &stop_worker);
+        })
+        .map_err(|err| {
+            if let Ok(mut slot) = watch_child.lock()
+                && let Some(mut child) = slot.take()
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            PlatformError::Clipboard(format!("spawn Wayland watcher thread failed: {err}"))
+        })?;
+
+    Ok(Box::new(WaylandWatchSubscription {
+        stop_flag,
+        watch_child,
+        worker: Mutex::new(Some(handle)),
+    }))
+}
+
+#[cfg(target_os = "linux")]
 impl ClipboardWatchSubscription for PortalClipboardWatchSubscription {
     fn stop(&mut self) {
         self.watcher.stop();
@@ -851,171 +1032,27 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
                 on_event,
             ));
 
-            // Prefer pure-Rust native Wayland data-control wire streaming (zero subprocesses, 0Hz idle).
-            if let Ok(watcher) = {
-                let proc_native = Arc::clone(&processor);
-                start_native_watcher(move |mimes| {
-                    if mimes.is_empty() {
-                        return;
-                    }
-                    let check_confidential = proc_native.gate.ignores_confidential();
-                    if check_confidential
-                        && mimes.iter().any(|m| is_linux_confidential_target_name(m))
-                    {
-                        return;
-                    }
-                    proc_native.process_change(0, probe_wayland_transaction);
-                })
-            } {
-                return Ok(Box::new(NativeWaylandWatchSubscription { watcher }));
-            }
-
-            // Secondary path: GNOME Shell Wayland companion D-Bus bridge (0Hz event-driven).
-            if let Ok(watcher) = {
-                let proc_bridge = Arc::clone(&processor);
-                spawn_gnome_bridge_watcher(move |generation, mimes| {
-                    if mimes.is_empty() {
-                        return;
-                    }
-                    let check_confidential = proc_bridge.gate.ignores_confidential();
-                    if check_confidential
-                        && mimes.iter().any(|m| is_linux_confidential_target_name(m))
-                    {
-                        return;
-                    }
-                    proc_bridge.process_change(generation, probe_wayland_transaction);
-                })
-            } {
-                return Ok(Box::new(GnomeBridgeWatchSubscription { watcher }));
-            }
-
-            // Tertiary path: extension-free XDG Portal Clipboard fallback (opt-in or restored token).
-            if let Ok(watcher) = {
-                let proc_portal = Arc::clone(&processor);
-                spawn_portal_clipboard_watcher(move |ev| {
-                    if ev.session_is_owner || ev.mime_types.is_empty() {
-                        return;
-                    }
-                    let check_confidential = proc_portal.gate.ignores_confidential();
-                    if check_confidential
-                        && ev
-                            .mime_types
-                            .iter()
-                            .any(|m| is_linux_confidential_target_name(m))
-                    {
-                        return;
-                    }
-                    proc_portal.process_change(0, probe_wayland_transaction);
-                })
-            } {
-                return Ok(Box::new(PortalClipboardWatchSubscription { watcher }));
-            }
-            let stop_flag = Arc::new(AtomicBool::new(false));
-            let stop_worker = Arc::clone(&stop_flag);
-            let watch_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-            let watch_child_worker = Arc::clone(&watch_child);
-
-            let initial_stream = try_spawn_wl_paste_watch_child();
-            let stdout_stream = if let Some((child, stdout)) = initial_stream {
-                if let Ok(mut slot) = watch_child.lock() {
-                    *slot = Some(child);
+            // Prefer pure-Rust native Wayland data-control wire streaming (zero subprocesses, 0Hz
+            // idle), wrapped in a supervisor that reconnects or fails over automatically if the
+            // compositor emits `finished` or disconnects the socket.
+            let (exit_tx, exit_rx) = mpsc::channel();
+            if let Some(initial_native) =
+                spawn_native_wayland_watch_once(&processor, exit_tx.clone())
+            {
+                let proc_reconnect = Arc::clone(&processor);
+                let proc_fallback = Arc::clone(&processor);
+                if let Ok(supervised) = SupervisedWaylandWatchSubscription::spawn(
+                    initial_native,
+                    exit_tx,
+                    exit_rx,
+                    move |next_tx| spawn_native_wayland_watch_once(&proc_reconnect, next_tx),
+                    move || spawn_wayland_fallback_watcher(Arc::clone(&proc_fallback)).ok(),
+                ) {
+                    return Ok(Box::new(supervised));
                 }
-                Some(stdout)
-            } else {
-                None
-            };
+            }
 
-            let handle = thread::Builder::new()
-                .name("cbx-wayland-clipboard-watcher".to_owned())
-                .spawn(move || {
-                    if let Some(stdout) = stdout_stream {
-                        let mut reader = BufReader::new(stdout);
-                        let mut line = String::new();
-                        let mut throttle = WaylandImagePollThrottle::default();
-                        let initial_paused = processor.gate.is_paused();
-                        let initial_epoch = processor.gate.resume_baseline_epoch();
-                        let mut tracker = if initial_paused {
-                            WaylandWatchStreamTracker::new_paused(initial_epoch)
-                        } else {
-                            let initial_snapshot = probe_wayland_snapshot(
-                                None,
-                                &mut throttle,
-                                processor.gate.ignores_confidential(),
-                            );
-                            WaylandWatchStreamTracker::new_active(initial_snapshot, initial_epoch)
-                        };
-
-                        loop {
-                            line.clear();
-                            match reader.read_line(&mut line) {
-                                Ok(0) | Err(_) => break,
-                                Ok(_) => {
-                                    if stop_worker.load(Ordering::Acquire) {
-                                        return;
-                                    }
-                                    // Read `is_paused()` before `resume_baseline_epoch()` because
-                                    // timed pause expiration advances the epoch inside `is_paused`.
-                                    let is_paused = processor.gate.is_paused();
-                                    let resume_epoch = processor.gate.resume_baseline_epoch();
-                                    let check_confidential = processor.gate.ignores_confidential();
-                                    let event_state = parse_wayland_watch_event_state(&line);
-                                    let should_probe = should_probe_wayland_watch_event(
-                                        event_state,
-                                        check_confidential,
-                                    );
-                                    let should_capture = tracker.on_stream_event(
-                                        is_paused,
-                                        resume_epoch,
-                                        || {
-                                            if !should_probe {
-                                                return None;
-                                            }
-                                            throttle.reset();
-                                            probe_wayland_snapshot(
-                                                None,
-                                                &mut throttle,
-                                                check_confidential,
-                                            )
-                                        },
-                                    );
-                                    if should_capture {
-                                        processor.process_change(0, probe_wayland_transaction);
-                                    }
-                                }
-                            }
-                        }
-
-                        if let Ok(mut slot) = watch_child_worker.lock()
-                            && let Some(mut exited_child) = slot.take()
-                        {
-                            let _ = exited_child.kill();
-                            let _ = exited_child.wait();
-                        }
-                        if stop_worker.load(Ordering::Acquire) {
-                            return;
-                        }
-                        tracing::debug!(
-                            "wl-paste --watch stream exited unexpectedly; falling back to Wayland polling watcher"
-                        );
-                    }
-
-                    run_polling_wayland_watcher(&processor, &stop_worker);
-                })
-                .map_err(|err| {
-                    if let Ok(mut slot) = watch_child.lock()
-                        && let Some(mut child) = slot.take()
-                    {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    }
-                    PlatformError::Clipboard(format!("spawn Wayland watcher thread failed: {err}"))
-                })?;
-
-            Ok(Box::new(WaylandWatchSubscription {
-                stop_flag,
-                watch_child,
-                worker: Mutex::new(Some(handle)),
-            }))
+            spawn_wayland_fallback_watcher(processor)
         }
         #[cfg(not(target_os = "linux"))]
         {
