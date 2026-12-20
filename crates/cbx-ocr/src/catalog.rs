@@ -484,7 +484,15 @@ fn replace_plugin_dir_with_ops(
 
     if let Err(err) = rename_dir(staged_dir, target_dir) {
         if had_existing {
-            let _ = rename_dir(backup_dir, target_dir);
+            return match rename_dir(backup_dir, target_dir) {
+                Ok(()) => Err(OcrError::PluginInvalid(format!(
+                    "finalize plugin install failed (restored previous plugin): {err}"
+                ))),
+                Err(rb_err) => Err(OcrError::PluginInvalid(format!(
+                    "finalize plugin install failed ({err}); rollback from {} also failed ({rb_err}) — previous plugin remains at backup path",
+                    backup_dir.display()
+                ))),
+            };
         }
         return Err(OcrError::PluginInvalid(format!(
             "finalize plugin install failed: {err}"
@@ -611,6 +619,55 @@ mod tests {
             "backup directory must be restored and gone"
         );
         assert!(staged.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn counterexample_plugin_reinstall_reports_rollback_failure_and_backup_path() {
+        let root = temp_dir("rollback_double_fail");
+        let target = root.join("rapidocr.official");
+        let staged = root.join(".staging_rapidocr");
+        let backup = root.join(".backup_rapidocr");
+        assert!(fs::create_dir_all(&target).is_ok());
+        assert!(fs::create_dir_all(&staged).is_ok());
+        assert!(fs::write(target.join("version.txt"), b"v1-good").is_ok());
+        assert!(fs::write(staged.join("version.txt"), b"v2-new").is_ok());
+
+        let mut rename_step = 0usize;
+        let res = replace_plugin_dir_with_ops(
+            &staged,
+            &target,
+            &backup,
+            || target.exists(),
+            |from, to| {
+                rename_step += 1;
+                if rename_step >= 2 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("simulated rename failure step {rename_step}"),
+                    ))
+                } else {
+                    fs::rename(from, to)
+                }
+            },
+            |dir| fs::remove_dir_all(dir),
+        );
+
+        let err_msg = res.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(
+            err_msg.contains("rollback from") && err_msg.contains("also failed"),
+            "double-failure error must explicitly report rollback failure and backup location: {err_msg}"
+        );
+        assert!(
+            !target.exists(),
+            "target stays absent when both install and rollback fail"
+        );
+        assert_eq!(
+            fs::read(backup.join("version.txt")).ok().as_deref(),
+            Some(&b"v1-good"[..]),
+            "previous plugin must remain preserved in backup directory"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
