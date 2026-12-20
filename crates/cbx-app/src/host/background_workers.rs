@@ -305,6 +305,28 @@ impl Drop for SupervisedClipboardWatcher {
 pub(crate) struct StartedClipboardWatcher {
     pub(crate) subscription: Box<dyn ClipboardWatchSubscription>,
     pub(crate) initially_active: bool,
+    pub(crate) retry_supervisor_active: bool,
+}
+
+impl StartedClipboardWatcher {
+    /// Emits an accurate startup diagnostic when initial clipboard watcher registration failed,
+    /// distinguishing an active retry supervisor from a failed supervisor thread spawn.
+    pub(crate) fn log_startup_status(&self, host_role: &str) {
+        if self.initially_active {
+            return;
+        }
+        if self.retry_supervisor_active {
+            tracing::warn!(
+                host_role,
+                "clipboard watcher is degraded at startup; background retry supervisor active"
+            );
+        } else {
+            tracing::error!(
+                host_role,
+                "clipboard watcher is inactive at startup and retry supervisor failed to spawn"
+            );
+        }
+    }
 }
 
 const WATCHER_INIT_RETRY_BACKOFFS_MS: [u64; 4] = [1_000, 2_000, 5_000, 10_000];
@@ -455,6 +477,7 @@ pub(crate) fn start_background_clipboard_watcher(
                     retry_thread: Mutex::new(None),
                 }),
                 initially_active: true,
+                retry_supervisor_active: false,
             }
         }
         Err(err) => {
@@ -464,7 +487,7 @@ pub(crate) fn start_background_clipboard_watcher(
             );
             let stop_worker = Arc::clone(&stop_flag);
             let sub_worker = Arc::clone(&active_sub);
-            let retry_thread = thread::Builder::new()
+            let retry_thread = match thread::Builder::new()
                 .name("clipboardx-watcher-retry".to_owned())
                 .spawn(move || {
                     let mut attempt = 0usize;
@@ -503,8 +526,17 @@ pub(crate) fn start_background_clipboard_watcher(
                             }
                         }
                     }
-                })
-                .ok();
+                }) {
+                Ok(handle) => Some(handle),
+                Err(spawn_err) => {
+                    tracing::error!(
+                        error = %spawn_err,
+                        "failed to spawn clipboard watcher retry supervisor thread; watcher remains inactive"
+                    );
+                    None
+                }
+            };
+            let retry_supervisor_active = retry_thread.is_some();
             StartedClipboardWatcher {
                 subscription: Box::new(SupervisedClipboardWatcher {
                     stop_flag,
@@ -512,6 +544,7 @@ pub(crate) fn start_background_clipboard_watcher(
                     retry_thread: Mutex::new(retry_thread),
                 }),
                 initially_active: false,
+                retry_supervisor_active,
             }
         }
     }

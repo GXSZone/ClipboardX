@@ -529,7 +529,7 @@ impl CoreEngine {
         self.vault.checkpoint_wal_passive();
     }
 
-    pub fn reclaim_disk_space(&self) -> Result<(), ClipboardXError> {
+    pub fn reclaim_disk_space(&self) -> Result<cbx_model::DiskReclaimOutcome, ClipboardXError> {
         Ok(self.store.reclaim_disk_space()?)
     }
 

@@ -145,13 +145,31 @@ impl HostClient for DirectHostClient {
     }
 
     fn write_confidential_text(&self, secret: &str) -> Result<(), PlatformError> {
+        if let Some(ref worker) = self.maintenance_worker {
+            worker.ensure_running().map_err(|err| {
+                tracing::warn!(
+                    error = %err,
+                    "refusing confidential clipboard write: background maintenance scrubber unavailable"
+                );
+                PlatformError::Clipboard(format!(
+                    "confidential clipboard auto-clear worker unavailable: {err}"
+                ))
+            })?;
+        }
         self.platform.write_confidential_text(secret)?;
         let seq = self.platform.clipboard.sequence_number();
         self.confidential_scrubber.arm(secret, seq);
         if let Some(ref worker) = self.maintenance_worker
             && !worker.send(MaintenanceSignal::ScrubberArmed)
         {
-            tracing::warn!("failed to arm background maintenance worker for confidential scrub");
+            tracing::warn!(
+                "maintenance worker disconnected right after confidential write; clearing clipboard immediately"
+            );
+            let _ = self.platform.clear_clipboard();
+            self.confidential_scrubber.disarm();
+            return Err(PlatformError::Clipboard(
+                "confidential clipboard auto-clear worker unavailable".to_owned(),
+            ));
         }
         Ok(())
     }

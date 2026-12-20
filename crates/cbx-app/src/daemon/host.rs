@@ -416,7 +416,7 @@ pub fn run_thin_daemon(
 
     let queue_cap_tx = event_tx.clone();
     let queue_cap_plat = Arc::clone(&platform);
-    let (_watcher, watcher_initially_active) = if !smoke_mode {
+    let _watcher = if !smoke_mode {
         let started = start_background_clipboard_watcher(ClipboardWatcherDeps {
             platform: Arc::clone(&platform),
             gate: gate.clone(),
@@ -437,15 +437,11 @@ pub fn run_thin_daemon(
             })),
             on_history_updated: noop_history_updated_hook(),
         });
-        (Some(started.subscription), started.initially_active)
+        started.log_startup_status("daemon");
+        Some(started.subscription)
     } else {
-        (None, true)
+        None
     };
-    if !watcher_initially_active {
-        tracing::warn!(
-            "daemon clipboard watcher is degraded at startup; background retry supervisor active"
-        );
-    }
 
     let mut last_hotkey_issue: Option<String> = None;
     let mut hotkey_sub = if !smoke_mode {
@@ -873,12 +869,18 @@ pub fn run_thin_daemon(
                         }
                         WorkerToDaemonMsg::WriteClipboardBatch { req_id, batch } => {
                             let res = platform.write_clipboard_batch(&batch);
+                            if res.is_ok() {
+                                confidential_scrubber.disarm();
+                            }
                             if is_current && let Some(worker) = active_worker.as_mut() {
                                 worker.send_ack(req_id, res);
                             }
                         }
                         WorkerToDaemonMsg::WriteClipboardPayload { req_id, payload } => {
                             let res = platform.write_clipboard(&payload);
+                            if res.is_ok() {
+                                confidential_scrubber.disarm();
+                            }
                             if is_current && let Some(worker) = active_worker.as_mut() {
                                 worker.send_ack(req_id, res);
                             }

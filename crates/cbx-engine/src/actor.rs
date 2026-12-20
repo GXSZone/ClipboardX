@@ -639,7 +639,7 @@ impl CoreEngineActor {
         self.exec(move |e| load_merged_plain_text(e.store(), &ids, &separator))
     }
 
-    pub fn reclaim_disk_space(&self) -> Result<(), ClipboardXError> {
+    pub fn reclaim_disk_space(&self) -> Result<cbx_model::DiskReclaimOutcome, ClipboardXError> {
         self.exec(|e| e.reclaim_disk_space())
     }
 

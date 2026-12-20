@@ -411,9 +411,23 @@ impl SettingsView {
                         let payload = ClipboardPayload::Text {
                             plain: dir_for_copy.clone(),
                         };
-                        let _ = rt_copy.write_clipboard_with_copy_cue(&payload);
-                        let msg = crate::t!("settings.storage.path_copied_msg").into_owned();
-                        this.set_storage_feedback(msg, false, false, cx);
+                        match rt_copy.write_clipboard_with_copy_cue(&payload) {
+                            Ok(()) => {
+                                let msg =
+                                    crate::t!("settings.storage.path_copied_msg").into_owned();
+                                this.set_storage_feedback(msg, false, false, cx);
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "failed to copy data directory path to clipboard"
+                                );
+                                let msg =
+                                    crate::t!("preview.copy_failed_toast", error = err.to_string())
+                                        .into_owned();
+                                this.set_storage_feedback(msg, true, false, cx);
+                            }
+                        }
                     }),
                 )),
         )

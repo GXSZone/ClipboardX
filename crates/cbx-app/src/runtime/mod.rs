@@ -551,11 +551,7 @@ impl AppRuntime {
                 on_queue_captured: None,
                 on_history_updated: history_updated_hook,
             });
-            if !started.initially_active {
-                tracing::warn!(
-                    "clipboard watcher degraded at startup; background retry supervisor active"
-                );
-            }
+            started.log_startup_status("single-process");
             Some(started.subscription)
         } else {
             None

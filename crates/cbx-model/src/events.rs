@@ -95,6 +95,17 @@ pub trait BlobStorePort: Send + Sync {
     }
 }
 
+/// Result of SQLite incremental vacuum and `PRAGMA wal_checkpoint(TRUNCATE)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DiskReclaimOutcome {
+    /// `true` when SQLite reported `busy != 0` because an active reader prevented WAL truncation.
+    pub wal_checkpoint_busy: bool,
+    /// Total frames currently present in the WAL journal (`log` column).
+    pub wal_log_frames: u64,
+    /// Number of WAL frames checkpointed back into the main database (`checkpointed` column).
+    pub wal_checkpointed_frames: u64,
+}
+
 /// Recognized text payload returned by an OCR provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OcrOutput {

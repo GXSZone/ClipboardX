@@ -475,24 +475,36 @@ impl SettingsView {
                             this.run_settings_background_job(
                                 cx,
                                 move || {
-                                    engine.reclaim_disk_space()?;
+                                    let reclaim_outcome = engine.reclaim_disk_space()?;
                                     let transient_reclaimed =
                                         crate::runtime::prune_transient_disk_caches(
                                             &data_dir,
                                             &updates_dir,
                                         );
-                                    Ok::<u64, cbx_model::ClipboardXError>(transient_reclaimed)
+                                    Ok::<
+                                        (cbx_model::DiskReclaimOutcome, u64),
+                                        cbx_model::ClipboardXError,
+                                    >((
+                                        reclaim_outcome,
+                                        transient_reclaimed,
+                                    ))
                                 },
                                 move |view, result, cx| match result {
-                                    Ok(transient_reclaimed) => {
+                                    Ok((reclaim_outcome, transient_reclaimed)) => {
                                         view.refresh_tab_metrics(SettingsTab::StorageBackup);
                                         let after_bytes = view.storage.cached_usage.total_bytes();
                                         let msg = format_reclaim_feedback_message(
                                             locale,
                                             before_bytes.saturating_add(transient_reclaimed),
                                             after_bytes,
+                                            reclaim_outcome.wal_checkpoint_busy,
                                         );
-                                        view.set_storage_feedback(msg, false, true, cx);
+                                        view.set_storage_feedback(
+                                            msg,
+                                            reclaim_outcome.wal_checkpoint_busy,
+                                            true,
+                                            cx,
+                                        );
                                     }
                                     Err(err) => {
                                         let msg = crate::t!(
@@ -1141,9 +1153,20 @@ pub(crate) fn format_reclaim_feedback_message(
     locale: Locale,
     before_bytes: u64,
     after_bytes: u64,
+    wal_checkpoint_busy: bool,
 ) -> String {
     let freed = before_bytes.saturating_sub(after_bytes);
     let after_str = format_storage_bytes(after_bytes);
+    if wal_checkpoint_busy {
+        return match locale {
+            Locale::ZhCn => format!(
+                "空间回收部分完成：SQLite WAL 截断被活跃读事务阻塞，请稍后重试（当前总占用 {after_str}）"
+            ),
+            Locale::EnUs => format!(
+                "Partial reclaim: SQLite WAL truncation was blocked by an active reader; retry shortly ({after_str} used)"
+            ),
+        };
+    }
     if freed > 0 {
         let freed_str = format_storage_bytes(freed);
         match locale {
@@ -1249,11 +1272,30 @@ mod tests {
         assert!(prune_zero_zh.contains("2,435"));
         assert!(prune_zero_zh.contains("无过期项需清理"));
 
-        let vacuum_zero_zh =
-            format_reclaim_feedback_message(Locale::ZhCn, 204 * 1024 * 1024, 204 * 1024 * 1024);
+        let vacuum_zero_zh = format_reclaim_feedback_message(
+            Locale::ZhCn,
+            204 * 1024 * 1024,
+            204 * 1024 * 1024,
+            false,
+        );
         assert!(vacuum_zero_zh.contains("空间回收完成"));
         assert!(vacuum_zero_zh.contains("VACUUM"));
         assert!(vacuum_zero_zh.contains("204.0 MB"));
+
+        let wal_busy_zh = format_reclaim_feedback_message(
+            Locale::ZhCn,
+            204 * 1024 * 1024,
+            204 * 1024 * 1024,
+            true,
+        );
+        assert!(wal_busy_zh.contains("WAL") && wal_busy_zh.contains("阻塞"));
+        let wal_busy_en = format_reclaim_feedback_message(
+            Locale::EnUs,
+            204 * 1024 * 1024,
+            204 * 1024 * 1024,
+            true,
+        );
+        assert!(wal_busy_en.contains("WAL") && wal_busy_en.contains("blocked"));
     }
 
     #[test]
@@ -1266,14 +1308,16 @@ mod tests {
                     assert!(!msg.trim().is_empty());
                 }
             }
-            for (before, after) in [
-                (0_u64, 0_u64),
-                (10_000, 10_000),
-                (20_000_000, 15_000_000),
-                (10_000, 12_000), // after > before saturates cleanly to 0 freed without underflow
-            ] {
-                let msg = format_reclaim_feedback_message(locale, before, after);
-                assert!(!msg.trim().is_empty());
+            for wal_busy in [false, true] {
+                for (before, after) in [
+                    (0_u64, 0_u64),
+                    (10_000, 10_000),
+                    (20_000_000, 15_000_000),
+                    (10_000, 12_000), // after > before saturates cleanly to 0 freed without underflow
+                ] {
+                    let msg = format_reclaim_feedback_message(locale, before, after, wal_busy);
+                    assert!(!msg.trim().is_empty());
+                }
             }
         }
     }

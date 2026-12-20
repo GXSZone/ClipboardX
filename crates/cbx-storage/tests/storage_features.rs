@@ -639,3 +639,48 @@ fn property_validate_group_name_enforces_trim_control_and_length_invariants() {
         );
     }
 }
+
+#[test]
+fn counterexample_reclaim_disk_space_surfaces_busy_wal_checkpoint_while_reader_active() -> TestResult
+{
+    let dir = TempDirGuard::new("wal_checkpoint_busy")?;
+    let db_path = dir.path().join("history.db");
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+    let store = HistoryStore::open(&db_path, blobs)?;
+
+    // Seed an initial clip so WAL exists and a reader snapshot can pin the WAL frame.
+    store
+        .clips()
+        .upsert_item(&make_text_record("seed-wal-clip", 1_700_000_001_000))?;
+
+    // Hold a read transaction on a second SQLite connection to block WAL truncation.
+    let reader = Connection::open(&db_path)?;
+    reader.execute_batch("BEGIN DEFERRED;")?;
+    let _count: i64 = reader.query_row("SELECT COUNT(*) FROM clip_items;", [], |r| r.get(0))?;
+
+    // Write another clip while the reader transaction holds an older WAL snapshot.
+    store
+        .clips()
+        .upsert_item(&make_text_record("second-wal-clip", 1_700_000_002_000))?;
+
+    let busy_outcome = store.reclaim_disk_space()?;
+    assert!(
+        busy_outcome.wal_checkpoint_busy,
+        "reclaim_disk_space must report wal_checkpoint_busy=true while a reader holds a transaction"
+    );
+
+    // Release the read transaction and retry: WAL checkpoint must succeed and truncate cleanly.
+    reader.execute_batch("COMMIT;")?;
+    drop(reader);
+
+    let clear_outcome = store.reclaim_disk_space()?;
+    assert!(
+        !clear_outcome.wal_checkpoint_busy,
+        "reclaim_disk_space must report wal_checkpoint_busy=false once readers finish"
+    );
+    let wal_path = db_path.with_file_name("history.db-wal");
+    let wal_len = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(wal_len, 0, "WAL file must be truncated to 0 bytes");
+
+    Ok(())
+}

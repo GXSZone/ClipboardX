@@ -131,11 +131,40 @@ impl MaintenanceWorkerHandle {
         }
     }
 
+    /// Ensures the maintenance worker thread is running before arming security-critical timers
+    /// such as the 30-second confidential clipboard scrubber, respawning on demand if needed.
+    pub(crate) fn ensure_running(&self) -> Result<(), std::io::Error> {
+        self.ensure_running_with(default_spawn_maintenance_thread)
+    }
+
+    pub(crate) fn ensure_running_with<F>(&self, spawn_worker: F) -> Result<(), std::io::Error>
+    where
+        F: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    {
+        let mut slot = self
+            .tx
+            .lock()
+            .map_err(|_| std::io::Error::other("maintenance worker lock poisoned"))?;
+        if slot.is_some() {
+            return Ok(());
+        }
+        let Some(deps) = self.deps.lock().ok().and_then(|g| g.clone()) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "maintenance worker not attached",
+            ));
+        };
+        let (tx, rx) = mpsc::channel();
+        spawn_event_driven_maintenance_with(deps, rx, spawn_worker)?;
+        *slot = Some(tx);
+        Ok(())
+    }
+
     pub(crate) fn send(&self, signal: MaintenanceSignal) -> bool {
         self.send_with(signal, default_spawn_maintenance_thread)
     }
 
-    fn send_with<F>(&self, signal: MaintenanceSignal, spawn_worker: F) -> bool
+    pub(crate) fn send_with<F>(&self, signal: MaintenanceSignal, spawn_worker: F) -> bool
     where
         F: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
     {
@@ -426,6 +455,57 @@ mod tests {
         // 2. Subsequent ScrubberArmed signal self-heals and spawns the real maintenance thread.
         scrubber.arm("synthetic-secret-token", None);
         assert!(handle.send(MaintenanceSignal::ScrubberArmed));
+        assert!(handle.tx.lock().is_ok_and(|slot| slot.is_some()));
+
+        rt.shutdown_gracefully();
+        rt.engine.shutdown();
+    }
+
+    #[test]
+    fn counterexample_ensure_running_fails_closed_when_maintenance_spawn_keeps_failing() {
+        let _guard = crate::headless_ui_tests::acquire_headless_ui_test_lock();
+        let dir = crate::headless_ui_tests::IsolatedTestDir::new("maint_fail_closed");
+        let Ok(rt) = crate::runtime::AppRuntime::new_for_headless_ui_test(dir.path()) else {
+            return;
+        };
+        let scrubber = ConfidentialClipboardScrubber::new();
+        let (ui_tx, _ui_rx) = mpsc::channel();
+        let deps = MaintenanceDeps {
+            platform: Arc::clone(&rt.platform),
+            engine: rt.engine.clone(),
+            config: Arc::clone(&rt.config),
+            confidential_scrubber: scrubber,
+            data_dir: rt.data_dir.clone(),
+            has_native_wakeup_listener: true,
+            writes_since_prune: Arc::new(AtomicUsize::new(0)),
+            ui_tx,
+            ui_wakeup: Arc::clone(&rt.ui_wakeup),
+        };
+
+        let handle = MaintenanceWorkerHandle::new_unattached();
+        handle.attach_and_start_with(deps, |_task| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "EAGAIN",
+            ))
+        });
+
+        // Persistent EAGAIN: ensure_running_with must return Err so confidential write aborts
+        // before touching the OS clipboard.
+        let blocked = handle.ensure_running_with(|_task| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "EAGAIN",
+            ))
+        });
+        assert!(
+            matches!(blocked, Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock),
+            "persistent spawn failure must reject confidential write precondition"
+        );
+        assert!(handle.tx.lock().is_ok_and(|slot| slot.is_none()));
+
+        // Control: once thread creation recovers, ensure_running succeeds and arms the worker.
+        assert!(handle.ensure_running().is_ok());
         assert!(handle.tx.lock().is_ok_and(|slot| slot.is_some()));
 
         rt.shutdown_gracefully();

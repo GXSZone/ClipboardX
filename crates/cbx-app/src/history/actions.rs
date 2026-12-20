@@ -285,8 +285,17 @@ impl HistoryPanel {
             }
             ContextMenuAction::ClipCopyOcr(ocr_text) => {
                 let payload = ClipboardPayload::Text { plain: ocr_text };
-                let _ = self.runtime.write_clipboard_with_copy_cue(&payload);
-                self.record_copied_feedback("ocr".to_owned(), cx);
+                match self.runtime.write_clipboard_with_copy_cue(&payload) {
+                    Ok(()) => self.record_copied_feedback("ocr".to_owned(), cx),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "copy OCR text to clipboard failed");
+                        self.show_toast(
+                            crate::t!("preview.copy_failed_toast", error = err.to_string())
+                                .into_owned(),
+                            cx,
+                        );
+                    }
+                }
             }
             ContextMenuAction::ClipEditAlias => {
                 self.begin_alias_edit(window, cx);
@@ -975,8 +984,17 @@ impl HistoryPanel {
                     let payload = ClipboardPayload::Text {
                         plain: summary.ocr_text.trim().to_owned(),
                     };
-                    let _ = self.runtime.write_clipboard_with_copy_cue(&payload);
-                    self.record_copied_feedback("ocr".to_owned(), cx);
+                    match self.runtime.write_clipboard_with_copy_cue(&payload) {
+                        Ok(()) => self.record_copied_feedback("ocr".to_owned(), cx),
+                        Err(err) => {
+                            tracing::warn!(error = %err, "shortcut copy OCR text failed");
+                            self.show_toast(
+                                crate::t!("preview.copy_failed_toast", error = err.to_string())
+                                    .into_owned(),
+                                cx,
+                            );
+                        }
+                    }
                 }
                 true
             }

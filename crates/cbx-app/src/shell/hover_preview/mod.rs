@@ -345,7 +345,13 @@ impl HoverPreviewPopupView {
         cx: &mut Context<'_, Self>,
     ) {
         let payload = ClipboardPayload::Text { plain: text };
-        let _ = self.runtime.write_clipboard_with_copy_cue(&payload);
+        if let Err(err) = self.runtime.write_clipboard_with_copy_cue(&payload) {
+            tracing::warn!(error = %err, "hover preview copy to clipboard failed");
+            self.runtime.push_toast(
+                crate::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
+            );
+            return;
+        }
         let key_shared: SharedString = key.into();
         self.copied_feedback = Some((key_shared, Instant::now()));
         cx.notify();

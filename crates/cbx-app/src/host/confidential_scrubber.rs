@@ -71,6 +71,13 @@ impl ConfidentialClipboardScrubber {
         }
     }
 
+    /// Cancels any currently armed confidential clipboard scrub timer.
+    pub(crate) fn disarm(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.pending = None;
+        }
+    }
+
     /// Returns the remaining duration until the armed confidential clipboard secret should be
     /// scrubbed, or `None` when no scrub is currently armed.
     pub(crate) fn time_until_due(&self, now: Instant) -> Option<Duration> {

@@ -72,14 +72,34 @@ impl HistoryStore {
         }
     }
 
-    /// Reclaims freed SQLite pages, truncates the WAL journal, and shrinks SQLite heap memory.
-    pub fn reclaim_disk_space(&self) -> Result<(), StorageError> {
+    /// Reclaims freed SQLite pages, checkpoints and truncates the WAL journal while surfacing
+    /// whether an active reader blocked truncation (`busy != 0`), and shrinks SQLite heap memory.
+    pub fn reclaim_disk_space(&self) -> Result<cbx_model::DiskReclaimOutcome, StorageError> {
         let conn = self.lock_conn()?;
-        conn.execute_batch(
-            "PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;",
-        )
-        .map_err(|err| StorageError::Database(format!("reclaim_disk_space failed: {err}")))?;
-        Ok(())
+        conn.execute_batch("PRAGMA incremental_vacuum;")
+            .map_err(|err| StorageError::Database(format!("incremental_vacuum failed: {err}")))?;
+        let (busy, log_frames, checkpointed_frames): (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|err| {
+                StorageError::Database(format!("wal_checkpoint(TRUNCATE) failed: {err}"))
+            })?;
+        conn.execute_batch("PRAGMA shrink_memory;")
+            .map_err(|err| StorageError::Database(format!("shrink_memory failed: {err}")))?;
+        let outcome = cbx_model::DiskReclaimOutcome {
+            wal_checkpoint_busy: busy != 0,
+            wal_log_frames: u64::try_from(log_frames.max(0)).unwrap_or(0),
+            wal_checkpointed_frames: u64::try_from(checkpointed_frames.max(0)).unwrap_or(0),
+        };
+        if outcome.wal_checkpoint_busy {
+            tracing::warn!(
+                wal_log_frames = outcome.wal_log_frames,
+                wal_checkpointed_frames = outcome.wal_checkpointed_frames,
+                "SQLite WAL truncation blocked by active reader transaction"
+            );
+        }
+        Ok(outcome)
     }
 }
 

@@ -346,9 +346,17 @@ impl HistoryPanel {
         else {
             return;
         };
-        let _ = self
+        if let Err(err) = self
             .runtime
-            .write_clipboard_with_copy_cue(&ClipboardPayload::Text { plain: url });
+            .write_clipboard_with_copy_cue(&ClipboardPayload::Text { plain: url })
+        {
+            tracing::warn!(error = %err, "copy LAN drop URL to clipboard failed");
+            self.show_toast(
+                crate::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
+                cx,
+            );
+            return;
+        }
         if let Some(st) = self.lan_drop.as_mut() {
             st.url_copied_at = Some(Instant::now());
         }
