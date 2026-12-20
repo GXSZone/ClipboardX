@@ -5,7 +5,8 @@
 use std::rc::Rc;
 
 use cbx_model::{
-    AppConfig, CapabilityState, CapsuleExpandTrigger, WindowBlurBehavior, WindowPopupPosition,
+    AppConfig, CapabilityState, CapsuleExpandTrigger, LayoutSpec, WindowBlurBehavior,
+    WindowPopupPosition,
 };
 use cbx_ui_primitives::ThemePalette;
 use gpui_kit::prelude::*;
@@ -15,8 +16,9 @@ use crate::platform_bridge::ui_weight_bold;
 
 use super::SettingsView;
 use super::shared::{
-    SegmentClickHandler, SegmentedTrackSpec, SettingsTypography, bento_horizontal_card, sec_head,
-    segmented_track_bar, spx, two_col_row, vertical_seg_subcard,
+    SegmentClickHandler, SegmentedTrackSpec, SettingsTitleStyle, SettingsTypography,
+    bento_horizontal_card, bento_subcard, sec_head, segmented_track_bar, spx, title_subtitle_stack,
+    two_col_row, vertical_seg_subcard,
 };
 
 impl SettingsView {
@@ -49,39 +51,69 @@ impl SettingsView {
 
         let popup_spec = SegmentedTrackSpec {
             pill_pad_y: 3.5,
-            pill_pad_x: 7.0,
-            ..SegmentedTrackSpec::settings_compact(s)
+            pill_pad_x: 6.0,
+            ..SegmentedTrackSpec::settings_full_width(s)
         };
-        let popup_pos_card = bento_horizontal_card(
-            &crate::t!("settings.general.popup_position"),
-            None,
-            Some(&popup_sub),
-            self.config_enum_segmented(
-                "popup-pos-seg",
-                popup_spec,
-                bold,
-                palette,
-                cfg.portable.popup_position,
-                WindowPopupPosition::ALL.iter().copied().map(|pos| {
-                    let label = match pos {
-                        WindowPopupPosition::FollowCaret => {
-                            crate::t!("settings.general.pos_caret_short").into_owned()
-                        }
-                        WindowPopupPosition::RememberLast => {
-                            crate::t!("settings.general.pos_remember_short").into_owned()
-                        }
-                        _ => crate::t!(pos.i18n_key()).into_owned(),
-                    };
-                    (label, pos)
-                }),
-                |c, pos| c.portable.popup_position = pos,
-                cx,
-            ),
+        let popup_track = self.config_enum_segmented(
+            "popup-pos-seg",
+            popup_spec,
+            bold,
+            palette,
+            cfg.portable.popup_position,
+            WindowPopupPosition::ALL.iter().copied().map(|pos| {
+                let label = match pos {
+                    WindowPopupPosition::FollowCaret => {
+                        crate::t!("settings.general.pos_caret_short").into_owned()
+                    }
+                    WindowPopupPosition::RememberLast => {
+                        crate::t!("settings.general.pos_remember_short").into_owned()
+                    }
+                    _ => crate::t!(pos.i18n_key()).into_owned(),
+                };
+                (label, pos)
+            }),
+            |c, pos| c.portable.popup_position = pos,
+            cx,
+        );
+        let popup_pos_card = bento_subcard(
             SettingsTypography::CARD_PAD_Y,
             12.0,
-            11.0,
+            7.0,
+            LayoutSpec::SETTINGS_CARD_RADIUS,
             s,
             palette,
+        )
+        .debug_selector(|| "popup-pos-card".to_owned())
+        .child(title_subtitle_stack(
+            crate::t!("settings.general.popup_position").into_owned(),
+            Some(popup_sub),
+            SettingsTitleStyle::Card,
+            true,
+            s,
+            palette,
+        ))
+        .child(popup_track)
+        .into_any_element();
+
+        let follow_locked_by_cursor_mode =
+            cfg.portable.popup_position == WindowPopupPosition::FollowCursor;
+        let follow_monitor_enabled =
+            follow_locked_by_cursor_mode || cfg.portable.follow_cursor_monitor;
+        let follow_monitor_sub = if follow_locked_by_cursor_mode {
+            crate::t!("settings.general.follow_cursor_monitor_locked_sub")
+        } else {
+            crate::t!("settings.general.follow_cursor_monitor_sub")
+        };
+        let follow_monitor_card = self.config_switch_card(
+            "toggle-follow-cursor-monitor",
+            &crate::t!("settings.general.follow_cursor_monitor"),
+            &follow_monitor_sub,
+            follow_monitor_enabled,
+            follow_locked_by_cursor_mode,
+            s,
+            palette,
+            cx,
+            |c| c.portable.follow_cursor_monitor = !c.portable.follow_cursor_monitor,
         );
 
         let full_seg_spec = SegmentedTrackSpec {
@@ -291,6 +323,7 @@ impl SettingsView {
                 palette,
             ))
             .child(popup_pos_card)
+            .child(follow_monitor_card)
             .child(win_seg_row)
             .child(delay_card)
             .child(win_sw_row)
@@ -312,6 +345,17 @@ fn format_collapse_delay_label(ms: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
+    use cbx_model::SettingsTab;
+    use gpui_kit::{AppContext, Modifiers, TestAppContext, VisualTestContext, px, size};
+
+    use crate::headless_ui_tests::{
+        IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime, click_debug_selector,
+        redraw_headless,
+    };
+    use crate::shell::AppWorkspaceView;
+
     use super::*;
 
     #[test]
@@ -322,5 +366,95 @@ mod tests {
             .map(format_collapse_delay_label)
             .collect();
         assert_eq!(labels, vec!["0ms", "650ms", "1000ms", "2000ms"]);
+    }
+
+    #[gpui_kit::test]
+    fn window_sticker_settings_switches_screen_center_and_follow_cursor_monitor(
+        cx: &mut TestAppContext,
+    ) {
+        let _serial_guard = acquire_headless_ui_test_lock();
+        let dir = IsolatedTestDir::new("window_sticker_popup_monitor");
+        let Some(runtime) = build_test_runtime(&dir) else {
+            return;
+        };
+
+        cx.update(gpui_kit::init);
+        let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+            Rc::new(RefCell::new(None));
+        let ws_capture = Rc::clone(&ws_slot);
+        let rt = Rc::clone(&runtime);
+        let handle = cx.open_window(size(px(820.0), px(560.0)), move |window, cx| {
+            let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+            *ws_capture.borrow_mut() = Some(view.clone());
+            cbx_ui_primitives::BorderlessWindowRoot::new(view, window, cx)
+        });
+        let Some(workspace) = ws_slot.borrow_mut().take() else {
+            return;
+        };
+
+        let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+        vcx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_settings(Some(SettingsTab::WindowSticker), window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+
+        // All five popup-position segments (`AutoEdge`, `ScreenCenter`, `FollowCursor`,
+        // `FollowCaret`, `RememberLast`) and the `follow_cursor_monitor` switch render cleanly.
+        for sel in [
+            "popup-pos-seg-0",
+            "popup-pos-seg-1",
+            "popup-pos-seg-2",
+            "popup-pos-seg-3",
+            "popup-pos-seg-4",
+        ] {
+            assert!(
+                vcx.debug_bounds(sel).is_some(),
+                "missing popup position pill `{sel}`"
+            );
+        }
+        assert!(vcx.debug_bounds("toggle-follow-cursor-monitor").is_some());
+        assert_eq!(
+            runtime.snapshot_config().portable.popup_position,
+            WindowPopupPosition::AutoEdge
+        );
+        assert!(runtime.snapshot_config().portable.follow_cursor_monitor);
+
+        // Select `ScreenCenter` (`popup-pos-seg-1`) and verify config updates.
+        click_debug_selector(&mut vcx, "popup-pos-seg-1", Modifiers::none());
+        redraw_headless(&mut vcx);
+        assert_eq!(
+            runtime.snapshot_config().portable.popup_position,
+            WindowPopupPosition::ScreenCenter
+        );
+
+        // Toggle `follow_cursor_monitor` off and verify user intent is persisted.
+        click_debug_selector(&mut vcx, "toggle-follow-cursor-monitor", Modifiers::none());
+        redraw_headless(&mut vcx);
+        assert!(!runtime.snapshot_config().portable.follow_cursor_monitor);
+
+        // Switching to `FollowCursor` (`popup-pos-seg-2`) locks the toggle visually without
+        // overwriting the user's explicit `follow_cursor_monitor = false` preference.
+        click_debug_selector(&mut vcx, "popup-pos-seg-2", Modifiers::none());
+        redraw_headless(&mut vcx);
+        assert_eq!(
+            runtime.snapshot_config().portable.popup_position,
+            WindowPopupPosition::FollowCursor
+        );
+        click_debug_selector(&mut vcx, "toggle-follow-cursor-monitor", Modifiers::none());
+        redraw_headless(&mut vcx);
+        assert!(!runtime.snapshot_config().portable.follow_cursor_monitor);
+
+        // Switching back to `ScreenCenter` and re-enabling `follow_cursor_monitor` restores `true`.
+        click_debug_selector(&mut vcx, "popup-pos-seg-1", Modifiers::none());
+        redraw_headless(&mut vcx);
+        click_debug_selector(&mut vcx, "toggle-follow-cursor-monitor", Modifiers::none());
+        redraw_headless(&mut vcx);
+        assert!(runtime.snapshot_config().portable.follow_cursor_monitor);
+
+        runtime.shutdown_gracefully();
+        runtime.engine.shutdown();
     }
 }

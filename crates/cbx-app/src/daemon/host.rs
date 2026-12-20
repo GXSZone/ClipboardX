@@ -1078,6 +1078,23 @@ pub fn run_thin_daemon(
                                 reloaded.normalize_legacy_fields();
                                 shared_config.store(Arc::new(reloaded));
                             }
+                            if show_native_capsule && let Some((bx, by, _, _)) = capsule_bounds {
+                                let mut window = config_store
+                                    .load_window_state()
+                                    .unwrap_or_else(|_| shared_config.load().window.clone());
+                                if window.remembered_capsule_origin != Some((bx, by)) {
+                                    window.remembered_capsule_origin = Some((bx, by));
+                                    let mut updated = (**shared_config.load()).clone();
+                                    updated.window = window.clone();
+                                    shared_config.store(Arc::new(updated));
+                                    if let Err(err) = config_store.save_window_state(&window) {
+                                        tracing::warn!(
+                                            error = %err,
+                                            "failed to persist handed-off native capsule origin"
+                                        );
+                                    }
+                                }
+                            }
                             let cfg_now = shared_config.load();
                             let handoff_res = capsule_host.accept_standby_handoff(
                                 show_native_capsule,

@@ -68,6 +68,7 @@ pub enum WindowBlurBehavior {
 pub enum WindowPopupPosition {
     #[default]
     AutoEdge,
+    ScreenCenter,
     FollowCursor,
     FollowCaret,
     RememberLast,
@@ -76,6 +77,7 @@ pub enum WindowPopupPosition {
 impl WindowPopupPosition {
     pub const ALL: &'static [Self] = &[
         Self::AutoEdge,
+        Self::ScreenCenter,
         Self::FollowCursor,
         Self::FollowCaret,
         Self::RememberLast,
@@ -84,6 +86,7 @@ impl WindowPopupPosition {
     pub const fn i18n_key(self) -> &'static str {
         match self {
             Self::AutoEdge => "settings.general.popup_pos_edge",
+            Self::ScreenCenter => "settings.general.popup_pos_center",
             Self::FollowCursor => "settings.general.popup_pos_cursor",
             Self::FollowCaret => "settings.general.popup_pos_caret",
             Self::RememberLast => "settings.general.popup_pos_remember",
@@ -93,6 +96,7 @@ impl WindowPopupPosition {
     pub const fn desc_i18n_key(self) -> &'static str {
         match self {
             Self::AutoEdge => "settings.general.popup_pos_edge_sub",
+            Self::ScreenCenter => "settings.general.popup_pos_center_sub",
             Self::FollowCursor => "settings.general.popup_pos_cursor_sub",
             Self::FollowCaret => "settings.general.popup_pos_caret_sub",
             Self::RememberLast => "settings.general.popup_pos_remember_sub",
@@ -535,6 +539,8 @@ pub struct PortablePreferences {
     pub blur_behavior: WindowBlurBehavior,
     pub popup_position: WindowPopupPosition,
     #[serde(default = "default_true")]
+    pub follow_cursor_monitor: bool,
+    #[serde(default = "default_true")]
     pub pin_double_click_close: bool,
     #[serde(default = "default_true")]
     pub pin_hide_panel_after_pin: bool,
@@ -627,6 +633,7 @@ impl PortablePreferences {
             move_to_top_on_use: true,
             blur_behavior: WindowBlurBehavior::DockRightCapsule,
             popup_position: WindowPopupPosition::AutoEdge,
+            follow_cursor_monitor: true,
             pin_double_click_close: true,
             pin_hide_panel_after_pin: true,
             pin_default_opacity_percent: 100,

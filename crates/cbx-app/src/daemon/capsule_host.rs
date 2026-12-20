@@ -53,6 +53,74 @@ pub(crate) fn should_show_native_standby_capsule(
         && !hidden_for_fullscreen
 }
 
+/// Classifies handed-off physical capsule `bounds = (x, y, w, h)` inside `work` into an updated
+/// [`CapsulePlacement`] so `NativeCapsuleHost.placement` tracks the destination monitor after a
+/// cross-monitor standby handoff instead of retaining stale coordinates from a previous screen.
+pub(crate) fn reconcile_placement_from_handoff_bounds(
+    bounds: (i32, i32, i32, i32),
+    work: ScreenRect,
+    auto_edge_snap: bool,
+    scale: f32,
+) -> CapsulePlacement {
+    let (bx, by, bw, bh) = bounds;
+    let safe_scale = if scale.is_finite() {
+        scale.max(0.5)
+    } else {
+        1.0
+    };
+    let phys_margin = (CAPSULE_DOCK_MARGIN_LOGICAL * safe_scale).round() as i32;
+    let snap_threshold = if auto_edge_snap {
+        (CAPSULE_SNAP_THRESHOLD_LOGICAL * safe_scale).round() as i32
+    } else {
+        0
+    };
+    let cur_rect = ScreenRect::new(
+        bx,
+        by,
+        bx.saturating_add(bw.max(1)),
+        by.saturating_add(bh.max(1)),
+    );
+    compute_capsule_snap_after_drag_with_velocity(
+        cur_rect,
+        work,
+        phys_margin,
+        snap_threshold,
+        safe_scale,
+        (0.0, 0.0),
+    )
+    .placement
+}
+
+/// Resolves the physical capsule bounds `(x, y, w, h)` and normalized [`CapsulePlacement`] for
+/// native standby rendering, preserving exact `handoff_bounds` whenever its monitor remains online
+/// and falling back to resting placement inside `fallback_work` only when absent or unplugged.
+pub(crate) fn resolve_native_capsule_bounds(
+    handoff_bounds: Option<(i32, i32, i32, i32)>,
+    placement: CapsulePlacement,
+    online_monitors: &[(i32, i32, i32, i32)],
+    fallback_work: ScreenRect,
+    fallback_scale: f32,
+) -> ((i32, i32, i32, i32), CapsulePlacement) {
+    if let Some(bounds @ (bx, by, bw, bh)) = handoff_bounds {
+        let cx = bx.saturating_add(bw / 2);
+        let cy = by.saturating_add(bh / 2);
+        let handoff_online = online_monitors.is_empty()
+            || cbx_model::select_work_area_for_point(online_monitors, cx, cy).is_some();
+        if handoff_online {
+            return (bounds, placement);
+        }
+    }
+    let safe_scale = if fallback_scale.is_finite() {
+        fallback_scale.max(0.5)
+    } else {
+        1.0
+    };
+    let phys_margin = (CAPSULE_DOCK_MARGIN_LOGICAL * safe_scale).round() as i32;
+    let (x, y, w, h, updated) =
+        compute_resting_capsule_bounds(fallback_work, placement, phys_margin, safe_scale);
+    ((x, y, w, h), updated)
+}
+
 /// Computes the concrete [`NativeCapsuleStyle`] matching `cbx-shell-fsm`'s resting capsule bounds
 /// (or exact handoff coordinates received from the exiting ephemeral UI worker).
 fn build_capsule_style_from_state(
@@ -240,8 +308,23 @@ impl NativeCapsuleHost {
             return Err("native standby capsule controller is unavailable".to_owned());
         }
         self.last_dark_hint = Some(is_dark);
-        if let Some(bounds) = capsule_bounds {
+        if let Some(bounds @ (bx, by, bw, bh)) = capsule_bounds {
             self.handoff_bounds = Some(bounds);
+            let cx = bx.saturating_add(bw / 2);
+            let cy = by.saturating_add(bh / 2);
+            if let Some(work_tuple) = platform.display.monitor_work_area_at(cx, cy) {
+                let scale = platform
+                    .display
+                    .monitor_scale_factor_at(cx, cy)
+                    .unwrap_or(1.0)
+                    .max(0.5);
+                self.placement = reconcile_placement_from_handoff_bounds(
+                    bounds,
+                    ScreenRect::from_tuple(work_tuple),
+                    cfg.portable.auto_edge_snap,
+                    scale,
+                );
+            }
         }
         self.worker_panel_active = !show_native_capsule;
         self.sync_visuals(platform, cfg, caps);
@@ -461,24 +544,27 @@ impl NativeCapsuleHost {
     }
 
     fn resolve_bounds(&mut self, platform: &PlatformBundle) -> (i32, i32, i32, i32) {
-        if let Some(bounds) = self.handoff_bounds {
-            return bounds;
-        }
-        let work_tuple = platform
+        let online_monitors = platform.display.all_monitor_work_areas();
+        let fallback_tuple = platform
             .display
             .cursor_monitor_work_area()
+            .or_else(|| online_monitors.first().copied())
             .unwrap_or((0, 0, 1440, 900));
-        let work = ScreenRect::from_tuple(work_tuple);
-        let scale = platform
+        let fallback_work = ScreenRect::from_tuple(fallback_tuple);
+        let fallback_scale = platform
             .display
-            .monitor_scale_factor_at(work.center_x(), work.center_y())
+            .monitor_scale_factor_at(fallback_work.center_x(), fallback_work.center_y())
             .unwrap_or(1.0)
             .max(0.5);
-        let phys_margin = (CAPSULE_DOCK_MARGIN_LOGICAL * scale).round() as i32;
-        let (x, y, w, h, updated) =
-            compute_resting_capsule_bounds(work, self.placement, phys_margin, scale);
+        let (bounds, updated) = resolve_native_capsule_bounds(
+            self.handoff_bounds,
+            self.placement,
+            &online_monitors,
+            fallback_work,
+            fallback_scale,
+        );
         self.placement = updated;
-        (x, y, w, h)
+        bounds
     }
 
     fn sync_visuals(
@@ -555,5 +641,145 @@ mod tests {
         assert!(resolve_native_capsule_is_dark(&cfg, Some(true)));
         assert!(!resolve_native_capsule_is_dark(&cfg, Some(false)));
         assert!(!resolve_native_capsule_is_dark(&cfg, None));
+    }
+
+    #[test]
+    fn counterexample_standby_handoff_keeps_native_capsule_on_new_monitor_instead_of_old_screen() {
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingCapsuleController {
+            synced: Arc<Mutex<Vec<NativeCapsuleStyle>>>,
+        }
+
+        impl NativeCapsuleController for RecordingCapsuleController {
+            fn sync(&mut self, style: &NativeCapsuleStyle) {
+                if let Ok(mut guard) = self.synced.lock() {
+                    guard.push(style.clone());
+                }
+            }
+
+            fn poll_event(&mut self) -> Option<NativeCapsuleEvent> {
+                None
+            }
+
+            fn trigger_capture_pulse(&mut self) {}
+        }
+
+        struct StubDualDisplay {
+            screen_a: (i32, i32, i32, i32),
+            screen_b: (i32, i32, i32, i32),
+            cursor: (i32, i32),
+        }
+
+        impl cbx_platform::DisplayBackend for StubDualDisplay {
+            fn cursor_screen_pos(&self) -> Option<(i32, i32)> {
+                Some(self.cursor)
+            }
+
+            fn main_window_monitor_work_area(&self) -> Option<(i32, i32, i32, i32)> {
+                None
+            }
+
+            fn monitor_work_area_at(
+                &self,
+                phys_x: i32,
+                phys_y: i32,
+            ) -> Option<(i32, i32, i32, i32)> {
+                cbx_model::select_work_area_for_point(
+                    &[self.screen_a, self.screen_b],
+                    phys_x,
+                    phys_y,
+                )
+            }
+
+            fn monitor_scale_factor_at(&self, phys_x: i32, _phys_y: i32) -> Option<f32> {
+                Some(if phys_x < self.screen_b.0 { 2.0 } else { 1.0 })
+            }
+
+            fn all_monitor_work_areas(&self) -> Vec<(i32, i32, i32, i32)> {
+                vec![self.screen_a, self.screen_b]
+            }
+        }
+
+        let screen_a = (0, 0, 1920, 1080);
+        let screen_b = (1920, -540, 3840, 540);
+        let mut platform = PlatformBundle::detect();
+        platform.display = Arc::new(StubDualDisplay {
+            screen_a,
+            screen_b,
+            cursor: (2600, 0),
+        });
+        let caps = PlatformCapabilities::macos_cocoa(true);
+        let mut cfg = AppConfig::default();
+        cfg.portable.blur_behavior = WindowBlurBehavior::DockRightCapsule;
+        cfg.window.remembered_capsule_origin = Some((1872, 511));
+
+        let synced = Arc::new(Mutex::new(Vec::new()));
+        let mut host = NativeCapsuleHost {
+            controller: Some(Box::new(RecordingCapsuleController {
+                synced: Arc::clone(&synced),
+            })),
+            placement: CapsulePlacement::Docked {
+                edge: cbx_shell_fsm::DockEdge::Right,
+                anchor_center: Some(540),
+            },
+            handoff_bounds: Some((1872, 511, 38, 58)),
+            last_dark_hint: None,
+            worker_panel_active: true,
+            hidden_for_fullscreen: false,
+            queue_remaining: 0,
+            paused: false,
+            dragging: false,
+            drag_velocity: DragVelocityTracker::new(),
+            last_fullscreen_check: Instant::now(),
+            mouse_hold_fsm: MouseHoldTriggerFsm::new(),
+            mouse_hold_epoch: Instant::now(),
+        };
+
+        // Ephemeral UI worker summoned on Monitor B collapses in-place and hands off Monitor B bounds.
+        let bounds_on_b = (3840 - 38 - 10, -29, 38, 58);
+        assert!(
+            host.accept_standby_handoff(true, Some(bounds_on_b), true, &platform, &cfg, &caps)
+                .is_ok()
+        );
+        host.on_worker_exited(&platform, &cfg, &caps);
+        host.on_config_reloaded(&platform, &cfg, &caps);
+
+        let last_style = synced.lock().ok().and_then(|v| v.last().cloned());
+        assert!(last_style.is_some());
+        if let Some(style) = last_style {
+            assert!(style.visible);
+            assert_eq!(
+                (
+                    style.visual_x,
+                    style.visual_y,
+                    style.visual_w,
+                    style.visual_h
+                ),
+                bounds_on_b,
+                "native standby capsule must stay on Monitor B after handoff and exit instead of snapping back to Monitor A"
+            );
+        }
+        assert!(
+            matches!(
+                host.placement,
+                CapsulePlacement::Docked {
+                    edge: cbx_shell_fsm::DockEdge::Right,
+                    anchor_center: Some(0),
+                }
+            ),
+            "reconciled placement must track Monitor B's anchor instead of stale Monitor A coordinates: {:?}",
+            host.placement
+        );
+
+        // Even when handoff bounds are absent later, the reconciled placement resolves on Monitor B.
+        let (resolved_after_clear, _) = resolve_native_capsule_bounds(
+            None,
+            host.placement,
+            &[screen_a, screen_b],
+            ScreenRect::from_tuple(screen_b),
+            1.0,
+        );
+        assert_eq!(resolved_after_clear, bounds_on_b);
     }
 }

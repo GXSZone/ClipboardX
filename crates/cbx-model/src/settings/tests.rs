@@ -476,3 +476,35 @@ fn property_apply_ui_scale_percent_keeps_dimensions_bounded_and_monotone() {
         }
     }
 }
+
+#[test]
+fn screen_center_popup_position_and_follow_cursor_monitor_roundtrip_and_preserve_user_choice() {
+    assert_eq!(WindowPopupPosition::ALL.len(), 5);
+    assert!(WindowPopupPosition::ALL.contains(&WindowPopupPosition::ScreenCenter));
+    for os in [OsKind::Windows, OsKind::MacOs, OsKind::Linux] {
+        let cfg = AppConfig::default_for_os(os);
+        assert!(cfg.portable.follow_cursor_monitor);
+        assert_eq!(cfg.portable.popup_position, WindowPopupPosition::AutoEdge);
+    }
+    // Legacy TOML without `follow_cursor_monitor` defaults to `true`.
+    let legacy: AppConfig =
+        toml::from_str("popup_position = \"remember_last\"").unwrap_or_default();
+    assert_eq!(
+        legacy.portable.popup_position,
+        WindowPopupPosition::RememberLast
+    );
+    assert!(legacy.portable.follow_cursor_monitor);
+
+    // Explicit user configuration roundtrips cleanly and survives legacy normalization.
+    let custom_toml = "popup_position = \"screen_center\"\nfollow_cursor_monitor = false\n";
+    let mut custom: AppConfig = toml::from_str(custom_toml).unwrap_or_default();
+    custom.normalize_legacy_fields();
+    assert_eq!(
+        custom.portable.popup_position,
+        WindowPopupPosition::ScreenCenter
+    );
+    assert!(!custom.portable.follow_cursor_monitor);
+    let serialized = toml::to_string(&custom).unwrap_or_default();
+    assert!(serialized.contains("popup_position = \"screen_center\""));
+    assert!(serialized.contains("follow_cursor_monitor = false"));
+}

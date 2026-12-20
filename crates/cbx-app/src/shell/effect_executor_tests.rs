@@ -37,6 +37,7 @@ fn initial_popup_and_tray_bounds_include_active_shadow_padding() {
     let placement = resolve_popup_physical_placement(
         TargetMonitorInput {
             mode: WindowPopupPosition::AutoEdge,
+            follow_cursor_monitor: true,
             cursor_pos: Some((1000, 800)),
             cursor_work_area: work,
             caret_rect: None,
@@ -82,6 +83,7 @@ fn remember_last_across_mixed_dpi_monitors_preserves_full_logical_bounds() {
     let placement = resolve_popup_physical_placement(
         TargetMonitorInput {
             mode: WindowPopupPosition::RememberLast,
+            follow_cursor_monitor: false,
             cursor_pos: Some((4500, 500)),
             cursor_work_area: Some(screen_b_100),
             caret_rect: None,
@@ -339,4 +341,87 @@ fn property_dual_pane_min_visual_width_protects_right_preview_across_all_slim_wi
             "dual min width {min_dual} must keep at least 260px beyond slim width {slim_w}"
         );
     }
+}
+
+struct StubDualMonitorDisplay {
+    cursor: Option<(i32, i32)>,
+    main_win_work: Option<(i32, i32, i32, i32)>,
+    screen_a: (i32, i32, i32, i32),
+    screen_b: (i32, i32, i32, i32),
+}
+
+impl cbx_platform::DisplayBackend for StubDualMonitorDisplay {
+    fn cursor_screen_pos(&self) -> Option<(i32, i32)> {
+        self.cursor
+    }
+
+    fn main_window_monitor_work_area(&self) -> Option<(i32, i32, i32, i32)> {
+        self.main_win_work
+    }
+
+    fn monitor_work_area_at(&self, phys_x: i32, phys_y: i32) -> Option<(i32, i32, i32, i32)> {
+        cbx_model::select_work_area_for_point(&[self.screen_a, self.screen_b], phys_x, phys_y)
+    }
+
+    fn monitor_scale_factor_at(&self, phys_x: i32, _phys_y: i32) -> Option<f32> {
+        Some(if phys_x < self.screen_b.0 { 2.0 } else { 1.0 })
+    }
+
+    fn all_monitor_work_areas(&self) -> Vec<(i32, i32, i32, i32)> {
+        vec![self.screen_a, self.screen_b]
+    }
+}
+
+#[test]
+fn cross_monitor_cursor_summon_and_screen_center_follow_active_mouse_display() {
+    let screen_a = (0, 0, 3840, 2080); // 200% DPI
+    let screen_b = (3840, 0, 5760, 1040); // 100% DPI
+    let mut platform = PlatformBundle::detect();
+    platform.display = Arc::new(StubDualMonitorDisplay {
+        cursor: Some((4500, 500)),
+        main_win_work: Some(screen_a),
+        screen_a,
+        screen_b,
+    });
+
+    assert!(is_cross_monitor_cursor_summon(&platform, true));
+    assert!(!is_cross_monitor_cursor_summon(&platform, false));
+
+    // Hotkey summon in `ScreenCenter` with `follow_cursor_monitor = true` opens centered on
+    // Monitor B (`screen_b`, 100% DPI), whereas `false` stays centered on Monitor A (`screen_a`, 200% DPI).
+    let on_cursor_mon = resolve_panel_placement_with_platform(
+        &platform,
+        WindowPopupPosition::ScreenCenter,
+        true,
+        None,
+        336.0,
+        440.0,
+        None,
+        2.0,
+        None,
+    );
+    assert_eq!(on_cursor_mon.target_work_area, Some(screen_b));
+    assert_eq!(on_cursor_mon.scale, 1.0);
+    assert_eq!(
+        on_cursor_mon.visual_origin,
+        Some((3840 + (1920 - 336) / 2, (1040 - 440) / 2))
+    );
+
+    let on_current_mon = resolve_panel_placement_with_platform(
+        &platform,
+        WindowPopupPosition::ScreenCenter,
+        false,
+        None,
+        336.0,
+        440.0,
+        None,
+        2.0,
+        None,
+    );
+    assert_eq!(on_current_mon.target_work_area, Some(screen_a));
+    assert_eq!(on_current_mon.scale, 2.0);
+    assert_eq!(
+        on_current_mon.visual_origin,
+        Some(((3840 - 672) / 2, (2080 - 880) / 2))
+    );
 }

@@ -670,6 +670,124 @@ pub fn compute_resting_capsule_bounds(
     (cap_x, cap_y, phys_cap_w, phys_cap_h, updated_placement)
 }
 
+fn map_coord_across_spans(
+    val: i32,
+    src_start: i32,
+    src_end: i32,
+    dst_start: i32,
+    dst_end: i32,
+) -> i32 {
+    let src_span = i64::from(src_end) - i64::from(src_start);
+    let dst_span = i64::from(dst_end) - i64::from(dst_start);
+    if src_span <= 0 || dst_span <= 0 {
+        return dst_start.saturating_add((dst_span.max(0) / 2) as i32);
+    }
+    let clamped = i64::from(val).clamp(i64::from(src_start), i64::from(src_end));
+    let ratio = (clamped - i64::from(src_start)) as f64 / src_span as f64;
+    (i64::from(dst_start) + (ratio * dst_span as f64).round() as i64)
+        .clamp(i64::from(dst_start), i64::from(dst_end)) as i32
+}
+
+/// Migrates `placement` from `prev_work` onto `next_work` at `scale`, returning the resting
+/// physical capsule rectangle on `next_work` alongside the updated [`CapsulePlacement`] so
+/// cross-monitor hotkey summons preserve the user's docked edge or relative free position without
+/// snapping to corners or bouncing back to the previous display on collapse.
+pub fn migrate_capsule_placement_to_monitor(
+    placement: CapsulePlacement,
+    prev_work: Option<ScreenRect>,
+    next_work: ScreenRect,
+    phys_cap_margin: i32,
+    scale: f32,
+) -> (ScreenRect, CapsulePlacement) {
+    let translated = match placement {
+        CapsulePlacement::Docked {
+            edge: edge @ (DockEdge::Left | DockEdge::Right),
+            anchor_center,
+        } => {
+            let next_anchor = match (anchor_center, prev_work) {
+                (Some(ac), Some(pw)) => Some(map_coord_across_spans(
+                    ac,
+                    pw.top,
+                    pw.bottom,
+                    next_work.top,
+                    next_work.bottom,
+                )),
+                _ => None,
+            };
+            CapsulePlacement::Docked {
+                edge,
+                anchor_center: next_anchor,
+            }
+        }
+        CapsulePlacement::Docked {
+            edge: DockEdge::Top,
+            anchor_center,
+        } => {
+            let next_anchor = match (anchor_center, prev_work) {
+                (Some(ac), Some(pw)) => Some(map_coord_across_spans(
+                    ac,
+                    pw.left,
+                    pw.right,
+                    next_work.left,
+                    next_work.right,
+                )),
+                _ => None,
+            };
+            CapsulePlacement::Docked {
+                edge: DockEdge::Top,
+                anchor_center: next_anchor,
+            }
+        }
+        CapsulePlacement::Free { vis_x, vis_y } => {
+            let (phys_cap_w, phys_cap_h) = placement.capsule_physical_size(scale);
+            let (nx, ny) = if let Some(pw) = prev_work {
+                (
+                    map_coord_across_spans(
+                        vis_x,
+                        pw.left,
+                        pw.right.saturating_sub(phys_cap_w).max(pw.left),
+                        next_work.left,
+                        next_work
+                            .right
+                            .saturating_sub(phys_cap_w)
+                            .max(next_work.left),
+                    ),
+                    map_coord_across_spans(
+                        vis_y,
+                        pw.top,
+                        pw.bottom.saturating_sub(phys_cap_h).max(pw.top),
+                        next_work.top,
+                        next_work
+                            .bottom
+                            .saturating_sub(phys_cap_h)
+                            .max(next_work.top),
+                    ),
+                )
+            } else {
+                (
+                    next_work.center_x().saturating_sub(phys_cap_w / 2),
+                    next_work.center_y().saturating_sub(phys_cap_h / 2),
+                )
+            };
+            CapsulePlacement::Free {
+                vis_x: nx,
+                vis_y: ny,
+            }
+        }
+    };
+    let (cap_x, cap_y, phys_w, phys_h, updated) =
+        compute_resting_capsule_bounds(next_work, translated, phys_cap_margin, scale);
+    (
+        ScreenRect::new(
+            cap_x,
+            cap_y,
+            cap_x.saturating_add(phys_w),
+            cap_y.saturating_add(phys_h),
+        ),
+        updated,
+    )
+}
+
 /// Computes the exact collapse trajectory from `panel_rect` into the mini-capsule across
 /// `Left`, `Right`, `Top`, and `Free` placements: collapses in-place whenever the target capsule
 /// lies inside the panel bounds, or glides the OS window smoothly when folding a distant panel.
@@ -1004,6 +1122,77 @@ mod tests {
             CapsulePlacement::Free {
                 vis_x: 0,
                 vis_y: 1040 - 58,
+            }
+        );
+    }
+
+    #[test]
+    fn cross_monitor_capsule_migration_preserves_edge_and_proportional_anchor_without_corner_clamping()
+     {
+        let screen_a = ScreenRect::new(0, 0, 1920, 1080);
+        let screen_b_above_right = ScreenRect::new(1920, -1080, 3840, 0);
+
+        let top_on_a = CapsulePlacement::Docked {
+            edge: DockEdge::Top,
+            anchor_center: Some(960),
+        };
+        let (top_rect_b, top_place_b) = migrate_capsule_placement_to_monitor(
+            top_on_a,
+            Some(screen_a),
+            screen_b_above_right,
+            10,
+            1.0,
+        );
+        assert_eq!(top_rect_b.top, -1070);
+        assert_eq!(top_rect_b.center_x(), 1920 + 960);
+        assert!(matches!(
+            top_place_b,
+            CapsulePlacement::Docked {
+                edge: DockEdge::Top,
+                anchor_center: Some(2880),
+            }
+        ));
+
+        let right_on_a = CapsulePlacement::Docked {
+            edge: DockEdge::Right,
+            anchor_center: Some(540),
+        };
+        let (right_rect_b, right_place_b) = migrate_capsule_placement_to_monitor(
+            right_on_a,
+            Some(screen_a),
+            screen_b_above_right,
+            10,
+            1.0,
+        );
+        assert_eq!(right_rect_b.left, 3840 - 38 - 10);
+        assert_eq!(right_rect_b.center_y(), -540);
+        assert!(matches!(
+            right_place_b,
+            CapsulePlacement::Docked {
+                edge: DockEdge::Right,
+                anchor_center: Some(-540),
+            }
+        ));
+
+        // Free placement preserves relative position across monitors instead of clamping to a corner.
+        let free_on_a = CapsulePlacement::Free {
+            vis_x: (1920 - 38) / 2,
+            vis_y: (1080 - 58) / 2,
+        };
+        let (free_rect_b, free_place_b) = migrate_capsule_placement_to_monitor(
+            free_on_a,
+            Some(screen_a),
+            screen_b_above_right,
+            10,
+            1.0,
+        );
+        assert_eq!(free_rect_b.left, 1920 + (1920 - 38) / 2);
+        assert_eq!(free_rect_b.top, -1080 + (1080 - 58) / 2);
+        assert_eq!(
+            free_place_b,
+            CapsulePlacement::Free {
+                vis_x: 1920 + (1920 - 38) / 2,
+                vis_y: -1080 + (1080 - 58) / 2,
             }
         );
     }

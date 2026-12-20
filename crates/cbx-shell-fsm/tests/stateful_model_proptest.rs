@@ -115,6 +115,7 @@ fn arb_monitor_rect(
 fn arb_popup_mode() -> impl Strategy<Value = WindowPopupPosition> {
     prop_oneof![
         Just(WindowPopupPosition::AutoEdge),
+        Just(WindowPopupPosition::ScreenCenter),
         Just(WindowPopupPosition::FollowCursor),
         Just(WindowPopupPosition::FollowCaret),
         Just(WindowPopupPosition::RememberLast),
@@ -195,27 +196,31 @@ fn proptest_multi_monitor_clamping_and_popup_origin_always_land_inside_online_wo
                 "clamped origin {clamped:?} (size {phys_w}x{phys_h}) escaped online monitors {online_monitors:?}"
             );
 
-            let popup_origin = compute_popup_visual_origin(PopupPositionInput {
-                mode,
-                phys_w,
-                phys_h,
-                margin,
-                cursor_pos,
-                cursor_work_area: unplugged_ghost_monitor,
-                caret_rect,
-                caret_work_area: unplugged_ghost_monitor,
-                remembered_origin: Some(remembered),
-                fallback_work_area: Some(capable_monitor),
-                all_work_areas: &online_monitors,
-            });
-            prop_assert!(popup_origin.is_some());
-            if let Some(origin) = popup_origin {
-                prop_assert!(
-                    online_monitors
-                        .iter()
-                        .any(|&m| rect_fits_inside_monitor(origin, phys_w, phys_h, m)),
-                    "popup origin {origin:?} (mode {mode:?}, size {phys_w}x{phys_h}) escaped online monitors {online_monitors:?}"
-                );
+            for follow_cursor_monitor in [false, true] {
+                let popup_origin = compute_popup_visual_origin(PopupPositionInput {
+                    mode,
+                    follow_cursor_monitor,
+                    phys_w,
+                    phys_h,
+                    margin,
+                    cursor_pos,
+                    cursor_work_area: unplugged_ghost_monitor,
+                    caret_rect,
+                    caret_work_area: unplugged_ghost_monitor,
+                    remembered_origin: Some(remembered),
+                    remembered_source_metrics: None,
+                    fallback_work_area: Some(capable_monitor),
+                    all_work_areas: &online_monitors,
+                });
+                prop_assert!(popup_origin.is_some());
+                if let Some(origin) = popup_origin {
+                    prop_assert!(
+                        online_monitors
+                            .iter()
+                            .any(|&m| rect_fits_inside_monitor(origin, phys_w, phys_h, m)),
+                        "popup origin {origin:?} (mode {mode:?}, follow={follow_cursor_monitor}, size {phys_w}x{phys_h}) escaped online monitors {online_monitors:?}"
+                    );
+                }
             }
             Ok(())
         },
