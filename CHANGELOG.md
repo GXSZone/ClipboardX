@@ -4,6 +4,36 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
+## [v0.8.22] - 2026-12-20
+
+> 图片预览缓存与流畅度优化版本：修复剪贴板含大尺寸图片时鼠标扫过列表及悬停预览卡顿的问题（#64），单栏模式与双栏默认自适应浏览统一使用轻量缩略图缓存，仅在双栏显式查看原图时按需加载原图。
+
+### ⚡ 图片预览性能优化
+- **单栏与双栏自适应浏览统一使用缩略图缓存，双栏按需加载原图（#64）**：
+  - 引入 `ImagePreviewLoadTier` 图片预览加载策略：单栏模式（列表小图、悬停预览卡及滚轮缩放）全程复用共享缩略图缓存，不再在滑过列表时同步解码大原图；
+  - 将缩略图 GPU 纹理上限从 `128px` 提升至 `256px`（与存储层 `thumb_ref` 1:1 对齐，减少 CPU 二次缩图并提升清晰度），共享缩略图 LRU 上限调整为 `16` 条 / `4 MiB`，可见缩略图预热批次提升至 `12` 条；
+  - 双栏默认自适应浏览同样只加载缩略图缓存，仅在点击 `1:1 原图`、双击图片、按 `Space` 或滚轮放大进入原图查看时按需加载原图；退回自适应、切换条目或切回单栏时立即释放单槽原图缓存；
+  - 粘贴、拖出、桌面贴纸与另存 PNG 仍直接读取原始无损图片。
+
+### 🔧 测试与工程维护
+- 串行化 macOS 平台窗口角色与托盘阴影边距单元测试，修复并发测试下共享状态竞态导致的偶发 CI 失败。
+
+### 🙏 社区致谢
+- 感谢 `@LiuliGejin` 在 #64 中反馈大尺寸图片扫过卡顿问题并提供清晰的复现截图。
+
+---
+
+### ⚡ Thumbnail-First Image Previews & On-Demand Full-Resolution Loading (English)
+> Fixes stutter when hovering over large images in slim and fit-to-pane modes (#64) by routing slim and default dual-pane previews through the shared 256px thumbnail cache and loading full-resolution images only during explicit dual-pane inspection.
+
+- **Thumbnail-First Previews & On-Demand Full Loading (#64)**:
+  - Introduces `ImagePreviewLoadTier` so slim-mode list rows, hover popups (including wheel zoom), and dual-pane fit-to-pane browsing reuse the shared thumbnail cache (`thumb_ref`) without decoding full-resolution blobs.
+  - Aligns `THUMB_GPU_MAX_EDGE` to `256px` (matching stored thumbnails 1:1 with zero CPU downscaling), expands the shared thumbnail LRU to `16` entries / `4 MiB`, and raises visible thumbnail pre-warming to `12` rows.
+  - Loads the full-resolution image into the single-slot full cache only when explicitly inspecting actual size (`1:1` / zoomed view) in dual-pane mode, and drains it immediately when returning to fit mode, switching clips, or switching back to slim mode.
+  - Keeps lossless full-blob reads for paste, drag-out, desktop stickers, and PNG export.
+- **Test Stability**: Serializes macOS window-role and tray shadow-margin unit tests to eliminate parallel test flakiness in CI.
+- **Community Thanks**: Thanks to `@LiuliGejin` (#64) for reporting large-image hover stutter with clear reproduction screenshots.
+
 ## [v0.8.21] - 2026-12-20
 
 > Windows 被动覆盖层键盘导航修复、经典彩色分类徽章升级与全平台底层可靠性加固版本：修复 Windows 唤出面板后 `↑`/`↓`/`Tab` 按键事件透传给 Edge 等底层窗口的问题（#63）；升级「经典图标」为高对比度的分类语义彩色方块并与顶部分类标签页及右侧预览胶囊统一配色（#60）；同步修复跨平台存储、搜索撤销、局域网快传、WebDAV 同步、双进程守护、自更新生命周期、桌面交互与三端 FFI 的多项边界与静默失败问题。
