@@ -6,7 +6,7 @@
 
 ## [v0.8.21] - 2026-12-20
 
-> Windows 被动覆盖层键盘导航修复、经典彩色分类徽章升级与全平台底层安全可靠性加固版本：修复 Windows 唤出面板后 `↑`/`↓`/`Tab` 按键事件透传给 Edge 等底层窗口的问题（#63）；升级「经典图标」为高对比度的分类语义彩色方块并与顶部分类标签页及右侧预览胶囊统一配色（#60）；同步完成流式 `.cbx` v3 归档、双进程有界字节流 IPC、锁释放后 Clean-Room 自更新重启、OCR/macOS 解包符号链接前审以及三端平台 FFI 加固。
+> Windows 被动覆盖层键盘导航修复、经典彩色分类徽章升级与全平台底层可靠性加固版本：修复 Windows 唤出面板后 `↑`/`↓`/`Tab` 按键事件透传给 Edge 等底层窗口的问题（#63）；升级「经典图标」为高对比度的分类语义彩色方块并与顶部分类标签页及右侧预览胶囊统一配色（#60）；同步修复跨平台存储、搜索撤销、局域网快传、WebDAV 同步、双进程守护、自更新生命周期、桌面交互与三端 FFI 的多项边界与静默失败问题。
 
 ### 🎨 交互与视觉升级
 - **升级「经典图标」为类目对应语义彩色方案（#60）**：
@@ -14,14 +14,26 @@
   - 为四套内置主题与自定义配色新增专用经典色块色阶，提升色彩层次与饱和度，各色槽通过 WCAG AA（`>= 4.5:1`）对比度校验，在选中行蓝底上保持区分度并支持暗/亮主题热切换平滑插值；
   - 顶部分类标签栏激活态文字色与右侧预览顶栏类型胶囊同步联动同一套 SSOT 语义色，同时「默认双行」极简模式下的普通纯文本微标签仍维持克制中性。
 
-### 🐛 Windows 焦点导航修复与三端底层加固
+### 🐛 Windows 焦点导航修复与全平台底层加固
 - **修复 Windows 被动覆盖层唤出后键盘导航漏给底层浏览器（#63）**：
   - 通过 `raw-window-handle` 确定性原生句柄直接绑定主窗口与被动覆盖层会话，取代启发式 `EnumWindows` 窗口枚举；
-  - 主召唤热键统一在 `WH_KEYBOARD_LL` 钩子侧实现预武装与双通道去重，注入 `VK_WIN_MASK` 避免 Edge 等应用触发 `SC_KEYMENU` 菜单栏夺焦，并单调剥离尚未松开的残留修饰键、接纳 PowerToys/AHK/Kanata 等外部重映射按键。
-- **全平台安全、存储与自更新可靠性改进**：
-  - **存储与同步**：统一全仓 `AeadEnvelope` 密码学信封并升级 `.cbx` v3 逐条流式分块加密导出/校验导入，修复 WebDAV `PROPFIND` 500/截断响应误折为空列表的问题，新增无头后台检查只读 Fail-Closed 配置加载与损坏窗口状态备份保护；
-  - **双进程与自更新**：自更新统一收口为在释放单实例锁与日志锁后以 Clean-Room 环境重启（自动剥离 `.cbx-prev` 备份后缀），双进程 IPC 升级为 32 MiB 有界字节流帧读取并自动 `zeroize` 帧缓冲；
-  - **解包与平台 FFI**：OCR `.7z`/`tar` 插件与 macOS 更新包在解包落盘前审计归档清单拦截符号链接穿越与解压炸弹（并为 Windows 7-Zip 指定 `-sccUTF-8` 兼容中文路径）；WinMM 音频播放改为堆固定 `WaveHdr` 安全回收；macOS `NSPasteboard` 访问采用 `ObjcBool` 双架构 ABI 与主线程超时 Fail-Closed 保护，并补齐暂时不可读剪贴板变更重试；Linux 完成 `libei` 协议对齐、GNOME Bridge v2 鉴权、Wayland/EIS `SCM_RIGHTS` 事务化解包、Portal 信号预订阅、`EINTR` 重试及 X11 异步错误隔离与 AppImage 子进程 `LD_LIBRARY_PATH` 净化。
+  - 主召唤热键统一在 `WH_KEYBOARD_LL` 钩子侧实现预武装与双通道去重，注入 `VK_WIN_MASK` 避免 Edge 等应用触发 `SC_KEYMENU` 菜单栏夺焦（并校验 `SendInput` 注入返回值），单调剥离尚未松开的残留修饰键、接纳 PowerToys/AHK/Kanata 等外部重映射按键。
+- **存储引擎、搜索撤销、归档与迁移修复**：
+  - 统一全仓 `AeadEnvelope` 密码学信封并升级 `.cbx` v3 逐条流式分块加密导出/校验导入；加密导出时若保险箱读取失败立即报错（Fail-Closed），锁定时在成功提示中明确说明未包含保险箱；
+  - 搜索失败时发布清空的错误快照并保持待刷新状态，避免新搜索框下残留或误贴旧结果，同时为无效正则表达式提供显式提示；
+  - 将新建文本正文、别名与分组写入合并进单事务；批量删除在后续刷新失败时仍保留撤销快照，且撤销快照严格校验图片与原生格式 Blob 完整捕获，拒绝恢复悬空引用；
+  - 修复存储目录迁移中断后残留目录被误判为可挂载数据目录的问题（新增未完成哨兵标记），修复自动淘汰清理失败仍记为完成及 Ditto 导入失败未刷新列表与遗漏不支持格式计数的问题。
+- **局域网快传与 WebDAV E2EE 同步修复**：
+  - 局域网快传将单条体积超限、校验失败与存储异常映射为明确 HTTP `413`/`422`/`500` 响应，修复桌面端丢弃内容时手机端仍显示已送达的问题；
+  - WebDAV 同步修复 `PROPFIND` 500/截断响应误折为空列表、207 Multi-Status 未按 `<propstat>` 状态码过滤属性、仅凭 `Content-Length` 跳过清单拉取以及跨进程同步状态写盘非原子的问题，并新增分组 HLC LWW 时钟表修复删除与同名重建乱序分歧。
+- **双进程守护、自更新与 OCR 插件可靠性修复**：
+  - 双进程模式下暂停监听、跳过下次复制与配置重载升级为带回执的同步 RPC，配置落盘失败不触发守护进程重载旧值；热键冲突与开机自启注册失败自动回滚并提示；新增 UI 子进程 15 秒就绪超时看门狗与异步非阻塞退出回收，修复 macOS 胶囊待机交接失败仍退出 UI 的问题；
+  - 机密剪贴板定时清理失败自动退避重试，剪贴板监听首次注册失败自动进入后台重连监督，去重窗口改为写入历史成功后再记录，单进程 OTP 清理查询出错保持定时任务活跃；
+  - 自更新统一收口为在释放单实例锁与日志锁后以 Clean-Room 环境重启并传播重启失败非零退出码；Windows/Linux 更新替换与 OCR 插件升级改为前置权限设置并显式报告回滚结果，`.old` 旧版备份延后至就绪确认后再清理，后台清理保护待重启应用的暂存更新包，待更新缓存与下载入口执行严格 SemVer 大于校验；
+  - 单实例备用唤醒通道由覆盖式单文件升级为有序 FIFO 文件队列，并发快捷粘贴命令不再互相覆盖。
+- **桌面交互与三端平台 FFI 加固**：
+  - Windows 防录屏保护改为全已注册窗口原子应用并在部分失败时回滚，设置页按平台真实返回值更新开关；文本编辑保存失败保留编辑器与输入内容，PNG 另存为改为原子落盘并反馈错误，预览片段复制、保险箱右键删除、外部编辑器写回（保留副本路径）、多文件拖放缺失路径、保险箱可信设备策略切换均补齐失败反馈与状态一致性；实时取色器采样中断时禁止提交过期色值并校验剪贴板与入库双结果；
+  - OCR `.7z`/`tar` 插件与 macOS 更新包解包前审计符号链接穿越与解压炸弹（Windows 7-Zip 指定 `-sccUTF-8`）；WinMM 音频播放采用堆固定 `WaveHdr` 安全回收；macOS `NSPasteboard` 统一 `ObjcBool` ABI 与全阶段有界主线程交接超时；Linux 补齐 X11 失权保留进行中 INCR 传输与 `TIMESTAMP` 响应、Wayland Data Control 断开自动重连与桥接降级监督、`libei` 协议对齐、GNOME Bridge v2 鉴权、事务化 `SCM_RIGHTS` 解包与 AppImage `LD_LIBRARY_PATH` 净化。
 
 ### 🙏 社区致谢
 - 感谢 `@JsonBorn98` 在 #63 中提供详尽的 Windows + Edge 复现步骤与诊断日志，感谢 `@kabuka7777` 在 #60 中反馈经典图标配色问题并提出与顶部分类标签页颜色联动的建议。
@@ -29,11 +41,14 @@
 ---
 
 ### 🎨 Vibrant Category-Aligned Classic Badges, Windows Passive-Overlay Navigation Fix & Cross-Platform Hardening (English)
-> Fixes Windows passive-overlay keyboard leaks into Edge and other underlying apps (#63), upgrades classic leading badges with category-aligned WCAG AA colors synchronized with top filter tabs and preview pills (#60), and lands streaming `.cbx` v3 archives, bounded binary IPC, clean-room post-lock self-update relaunch, pre-extraction archive security gates, and Windows/macOS/Linux FFI hardening.
+> Fixes Windows passive-overlay keyboard leaks into Edge and other underlying apps (#63), upgrades classic leading badges with category-aligned WCAG AA colors synchronized with top filter tabs and preview pills (#60), and fixes reliability edge cases across storage, search/undo, LAN Quick Drop, WebDAV sync, dual-process daemon control, self-update lifecycle, desktop interactions, and Windows/macOS/Linux FFI.
 
 - **Category-Aligned Classic Type Badges (#60)**: Replaces grey `Slate` fallback for everyday `TXT`, `RTF`, `FIL`, `B64`, and `SH` items; aligns content types (`TXT`/`RTF` Blue, `IMG`/`URL` Green, `FIL`/`JSN`/`TS` Amber, `CODE`/`JWT`/`B64` Purple, `HEX` Red + live swatch, `SH` Ink) across classic `26x26` tiles, active top filter tabs, and right-pane preview pills with WCAG AA (`>= 4.5:1`) contrast while keeping minimal `DefaultTwoLine` plain-text micro-tags subtle.
-- **Windows Passive-Overlay Keyboard Authority (#63)**: Replaces heuristic `EnumWindows` matching with deterministic `raw-window-handle` bindings, pre-arms `WH_KEYBOARD_LL` on summon with dual-channel deduplication and `VK_WIN_MASK` `SC_KEYMENU` suppression, monotonically strips held summon modifiers, and honors external key-remapping injections (PowerToys/AHK/Kanata).
-- **Storage, Sync, Updater, IPC & Platform Hardening**: Unifies `AeadEnvelope` and adds streaming `.cbx` v3 blob encryption/verification; reports WebDAV `PROPFIND` 500/truncated transport errors instead of returning empty listings; consolidates self-update relaunches behind single-instance/log lock release with Clean-Room environment and `.cbx-prev` stripping; upgrades dual-process IPC to 32 MiB bounded byte framing with buffer zeroization; enforces pre-extraction symlink/bomb manifest audits for OCR `.7z`/`tar` (with `-sccUTF-8` for localized Windows paths) and macOS update zips; heap-pins WinMM `WaveHdr` teardown; enforces macOS `ObjcBool` ABI, fail-closed main-queue pasteboard handoff timeouts, and retryable clipboard reads; and hardens Linux `libei`, GNOME Bridge v2 auth, transactional `SCM_RIGHTS` unpacking, Portal signal pre-subscription, X11 error handler isolation, and AppImage child `LD_LIBRARY_PATH` sanitization.
+- **Windows Passive-Overlay Keyboard Authority (#63)**: Replaces heuristic `EnumWindows` matching with deterministic `raw-window-handle` bindings, pre-arms `WH_KEYBOARD_LL` on summon with dual-channel deduplication and `VK_WIN_MASK` `SC_KEYMENU` suppression (with verified `SendInput` return checks), monotonically strips held summon modifiers, and honors external key-remapping injections (PowerToys/AHK/Kanata).
+- **Storage, Search, Undo, Archives & Migration**: Unifies `AeadEnvelope` and upgrades `.cbx` v3 streaming encrypted archives with fail-closed vault reads and explicit locked-vault notices; binds search snapshots atomically to active queries with explicit invalid-regex feedback; wraps text creation + alias + group into a single transaction; retains undo snapshots across post-delete refresh errors while validating full blob capture to avoid dangling references; adds a migration-in-progress sentinel to prevent partial target mounts; fixes retention prune retry backoff and Ditto partial-import reloads + unsupported counts.
+- **LAN Quick Drop & WebDAV E2EE Sync**: Propagates LAN Quick Drop size-limit/validation/storage errors as HTTP `413`/`422`/`500` responses; filters WebDAV 207 Multi-Status properties by `2xx` `<propstat>` status (RFC 4918), requires `ETag`/`Last-Modified` validators instead of `Content-Length` alone (RFC 9110), writes sync status atomically, and adds HLC LWW convergence for group create/rename/delete events.
+- **Dual-Process Daemon, Self-Update & OCR Lifecycle**: Upgrades pause/ignore/reload daemon controls to acknowledged RPCs with config-flush verification, automatic hotkey/autostart rollback, 15s UI-worker startup watchdogs, non-blocking worker reaping, and checked macOS standby capsule handoff; retries transient confidential clipboard scrubbing and initial watcher registration failures, records deduplication only after durable history writes, and keeps OTP expiry timers armed after transient DB errors; applies pre-swap Unix permissions and explicit rollback reporting for binary/OCR upgrades, defers Windows/Linux `.old` cleanup until startup readiness is confirmed, pins active staged updates against hourly cache pruning, enforces strict SemVer ordering for update caches/downloads, propagates relaunch failures via non-zero exit codes, and queues fallback single-instance wakeup files in FIFO order.
+- **Desktop Interactions & Three-OS FFI**: Enforces atomic all-window Win32 capture protection with rollback and Settings UI checks; preserves the inline editor on save failures, writes PNG exports atomically with error toasts, reports failed snippet copies, vault deletions, external-editor writebacks (preserving the scratch file path), missing drag-out files, and keychain mismatches on trusted-vault toggles; invalidates live color-loupe confirmation when pixel sampling drops and checks both clipboard and history writes; preserves in-flight X11 INCR transfers across ownership loss and adds `TIMESTAMP` support (ICCCM), supervises Wayland Data Control watchers with automatic fallback, bounds macOS main-queue handoffs end-to-end, pins WinMM `WaveHdr` teardown, and enforces pre-extraction archive symlink/bomb audits (with `-sccUTF-8` for 7-Zip on Windows).
 - **Community Thanks**: Thanks to `@JsonBorn98` (#63) and `@kabuka7777` (#60) for actionable reports and design feedback.
 
 ## [v0.8.20] - 2026-12-19
