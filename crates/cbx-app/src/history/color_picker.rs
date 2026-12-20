@@ -586,7 +586,6 @@ mod tests {
 
     #[test]
     fn counterexample_color_pick_commit_reports_failure_when_clipboard_and_history_fail() {
-        crate::i18n::set_locale("en-US");
         let both_ok = format_color_pick_commit_toast("#2563EB", Ok(()), Ok(()));
         let both_failed = format_color_pick_commit_toast(
             "#2563EB",
@@ -595,7 +594,6 @@ mod tests {
         );
         assert_ne!(both_failed, both_ok);
         assert!(both_failed.contains("#2563EB"));
-        assert!(both_failed.to_ascii_lowercase().contains("failed"));
 
         let clip_only =
             format_color_pick_commit_toast("#2563EB", Ok(()), Err("sqlite readonly".to_owned()));

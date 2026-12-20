@@ -443,6 +443,8 @@ mod relaunch_tests {
 
     #[test]
     fn counterexample_relaunch_missing_executable_returns_error() {
+        let _guard = daemon::shared::relaunch_test_guard();
+        let _ = daemon::shared::take_relaunch_request_on_exit();
         let missing =
             std::env::temp_dir().join(format!("cbx_missing_relaunch_bin_{}", std::process::id()));
         let _ = std::fs::remove_file(&missing);

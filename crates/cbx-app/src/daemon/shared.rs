@@ -133,11 +133,24 @@ pub(crate) fn dir_size(dir: &Path) -> u64 {
 }
 
 #[cfg(test)]
+static RELAUNCH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Serializes unit tests that mutate process-global `PENDING_RELAUNCH_TARGET` so default
+/// multi-threaded `cargo test` runs never race across `daemon::shared` and `daemon::launch`.
+#[cfg(test)]
+pub(crate) fn relaunch_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    RELAUNCH_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn counterexample_relaunch_target_strips_cbx_prev_inode_and_preserves_explicit_swap_target() {
+        let _guard = relaunch_test_guard();
         let _ = take_relaunch_request_on_exit();
         assert_eq!(take_relaunch_request_on_exit(), None);
 
