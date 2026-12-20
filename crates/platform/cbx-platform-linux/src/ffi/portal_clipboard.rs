@@ -151,6 +151,39 @@ pub(crate) use linux_imp::{
     spawn_portal_clipboard_watcher,
 };
 
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "Consumed by Linux Portal Clipboard pipe I/O")
+)]
+fn poll_with_eintr_retry(
+    deadline: std::time::Instant,
+    mut run_poll_ms: impl FnMut(i32) -> std::io::Result<Option<i16>>,
+) -> std::io::Result<i16> {
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "portal clipboard pipe I/O timed out",
+            ));
+        }
+        let rem_ms = i32::try_from(remaining.as_millis().min(i32::MAX as u128))
+            .unwrap_or(500)
+            .max(1);
+        match run_poll_ms(rem_ms) {
+            Ok(Some(revents)) => return Ok(revents),
+            Ok(None) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "portal clipboard pipe I/O timed out",
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux_imp {
     use std::collections::HashMap;
@@ -222,28 +255,23 @@ mod linux_imp {
     }
 
     fn poll_fd(fd: RawFd, events: i16, timeout: Duration) -> io::Result<i16> {
-        let mut pfd = PollFd {
-            fd,
-            events,
-            revents: 0,
-        };
-        let timeout_ms = i32::try_from(timeout.as_millis().min(i32::MAX as u128)).unwrap_or(500);
-        // SAFETY: `pfd` is a valid stack `PollFd` pointer with `nfds == 1`.
-        let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                return Ok(0);
+        let deadline = Instant::now() + timeout;
+        super::poll_with_eintr_retry(deadline, |rem_ms| {
+            let mut pfd = PollFd {
+                fd,
+                events,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is a valid stack `PollFd` pointer with `nfds == 1`.
+            let rc = unsafe { poll(&mut pfd, 1, rem_ms) };
+            if rc < 0 {
+                Err(io::Error::last_os_error())
+            } else if rc == 0 {
+                Ok(None)
+            } else {
+                Ok(Some(pfd.revents))
             }
-            return Err(err);
-        }
-        if rc == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "portal clipboard pipe I/O timed out",
-            ));
-        }
-        Ok(pfd.revents)
+        })
     }
 
     fn read_bounded_from_pipe(owned_fd: OwnedFd, max_bytes: usize, mime: &str) -> Option<Vec<u8>> {
@@ -412,7 +440,7 @@ mod linux_imp {
 
     fn establish_portal_clipboard_session(
         allow_saved_token: bool,
-    ) -> Result<Arc<ActivePortalClipboardSession>, PlatformError> {
+    ) -> Result<(Arc<ActivePortalClipboardSession>, MessageIterator), PlatformError> {
         if !has_live_dbus_session_bus() {
             return Err(PlatformError::Unsupported(
                 "D-Bus session bus unavailable for Portal Clipboard".to_owned(),
@@ -538,6 +566,23 @@ mod linux_imp {
             )));
         }
 
+        // Subscribe to `SelectionOwnerChanged` / `SelectionTransfer` BEFORE calling `Start()` so
+        // initial selection signals emitted by xdg-desktop-portal during session start are buffered.
+        let clip_rule = zbus::MatchRule::builder()
+            .msg_type(MessageType::Signal)
+            .interface(PORTAL_CLIPBOARD_IFACE)
+            .and_then(|b| b.path(PORTAL_OBJECT_PATH))
+            .map(|b| b.build())
+            .map_err(|err| {
+                close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
+                PlatformError::Clipboard(format!("Portal Clipboard match rule failed: {err}"))
+            })?;
+        let clip_stream =
+            MessageIterator::for_match_rule(clip_rule, &conn, Some(64)).map_err(|err| {
+                close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
+                PlatformError::Clipboard(format!("Portal Clipboard signal stream failed: {err}"))
+            })?;
+
         let start_token = next_portal_token("cbx_clip_start");
         let mut start_opts: HashMap<&str, Value<'_>> = HashMap::new();
         start_opts.insert("handle_token", Value::from(start_token.as_str()));
@@ -595,12 +640,15 @@ mod linux_imp {
             let _ = write_portal_clipboard_token_at(path, &new_token);
         }
 
-        Ok(Arc::new(ActivePortalClipboardSession {
-            conn,
-            session_path,
-            latest_mimes: Arc::new(Mutex::new(Vec::new())),
-            served_offer: Arc::new(Mutex::new(HashMap::new())),
-        }))
+        Ok((
+            Arc::new(ActivePortalClipboardSession {
+                conn,
+                session_path,
+                latest_mimes: Arc::new(Mutex::new(Vec::new())),
+                served_offer: Arc::new(Mutex::new(HashMap::new())),
+            }),
+            clip_stream,
+        ))
     }
 
     pub(crate) fn portal_clipboard_list_mimes() -> Result<Vec<String>, PlatformError> {
@@ -769,22 +817,7 @@ mod linux_imp {
             ));
         }
 
-        let session = establish_portal_clipboard_session(true)?;
-        let rule = zbus::MatchRule::builder()
-            .msg_type(MessageType::Signal)
-            .interface(PORTAL_CLIPBOARD_IFACE)
-            .and_then(|b| b.path(PORTAL_OBJECT_PATH))
-            .map(|b| b.build())
-            .map_err(|err| {
-                session.close_best_effort();
-                PlatformError::Clipboard(format!("Portal Clipboard match rule failed: {err}"))
-            })?;
-
-        let stream =
-            MessageIterator::for_match_rule(rule, &session.conn, Some(64)).map_err(|err| {
-                session.close_best_effort();
-                PlatformError::Clipboard(format!("Portal Clipboard signal stream failed: {err}"))
-            })?;
+        let (session, stream) = establish_portal_clipboard_session(true)?;
 
         if let Ok(mut slot) = session_slot().lock()
             && let Some(prev) = slot.replace(Arc::clone(&session))
@@ -922,6 +955,30 @@ mod tests {
         assert_eq!(
             p_xdg,
             PathBuf::from("/tmp/state/clipboardx/portal_clipboard.token")
+        );
+    }
+
+    #[test]
+    fn counterexample_poll_with_eintr_retry_survives_signals_without_false_eof_truncation() {
+        let mut attempts = 0usize;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let res = poll_with_eintr_retry(deadline, |rem_ms| {
+            assert!(rem_ms > 0);
+            attempts += 1;
+            if attempts < 3 {
+                Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
+            } else {
+                Ok(Some(0x0001))
+            }
+        });
+        assert_eq!(res.ok(), Some(0x0001));
+        assert_eq!(attempts, 3);
+
+        let expired = std::time::Instant::now();
+        let timeout_res = poll_with_eintr_retry(expired, |_| Ok(Some(1)));
+        assert_eq!(
+            timeout_res.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::TimedOut)
         );
     }
 

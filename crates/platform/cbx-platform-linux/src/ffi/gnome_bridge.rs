@@ -196,42 +196,44 @@ mod linux_imp {
 
     const BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_millis(160);
     const BRIDGE_RPC_TIMEOUT: Duration = Duration::from_millis(1800);
-    const MAX_BRIDGE_WORKERS: usize = 6;
+    const BRIDGE_RPC_QUEUE_CAP: usize = 16;
 
-    static INFLIGHT_BRIDGE_WORKERS: std::sync::atomic::AtomicUsize =
-        std::sync::atomic::AtomicUsize::new(0);
+    type BridgeRpcTask = Box<dyn FnOnce(&mut Option<Connection>) + Send + 'static>;
 
-    struct BridgeWorkerSlot;
-
-    impl BridgeWorkerSlot {
-        fn try_acquire() -> Option<Self> {
-            let mut cur = INFLIGHT_BRIDGE_WORKERS.load(Ordering::Acquire);
-            loop {
-                if cur >= MAX_BRIDGE_WORKERS {
-                    return None;
-                }
-                match INFLIGHT_BRIDGE_WORKERS.compare_exchange_weak(
-                    cur,
-                    cur + 1,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => return Some(Self),
-                    Err(next) => cur = next,
-                }
-            }
-        }
-    }
-
-    impl Drop for BridgeWorkerSlot {
-        fn drop(&mut self) {
-            INFLIGHT_BRIDGE_WORKERS.fetch_sub(1, Ordering::AcqRel);
-        }
+    fn bridge_rpc_sender() -> Option<&'static mpsc::SyncSender<BridgeRpcTask>> {
+        static WORKER_TX: std::sync::OnceLock<Option<mpsc::SyncSender<BridgeRpcTask>>> =
+            std::sync::OnceLock::new();
+        WORKER_TX
+            .get_or_init(|| {
+                let (tx, rx) = mpsc::sync_channel::<BridgeRpcTask>(BRIDGE_RPC_QUEUE_CAP);
+                thread::Builder::new()
+                    .name("cbx-gnome-bridge-rpc".to_owned())
+                    .spawn(move || {
+                        let mut cached_conn: Option<Connection> = None;
+                        while let Ok(job) = rx.recv() {
+                            job(&mut cached_conn);
+                        }
+                    })
+                    .ok()
+                    .map(|_| tx)
+            })
+            .as_ref()
     }
 
     fn resolve_auth_token() -> Option<String> {
         let path = default_gnome_bridge_token_path()?;
         ensure_or_create_gnome_bridge_token_at(&path).ok()
+    }
+
+    fn is_dbus_conn_alive(conn: &Connection) -> bool {
+        conn.call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus.Peer"),
+            "Ping",
+            &(),
+        )
+        .is_ok()
     }
 
     fn run_bridge_rpc<T, F>(timeout: Duration, op: F) -> Option<T>
@@ -242,17 +244,24 @@ mod linux_imp {
         if !has_live_dbus_session_bus() {
             return None;
         }
-        let slot = BridgeWorkerSlot::try_acquire()?;
-        let (tx, rx) = mpsc::channel();
-        thread::Builder::new()
-            .name("cbx-gnome-bridge-rpc".to_owned())
-            .spawn(move || {
-                let _slot = slot;
-                let res = Connection::session().ok().and_then(|conn| op(&conn));
-                let _ = tx.send(res);
-            })
-            .ok()?;
-        rx.recv_timeout(timeout).ok().flatten()
+        let sender = bridge_rpc_sender()?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let job: BridgeRpcTask = Box::new(move |cached_conn| {
+            if cached_conn.is_none() {
+                *cached_conn = Connection::session().ok();
+            }
+            let result = cached_conn.as_ref().and_then(op);
+            if result.is_none()
+                && cached_conn
+                    .as_ref()
+                    .is_some_and(|conn| !is_dbus_conn_alive(conn))
+            {
+                *cached_conn = None;
+            }
+            let _ = reply_tx.send(result);
+        });
+        sender.try_send(job).ok()?;
+        reply_rx.recv_timeout(timeout).ok().flatten()
     }
 
     fn make_bridge_proxy(conn: &Connection) -> Option<Proxy<'_>> {

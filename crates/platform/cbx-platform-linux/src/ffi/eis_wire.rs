@@ -279,8 +279,8 @@ pub(crate) fn read_unix_eis_frame_with_fd(
     use std::ffi::{c_int, c_void};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
-    const SOL_SOCKET: c_int = 1;
-    const SCM_RIGHTS: c_int = 1;
+    use super::unix_ancillary::{close_transferred_raw_fd, unpack_scm_rights_transactional};
+
     const MSG_CMSG_CLOEXEC: c_int = 0x4000_0000;
     const EINTR: i32 = 4;
 
@@ -301,20 +301,8 @@ pub(crate) fn read_unix_eis_frame_with_fd(
         msg_flags: c_int,
     }
 
-    #[repr(C)]
-    struct CMsgHdr {
-        cmsg_len: usize,
-        cmsg_level: c_int,
-        cmsg_type: c_int,
-    }
-
     unsafe extern "C" {
         fn recvmsg(sockfd: c_int, msg: *mut MsgHdr, flags: c_int) -> isize;
-    }
-
-    const fn cmsg_align(len: usize) -> usize {
-        let align = std::mem::size_of::<usize>();
-        (len + align - 1) & !(align - 1)
     }
 
     fn recv_exact_capturing_fd(
@@ -353,42 +341,20 @@ pub(crate) fn read_unix_eis_frame_with_fd(
                     "EIS server closed transport stream",
                 ));
             }
-            if hdr.msg_controllen > 0 {
-                let mut pos = 0usize;
-                let base = hdr.msg_control.cast::<u8>();
-                while pos + std::mem::size_of::<CMsgHdr>() <= hdr.msg_controllen {
-                    // SAFETY: Bounded inside `cmsg_buf` by `hdr.msg_controllen`.
-                    let cmsg = unsafe { base.add(pos).cast::<CMsgHdr>().read_unaligned() };
-                    if cmsg.cmsg_len < std::mem::size_of::<CMsgHdr>()
-                        || pos + cmsg.cmsg_len > hdr.msg_controllen
-                    {
-                        break;
-                    }
-                    if cmsg.cmsg_level == SOL_SOCKET && cmsg.cmsg_type == SCM_RIGHTS {
-                        let data_off = cmsg_align(std::mem::size_of::<CMsgHdr>());
-                        let count =
-                            cmsg.cmsg_len.saturating_sub(data_off) / std::mem::size_of::<RawFd>();
-                        for i in 0..count {
-                            // SAFETY: Reads kernel-provided `SCM_RIGHTS` fd and wraps it in `OwnedFd`.
-                            let raw_fd = unsafe {
-                                base.add(pos + data_off + i * std::mem::size_of::<RawFd>())
-                                    .cast::<RawFd>()
-                                    .read_unaligned()
-                            };
-                            if raw_fd >= 0 {
-                                // SAFETY: Kernel transferred ownership of `raw_fd`.
-                                let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-                                if captured.is_none() {
-                                    *captured = Some(owned);
-                                }
-                            }
-                        }
-                    }
-                    let step = cmsg_align(cmsg.cmsg_len);
-                    if step == 0 {
-                        break;
-                    }
-                    pos += step;
+            let ctrl_len = hdr.msg_controllen.min(std::mem::size_of_val(&cmsg_buf));
+            // SAFETY: `hdr.msg_control` points to stack `cmsg_buf` and `ctrl_len <= size_of_val(&cmsg_buf)`.
+            let ctrl_bytes =
+                unsafe { std::slice::from_raw_parts(hdr.msg_control.cast::<u8>(), ctrl_len) };
+            let unpacked_fds = unpack_scm_rights_transactional(
+                ctrl_bytes,
+                hdr.msg_flags,
+                close_transferred_raw_fd,
+            )?;
+            for raw_fd in unpacked_fds {
+                // SAFETY: Kernel transferred ownership of `raw_fd` via intact `SCM_RIGHTS`.
+                let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+                if captured.is_none() {
+                    *captured = Some(owned);
                 }
             }
             offset += n as usize;

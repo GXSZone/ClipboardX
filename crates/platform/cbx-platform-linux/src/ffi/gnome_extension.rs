@@ -195,6 +195,46 @@ function toUint8Array(value) {
     return new Uint8Array(0);
 }
 
+function utf8LeadWidth(b) {
+    if ((b & 0x80) === 0x00) {
+        return 1;
+    }
+    if ((b & 0xe0) === 0xc0) {
+        return 2;
+    }
+    if ((b & 0xf0) === 0xe0) {
+        return 3;
+    }
+    if ((b & 0xf8) === 0xf0) {
+        return 4;
+    }
+    return 1;
+}
+
+function trimUtf8Subarray(bytes, maxLen) {
+    let end = Math.min(bytes.length, maxLen);
+    if (end <= 0 || end >= bytes.length) {
+        return bytes.subarray(0, Math.max(0, end));
+    }
+    if ((bytes[end] & 0xc0) !== 0x80) {
+        return bytes.subarray(0, end);
+    }
+    let start = end - 1;
+    let steps = 0;
+    while (start > 0 && (bytes[start] & 0xc0) === 0x80 && steps < 3) {
+        start -= 1;
+        steps += 1;
+    }
+    if ((bytes[start] & 0xc0) === 0x80) {
+        return bytes.subarray(0, start);
+    }
+    const needed = utf8LeadWidth(bytes[start]);
+    if (start + needed <= end) {
+        return bytes.subarray(0, start + needed);
+    }
+    return bytes.subarray(0, start);
+}
+
 export default class ClipboardXWaylandBridgeExtension extends Extension {
     enable() {
         this._generation = 0;
@@ -406,7 +446,7 @@ export default class ClipboardXWaylandBridgeExtension extends Extension {
                 if (cachedBytes.length > boundedMax) {
                     if (mimeType.startsWith('text/') || mimeType === 'UTF8_STRING') {
                         invocation.return_value(
-                            new GLib.Variant('(ay)', [cachedBytes.subarray(0, boundedMax)]),
+                            new GLib.Variant('(ay)', [trimUtf8Subarray(cachedBytes, boundedMax)]),
                         );
                     } else {
                         invocation.return_dbus_error(
@@ -442,11 +482,12 @@ export default class ClipboardXWaylandBridgeExtension extends Extension {
                 }
             };
 
+            const transferCap = Math.min(boundedMax + 1, MAX_TRANSFER_BYTES + 1);
             try {
                 this._selection.transfer_async(
                     Meta.SelectionType.SELECTION_CLIPBOARD,
                     mimeType,
-                    -1,
+                    transferCap,
                     outStream,
                     cancellable,
                     (selection, res) => {
@@ -460,7 +501,7 @@ export default class ClipboardXWaylandBridgeExtension extends Extension {
                             if (bytes.length > boundedMax) {
                                 if (mimeType.startsWith('text/') || mimeType === 'UTF8_STRING') {
                                     invocation.return_value(
-                                        new GLib.Variant('(ay)', [bytes.subarray(0, boundedMax)]),
+                                        new GLib.Variant('(ay)', [trimUtf8Subarray(bytes, boundedMax)]),
                                     );
                                 } else {
                                     invocation.return_dbus_error(
@@ -1025,6 +1066,18 @@ mod linux_imp {
             return (false, true);
         };
 
+        let stderr_reader = child.stderr.take().and_then(|stderr_pipe| {
+            thread::Builder::new()
+                .name("cbx-gnome-ext-stderr".to_owned())
+                .spawn(move || {
+                    use std::io::Read;
+                    let mut raw = Vec::new();
+                    let _ = stderr_pipe.take(16 * 1024).read_to_end(&mut raw);
+                    String::from_utf8_lossy(&raw).into_owned()
+                })
+                .ok()
+        });
+
         let deadline = Instant::now() + GNOME_EXTENSIONS_CLI_TIMEOUT;
         let status = loop {
             match child.try_wait() {
@@ -1045,18 +1098,12 @@ mod linux_imp {
             }
         };
 
+        let stderr_text = stderr_reader
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
         let Some(exit_status) = status else {
             return (false, true);
         };
-        let stderr_text = child
-            .stderr
-            .take()
-            .and_then(|mut s| {
-                let mut buf = String::new();
-                std::io::Read::read_to_string(&mut s, &mut buf).ok()?;
-                Some(buf)
-            })
-            .unwrap_or_default();
         classify_gnome_extensions_enable_result(exit_status.success(), &stderr_text)
     }
 
@@ -1153,6 +1200,9 @@ mod tests {
         assert!(GNOME_BRIDGE_EXTENSION_JS.contains("constantTimeHexEquals"));
         assert!(GNOME_BRIDGE_EXTENSION_JS.contains("ReadMimeAsync"));
         assert!(GNOME_BRIDGE_EXTENSION_JS.contains("transfer_async"));
+        assert!(GNOME_BRIDGE_EXTENSION_JS.contains("transferCap"));
+        assert!(!GNOME_BRIDGE_EXTENSION_JS.contains("mimeType,\n                    -1,"));
+        assert!(GNOME_BRIDGE_EXTENSION_JS.contains("trimUtf8Subarray"));
         assert!(GNOME_BRIDGE_EXTENSION_JS.contains("Meta.SelectionSourceMemory.new"));
         assert!(GNOME_BRIDGE_EXTENSION_JS.contains("unown_name"));
     }
