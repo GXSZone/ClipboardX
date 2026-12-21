@@ -598,9 +598,116 @@ mod file_migration {
                 }
             };
 
-            write_master_key_file_atomic(&key_path, &key)?;
-            Ok(key)
+            // Create-if-absent: two processes (UI + headless sync) starting on a fresh data
+            // directory may both generate a candidate key. The first committer wins; the loser
+            // re-reads the winner's key instead of overwriting it (which would orphan every
+            // credential encrypted with the winner).
+            write_master_key_file_if_absent(&key_path, &key)
         }
+    }
+
+    /// Atomically creates the local master key file only if it does not yet exist and returns the
+    /// key that actually won the race (either `key` or the concurrently written existing file).
+    pub(super) fn write_master_key_file_if_absent(
+        target_path: &Path,
+        key: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+        let parent = target_path.parent().ok_or_else(|| {
+            StorageError::Keyring("local master key path has no parent directory".to_owned())
+        })?;
+        fs::create_dir_all(parent).map_err(|err| {
+            StorageError::Keyring(format!("create master key directory failed: {err}"))
+        })?;
+
+        let tmp_path = stage_master_key_temp_file(parent, key)?;
+        let linked = fs::hard_link(&tmp_path, target_path);
+        let _ = fs::remove_file(&tmp_path);
+        match linked {
+            Ok(()) => Ok(Zeroizing::new(key.to_vec())),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                read_master_key_file(target_path)?.ok_or_else(|| {
+                    StorageError::Keyring(
+                        "local master key file vanished during concurrent creation".to_owned(),
+                    )
+                })
+            }
+            Err(_) => {
+                // Filesystem without hard-link support: fall back to an exclusive create.
+                let mut options = OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                match options.open(target_path) {
+                    Ok(mut file) => {
+                        let write_res = (|| -> std::io::Result<()> {
+                            file.write_all(key)?;
+                            file.sync_all()
+                        })();
+                        drop(file);
+                        if let Err(err) = write_res {
+                            let _ = fs::remove_file(target_path);
+                            return Err(StorageError::Keyring(format!(
+                                "write local master key file failed: {err}"
+                            )));
+                        }
+                        enforce_owner_only_permissions(target_path)?;
+                        Ok(Zeroizing::new(key.to_vec()))
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                        read_master_key_file(target_path)?.ok_or_else(|| {
+                            StorageError::Keyring(
+                                "local master key file vanished during concurrent creation"
+                                    .to_owned(),
+                            )
+                        })
+                    }
+                    Err(err) => Err(StorageError::Keyring(format!(
+                        "create local master key file failed: {err}"
+                    ))),
+                }
+            }
+        }
+    }
+
+    /// Writes `key` into a fresh sibling temp file with owner-only permissions and returns its path.
+    fn stage_master_key_temp_file(parent: &Path, key: &[u8]) -> Result<PathBuf, StorageError> {
+        let tmp_name = format!(
+            "{MASTER_KEY_FILE_NAME}.tmp.{}.{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        );
+        let tmp_path = parent.join(tmp_name);
+
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+
+        let mut file = options.open(&tmp_path).map_err(|err| {
+            StorageError::Keyring(format!("create temporary master key file failed: {err}"))
+        })?;
+        let write_res = (|| -> std::io::Result<()> {
+            file.write_all(key)?;
+            file.sync_all()
+        })();
+        drop(file);
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(StorageError::Keyring(format!(
+                "write temporary master key file failed: {err}"
+            )));
+        }
+        if let Err(err) = enforce_owner_only_permissions(&tmp_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        Ok(tmp_path)
     }
 
     fn read_master_key_file(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
@@ -634,45 +741,13 @@ mod file_migration {
             StorageError::Keyring(format!("create master key directory failed: {err}"))
         })?;
 
-        let tmp_name = format!(
-            "{MASTER_KEY_FILE_NAME}.tmp.{}.{:016x}",
-            std::process::id(),
-            rand::random::<u64>()
-        );
-        let tmp_path = parent.join(tmp_name);
-
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-
-        let mut file = options.open(&tmp_path).map_err(|err| {
-            StorageError::Keyring(format!("create temporary master key file failed: {err}"))
-        })?;
-
-        let commit_result = (|| -> Result<(), StorageError> {
-            file.write_all(key).map_err(|err| {
-                StorageError::Keyring(format!("write temporary master key file failed: {err}"))
-            })?;
-            file.sync_all().map_err(|err| {
-                StorageError::Keyring(format!("sync temporary master key file failed: {err}"))
-            })?;
-            drop(file);
-            enforce_owner_only_permissions(&tmp_path)?;
-            fs::rename(&tmp_path, target_path).map_err(|err| {
-                StorageError::Keyring(format!("commit local master key file failed: {err}"))
-            })?;
-            Ok(())
-        })();
-
-        if let Err(err) = commit_result {
+        let tmp_path = stage_master_key_temp_file(parent, key)?;
+        if let Err(err) = fs::rename(&tmp_path, target_path) {
             let _ = fs::remove_file(&tmp_path);
-            return Err(err);
+            return Err(StorageError::Keyring(format!(
+                "commit local master key file failed: {err}"
+            )));
         }
-
         Ok(())
     }
 
@@ -704,7 +779,10 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::file_migration::{FileMasterKeyMigration, LegacyKeyLookup, MASTER_KEY_FILE_NAME};
+    use super::file_migration::{
+        FileMasterKeyMigration, LegacyKeyLookup, MASTER_KEY_FILE_NAME,
+        write_master_key_file_if_absent,
+    };
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1006,6 +1084,24 @@ mod tests {
         assert_eq!(loaded_e2ee.as_slice(), b"e2ee-master-pass-2026");
         store.clear_sync_credentials()?;
         assert!(store.load_sync_credentials()?.is_none());
+        Ok(())
+    }
+    #[test]
+    fn counterexample_concurrent_first_master_key_creation_keeps_first_writer() -> TestResult {
+        let dir = TempDirGuard::new("master_key_race")?;
+        let key_path = dir.path().join(MASTER_KEY_FILE_NAME);
+        let first_key = vec![0x11u8; 32];
+        let second_key = vec![0x22u8; 32];
+
+        // First committer creates the file and receives its own key.
+        let winner = write_master_key_file_if_absent(&key_path, &first_key)?;
+        assert_eq!(*winner, first_key);
+
+        // Second process that generated a different candidate must NOT overwrite the winner; it
+        // re-reads the existing key so both processes share one master key.
+        let loser = write_master_key_file_if_absent(&key_path, &second_key)?;
+        assert_eq!(*loser, first_key);
+        assert_eq!(fs::read(&key_path)?, first_key);
         Ok(())
     }
 }
