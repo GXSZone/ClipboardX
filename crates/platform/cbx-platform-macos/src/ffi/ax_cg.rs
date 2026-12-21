@@ -475,9 +475,23 @@ pub(crate) fn resolve_paste_v_keycode() -> u16 {
     if cached != KEYCODE_CACHE_UNSET {
         return cached;
     }
-    let resolved = appkit::run_on_main_thread_sync(query_paste_v_keycode_on_main_thread);
-    CACHED_PASTE_V_KEYCODE.store(resolved, Ordering::Release);
-    resolved
+    match appkit::run_on_main_thread_sync_bounded(
+        appkit::MAIN_THREAD_SYNC_HANDOFF_TIMEOUT,
+        query_paste_v_keycode_on_main_thread,
+    ) {
+        Some(resolved) => {
+            CACHED_PASTE_V_KEYCODE.store(resolved, Ordering::Release);
+            resolved
+        }
+        None => {
+            // Main thread busy beyond the handoff budget: use ANSI V without caching so a later
+            // paste resolves the layout-correct keycode once the main thread is responsive.
+            tracing::warn!(
+                "timed out resolving macOS paste 'v' keycode on main thread; using ANSI V fallback"
+            );
+            MACOS_VK_ANSI_V
+        }
+    }
 }
 
 pub(crate) fn post_key_event(

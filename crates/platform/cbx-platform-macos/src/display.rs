@@ -200,39 +200,123 @@ mod cg_capture {
         }
     }
 
+    /// Runs a child process with a hard wall-clock budget. Returns `Some(true)` when the child
+    /// exited successfully within the budget, `None` on spawn failure or timeout (the child is
+    /// killed and reaped on timeout so no orphan lingers).
+    pub(super) fn run_child_with_timeout(
+        program: &std::path::Path,
+        args: &[&str],
+        timeout: std::time::Duration,
+    ) -> Option<bool> {
+        use std::process::{Command, Stdio};
+        use std::time::Instant;
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Some(status.success()),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Runs `/usr/sbin/screencapture` with a hard wall-clock budget. Returns `Some(true)` when the
+    /// tool exited successfully within the budget, `None` on spawn failure or timeout.
+    fn run_screencapture_with_timeout(region: &str, path: &std::path::Path) -> Option<bool> {
+        const SCREENCAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+        run_child_with_timeout(
+            std::path::Path::new("/usr/sbin/screencapture"),
+            &["-x", "-R", region, path.to_string_lossy().as_ref()],
+            SCREENCAPTURE_TIMEOUT,
+        )
+    }
+
+    /// Private per-invocation temp directory with `0o700` permissions, created via `create_new`
+    /// style exclusive checks so no other local user can pre-create it or swap entries.
+    pub(super) fn create_private_capture_dir() -> Option<std::path::PathBuf> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "clipboardx-color-picker-{}-{nanos}",
+            std::process::id()
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok()?;
+        }
+        Some(dir)
+    }
+
     fn capture_via_screencapture(
         capture_bounds: &CgRect,
         center_x: i32,
         center_y: i32,
         clamped_radius: u32,
     ) -> Option<ScreenPixelGrid> {
-        use std::process::Command;
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let path = std::env::temp_dir().join(format!(
-            "clipboardx-color-picker-{}-{nanos}.png",
-            std::process::id()
-        ));
-        let region = format!(
-            "{},{},{},{}",
-            capture_bounds.origin.x,
-            capture_bounds.origin.y,
-            capture_bounds.size.width,
-            capture_bounds.size.height
-        );
-        let status = Command::new("/usr/sbin/screencapture")
-            .args(["-x", "-R", &region, path.to_string_lossy().as_ref()])
-            .status()
-            .ok()?;
-        if !status.success() {
-            let _ = std::fs::remove_file(&path);
-            return None;
+        // screencapture parses -R as integers on many macOS versions; round to whole points and
+        // keep the region at least 1x1 so fractional grid bounds never yield an invalid region.
+        let x = capture_bounds.origin.x.round() as i32;
+        let y = capture_bounds.origin.y.round() as i32;
+        let w = (capture_bounds.size.width.round() as i32).max(1);
+        let h = (capture_bounds.size.height.round() as i32).max(1);
+        let region = format!("{x},{y},{w},{h}");
+
+        let dir = create_private_capture_dir()?;
+        let path = dir.join("capture.png");
+        // Pre-create the target with owner-only permissions (create_new) so a pre-existing
+        // symlink or file can never be followed/truncated by screencapture.
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-        let bytes = std::fs::read(&path).ok();
-        let _ = std::fs::remove_file(&path);
+        let placeholder = match options.open(&path) {
+            Ok(file) => file,
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return None;
+            }
+        };
+        drop(placeholder);
+
+        let ok = run_screencapture_with_timeout(&region, &path);
+        let bytes = if ok == Some(true) {
+            std::fs::read(&path).ok()
+        } else {
+            None
+        };
+        let _ = std::fs::remove_dir_all(&dir);
         let rgba = image::load_from_memory(&bytes?).ok()?.to_rgba8();
         let side = clamped_radius * 2 + 1;
         if rgba.width() != side || rgba.height() != side {
@@ -495,6 +579,50 @@ mod tests {
         assert_eq!(
             backend.sample_screen_pixel_grid(0, 0, DEFAULT_COLOR_PICKER_GRID_RADIUS),
             None
+        );
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn counterexample_color_picker_temp_dir_is_private_and_child_has_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. Private capture directory is freshly created with 0o700 owner-only permissions.
+        let dir = super::cg_capture::create_private_capture_dir()
+            .expect("private capture dir must be created");
+        let mode = std::fs::metadata(&dir)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0);
+        assert_eq!(mode, 0o700, "capture temp dir must be owner-only 0700");
+        assert!(dir.starts_with(std::env::temp_dir()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2. A child that overruns the budget is killed and reported as failure (None), not left
+        //    hanging or treated as success.
+        let start = std::time::Instant::now();
+        let timed_out = super::cg_capture::run_child_with_timeout(
+            std::path::Path::new("/bin/sleep"),
+            &["5"],
+            std::time::Duration::from_millis(120),
+        );
+        assert_eq!(timed_out, None);
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+
+        // 3. A quick successful child reports Some(true); failing exit reports Some(false).
+        assert_eq!(
+            super::cg_capture::run_child_with_timeout(
+                std::path::Path::new("/usr/bin/true"),
+                &[],
+                std::time::Duration::from_secs(2),
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            super::cg_capture::run_child_with_timeout(
+                std::path::Path::new("/usr/bin/false"),
+                &[],
+                std::time::Duration::from_secs(2),
+            ),
+            Some(false)
         );
     }
 }

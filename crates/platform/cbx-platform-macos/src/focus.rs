@@ -211,17 +211,17 @@ mod macos_impl {
         validate_macos_restore_outcome,
     };
     use crate::ffi::appkit::{
-        NS_APPLICATION_ACTIVATE_ALL_WINDOWS, NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS,
-        NS_APPLICATION_ACTIVATION_POLICY_REGULAR, NS_FLOATING_WINDOW_LEVEL, NS_WINDOW_SHARING_NONE,
-        NS_WINDOW_SHARING_READ_ONLY, apply_transparent_custom_shadow_chrome,
-        apply_window_sharing_type, bind_role_handle, cursor_screen_pos_phys,
-        expand_bounds_by_margin, inset_rect_by_margin, main_window_corner_radius_phys_at,
-        main_window_resize_hit_slop_phys_at, main_window_visual_rect_phys,
-        monitor_work_area_at_phys, order_panel_front_and_make_key, own_panel_holds_key,
-        preserve_capture_protection_if_enabled, relinquish_all_own_key_windows,
-        resolve_role_window, run_on_main_thread_sync, set_window_becomes_key_only_if_needed,
-        set_window_frame_phys, shared_application, shared_workspace, snapshot_display_space,
-        unbind_role_handle, window_frame_rect_phys,
+        MAIN_THREAD_SYNC_HANDOFF_TIMEOUT, NS_APPLICATION_ACTIVATE_ALL_WINDOWS,
+        NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS, NS_APPLICATION_ACTIVATION_POLICY_REGULAR,
+        NS_FLOATING_WINDOW_LEVEL, NS_WINDOW_SHARING_NONE, NS_WINDOW_SHARING_READ_ONLY,
+        apply_transparent_custom_shadow_chrome, apply_window_sharing_type, bind_role_handle,
+        cursor_screen_pos_phys, expand_bounds_by_margin, inset_rect_by_margin,
+        main_window_corner_radius_phys_at, main_window_resize_hit_slop_phys_at,
+        main_window_visual_rect_phys, monitor_work_area_at_phys, order_panel_front_and_make_key,
+        own_panel_holds_key, preserve_capture_protection_if_enabled,
+        relinquish_all_own_key_windows, resolve_role_window, run_on_main_thread_sync_bounded,
+        set_window_becomes_key_only_if_needed, set_window_frame_phys, shared_application,
+        shared_workspace, snapshot_display_space, unbind_role_handle, window_frame_rect_phys,
     };
     use crate::ffi::ax_cg::{
         AXUIElementCopyAttributeValue, AXUIElementCopyParameterizedAttributeValue,
@@ -543,35 +543,42 @@ mod macos_impl {
             if pid <= 0 {
                 return validate_macos_restore_outcome(token, false, false);
             }
-            let (app_found, activated) = run_on_main_thread_sync(move || {
-                // SAFETY: Executes on the AppKit main thread inside an autorelease pool; yields
-                // cooperative activation on macOS 14+ when available and activates `pid`.
-                unsafe {
-                    let target_app = msg_ptr1_i32(
-                        cls(c"NSRunningApplication"),
-                        sel(c"runningApplicationWithProcessIdentifier:"),
-                        pid,
-                    );
-                    if target_app.is_null() {
-                        (false, false)
-                    } else {
-                        let ns_app = shared_application();
-                        if !ns_app.is_null() {
-                            let yield_sel = sel(c"yieldActivationToApplication:");
-                            if msg_bool1_ptr(ns_app, sel(c"respondsToSelector:"), yield_sel) {
-                                msg_void1_ptr(ns_app, yield_sel, target_app);
-                            }
-                        }
-                        let ok = msg_bool1_usize(
-                            target_app,
-                            sel(c"activateWithOptions:"),
-                            NS_APPLICATION_ACTIVATE_ALL_WINDOWS
-                                | NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS,
+            let Some((app_found, activated)) =
+                run_on_main_thread_sync_bounded(MAIN_THREAD_SYNC_HANDOFF_TIMEOUT, move || {
+                    // SAFETY: Executes on the AppKit main thread inside an autorelease pool; yields
+                    // cooperative activation on macOS 14+ when available and activates `pid`.
+                    unsafe {
+                        let target_app = msg_ptr1_i32(
+                            cls(c"NSRunningApplication"),
+                            sel(c"runningApplicationWithProcessIdentifier:"),
+                            pid,
                         );
-                        (true, ok)
+                        if target_app.is_null() {
+                            (false, false)
+                        } else {
+                            let ns_app = shared_application();
+                            if !ns_app.is_null() {
+                                let yield_sel = sel(c"yieldActivationToApplication:");
+                                if msg_bool1_ptr(ns_app, sel(c"respondsToSelector:"), yield_sel) {
+                                    msg_void1_ptr(ns_app, yield_sel, target_app);
+                                }
+                            }
+                            let ok = msg_bool1_usize(
+                                target_app,
+                                sel(c"activateWithOptions:"),
+                                NS_APPLICATION_ACTIVATE_ALL_WINDOWS
+                                    | NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS,
+                            );
+                            (true, ok)
+                        }
                     }
-                }
-            });
+                })
+            else {
+                return Err(PlatformError::Window(
+                    "timed out waiting for AppKit main thread to activate target application"
+                        .to_owned(),
+                ));
+            };
             validate_macos_restore_outcome(token, app_found, activated)
         }
 

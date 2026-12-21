@@ -51,11 +51,6 @@ unsafe extern "C" {
         context: *mut c_void,
         work: unsafe extern "C" fn(*mut c_void),
     );
-    fn dispatch_sync_f(
-        queue: *const DispatchQueueOpaque,
-        context: *mut c_void,
-        work: unsafe extern "C" fn(*mut c_void),
-    );
     fn dispatch_time(when: u64, delta: i64) -> u64;
     fn dispatch_after_f(
         when: u64,
@@ -93,42 +88,71 @@ pub(crate) fn dispatch_main_async(context: *mut c_void, work: unsafe extern "C" 
     }
 }
 
-/// Executes `f` synchronously on the macOS main thread.
-///
-/// Calls `f` inline when already executing on the main thread (avoiding `dispatch_sync` deadlock),
-/// otherwise hops onto `_dispatch_main_q` via `dispatch_sync_f` inside a fresh autorelease pool.
-pub(crate) fn run_on_main_thread_sync<R: Send, F: FnOnce() -> R + Send>(f: F) -> R {
+/// Budget for a background thread waiting on an AppKit main-thread handoff.
+pub(crate) const MAIN_THREAD_SYNC_HANDOFF_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Runs `f` inline on the main thread, or
+/// asynchronously enqueues it onto `_dispatch_main_q` and waits up to `timeout`. Returns `None`
+/// when the main thread did not complete the job within the budget, so a background paste/focus
+/// worker can never deadlock forever behind a main thread that is joining it or blocked in a
+/// modal loop.
+pub(crate) fn run_on_main_thread_sync_bounded<R, F>(timeout: Duration, f: F) -> Option<R>
+where
+    R: Send + 'static,
+    F: FnOnce() -> R + Send + 'static,
+{
     if is_main_thread() {
         let _pool = AutoreleasePool::new();
-        return f();
+        return Some(f());
     }
-    struct SyncEnvelope<F, R> {
-        func: Option<F>,
-        result: std::mem::MaybeUninit<R>,
-    }
-    unsafe extern "C" fn trampoline<F: FnOnce() -> R, R>(ctx: *mut c_void) {
-        let _pool = AutoreleasePool::new();
-        // SAFETY: `ctx` points to the stack-pinned `SyncEnvelope<F, R>` valid for the duration of
-        // `dispatch_sync_f` on the caller stack frame.
-        let envelope = unsafe { &mut *ctx.cast::<SyncEnvelope<F, R>>() };
-        if let Some(func) = envelope.func.take() {
-            envelope.result.write(func());
-        }
-    }
-    let mut envelope = SyncEnvelope {
-        func: Some(f),
-        result: std::mem::MaybeUninit::uninit(),
-    };
-    // SAFETY: `dispatch_sync_f` blocks until `trampoline` runs `func()` to completion and writes
-    // `envelope.result` exactly once before returning on the calling thread.
-    unsafe {
-        dispatch_sync_f(
-            &raw const _dispatch_main_q,
-            (&mut envelope as *mut SyncEnvelope<F, R>).cast::<c_void>(),
-            trampoline::<F, R>,
+    let mut jobs = main_thread_handoff_jobs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let token = NEXT_MAIN_THREAD_HANDOFF_JOB_ID.fetch_add(1, Ordering::AcqRel);
+    let result = super::objc_abi::run_main_queue_handoff_bounded(timeout, f, |job| {
+        jobs.insert(token, job);
+        dispatch_main_async(
+            token as *mut c_void,
+            execute_main_thread_handoff_job::<R, F>,
         );
-        envelope.result.assume_init()
-    }
+        super::daemon_host::wake_appkit_event_pump();
+    });
+    jobs.remove(&token);
+    result
+}
+
+type MainThreadHandoffAny = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+static MAIN_THREAD_HANDOFF_JOBS: std::sync::OnceLock<
+    Mutex<std::collections::HashMap<usize, MainThreadHandoffAny>>,
+> = std::sync::OnceLock::new();
+static NEXT_MAIN_THREAD_HANDOFF_JOB_ID: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(1);
+
+fn main_thread_handoff_jobs()
+-> &'static Mutex<std::collections::HashMap<usize, MainThreadHandoffAny>> {
+    MAIN_THREAD_HANDOFF_JOBS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+unsafe extern "C" fn execute_main_thread_handoff_job<R, F>(raw_ctx: *mut c_void)
+where
+    R: Send + 'static,
+    F: FnOnce() -> R + Send + 'static,
+{
+    let token = raw_ctx as usize;
+    let job = main_thread_handoff_jobs()
+        .lock()
+        .ok()
+        .and_then(|mut jobs| jobs.remove(&token))
+        .and_then(|job| {
+            std::sync::Arc::downcast::<super::objc_abi::MainQueueHandoffJob<F, R>>(job).ok()
+        });
+    let Some(job) = job else {
+        return;
+    };
+    job.execute_on_main(|op| {
+        let _pool = AutoreleasePool::new();
+        op()
+    });
 }
 
 pub(crate) const NS_NORMAL_WINDOW_LEVEL: isize = 0;
@@ -539,7 +563,27 @@ pub(crate) fn snapshot_display_space() -> (f64, CocoaMultiDisplaySpace) {
         return (*primary_h, space.clone());
     }
     let fresh = if is_appkit_main_runloop_active() {
-        run_on_main_thread_sync(snapshot_display_space_on_main_thread)
+        match run_on_main_thread_sync_bounded(
+            MAIN_THREAD_SYNC_HANDOFF_TIMEOUT,
+            snapshot_display_space_on_main_thread,
+        ) {
+            Some(space) => space,
+            None => {
+                // Main thread did not service the handoff within budget (e.g. blocked joining a
+                // background worker or in a modal loop). Never call NSScreen off the main thread:
+                // prefer the last cached snapshot, else a CoreGraphics primary-display fallback.
+                if let Ok(guard) = CACHE.lock()
+                    && let Some((_, primary_h, space)) = guard.as_ref()
+                {
+                    return (*primary_h, space.clone());
+                }
+                tracing::warn!(
+                    "macOS main-thread display snapshot timed out; using CoreGraphics fallback"
+                );
+                let primary_h = primary_display_height_pts();
+                (primary_h, CocoaMultiDisplaySpace::default())
+            }
+        }
     } else {
         // Headless tests and early startup have no pumping AppKit main runloop; dispatch_sync
         // would deadlock behind the test harness waiting for this thread.
@@ -673,7 +717,7 @@ pub(crate) unsafe fn set_window_becomes_key_only_if_needed(win: *mut c_void, ena
 ///
 /// Always marshals onto the AppKit main thread when called from background paste/autofill workers.
 pub(crate) fn relinquish_all_own_key_windows() {
-    run_on_main_thread_sync(|| {
+    let done = run_on_main_thread_sync_bounded(MAIN_THREAD_SYNC_HANDOFF_TIMEOUT, || {
         // SAFETY: Guaranteed to execute on the macOS main thread inside an autorelease pool;
         // restores `becomesKeyOnlyIfNeeded = true` on the main panel, resigns any active
         // `keyWindow`, and deactivates `NSApp`.
@@ -697,6 +741,11 @@ pub(crate) fn relinquish_all_own_key_windows() {
         }
         set_own_panel_holds_key(false);
     });
+    if done.is_none() {
+        tracing::warn!(
+            "timed out relinquishing macOS key windows on the main thread; continuing without blocking"
+        );
+    }
 }
 
 /// Configures an AppKit `NSWindow` for GPUI-rendered custom drop shadows by enforcing zero-alpha
