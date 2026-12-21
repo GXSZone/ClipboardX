@@ -754,3 +754,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "config_characterization_tests.rs"]
+mod characterization_tests;
