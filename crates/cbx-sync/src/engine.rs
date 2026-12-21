@@ -1221,36 +1221,100 @@ fn verify_existing_repository_meta(
 
     let master_key = E2eeMasterKey::derive_legacy(passphrase, &salt)?;
     if let Some(check_bytes) = transport.get_optional(KEY_CHECK_PATH)? {
-        let plain = open_e2ee_payload(&master_key, AAD_KEY_CHECK, &check_bytes).map_err(|_| {
-            SyncError::InvalidPassphrase(
-                "E2EE passphrase does not match remote repository key_check.cxs".to_owned(),
-            )
-        })?;
-        let parsed: KeyCheckPayload = serde_json::from_slice(&plain).map_err(|_| {
-            SyncError::InvalidPassphrase("corrupt key_check.cxs payload".to_owned())
-        })?;
-        if parsed.magic != KEY_CHECK_MAGIC {
-            return Err(SyncError::InvalidPassphrase(
-                "unexpected key_check.cxs verifier magic".to_owned(),
-            ));
-        }
+        verify_key_check_bytes(&master_key, &check_bytes)?;
     } else {
-        write_key_check(transport, &master_key)?;
+        // `repo_meta.json` exists but `key_check.cxs` is missing (e.g. crash between the two
+        // bootstrap writes, or the server lost the file). Never bind the verifier to an
+        // unverified passphrase: first prove knowledge of the key by opening an existing
+        // encrypted repository object, then publish the verifier create-if-absent so two
+        // devices racing to repair it converge on the first valid writer.
+        verify_key_against_existing_repository_objects(transport, &master_key)?;
+        let sealed = seal_key_check(&master_key)?;
+        if !transport.put_bytes_if_absent(KEY_CHECK_PATH, &sealed)? {
+            let winner = transport.get_optional(KEY_CHECK_PATH)?.ok_or_else(|| {
+                SyncError::Transport(
+                    "key_check.cxs disappeared after conditional repair conflict".to_owned(),
+                )
+            })?;
+            verify_key_check_bytes(&master_key, &winner)?;
+        }
     }
 
     Ok((master_key, hex::encode(salt)))
+}
+
+fn verify_key_check_bytes(master_key: &E2eeMasterKey, check_bytes: &[u8]) -> Result<(), SyncError> {
+    let plain = open_e2ee_payload(master_key, AAD_KEY_CHECK, check_bytes).map_err(|_| {
+        SyncError::InvalidPassphrase(
+            "E2EE passphrase does not match remote repository key_check.cxs".to_owned(),
+        )
+    })?;
+    let parsed: KeyCheckPayload = serde_json::from_slice(&plain)
+        .map_err(|_| SyncError::InvalidPassphrase("corrupt key_check.cxs payload".to_owned()))?;
+    if parsed.magic != KEY_CHECK_MAGIC {
+        return Err(SyncError::InvalidPassphrase(
+            "unexpected key_check.cxs verifier magic".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Proves `master_key` matches an existing repository by authenticating at least one encrypted
+/// object that already exists remotely (root manifest, a node manifest, or a batch). If no such
+/// object exists, there is nothing to prove knowledge against and repair is refused.
+fn verify_key_against_existing_repository_objects(
+    transport: &dyn SyncTransport,
+    master_key: &E2eeMasterKey,
+) -> Result<(), SyncError> {
+    if let Some(sealed_root) = transport.get_optional(ROOT_MANIFEST_PATH)? {
+        return open_e2ee_payload(master_key, AAD_ROOT_MANIFEST, &sealed_root)
+            .map(|_| ())
+            .map_err(|_| {
+                SyncError::InvalidPassphrase(
+                    "E2EE passphrase does not match the existing remote repository (manifest.cxs)"
+                        .to_owned(),
+                )
+            });
+    }
+    if let Ok(node_files) = transport.list_dir_files("nodes") {
+        for file in node_files.into_iter().take(8) {
+            let Some(node_id) = file.strip_suffix(".cxs") else {
+                continue;
+            };
+            let rel = format!("nodes/{node_id}.cxs");
+            if let Some(sealed) = transport.get_optional(&rel)? {
+                let aad = format!("node:{node_id}");
+                return open_e2ee_payload(master_key, aad.as_bytes(), &sealed)
+                    .map(|_| ())
+                    .map_err(|_| {
+                        SyncError::InvalidPassphrase(
+                            "E2EE passphrase does not match the existing remote repository (node manifest)"
+                                .to_owned(),
+                        )
+                    });
+            }
+        }
+    }
+    Err(SyncError::InvalidPassphrase(
+        "cannot verify E2EE passphrase: key_check.cxs is missing and no existing encrypted repository object is available to authenticate against"
+            .to_owned(),
+    ))
+}
+
+fn seal_key_check(master_key: &E2eeMasterKey) -> Result<Vec<u8>, SyncError> {
+    let verifier = KeyCheckPayload {
+        magic: KEY_CHECK_MAGIC.to_owned(),
+    };
+    let plain = serde_json::to_vec(&verifier)
+        .map_err(|err| SyncError::Crypto(format!("serialize key_check: {err}")))?;
+    seal_e2ee_payload(master_key, AAD_KEY_CHECK, &plain)
 }
 
 fn write_key_check(
     transport: &dyn SyncTransport,
     master_key: &E2eeMasterKey,
 ) -> Result<(), SyncError> {
-    let verifier = KeyCheckPayload {
-        magic: KEY_CHECK_MAGIC.to_owned(),
-    };
-    let plain = serde_json::to_vec(&verifier)
-        .map_err(|err| SyncError::Crypto(format!("serialize key_check: {err}")))?;
-    let sealed = seal_e2ee_payload(master_key, AAD_KEY_CHECK, &plain)?;
+    let sealed = seal_key_check(master_key)?;
     transport.put_bytes(KEY_CHECK_PATH, &sealed)
 }
 

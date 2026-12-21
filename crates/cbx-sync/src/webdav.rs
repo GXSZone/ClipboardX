@@ -293,6 +293,18 @@ impl InMemorySyncTransport {
             .map_err(|_| SyncError::Transport("in-memory transport mutex poisoned".to_owned()))?;
         Ok(guard.files.get(&norm).cloned())
     }
+
+    /// Deletes a single stored object, simulating external remote loss of one file.
+    /// Returns `true` when the object existed and was removed.
+    pub fn remove_file(&self, rel_path: &str) -> Result<bool, SyncError> {
+        let norm = normalize_rel_path(rel_path, false)?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| SyncError::Transport("in-memory transport mutex poisoned".to_owned()))?;
+        guard.etags.remove(&norm);
+        Ok(guard.files.remove(&norm).is_some())
+    }
 }
 
 impl SyncTransport for InMemorySyncTransport {
