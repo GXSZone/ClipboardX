@@ -17,6 +17,7 @@
 | **高频路径必须按调用频率计费** | 凡落入剪贴板轮询、热键回调、悬停/滚动每帧渲染、列表刷新的逻辑，必须严控分配与 I/O（采样指纹、自适应退避、预计算 `PreparedPreview`、有界 LRU），先做廉价短路检查再做重解析。 |
 | **三端差异严守单点隔离** | 平台差异只能落在 `crates/platform/cbx-platform-{win,macos,linux}` 与 `PlatformCapabilities` / `cbx-shell-fsm::policy`；严禁在 `cbx-engine`、`cbx-storage`、`cbx-sync`、`cbx-ocr`、`cbx-updater`、`cbx-ui-primitives`、`cbx-app` 业务层散落 `#[cfg(target_os)]`。 |
 | **不盲信抽象层，按目标 OS/应用真实行为验证** | 与外部桌面应用、OS 协议、签名/打包机制交互时，必须查清真实字段值与系统行为（如 `CanIncludeInClipboardHistory == 0`、`NSPasteboard.changeCount`、`App Translocation`、`$APPIMAGE`），绝不靠猜。 |
+| **文档与代码同提交同步、禁写易过期计数** | 仅将已落入当前分支真实源码的不变量写入 `docs/subsystems/`；严禁提前写入未落地假设、手工维护旧提交哈希流水表，或在文档正文写死随版本漂移的测试数/公理条数。 |
 
 ---
 
@@ -39,6 +40,7 @@
      cargo fmt --all -- --check
      cargo check --workspace --all-targets
      cargo clippy --workspace --all-targets -- -D warnings
+     cargo clippy -p cbx-app --bin clipboardx-daemon --no-default-features -- -D warnings
      cargo test --workspace --all-targets
      ```
    - 改动涉及 `crates/platform/cbx-platform-macos`、`crates/platform/cbx-platform-linux`、`cbx-updater` 或 `cfg(unix)` 分支时，在 Windows 宿主机须使用 `cargo clippy --target {aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-gnu} -- -D warnings` 对平台包与门面包做交叉静态校验。

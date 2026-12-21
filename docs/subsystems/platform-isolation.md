@@ -33,9 +33,9 @@
 4. **纯安全平台装配门面（`crates/platform/cbx-platform`）**
    - `#![forbid(unsafe_code)]`，全仓唯一通过 `[target.'cfg(target_os = "...")'.dependencies]` 条件链接并装配当前宿主机后端实现、编排跨能力粘贴/自动填充流程并输出 `PlatformBundle` 的模块。
 5. **纯安全持久化、业务与桌面端层**
-   - 存储与外围：`cbx-storage`（合并 SQLite + CAS Blob 持久化、统一 `PRAGMA journal_size_limit = 16 MiB` WAL 封顶、密码保险箱私有单点门禁 `VaultSessionGate`（严分主动操作续期与被动刷新不续期 + 后台定时主动擦除过期 DEK）与 Ditto 流式迁移）、`cbx-ocr`（含 `crates/cbx-ocr/src/archive_gate.rs` 解压前置 `7z l -slt` / `tar -tvf` 清单安全闸门拦截符号链接与炸弹）、`cbx-updater`（含 `ditto` 前置 ZIP 中央目录防穿越闸门、`0o0777` 去特权位掩码、`prune_stale_updates_dir` 暂存自清理及 `UpdateApplyOutcome::SwappedPendingExitRelaunch` 延后锁释放重启契约）、`cbx-sync`（按需零常驻端口局域网扫码秒传 + 客户端 E2EE WebDAV 增量 `sync_oplog` 合并同步）；
+   - 存储与外围：`cbx-storage`（合并 SQLite + CAS Blob 持久化、统一 `PRAGMA journal_size_limit = 16 MiB` WAL 封顶、密码保险箱私有单点门禁 `VaultSessionGate`（严分主动操作续期与被动刷新不续期 + 后台定时主动擦除过期 DEK）与 Ditto 流式迁移）、`cbx-ocr`（含 `crates/cbx-ocr/src/archive_gate.rs` 解压前置 `7z l -slt` / `tar -tvf` 清单安全闸门拦截符号链接与炸弹）、`cbx-updater`（含 `ditto` 前置 ZIP 中央目录防穿越闸门、`dual_tar.rs` Linux `.tar.gz` 双二进制成对替换、`0o0777` 去特权位掩码、`prune_stale_updates_dir` 暂存自清理及 `UpdateApplyOutcome::SwappedPendingExitRelaunch` 延后锁释放重启契约）、`cbx-sync`（按需零常驻端口局域网扫码秒传 + 客户端 E2EE WebDAV 增量 `sync_oplog` 合并同步）；
    - 引擎与状态机：`cbx-engine`（SoA `HotIndex` + 完整正则/拼音/FTS 混合检索 + 单写者 `CoreEngineActor` 发布 `ArcSwap<RenderSnapshot>` + `ConfigStore::load_existing_readonly_for_os` 零副作用只读配置门禁 + `storage_migration` 含 `.sync_credentials.enc` 数据集识别并自动清扫 `logs`/`updates` 等瞬态目录残留）、`cbx-shell-fsm`（纯函数 `ShellFsm` + `FocusStack` + 三态焦点模式 `PanelFocusMode`（`PassiveOverlay` / `ActiveInput` / `PinnedBystander`）+ 目标屏优先混合 DPI 物理几何求解器）；
-   - UI 与宿主：`cbx-ui-primitives`（瘦身 `gpui-kit 0.13.0`、精选本地 SVG、色阶缓存、统一 `UiScale`）、`cbx-app`（单 `FocusDriver`、单 `EffectExecutor`、32 MiB 有界抗非 UTF-8 驱动噪声双进程字节流 IPC `read_next_ipc_frame`、锁释放后统一 Clean-Room 重启出口、`--check-update-once` 零遥测 Fail-Closed、`DiskBoundedRollingLog` 全目录硬字节日志预算引擎、常驻隐藏主窗口复用与前置焦点归还、设置页全量三态 `CapabilityState` 门控与完整磁盘回收闭环、输入法 `is_composing()` 防误触、单 `storage_worker` 写者、分层 `GpuImageRegistry`、零 `rusqlite`、零 `target_os`）。
+   - UI 与宿主：`cbx-ui-primitives`（瘦身 `gpui-kit 0.13.0`、精选本地 SVG、色阶缓存、统一 `UiScale`）、`cbx-app`（单 `FocusDriver`、单 `EffectExecutor`、`worker_supervisor` 统一受管线程与静置自愈心跳、类型级双进程 IPC v2 `DaemonCommand`/`DaemonNotice` + `ipc_dispatch` 与 32 MiB 有界抗非 UTF-8 帧读取 `read_next_ipc_frame`、锁释放后统一 Clean-Room 重启出口、`--check-update-once` 零遥测 Fail-Closed、`DiskBoundedRollingLog` 全目录硬字节日志预算引擎、常驻隐藏主窗口复用与前置焦点归还、设置页全量三态 `CapabilityState` 门控与完整磁盘回收闭环、输入法 `is_composing()` 防误触、单 `storage_worker` 写者、分层 `GpuImageRegistry`、零 `rusqlite`、零 `target_os`）。
 
 ---
 
@@ -80,6 +80,20 @@
 
 ---
 
-## 4. 自动化架构公理门禁
+## 4. 跨端剪贴板序列、隐私与平台不变量
 
-由 `cargo test -p cbx-model --test architecture_axioms`（模块化拆分于 `crates/cbx-model/tests/axioms/{dag,platform,privacy,hygiene,design_system,docs_sync}.rs`）结合作用域感知词法状态机剥离注释、字符串字面量与仅限 `#[cfg(test)]` 的测试条目，自动校验全部 31 项架构与文档同步不变量（涵盖 14-Crate DAG、全节路径 TOML 依赖与包别名审计、故障域零横向引用、`unsafe` 隔离含 `daemon_main.rs`、业务层零 `target_os`/`cfg(unix|windows)` 与零 `.is_wayland()`/`.is_x11()`/`OsKind::` 隐式分支、生产代码零 `cas_thumb_bytes()` 伪屏障、三端 PE/GLIBC 打包校验门禁、1,500 行高内聚上限，以及 `CHANGELOG.md` / Markdown 相对链接 / `LESSONS.md` 公理锚点 / 声明式 `CliSpec` 与官网双语 CLI 文档 100% 同步）。此外，`cbx-platform-shared` 通过可选扩展 Trait（`WinVTakeover`、`DaemonPump`、`NativeCapsuleFactory`、`AtomicCurtainOps`）与诚实默认实现隔离单平台专有能力，避免 Wayland 等受限后端重复空壳样板。
+- **序列号结算防漏捕**：[ClipboardSequenceTracker::record_outcome](../../crates/platform/cbx-platform-shared/src/clipboard/watcher.rs) 在 `Captured` 或 `SkippedByPolicy` 时只结算进入本轮时观察到的 `observed_seq`；读后观察到更新的 `latest_seq` 时保持未结算，确保后续新复制不被跳过。
+- **macOS `changeCount` 捕获重试**：[macOS 监听器](../../crates/platform/cbx-platform-macos/src/clipboard.rs) 以 `NSPasteboard.changeCount` 为所有权变更基线，瞬态失败在同一计数下最多重试 5 轮；若失败期间观察到计数变更，旧计数预算不沿用到新计数（由 `pasteboard_capture_retries_busy_counts_and_preserves_newer_counts` 守护）。
+- **隐私标记与编解码边界**：
+  - [is_windows_confidential_format_value](../../crates/platform/cbx-platform-shared/src/clipboard/privacy_markers.rs) 对 `CanIncludeInClipboardHistory` 缺失或不可读的 DWORD 采取 Fail-Closed：`None` 视为机密，仅 `Some(1)` 放行；
+  - [has_substantive_rtf](../../crates/platform/cbx-platform-shared/src/clipboard/html_codec.rs) 在反斜杠后遇非 ASCII 字符按 UTF-8 字符边界前进，禁止落入多字节字符内部切片。
+- **三端原生实现不变量**：
+  - Windows：机密写入先写隐私标记再写主载荷与 native formats；watcher `stop` 幂等并清零 HWND；键盘钩子静默脱钩看门狗以 `GetLastInputInfo.dwTime` 判定近期键盘活动。
+  - macOS：pasteboard 写入在全部校验与构造完成后再 `prepareForNewContents`；UTI 匹配忽略 ASCII 大小写；主队列粘贴板 handoff 使用可取消 token 注册表，超时后回收任务且不泄漏 `Arc`；[display.rs](../../crates/platform/cbx-platform-macos/src/display.rs) 在许可预检通过时启用取色器，并在旧截图 API 返回 `nil` 时回退有界 `screencapture` 路径。
+  - Linux：Portal 信号 MatchRule 限定 `sender = org.freedesktop.portal.Desktop`；X11 Claim 校验 `SetSelectionOwner` 与 owner，`SelectionNotify` 校验 `property == prop_atom` 与 requestor；跨格式读取在 owner 变化或同 owner 的 `TIMESTAMP` 变化时判定撕裂并返回 `Busy`。
+
+---
+
+## 5. 自动化架构公理门禁
+
+由 `cargo test -p cbx-model --test architecture_axioms`（模块化拆分于 `crates/cbx-model/tests/axioms/{dag,platform,privacy,hygiene,design_system,docs_sync}.rs`）结合作用域感知词法状态机剥离注释、字符串字面量与仅限 `#[cfg(test)]` 的测试条目，自动校验全仓架构、卫生与文档同步不变量（涵盖 14-Crate DAG、全节路径 TOML 依赖与包别名审计、故障域零横向引用、`unsafe` 隔离含 `daemon_main.rs`、业务层零 `target_os`/`cfg(unix|windows)` 与零 `.is_wayland()`/`.is_x11()`/`OsKind::` 隐式分支、生产代码零 `cas_thumb_bytes()` 伪屏障、禁止 `cbx-app` 丢弃线程创建错误与 UI 关键写操作 `let _ =` 吞错、三端 PE/GLIBC 打包校验门禁、1,500 行高内聚上限，以及 `CHANGELOG.md` / Markdown 相对链接 / `LESSONS.md` 公理锚点 / 声明式 `CliSpec` 与官网双语 CLI 文档同步）。此外，`cbx-platform-shared` 通过可选扩展 Trait（`WinVTakeover`、`DaemonPump`、`NativeCapsuleFactory`、`AtomicCurtainOps`）与诚实默认实现隔离单平台专有能力，避免 Wayland 等受限后端重复空壳样板。
