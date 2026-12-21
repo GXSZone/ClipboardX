@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 
-use crate::{strip_production_code, workspace_root};
+use crate::{collect_rs_files, strip_production_code, workspace_root};
 
 // ---------------------------------------------------------------------------
 // A1: error.rs must not grow new bare `String` payload variants
@@ -236,4 +236,196 @@ fn helper() { let _ = 1; }
     let mut regressed = stripped;
     regressed.push_str("\npub use omega::*;\n");
     assert!(glob_reexport_paths(&regressed).len() > 1);
+}
+
+// ---------------------------------------------------------------------------
+// A3: core persistence/sync/update/ocr/engine crates must not add new discarded Results
+// ---------------------------------------------------------------------------
+
+/// Crates whose production code must not add new `let _ = ` / `.ok();` discards.
+const SWALLOW_GUARDED_CRATES: &[&str] = &[
+    "cbx-storage",
+    "cbx-sync",
+    "cbx-updater",
+    "cbx-ocr",
+    "cbx-engine",
+];
+
+/// Counts `let _ = ` and `.ok();` occurrences in stripped production source.
+pub(crate) fn count_discarded_results(stripped_prod: &str) -> (usize, usize) {
+    let let_count = stripped_prod.matches("let _ = ").count();
+    let ok_count = stripped_prod.matches(".ok();").count();
+    (let_count, ok_count)
+}
+
+/// Returns relative paths (forward slashes) of production `.rs` files in `crate_dir`.
+fn production_rs_files(crate_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    collect_rs_files(&crate_dir.join("src"), &mut files);
+    files.retain(|p| {
+        let rel = p.to_string_lossy().replace('\\', "/");
+        !rel.contains("/tests/")
+            && !rel.ends_with("_tests.rs")
+            && !rel.ends_with("tests.rs")
+            && !rel.ends_with("test_hooks.rs")
+    });
+    files
+}
+
+/// Prints the current per-file discard baseline for core crates; used only to regenerate the
+/// registered baseline list below when a Phase 2 cleanup intentionally lowers counts.
+#[test]
+#[ignore = "maintenance helper: prints per-file discard baseline for core crates"]
+fn print_discard_baseline_for_core_crates() {
+    let root = workspace_root();
+    for krate in SWALLOW_GUARDED_CRATES {
+        for file in production_rs_files(&root.join("crates").join(krate)) {
+            let raw = fs::read_to_string(&file).unwrap_or_default();
+            let prod = strip_production_code(&raw);
+            let (lets, oks) = count_discarded_results(&prod);
+            if lets > 0 || oks > 0 {
+                let rel = file
+                    .strip_prefix(&root)
+                    .unwrap_or(&file)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                println!("    (\"{rel}\", {lets}, {oks}),");
+            }
+        }
+    }
+}
+
+/// Registered per-file production-region discard baseline `(relative path, let _ = count, .ok(); count)`.
+/// A file may only keep or lower its registered counts; a new file with discards or a raised count fails.
+const DISCARD_BASELINE: &[(&str, usize, usize)] = &[
+    ("crates/cbx-storage/src/crypto.rs", 2, 1),
+    ("crates/cbx-storage/src/ditto.rs", 1, 0),
+    ("crates/cbx-storage/src/fs_atomic.rs", 3, 0),
+    ("crates/cbx-storage/src/history_eviction_pool.rs", 2, 0),
+    ("crates/cbx-storage/src/history_formats.rs", 2, 0),
+    ("crates/cbx-storage/src/history_maintenance.rs", 4, 0),
+    ("crates/cbx-storage/src/history_repo.rs", 2, 0),
+    ("crates/cbx-storage/src/history_sync_apply.rs", 1, 1),
+    ("crates/cbx-storage/src/keyring.rs", 5, 0),
+    ("crates/cbx-storage/src/migrations.rs", 3, 0),
+    ("crates/cbx-storage/src/vault.rs", 4, 0),
+    ("crates/cbx-sync/src/cache.rs", 3, 0),
+    ("crates/cbx-sync/src/lan_drop/http.rs", 19, 0),
+    ("crates/cbx-sync/src/lan_drop/mod.rs", 8, 0),
+    ("crates/cbx-sync/src/qr.rs", 1, 0),
+    ("crates/cbx-sync/src/status.rs", 1, 0),
+    ("crates/cbx-sync/src/webdav.rs", 4, 0),
+    ("crates/cbx-updater/src/dual_tar.rs", 11, 0),
+    ("crates/cbx-updater/src/installer.rs", 30, 0),
+    ("crates/cbx-updater/src/lifecycle.rs", 5, 1),
+    ("crates/cbx-updater/src/macos_bundle.rs", 4, 1),
+    ("crates/cbx-updater/src/macos_stage.rs", 6, 0),
+    ("crates/cbx-updater/src/macos_verify.rs", 3, 0),
+    ("crates/cbx-ocr/src/archive_gate.rs", 11, 0),
+    ("crates/cbx-ocr/src/catalog.rs", 8, 0),
+    ("crates/cbx-ocr/src/installer.rs", 10, 2),
+    ("crates/cbx-ocr/src/plugin.rs", 11, 0),
+    ("crates/cbx-engine/src/actor.rs", 9, 0),
+    ("crates/cbx-engine/src/archive.rs", 2, 0),
+    ("crates/cbx-engine/src/coalescer.rs", 2, 0),
+    ("crates/cbx-engine/src/config.rs", 1, 0),
+    ("crates/cbx-engine/src/engine/mod.rs", 5, 0),
+    ("crates/cbx-engine/src/engine/mutations.rs", 11, 0),
+    ("crates/cbx-engine/src/engine/vault.rs", 1, 0),
+    ("crates/cbx-engine/src/hot_index.rs", 8, 0),
+    ("crates/cbx-engine/src/image_staging.rs", 2, 0),
+    ("crates/cbx-engine/src/inspector.rs", 2, 0),
+    ("crates/cbx-engine/src/paths.rs", 0, 2),
+    ("crates/cbx-engine/src/semantic.rs", 1, 0),
+    ("crates/cbx-engine/src/service_sync.rs", 2, 0),
+    ("crates/cbx-engine/src/storage_migration.rs", 14, 0),
+];
+
+/// Returns violations for one crate's production files against the registered baseline.
+pub(crate) fn discard_regressions_for_crate(
+    crate_name: &str,
+    files: &[(String, usize, usize)],
+    baseline: &[(&str, usize, usize)],
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (rel, lets, oks) in files {
+        if *lets == 0 && *oks == 0 {
+            continue;
+        }
+        match baseline.iter().find(|(b_rel, _, _)| b_rel == rel) {
+            Some((_, b_lets, b_oks)) => {
+                if lets > b_lets || oks > b_oks {
+                    violations.push(format!(
+                        "{crate_name}: {rel} raised discarded results to let _ = {lets} / .ok(); {oks} (baseline {b_lets} / {b_oks})"
+                    ));
+                }
+            }
+            None => violations.push(format!(
+                "{crate_name}: {rel} introduces discarded results let _ = {lets} / .ok(); {oks} in a file with no registered baseline"
+            )),
+        }
+    }
+    violations
+}
+
+#[test]
+fn core_crates_forbid_new_discarded_results() {
+    let root = workspace_root();
+    let mut violations = Vec::new();
+    for krate in SWALLOW_GUARDED_CRATES {
+        let mut per_file = Vec::new();
+        for file in production_rs_files(&root.join("crates").join(krate)) {
+            let raw = fs::read_to_string(&file).unwrap_or_default();
+            let prod = strip_production_code(&raw);
+            let (lets, oks) = count_discarded_results(&prod);
+            let rel = file
+                .strip_prefix(&root)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            per_file.push((rel, lets, oks));
+        }
+        violations.extend(discard_regressions_for_crate(
+            krate,
+            &per_file,
+            DISCARD_BASELINE,
+        ));
+    }
+    assert!(
+        violations.is_empty(),
+        "core crates must not add new discarded Results (let _ = / .ok();). Violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn counterexample_discard_ratchet_flags_new_and_raised_counts_and_allows_reductions() {
+    let baseline: &[(&str, usize, usize)] = &[("crates/x/src/a.rs", 2, 1)];
+    // Unchanged, lowered, or fully cleaned files pass.
+    assert!(
+        discard_regressions_for_crate("x", &[("crates/x/src/a.rs".to_string(), 2, 1)], baseline)
+            .is_empty()
+    );
+    assert!(
+        discard_regressions_for_crate("x", &[("crates/x/src/a.rs".to_string(), 0, 0)], baseline)
+            .is_empty()
+    );
+    // Raising either counter fails.
+    assert!(
+        !discard_regressions_for_crate("x", &[("crates/x/src/a.rs".to_string(), 3, 1)], baseline)
+            .is_empty()
+    );
+    assert!(
+        !discard_regressions_for_crate("x", &[("crates/x/src/a.rs".to_string(), 2, 2)], baseline)
+            .is_empty()
+    );
+    // A brand new file with any discard fails.
+    let new_file = vec![("crates/x/src/b.rs".to_string(), 1, 0)];
+    let violations = discard_regressions_for_crate("x", &new_file, baseline);
+    assert_eq!(violations.len(), 1);
+    assert!(violations[0].contains("introduces discarded results"));
+    // Detector counts the two discard shapes and ignores test-only items.
+    let sample = "fn f() { let _ = g(); h().ok(); let _ = std::fs::remove_file(p); }\n#[cfg(test)]\nmod tests { fn t() { let _ = 1; } }";
+    let prod = strip_production_code(sample);
+    assert_eq!(count_discarded_results(&prod), (2, 1));
 }
