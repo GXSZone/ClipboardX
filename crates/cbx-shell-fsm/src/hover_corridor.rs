@@ -3,7 +3,10 @@
 
 use std::time::{Duration, Instant};
 
-use cbx_model::{HoverPopupPlacement, WindowBlurBehavior};
+use cbx_model::{
+    HOVER_PREVIEW_FALLBACK_WORK_AREA, HoverPopupPlacement, WindowBlurBehavior,
+    compute_hover_popup_layout,
+};
 
 /// Debounce delay (milliseconds) before opening a cold hover preview popup.
 pub const HOVER_OPEN_DEBOUNCE_MS: u64 = 180;
@@ -491,25 +494,20 @@ impl From<HoverPopupLayoutInput> for HoverPopupPlacement {
     }
 }
 
-/// Predicts whether the hover preview card opens on the left side of the main panel using the
-/// monitor work-area fit rule.
+/// Predicts whether the hover preview card opens on the left side of the main panel.
+///
+/// Delegates to [`compute_hover_popup_layout`], the single source of truth every native backend
+/// uses to place the popup, so shell rendering, hit-testing, and the hover corridor always agree
+/// with the window that was actually placed. A previous local fit rule demanded a 4px margin the
+/// model does not require and always preferred the left side when neither side fits, so the two
+/// disagreed for slack of 0..=3px and for narrow work areas.
 pub fn estimate_hover_popup_on_left(
     main_rect: (i32, i32, i32, i32),
     work_area: Option<(i32, i32, i32, i32)>,
     layout: HoverPopupLayoutInput,
 ) -> bool {
-    let (main_l, _, main_r, _) = main_rect;
-    let gap = layout.gap_phys.max(0);
-    let canvas_w = layout.phys_canvas_w.max(24);
-    let card_w = layout.phys_card_w.clamp(24, canvas_w);
-    if let Some((wl, _, wr, _)) = work_area {
-        let fits_left = i64::from(main_l) - i64::from(gap) - i64::from(card_w) >= i64::from(wl) + 4;
-        let fits_right =
-            i64::from(main_r) + i64::from(gap) + i64::from(card_w) <= i64::from(wr) - 4;
-        fits_left || !fits_right
-    } else {
-        true
-    }
+    let work = work_area.unwrap_or(HOVER_PREVIEW_FALLBACK_WORK_AREA);
+    compute_hover_popup_layout(main_rect, work, layout.into()).1
 }
 
 /// Computes the physical screen rectangle of the hover preview card so the Safe Hover Triangle
@@ -792,6 +790,56 @@ mod tests {
         assert_eq!(rect.right, 1572.0);
         assert_eq!(rect.left, 1292.0);
         assert!(rect.opened_on_left);
+    }
+
+    #[test]
+    fn counterexample_hover_side_estimate_always_matches_the_placed_popup_layout() {
+        let layout = HoverPopupLayoutInput {
+            phys_canvas_w: 340,
+            phys_canvas_h: 560,
+            phys_card_w: 280,
+            phys_card_h: 200,
+            phys_card_radius: 12,
+            phys_shadow_margin: 52,
+            phys_row_center_y: 300,
+            gap_phys: 8,
+        };
+        // Left slack is 2px: the model still opens on the left (it tolerates up to 4px of
+        // clamping) while the old local rule required a 4px margin and predicted the right.
+        assert!(estimate_hover_popup_on_left(
+            (290, 100, 620, 520),
+            Some((0, 0, 1920, 1040)),
+            layout,
+        ));
+        // Neither side fits and the right has more room: the model opens on the right, while the
+        // old local rule always fell back to the left.
+        assert!(!estimate_hover_popup_on_left(
+            (200, 100, 760, 520),
+            Some((0, 0, 1000, 1040)),
+            layout,
+        ));
+
+        // The estimate must equal the placement the native backends compute for every geometry.
+        for work in [(0, 0, 1920, 1040), (0, 0, 1000, 1040), (-1280, 0, 0, 1024)] {
+            for left in [0, 200, 286, 288, 290, 400, 800, 1200] {
+                for right in [left + 320, left + 420, work.2 - 8, work.2 + 40] {
+                    let main_rect = (left, 100, right, 520);
+                    for wa in [Some(work), None] {
+                        let expected = compute_hover_popup_layout(
+                            main_rect,
+                            wa.unwrap_or(HOVER_PREVIEW_FALLBACK_WORK_AREA),
+                            layout.into(),
+                        )
+                        .1;
+                        assert_eq!(
+                            estimate_hover_popup_on_left(main_rect, wa, layout),
+                            expected,
+                            "side estimate diverged from placement for {main_rect:?} in {wa:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

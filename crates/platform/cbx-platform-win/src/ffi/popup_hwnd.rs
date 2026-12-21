@@ -15,7 +15,8 @@ pub(crate) const fn effective_popup_capture_exclusion(
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
 
     use crate::ffi::subclass_table::global_subclass_chain_table;
     use cbx_model::{
@@ -46,7 +47,50 @@ mod imp {
         suppress_dwm_frame_and_shadow,
     };
 
-    static TRANSIENT_POPUP_NO_ACTIVATE: AtomicBool = AtomicBool::new(false);
+    /// Per-window transient popup configuration. A process-wide flag used to let one popup's
+    /// `activate` and shadow settings leak into every other popup's window procedure.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct TransientPopupConfig {
+        pub(crate) no_activate: bool,
+        pub(crate) shadow_margin_phys: i32,
+    }
+
+    static TRANSIENT_POPUP_CONFIGS: OnceLock<
+        Mutex<std::collections::HashMap<usize, TransientPopupConfig>>,
+    > = OnceLock::new();
+
+    fn transient_popup_configs()
+    -> &'static Mutex<std::collections::HashMap<usize, TransientPopupConfig>> {
+        TRANSIENT_POPUP_CONFIGS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+    }
+
+    /// Records the activation and shadow configuration of the popup window `hwnd`.
+    pub(crate) fn set_transient_popup_config(hwnd: usize, config: TransientPopupConfig) {
+        if let Ok(mut configs) = transient_popup_configs().lock() {
+            configs.insert(hwnd, config);
+        }
+    }
+
+    /// Forgets the configuration of `hwnd` when its popup role is unbound.
+    pub(crate) fn clear_transient_popup_config(hwnd: usize) {
+        if let Ok(mut configs) = transient_popup_configs().lock() {
+            configs.remove(&hwnd);
+        }
+    }
+
+    fn transient_popup_config(hwnd: usize) -> Option<TransientPopupConfig> {
+        transient_popup_configs()
+            .lock()
+            .ok()
+            .and_then(|configs| configs.get(&hwnd).copied())
+    }
+
+    /// Returns whether a click on the popup window `hwnd` must not activate it. Only the
+    /// window's own configuration applies; another popup's setting is never consulted.
+    pub(crate) fn transient_popup_requests_no_activate(hwnd: usize) -> bool {
+        transient_popup_config(hwnd).is_some_and(|config| config.no_activate)
+            || is_no_activate_click_mode()
+    }
 
     unsafe extern "system" fn transient_popup_wndproc(
         hwnd: HWND,
@@ -57,9 +101,7 @@ mod imp {
         if msg == WM_ERASEBKGND {
             return LRESULT(1);
         }
-        if msg == WM_MOUSEACTIVATE
-            && (TRANSIENT_POPUP_NO_ACTIVATE.load(Ordering::Acquire) || is_no_activate_click_mode())
-        {
+        if msg == WM_MOUSEACTIVATE && transient_popup_requests_no_activate(hwnd.0 as usize) {
             return LRESULT(MA_NOACTIVATE as isize);
         }
         if msg == WM_NCHITTEST {
@@ -177,6 +219,9 @@ mod imp {
         if !roles.unbind_role(role, exp_raw) {
             return;
         }
+        if let Some(raw) = exp_raw {
+            clear_transient_popup_config(raw);
+        }
         // Keep pending-destroy HWND entries in `global_subclass_chain_table()` until
         // `WM_NCDESTROY` finishes propagating to GPUI.
         if role == WindowRole::HoverPreview {
@@ -228,7 +273,13 @@ mod imp {
         // SAFETY: `hwnd` is an explicitly bound live transient popup window; disables DWM frame,
         // clamps to monitor work area, and promotes the popup to the foreground.
         unsafe {
-            TRANSIENT_POPUP_NO_ACTIVATE.store(false, Ordering::Release);
+            set_transient_popup_config(
+                hwnd.0 as usize,
+                TransientPopupConfig {
+                    no_activate: false,
+                    shadow_margin_phys: phys_shadow_margin.max(0),
+                },
+            );
             global_window_chrome().set_transient_popup_hit_rects_phys(None);
             suppress_dwm_frame_and_shadow(hwnd);
             let wrapper_addr = transient_popup_wndproc as *const () as usize as isize;
@@ -288,7 +339,13 @@ mod imp {
         // SAFETY: `hwnd` is an explicitly bound live transient popup window; suppresses DWM chrome,
         // applies optional capture exclusion, and positions at exact physical screen coordinates.
         unsafe {
-            TRANSIENT_POPUP_NO_ACTIVATE.store(!activate, Ordering::Release);
+            set_transient_popup_config(
+                hwnd.0 as usize,
+                TransientPopupConfig {
+                    no_activate: !activate,
+                    shadow_margin_phys: phys_shadow_margin.max(0),
+                },
+            );
             suppress_dwm_frame_and_shadow(hwnd);
             let wrapper_addr = transient_popup_wndproc as *const () as usize as isize;
             install_wndproc_subclass(hwnd, wrapper_addr);
@@ -594,7 +651,12 @@ mod imp {
                     return Some(hit);
                 }
                 if GetWindowRect(hwnd, &mut rect).is_ok() {
-                    let shadow_pad = global_window_chrome().tray_shadow_margin_phys().max(0);
+                    // Use this window's own shadow margin; another popup's value must not
+                    // shrink or enlarge the hit-tested visual rectangle.
+                    let shadow_pad = transient_popup_config(hwnd.0 as usize)
+                        .map(|config| config.shadow_margin_phys)
+                        .unwrap_or_else(|| global_window_chrome().tray_shadow_margin_phys())
+                        .max(0);
                     let (nc_w, nc_h) = non_client_size_delta(hwnd);
                     let left = rect.left + shadow_pad;
                     let top = rect.top + shadow_pad;
@@ -662,6 +724,50 @@ mod imp {
             unbind_popup_window_role(WindowRole::HoverPreview, Some(prev_h));
             assert_eq!(global_window_roles().get(WindowRole::HoverPreview), 0);
             assert_eq!(global_window_chrome().hover_card_rect_phys(), None);
+        }
+
+        #[test]
+        fn counterexample_transient_popup_activation_and_shadow_config_are_per_window() {
+            // Two live popups: a non-activating context popup with a 6px shadow and an
+            // activating tray menu with a 24px shadow. The old process-wide flag made the last
+            // configured popup decide activation for both.
+            set_transient_popup_config(
+                0x5001,
+                TransientPopupConfig {
+                    no_activate: true,
+                    shadow_margin_phys: 6,
+                },
+            );
+            set_transient_popup_config(
+                0x5002,
+                TransientPopupConfig {
+                    no_activate: false,
+                    shadow_margin_phys: 24,
+                },
+            );
+            assert!(transient_popup_requests_no_activate(0x5001));
+            assert!(
+                !transient_popup_requests_no_activate(0x5002),
+                "a non-activating popup must not deactivate its activating sibling"
+            );
+            assert_eq!(
+                transient_popup_config(0x5001).map(|c| c.shadow_margin_phys),
+                Some(6)
+            );
+            assert_eq!(
+                transient_popup_config(0x5002).map(|c| c.shadow_margin_phys),
+                Some(24)
+            );
+            assert_eq!(transient_popup_config(0x5003), None);
+
+            // Unbinding one popup forgets only its own configuration.
+            clear_transient_popup_config(0x5001);
+            assert_eq!(transient_popup_config(0x5001), None);
+            assert_eq!(
+                transient_popup_config(0x5002).map(|c| c.no_activate),
+                Some(false)
+            );
+            clear_transient_popup_config(0x5002);
         }
 
         #[test]

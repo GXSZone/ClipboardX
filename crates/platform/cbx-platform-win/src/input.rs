@@ -1073,7 +1073,7 @@ mod win_hotkey {
     struct WinHotkeySubscription {
         _pump: PowerAwareMessagePump,
         bindings: Vec<(u32, HotkeyEventKind)>,
-        has_fallback_hook_bindings: bool,
+        has_hook_bindings: bool,
         hook: Option<WinHotkeyHook>,
         owns_dispatch: AtomicBool,
         last_toggle_stamp: AtomicU64,
@@ -1135,8 +1135,7 @@ mod win_hotkey {
         }
 
         fn is_system_hook_active(&self) -> bool {
-            self.has_fallback_hook_bindings
-                && self.hook.as_ref().is_some_and(WinHotkeyHook::is_installed)
+            self.has_hook_bindings && self.hook.as_ref().is_some_and(WinHotkeyHook::is_installed)
         }
 
         fn set_wakeup_callback(&self, callback: Arc<dyn Fn() + Send + Sync + 'static>) -> bool {
@@ -1158,6 +1157,31 @@ mod win_hotkey {
     struct HotkeyPumpMeta {
         bindings: Vec<(u32, HotkeyEventKind)>,
         hook_bindings: Vec<PlannedHookBinding>,
+    }
+
+    /// Returns the bindings the `WH_KEYBOARD_LL` hook is started with: every `RegisterHotKey`
+    /// fallback binding plus, unless one already exists, the primary summon chord. The summon
+    /// chord stays registered through `RegisterHotKey` as well, for conflict detection and the
+    /// UIPI elevated-foreground fallback, while the hook pre-arms `PassiveOverlaySession` at 0ms
+    /// and injects `VK_WIN_MASK` (`0xE8`) to suppress `Alt` menu-bar focus steal in browsers.
+    pub(super) fn resolve_effective_hook_bindings(
+        mut hook_bindings: Vec<PlannedHookBinding>,
+        toggle_spec: &str,
+    ) -> Vec<PlannedHookBinding> {
+        if !toggle_spec.is_empty()
+            && let Ok(parsed) = parse_global_hotkey_spec(toggle_spec)
+            && !is_reserved_system_key(parsed.modifiers, parsed.vk)
+            && !hook_bindings
+                .iter()
+                .any(|b| b.event == HotkeyEventKind::TogglePanelPressed)
+        {
+            hook_bindings.push(PlannedHookBinding {
+                event: HotkeyEventKind::TogglePanelPressed,
+                modifiers: parsed.modifiers,
+                vk: parsed.vk,
+            });
+        }
+        hook_bindings
     }
 
     pub(super) fn register_global_hotkeys(
@@ -1193,30 +1217,18 @@ mod win_hotkey {
             Ok((state, meta))
         })?;
 
-        let has_fallback_hook_bindings = !meta.hook_bindings.is_empty();
-        let mut effective_hook_bindings = meta.hook_bindings;
-        // Always include the primary summon chord in `WH_KEYBOARD_LL` so medium-integrity summon
-        // pre-arms `PassiveOverlaySession` at 0ms inside the hook and injects `VK_WIN_MASK` (`0xE8`)
-        // to suppress `Alt` menu-bar focus steal in browsers, while keeping `RegisterHotKey`
-        // registered for conflict detection and UIPI elevated-foreground fallback.
-        if !toggle_spec.is_empty()
-            && let Ok(parsed) = parse_global_hotkey_spec(&toggle_spec)
-            && !is_reserved_system_key(parsed.modifiers, parsed.vk)
-            && !effective_hook_bindings
-                .iter()
-                .any(|b| b.event == HotkeyEventKind::TogglePanelPressed)
-        {
-            effective_hook_bindings.push(PlannedHookBinding {
-                event: HotkeyEventKind::TogglePanelPressed,
-                modifiers: parsed.modifiers,
-                vk: parsed.vk,
-            });
-        }
+        // The hook is always started with the effective list (fallback bindings plus the primary
+        // summon chord), so "system hook active" must be derived from that same list. Deriving it
+        // from the fallback list alone reported an inactive hook whenever every `RegisterHotKey`
+        // registration succeeded, even though the low-level hook was running.
+        let effective_hook_bindings =
+            resolve_effective_hook_bindings(meta.hook_bindings, &toggle_spec);
+        let has_hook_bindings = !effective_hook_bindings.is_empty();
 
         let sub = WinHotkeySubscription {
             _pump: pump,
             bindings: meta.bindings,
-            has_fallback_hook_bindings,
+            has_hook_bindings,
             hook: Some(WinHotkeyHook::start(effective_hook_bindings)?),
             owns_dispatch: AtomicBool::new(false),
             last_toggle_stamp: AtomicU64::new(0),
@@ -1267,6 +1279,30 @@ mod win_hotkey {
                 ]
             );
             Ok(())
+        }
+
+        #[test]
+        fn counterexample_primary_toggle_chord_alone_keeps_the_system_hook_reported_active() {
+            // Every RegisterHotKey registration succeeded, so there is no fallback binding. The
+            // low-level hook still runs for the primary summon chord, and the "hook active" flag
+            // (derived from this effective list) must therefore be true.
+            let effective = resolve_effective_hook_bindings(Vec::new(), "Ctrl+Shift+V");
+            assert!(
+                effective
+                    .iter()
+                    .any(|b| b.event == HotkeyEventKind::TogglePanelPressed),
+                "primary summon chord must always be served by the low-level hook"
+            );
+            assert!(!effective.is_empty());
+
+            // An existing toggle binding is never duplicated.
+            let merged = resolve_effective_hook_bindings(effective, "Ctrl+Shift+V");
+            assert_eq!(merged.len(), 1);
+
+            // Empty or unparseable specs and reserved system shortcuts add no hook binding.
+            assert!(resolve_effective_hook_bindings(Vec::new(), "").is_empty());
+            assert!(resolve_effective_hook_bindings(Vec::new(), "not-a-hotkey").is_empty());
+            assert!(resolve_effective_hook_bindings(Vec::new(), "Win+L").is_empty());
         }
     }
 }

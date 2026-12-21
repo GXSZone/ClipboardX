@@ -185,7 +185,9 @@ impl GlassTokensCache {
         let clamped = opacity_percent.clamp(30, 100);
         let alpha = f32::from(clamped) / 100.0;
         let with_alpha = |mut color: Hsla, mult: f32| {
-            color.a = (color.a * alpha * mult).clamp(0.45, 1.0);
+            // Honor the configured opacity exactly. A 0.45 floor made every setting between 30%
+            // and 44% render identically at 45%, silently discarding the user's choice.
+            color.a = (color.a * alpha * mult).clamp(0.0, 1.0);
             color
         };
         Self {
@@ -807,6 +809,32 @@ mod tests {
         assert_eq!(palette.segmented_pill_shadows().len(), 1);
         assert_eq!(palette.popover_shadows().len(), 2);
         assert_eq!(palette.modal_menu_shadows().len(), 2);
+    }
+
+    #[test]
+    fn counterexample_glass_cache_honors_low_opacity_settings_instead_of_flooring_at_45_percent() {
+        let palette = ThemePalette::from_theme_id(ThemeId::ZedOneDark);
+        for percent in [30u8, 35, 40, 44, 45, 60, 100] {
+            let glass = GlassTokensCache::from_palette(&palette, percent);
+            let expected = f32::from(percent) / 100.0;
+            assert!(
+                (glass.bg_window_glass.a - palette.bg_window.a * expected).abs() < 1e-4,
+                "window glass alpha must follow the {percent}% setting, got {}",
+                glass.bg_window_glass.a
+            );
+            assert!(
+                (glass.opacity_factor - expected).abs() < 1e-4,
+                "opacity factor must follow the {percent}% setting, got {}",
+                glass.opacity_factor
+            );
+        }
+        // Distinct low settings must stay distinguishable (the old 0.45 floor collapsed them).
+        let low = GlassTokensCache::from_palette(&palette, 30);
+        let higher = GlassTokensCache::from_palette(&palette, 44);
+        assert!(low.bg_window_glass.a < higher.bg_window_glass.a);
+        // Out-of-range values still clamp to the supported 30..100 slider range.
+        assert!((GlassTokensCache::from_palette(&palette, 0).opacity_factor - 0.3).abs() < 1e-4);
+        assert!((GlassTokensCache::from_palette(&palette, 250).opacity_factor - 1.0).abs() < 1e-4);
     }
 
     #[test]

@@ -682,6 +682,7 @@ mod tests {
             }
         }
     }
+    #[cfg(target_os = "linux")]
     #[test]
     fn counterexample_gnome_bridge_connection_has_bounded_dbus_method_timeout() {
         // On a real session bus, the bridge worker's connection must carry an explicit method

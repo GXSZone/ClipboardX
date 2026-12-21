@@ -85,9 +85,10 @@ mod imp {
     use std::ffi::c_ulong;
 
     use cbx_model::{
-        ActiveWindowInfo, BASE_DPI, ForegroundWindowToken, HoverPopupPlacement, PlatformError,
-        RoundedBox, WindowRole, compute_hover_popup_layout, compute_transient_popup_origin,
-        point_in_rect, rect_covers_display, select_work_area_for_point,
+        ActiveWindowInfo, BASE_DPI, ForegroundWindowToken, HOVER_PREVIEW_FALLBACK_WORK_AREA,
+        HoverPopupPlacement, PlatformError, RoundedBox, WindowRole, compute_hover_popup_layout,
+        compute_transient_popup_origin, point_in_rect, rect_covers_display,
+        select_work_area_for_point,
     };
     use cbx_platform_shared::{global_window_chrome, global_window_roles};
 
@@ -376,7 +377,7 @@ mod imp {
                 main_rect.0 + (main_rect.2 - main_rect.0) / 2,
                 main_rect.1 + (main_rect.3 - main_rect.1) / 2,
             )
-            .unwrap_or((0, 0, 1920, 1080));
+            .unwrap_or(HOVER_PREVIEW_FALLBACK_WORK_AREA);
             let ((canvas_x, canvas_y), on_left, card_rect) =
                 compute_hover_popup_layout(main_rect, work, placement);
             global_window_chrome().set_hover_card_rect_phys(Some(card_rect));

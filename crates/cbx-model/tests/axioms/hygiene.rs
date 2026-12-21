@@ -400,34 +400,142 @@ fn cbx_app_forbids_discarded_thread_spawns() {
         let content = fs::read_to_string(&file).unwrap_or_default();
         let prod = strip_production_code(&content);
         let stripped = strip_rust_comments_and_strings(&prod);
+        // Whitespace inside the discarded spawn (line breaks, indentation) must not hide it.
+        let compact: String = stripped.chars().filter(|c| !c.is_whitespace()).collect();
 
         assert!(
-            !stripped.contains("let _ = thread::Builder::new()")
-                && !stripped.contains("let _ = std::thread::Builder::new()")
-                && !stripped.contains("let _ = thread::spawn(")
-                && !stripped.contains("let _ = std::thread::spawn("),
+            !compact.contains("let_=thread::Builder::new()")
+                && !compact.contains("let_=std::thread::Builder::new()")
+                && !compact.contains("let_=thread::spawn(")
+                && !compact.contains("let_=std::thread::spawn("),
             "production code in {:?} must handle OS thread spawn failures explicitly instead of discarding them with `let _ =`",
             file
         );
 
-        // Also forbid chaining `.spawn(...).ok()` in production code.
-        let lines: Vec<&str> = stripped.lines().collect();
-        for (idx, line) in lines.iter().enumerate() {
-            let trimmed = line.trim();
-            if trimmed == ".ok();" {
-                let start = idx.saturating_sub(40);
-                let window = lines[start..=idx].join("\n");
-                if window.contains("Builder::new()") || window.contains(".spawn(") {
-                    assert!(
-                        !window.contains("thread::Builder::new()"),
-                        "production code in {:?}:{} must not discard thread::Builder::spawn errors via `.ok()`",
-                        file,
-                        idx + 1
-                    );
-                }
+        // Also forbid discarding a thread spawn error through `.ok()`. Statements are split on
+        // depth-zero semicolons, so a `.ok();` that ends a chain on its own line, or a spawn
+        // chain spread over many lines, is judged as one statement instead of being missed.
+        // `.spawn(...)` is matched by its parentheses so only a spawn whose own result is
+        // discarded through `.ok()` counts; an unrelated `.ok()` inside the worker closure does not.
+        if spawn_result_discarded(&stripped) {
+            let statement = split_top_level_statements(&stripped)
+                .into_iter()
+                .find(|statement| spawn_result_discarded(statement))
+                .unwrap_or_default();
+            {
+                panic!(
+                    "production code in {:?} must not discard thread::Builder::spawn errors via `.ok()`: {statement}",
+                    file
+                );
             }
         }
     }
+}
+
+/// Returns `true` when a `.spawn(...)` call is immediately followed by `.ok()`, ignoring
+/// whitespace and line breaks between the call and the discarded result.
+fn spawn_result_discarded(code: &str) -> bool {
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut rest = compact.as_str();
+    while let Some(pos) = rest.find(".spawn(") {
+        let after_open = pos + ".spawn(".len();
+        let mut depth: i32 = 1;
+        for (offset, ch) in rest[after_open..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        if rest[after_open + offset + 1..].starts_with(".ok()") {
+                            return true;
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        rest = &rest[after_open..];
+    }
+    false
+}
+
+/// Splits `code` into statements at every semicolon that sits outside parentheses, brackets,
+/// and braces, so a `;` inside a closure body or an argument list never ends a statement early.
+fn split_top_level_statements(code: &str) -> Vec<String> {
+    let mut statements = Vec::new();
+    let mut current = String::new();
+    let mut depth: i32 = 0;
+    for ch in code.chars() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ';' if depth <= 0 => {
+                current.push(ch);
+                statements.push(std::mem::take(&mut current));
+                continue;
+            }
+            _ => {}
+        }
+        current.push(ch);
+    }
+    if !current.trim().is_empty() {
+        statements.push(current);
+    }
+    statements
+}
+
+/// Returns the full `let _ = ...;` statement starting at `pos` on line `idx`, however many
+/// lines it spans. It ends at the first semicolon outside parentheses, brackets, and braces.
+fn discarded_statement(lines: &[&str], idx: usize, pos: usize) -> String {
+    let mut stmt = String::new();
+    let mut depth: i32 = 0;
+    for (offset, line) in lines[idx..].iter().enumerate() {
+        let slice = if offset == 0 { &line[pos..] } else { line };
+        for ch in slice.chars() {
+            match ch {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                ';' if depth <= 0 => {
+                    stmt.push(ch);
+                    return stmt;
+                }
+                _ => {}
+            }
+            stmt.push(ch);
+        }
+        stmt.push(' ');
+    }
+    stmt
+}
+
+/// Finds `let _ =` on a line, tolerating any whitespace between the tokens. Returns the byte
+/// offset of the `let` keyword.
+fn find_discarded_let(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = line[start..].find("let") {
+        let at = start + pos;
+        let is_word_start = at == 0 || {
+            let prev = bytes[at - 1];
+            !(prev.is_ascii_alphanumeric() || prev == b'_')
+        };
+        if is_word_start {
+            let mut rest = &line[at + "let".len()..];
+            rest = rest.trim_start();
+            if let Some(after_underscore) = rest.strip_prefix('_')
+                && after_underscore
+                    .chars()
+                    .next()
+                    .is_none_or(char::is_whitespace)
+                && after_underscore.trim_start().starts_with('=')
+            {
+                return Some(at);
+            }
+        }
+        start = at + "let".len();
+    }
+    None
 }
 
 #[test]
@@ -472,21 +580,12 @@ fn ui_modules_forbid_discarding_critical_write_results() {
             let stripped = strip_rust_comments_and_strings(&prod);
             let lines: Vec<&str> = stripped.lines().collect();
             for (idx, line) in lines.iter().enumerate() {
-                let Some(pos) = line.find("let _ =") else {
+                let Some(pos) = find_discarded_let(line) else {
                     continue;
                 };
-                // Collect only up to the terminating `;` of this `let _ =` statement so sibling
-                // statements on following lines never trigger false positives.
-                let mut stmt = String::new();
-                for (offset, l) in lines[idx..].iter().take(6).enumerate() {
-                    let slice = if offset == 0 { &l[pos..] } else { l };
-                    if let Some(semi) = slice.find(';') {
-                        stmt.push_str(&slice[..=semi]);
-                        break;
-                    }
-                    stmt.push_str(slice);
-                    stmt.push(' ');
-                }
+                // The whole statement is inspected, however many lines it spans, so a discarded
+                // critical write at the end of a long chained call can never slip through.
+                let stmt = discarded_statement(&lines, idx, pos);
                 for op in forbidden_ops {
                     assert!(
                         !stmt.contains(op),
@@ -498,4 +597,68 @@ fn ui_modules_forbid_discarding_critical_write_results() {
             }
         }
     }
+}
+
+#[test]
+fn counterexample_discard_scanners_judge_whole_statements_not_fixed_line_windows() {
+    // A `let _ =` chain whose critical write sits more than six lines past its start is still
+    // reported: the old gate only read the first six lines and saw nothing forbidden.
+    let long_chain: Vec<String> = std::iter::once("let _ = wrapper(".to_string())
+        .chain((0..9).map(|i| format!("    step_{i}(),")))
+        .chain([
+            "    execute_paste(id, false, false),".to_string(),
+            ");".to_string(),
+        ])
+        .collect();
+    let lines: Vec<&str> = long_chain.iter().map(String::as_str).collect();
+    let stmt = discarded_statement(&lines, 0, 0);
+    assert!(
+        stmt.contains("execute_paste("),
+        "statement must span every line until `;`"
+    );
+
+    // A semicolon inside a closure body must not end the statement early.
+    let closure = [
+        "let _ = run(|| { inner();",
+        "    write_clipboard_with_copy_cue(payload)",
+        "});",
+    ];
+    let stmt = discarded_statement(&closure, 0, 0);
+    assert!(stmt.contains("write_clipboard_with_copy_cue("));
+
+    // `let _ =` is matched with irregular whitespace but never `let x =` or `let_mut`.
+    assert_eq!(find_discarded_let("let _ = foo();"), Some(0));
+    assert_eq!(find_discarded_let("    let  _\t=  foo();"), Some(4));
+    assert_eq!(
+        find_discarded_let("let x = foo(); let _ = bar();"),
+        Some("let x = foo(); ".len())
+    );
+    assert_eq!(find_discarded_let("let mut x = 1;"), None);
+    assert_eq!(find_discarded_let("letlet _ = 1;"), None);
+
+    // A spawn chain ending in `.ok();` on its own line is flagged even though no single line
+    // reads `.ok();` together with the spawn.
+    let spawn_chain = strip_rust_comments_and_strings(
+        "thread::Builder::new()\n    .name(\"w\")\n    .spawn(worker)\n    .ok();",
+    );
+    assert!(
+        spawn_result_discarded(&spawn_chain),
+        "multi-line `.spawn(..).ok()` chain must be reported"
+    );
+    assert!(
+        spawn_result_discarded("builder.spawn(move || run()).ok();"),
+        "same-line `.spawn(..).ok()` must be reported"
+    );
+    // An `.ok()` that merely appears inside the worker closure is not a discarded spawn result.
+    let handled = strip_rust_comments_and_strings(
+        "if let Err(err) = thread::Builder::new().spawn(move || {
+            let ok = std::env::current_exe().ok().is_some_and(|p| p.exists());
+            run(ok);
+        }) { log(err) }",
+    );
+    assert!(
+        !spawn_result_discarded(&handled),
+        "a handled spawn with an unrelated `.ok()` inside the closure must not be reported"
+    );
+    assert!(!spawn_result_discarded("let v = parse().ok();"));
 }

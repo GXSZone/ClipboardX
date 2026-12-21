@@ -781,18 +781,36 @@ mod frame {
         post_nc_lbutton_down(hit_test);
     }
 
+    /// Packs a screen point into the signed 16-bit `lParam` coordinates of `WM_NCLBUTTONDOWN`.
+    ///
+    /// Returns `None` when either coordinate lies outside the signed 16-bit range the message can
+    /// carry, so the caller aborts instead of posting a click at a silently truncated position.
+    pub(crate) fn pack_nc_lbutton_lparam(x: i32, y: i32) -> Option<usize> {
+        let x = i16::try_from(x).ok()?;
+        let y = i16::try_from(y).ok()?;
+        Some(((y as u16 as usize) << 16) | (x as u16 as usize))
+    }
+
     fn post_nc_lbutton_down(hit_test: u32) {
         let Some(hwnd) = resolve_main_hwnd() else {
             return;
         };
-        // SAFETY: `hwnd` was validated by `resolve_main_hwnd`; `GetCursorPos` reads the cursor;
-        // `ReleaseCapture` + `PostMessageW` queues `WM_NCLBUTTONDOWN` asynchronously so GPUI
-        // releases its active `App` RefCell borrow before Win32 enters its modal move/resize loop.
+        // SAFETY: `hwnd` was validated by `resolve_main_hwnd`; `GetCursorPos` only writes `pt`.
+        let mut pt = POINT::default();
+        let cursor_read = unsafe { GetCursorPos(&mut pt) };
+        {
+            // A failed cursor query or an unrepresentable position must abort the native
+            // resize: posting (0, 0) or a truncated point starts sizing from the wrong corner.
+            if cursor_read.is_err() {
+                return;
+            }
+        }
+        let Some(packed_pos) = pack_nc_lbutton_lparam(pt.x, pt.y) else {
+            return;
+        };
+        // SAFETY: `ReleaseCapture` + `PostMessageW` queues `WM_NCLBUTTONDOWN` asynchronously so
+        // GPUI releases its active `App` RefCell borrow before Win32 enters its modal loop.
         unsafe {
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let packed_pos =
-                (((pt.y as i16 as u16) as usize) << 16) | ((pt.x as i16 as u16) as usize);
             let _ = ReleaseCapture();
             let _ = PostMessageW(
                 Some(hwnd),
@@ -812,6 +830,30 @@ mod frame {
         use super::*;
         use crate::ffi::win32_hwnd::display_affinity_for_capture_protection;
         use crate::window::WinWindowFrameBackend;
+
+        #[test]
+        fn counterexample_nc_lbutton_lparam_roundtrips_signed_16bit_points_and_rejects_overflow() {
+            // Signed 16-bit packing round-trips exactly what `GET_X_LPARAM`/`GET_Y_LPARAM` decode.
+            assert_eq!(
+                pack_nc_lbutton_lparam(100, 200),
+                Some((200usize << 16) | 100)
+            );
+            assert_eq!(
+                pack_nc_lbutton_lparam(-5, -300),
+                Some((0xFED4usize << 16) | 0xFFFB)
+            );
+            assert_eq!(
+                pack_nc_lbutton_lparam(i16::MAX as i32, i16::MIN as i32),
+                Some((0x8000usize << 16) | 0x7FFF)
+            );
+
+            // Coordinates the message cannot carry are rejected instead of truncated: the previous
+            // `as i16` cast turned 40000 into -25536 and i32::MAX into -1.
+            assert_eq!(pack_nc_lbutton_lparam(40_000, 0), None);
+            assert_eq!(pack_nc_lbutton_lparam(-40_000, 0), None);
+            assert_eq!(pack_nc_lbutton_lparam(0, i32::MAX), None);
+            assert_eq!(pack_nc_lbutton_lparam(i32::MIN, 0), None);
+        }
 
         #[test]
         fn shared_window_role_registry_enforces_seven_role_mutual_exclusion() {

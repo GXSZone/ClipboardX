@@ -19,10 +19,18 @@ pub struct SpringConfig {
 }
 
 impl SpringConfig {
+    /// Stiffness used when a caller supplies a non-finite value, matching the drawer preset.
+    const DEFAULT_STIFFNESS: f32 = 620.0;
+
+    /// Returns `value` when finite, otherwise `fallback`.
+    fn finite_or(value: f32, fallback: f32) -> f32 {
+        if value.is_finite() { value } else { fallback }
+    }
+
     /// Constructs a critically damped spring (`zeta = 1.0`) that converges rapidly with zero
-    /// overshoot.
+    /// overshoot. Non-finite stiffness falls back to the drawer stiffness.
     pub fn critically_damped(stiffness: f32) -> Self {
-        let k = stiffness.max(1.0);
+        let k = Self::finite_or(stiffness, Self::DEFAULT_STIFFNESS).max(1.0);
         Self {
             stiffness: k,
             damping: 2.0 * k.sqrt(),
@@ -32,10 +40,11 @@ impl SpringConfig {
     }
 
     /// Constructs a spring from stiffness and explicit damping ratio `zeta`
-    /// (`< 1.0` underdamped bounce, `= 1.0` critically damped, `> 1.0` overdamped).
+    /// (`< 1.0` underdamped bounce, `= 1.0` critically damped, `> 1.0` overdamped). Non-finite
+    /// inputs fall back to finite defaults so the integrator can never produce `NaN`.
     pub fn with_damping_ratio(stiffness: f32, damping_ratio: f32) -> Self {
-        let k = stiffness.max(1.0);
-        let zeta = damping_ratio.max(0.05);
+        let k = Self::finite_or(stiffness, Self::DEFAULT_STIFFNESS).max(1.0);
+        let zeta = Self::finite_or(damping_ratio, 1.0).max(0.05);
         Self {
             stiffness: k,
             damping: 2.0 * zeta * k.sqrt(),
@@ -101,14 +110,37 @@ impl SpringState {
 
     /// Updates the target while preserving current `position` and `velocity` so mid-flight
     /// reversals decelerate smoothly into the opposite direction without discontinuity.
+    /// A non-finite target is ignored so it cannot poison the integrator.
     pub fn retarget(&mut self, new_target: f32) {
-        self.target = new_target;
+        if new_target.is_finite() {
+            self.target = new_target;
+        }
     }
 
     /// Returns `true` when both displacement and velocity have decayed below the rest thresholds.
     pub fn is_settled(&self) -> bool {
         (self.position - self.target).abs() <= self.config.rest_position_eps
             && self.velocity.abs() <= self.config.rest_velocity_eps
+    }
+
+    /// Homes any non-finite state so a `NaN` position, velocity, or target can never keep the
+    /// spring from converging: a bad target collapses onto the current position, a bad position
+    /// jumps to the target at rest, and a bad velocity is zeroed.
+    fn home_non_finite_state(&mut self) {
+        if !self.target.is_finite() {
+            self.target = if self.position.is_finite() {
+                self.position
+            } else {
+                0.0
+            };
+        }
+        if !self.position.is_finite() {
+            self.position = self.target;
+            self.velocity = 0.0;
+        }
+        if !self.velocity.is_finite() {
+            self.velocity = 0.0;
+        }
     }
 
     /// Advances the spring analytically by `dt_secs` seconds and returns the updated position.
@@ -119,6 +151,7 @@ impl SpringState {
         if !dt_secs.is_finite() || dt_secs <= 0.0 {
             return self.position;
         }
+        self.home_non_finite_state();
         if self.is_settled() {
             self.position = self.target;
             self.velocity = 0.0;
@@ -260,5 +293,60 @@ mod tests {
         let after_stall = spring.step(5.0);
         assert!(after_stall.is_finite());
         assert!(after_stall > 0.0 && after_stall <= 1.0);
+    }
+
+    #[test]
+    fn counterexample_non_finite_config_inputs_fall_back_to_finite_converging_springs() {
+        for config in [
+            SpringConfig::critically_damped(f32::INFINITY),
+            SpringConfig::critically_damped(f32::NEG_INFINITY),
+            SpringConfig::critically_damped(f32::NAN),
+            SpringConfig::with_damping_ratio(f32::INFINITY, f32::NAN),
+            SpringConfig::with_damping_ratio(f32::NAN, f32::INFINITY),
+        ] {
+            assert!(config.stiffness.is_finite(), "stiffness must be finite");
+            assert!(config.damping.is_finite(), "damping must be finite");
+            let mut spring = SpringState::new(0.0, 1.0, config);
+            for _ in 0..180 {
+                let pos = spring.step(1.0 / 60.0);
+                assert!(pos.is_finite(), "spring position must stay finite: {pos}");
+            }
+            assert!(
+                spring.is_settled(),
+                "spring with non-finite config input must still converge: {spring:?}"
+            );
+            assert_eq!(spring.position, 1.0);
+        }
+    }
+
+    #[test]
+    fn counterexample_non_finite_state_inputs_are_homed_instead_of_poisoning_the_spring() {
+        let config = SpringConfig::drawer();
+
+        // A non-finite retarget is ignored and the spring keeps converging to its real target.
+        let mut ignored = SpringState::new(0.0, 1.0, config);
+        ignored.retarget(f32::NAN);
+        assert_eq!(ignored.target, 1.0);
+
+        // A non-finite velocity is zeroed before integrating, so the first step stays finite and
+        // moves toward the target from rest.
+        let mut bad_velocity = SpringState::with_velocity(0.0, 1.0, f32::NAN, config);
+        let pos = bad_velocity.step(1.0 / 60.0);
+        assert!(pos.is_finite() && bad_velocity.velocity.is_finite());
+        assert!(pos > 0.0 && pos < 1.0);
+
+        // A non-finite position snaps to the target at rest instead of propagating NaN.
+        let mut bad_position = SpringState::new(f32::NAN, 1.0, config);
+        let pos = bad_position.step(1.0 / 60.0);
+        assert!(pos.is_finite());
+        assert!(bad_position.is_settled());
+        assert_eq!(bad_position.position, 1.0);
+
+        // A non-finite target collapses onto the current position and settles there.
+        let mut bad_target = SpringState::new(0.25, f32::NAN, config);
+        let pos = bad_target.step(1.0 / 60.0);
+        assert!(pos.is_finite());
+        assert_eq!(bad_target.target, 0.25);
+        assert!(bad_target.is_settled());
     }
 }

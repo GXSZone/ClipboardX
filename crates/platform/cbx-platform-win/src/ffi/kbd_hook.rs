@@ -875,20 +875,70 @@ static MENU_MASK_SEND_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic
 
 fn send_win_menu_mask() {
     let inputs = build_win_menu_mask_inputs();
-    let expected = inputs.len() as u32;
-    // SAFETY: `inputs` is a fully initialized paired `[KEYDOWN, KEYUP]` `INPUT_KEYBOARD` stack
-    // array tagged with `CLIPBOARDX_MASK_EXTRA_INFO` so our hook passes it through while reliably
-    // disarming Windows Start-menu and `Alt` (`SC_KEYMENU`) activation on modifier release.
-    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
-    if sent < expected {
+    if let Err(sent) = send_batch_recovering_on_partial(&inputs) {
         let failures = MENU_MASK_SEND_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
         tracing::debug!(
             sent,
-            expected,
+            expected = inputs.len(),
             failures,
             "Win32 SendInput did not inject full menu-mask sequence"
         );
     }
+}
+
+/// Final key state each virtual key is left in by `inputs`: `None` when untouched, otherwise
+/// `true` for held down and `false` for released.
+fn final_key_states(inputs: &[INPUT]) -> [Option<bool>; 256] {
+    let mut states = [None; 256];
+    for input in inputs {
+        if input.r#type != INPUT_KEYBOARD {
+            continue;
+        }
+        // SAFETY: `r#type == INPUT_KEYBOARD`, so `Anonymous` holds an initialized `KEYBDINPUT`.
+        let ki = unsafe { input.Anonymous.ki };
+        let vk = ki.wVk.0 as usize;
+        if (1..=0xFF).contains(&vk) {
+            states[vk] = Some((ki.dwFlags & KEYEVENTF_KEYUP).0 == 0);
+        }
+    }
+    states
+}
+
+/// Recovery events needed after Windows injected only `inputs[..sent]`: for every key whose
+/// state after the truncated prefix differs from the state the complete batch would have left,
+/// one event restores the intended state. A paste chord that stops after releasing the user's
+/// held `Shift` therefore presses it again, and one that stops after pressing `V` releases it,
+/// instead of leaving modifiers stuck or permanently released.
+pub(crate) fn recovery_inputs_after_partial_send(inputs: &[INPUT], sent: usize) -> Vec<INPUT> {
+    let intended = final_key_states(inputs);
+    let actual = final_key_states(&inputs[..sent.min(inputs.len())]);
+    (1usize..=0xFF)
+        .filter_map(|vk| match (actual[vk], intended[vk]) {
+            (Some(actual), Some(intended)) if actual != intended => {
+                Some(make_keyboard_input(VIRTUAL_KEY(vk as u16), !intended))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Injects the whole batch, or when Windows accepts only a prefix, injects the recovery events
+/// above and reports how many events were accepted.
+fn send_batch_recovering_on_partial(inputs: &[INPUT]) -> Result<(), u32> {
+    // SAFETY: `inputs` is a contiguous slice of fully initialized `INPUT_KEYBOARD` structs.
+    let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+    if sent as usize == inputs.len() {
+        return Ok(());
+    }
+    let recovery = recovery_inputs_after_partial_send(inputs, sent as usize);
+    if !recovery.is_empty() {
+        // SAFETY: The recovery slice holds initialized `INPUT_KEYBOARD` structs for keys our own
+        // truncated prefix changed.
+        unsafe {
+            let _ = SendInput(&recovery, size_of::<INPUT>() as i32);
+        }
+    }
+    Err(sent)
 }
 
 unsafe extern "system" fn ll_keyboard_hook_proc(
@@ -1363,9 +1413,7 @@ fn build_key_tap_inputs(key: SimulatedKey) -> [INPUT; 2] {
 /// physically held hotkey chords (such as `Ctrl+Shift+G`) stay armed across consecutive taps.
 pub(crate) fn send_native_paste_chord(shortcut: PasteShortcut) -> Result<(), PlatformError> {
     let inputs = build_paste_inputs_for_state(shortcut, sample_held_modifier_keys());
-    // SAFETY: `inputs` is a contiguous slice of initialized `INPUT_KEYBOARD` structs.
-    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
-    if sent != inputs.len() as u32 {
+    if let Err(sent) = send_batch_recovering_on_partial(&inputs) {
         return Err(PlatformError::InputSimulation(format!(
             "SendInput({shortcut:?}) injected {sent}/{} events",
             inputs.len()
@@ -1377,9 +1425,7 @@ pub(crate) fn send_native_paste_chord(shortcut: PasteShortcut) -> Result<(), Pla
 /// Synthesizes an atomic Win32 `Tab` or `Enter` key tap via `SendInput`.
 pub(crate) fn send_native_key_tap(key: SimulatedKey) -> Result<(), PlatformError> {
     let inputs = build_key_tap_inputs(key);
-    // SAFETY: `inputs` is a fully initialized 2-element `INPUT_KEYBOARD` stack array.
-    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
-    if sent != inputs.len() as u32 {
+    if let Err(sent) = send_batch_recovering_on_partial(&inputs) {
         return Err(PlatformError::InputSimulation(format!(
             "SendInput({key:?}) injected {sent}/{} events",
             inputs.len()

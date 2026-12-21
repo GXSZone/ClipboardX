@@ -13,6 +13,49 @@ use crate::{
     workspace_root,
 };
 
+/// Matches a `target_os` conditional once every whitespace character has been removed, so
+/// tabs or line breaks inside the attribute can never hide the branch from the gate.
+fn branches_on_target_os(compact: &str) -> bool {
+    compact.contains("target_os=")
+        || compact.contains("cfg(target_os")
+        || compact.contains("cfg!(target_os")
+}
+
+/// Returns `true` when `code` contains an `unsafe` block, with or without a space before the
+/// brace (`unsafe {` or `unsafe{`). Line prefix/suffix tests used to miss inline `unsafe{` and
+/// any line that also mentioned `extern `.
+fn has_unsafe_block(code: &str) -> bool {
+    is_unsafe_keyword_followed_by(code, |next| next.starts_with('{'))
+}
+
+/// Returns `true` when `code` declares an `unsafe impl` block.
+fn has_unsafe_impl(code: &str) -> bool {
+    is_unsafe_keyword_followed_by(code, |next| next.starts_with("impl"))
+}
+
+/// Finds the `unsafe` keyword as a standalone word and applies `predicate` to the text that
+/// follows it, so `unsafe fn` / `unsafe extern` modifiers are never mistaken for blocks and
+/// identifiers such as `unsafe_flag` are never matched.
+fn is_unsafe_keyword_followed_by(code: &str, predicate: impl Fn(&str) -> bool) -> bool {
+    let mut rest = code;
+    while let Some(pos) = rest.find("unsafe") {
+        let starts_word = rest[..pos]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        let after = &rest[pos + "unsafe".len()..];
+        let ends_word = after
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        if starts_word && ends_word && predicate(after.trim_start()) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
 #[test]
 fn platform_fault_domain_files_have_zero_lateral_sibling_references() {
     let root = workspace_root();
@@ -209,21 +252,26 @@ fn non_platform_crates_contain_zero_target_os_conditionals() {
             || file.ends_with(Path::new("cbx-app").join("src").join("daemon_main.rs"));
         let raw = fs::read_to_string(&file).unwrap_or_default();
         let stripped = strip_rust_comments_and_strings(&raw);
+        let mut whole_file = String::new();
         for (idx, (raw_line, code_line)) in raw.lines().zip(stripped.lines()).enumerate() {
+            let compact: String = code_line.chars().filter(|c| !c.is_whitespace()).collect();
             if is_app_bin_entry && is_allowed_windows_subsystem_attr(raw_line) {
                 continue;
             }
-            let has_cfg_target_os = code_line.contains("target_os =")
-                || code_line.contains("target_os=")
-                || code_line.contains("cfg(target_os")
-                || code_line.contains("cfg!(target_os");
             assert!(
-                !has_cfg_target_os,
+                !branches_on_target_os(&compact),
                 "non-platform crate file {:?}:{} must not branch on `target_os`",
                 file,
                 idx + 1
             );
+            whole_file.push_str(&compact);
         }
+        // Backstop for an attribute split across lines in a way no single line reveals.
+        assert!(
+            !branches_on_target_os(&whole_file),
+            "non-platform crate file {:?} must not branch on `target_os`",
+            file
+        );
     }
 }
 
@@ -336,19 +384,8 @@ fn platform_crates_enforce_safety_comments_xinitthreads_zero_dbus_send_and_clean
             {
                 continue;
             }
-            let is_unsafe_fn_sig = code.starts_with("unsafe fn ")
-                || code.starts_with("pub unsafe fn ")
-                || code.contains(") unsafe fn ")
-                || code.contains("extern ");
-            let is_unsafe_block_or_impl = !is_unsafe_fn_sig
-                && (code.starts_with("unsafe {")
-                    || code.starts_with("unsafe{")
-                    || code == "unsafe"
-                    || code.contains(" unsafe {")
-                    || code.contains("(unsafe {")
-                    || code.contains("= unsafe {")
-                    || code.starts_with("unsafe impl ")
-                    || code.contains(" unsafe impl "));
+            let is_unsafe_block_or_impl =
+                has_unsafe_block(code) || has_unsafe_impl(code) || code == "unsafe";
 
             if is_unsafe_block_or_impl {
                 let start = idx.saturating_sub(8);
@@ -520,4 +557,40 @@ fn linux_appimage_release_workflow_packages_valid_png_diricon() {
         release_yml.contains("NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac"),
         "macOS Info.plist must disable speculative AutoFill helper spawning for search inputs"
     );
+}
+
+#[test]
+fn counterexample_platform_gate_scanners_see_whitespace_split_cfg_and_inline_unsafe_blocks() {
+    fn compact(raw: &str) -> String {
+        raw.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+    // A `target_os` branch hidden behind tabs or line breaks inside the attribute is matched
+    // once whitespace is removed, exactly as the gate now does for every non-platform file.
+    assert!(branches_on_target_os(&compact(
+        "#[cfg(target_os\t=\t\"windows\")]"
+    )));
+    assert!(branches_on_target_os(&compact(
+        "#[cfg(any(\n    unix,\n    target_os = \"macos\"\n))]"
+    )));
+    assert!(!branches_on_target_os(&compact("#[cfg(test)]")));
+
+    // Inline `unsafe{` without a space and a block sharing a line with an `extern` type are
+    // both unsafe blocks; `unsafe fn` / `unsafe extern` modifiers and identifiers are not.
+    assert!(has_unsafe_block("let x = unsafe{raw()};"));
+    assert!(has_unsafe_block(
+        "let p: extern \"C\" fn() = unsafe { get() };"
+    ));
+    assert!(has_unsafe_block(
+        "let v = Transferred(if f { Some(unsafe { *p }) } else { None });"
+    ));
+    assert!(!has_unsafe_block("unsafe fn f() {}"));
+    assert!(!has_unsafe_block("pub unsafe extern \"C\" fn f() {}"));
+    assert!(!has_unsafe_block("let x = unsafe_flag + 1;"));
+    // String literals never reach the scanner: the gate strips them first.
+    assert!(!has_unsafe_block(&strip_rust_comments_and_strings(
+        "let s = \"unsafe {\";"
+    )));
+    assert!(has_unsafe_impl("unsafe impl Send for X {}"));
+    assert!(has_unsafe_impl("unsafe impl<T> Trait for T<T> {}"));
+    assert!(!has_unsafe_impl("impl X { unsafe fn f() {} }"));
 }

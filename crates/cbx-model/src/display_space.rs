@@ -243,8 +243,15 @@ pub fn intersect_monitor_with_workarea(monitor: ScreenRect, workarea: ScreenRect
     }
 }
 
+/// Work area assumed for hover-preview placement when no monitor work area can be queried.
+pub const HOVER_PREVIEW_FALLBACK_WORK_AREA: ScreenRect = (0, 0, 1920, 1080);
+
 /// Computes hover-preview popup outer visual origin `(x, y)`, `on_left` orientation, and
 /// interactive card screen rectangle `(l, t, r, b)` relative to the main panel and monitor bounds.
+///
+/// This is the single source of truth for the popup side: native backends position the window
+/// from it and the shell must predict the side through the same function instead of a
+/// duplicated fit rule.
 pub fn compute_hover_popup_layout(
     main_rect: ScreenRect,
     work_area: ScreenRect,

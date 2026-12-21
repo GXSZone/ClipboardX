@@ -1,5 +1,60 @@
 //! Deterministic Win32 hook-stream classification, SendInput batch, and watchdog regressions.
 
+#[test]
+fn counterexample_partial_send_input_recovers_modifiers_the_truncated_prefix_changed() {
+    use cbx_platform_shared::HeldModifierKeys;
+
+    // Chord for a user holding Ctrl+Shift: [LShift up, V down, V up, LShift down].
+    let inputs = build_paste_inputs_for_state(
+        PasteShortcut::PrimaryV,
+        HeldModifierKeys {
+            left_ctrl: true,
+            left_shift: true,
+            ..HeldModifierKeys::default()
+        },
+    );
+    let vk_of = |input: &INPUT| {
+        // SAFETY: Every built input is `INPUT_KEYBOARD`.
+        unsafe {
+            (
+                input.Anonymous.ki.wVk,
+                (input.Anonymous.ki.dwFlags & KEYEVENTF_KEYUP).0 != 0,
+            )
+        }
+    };
+
+    // Complete batch: nothing to recover.
+    assert!(recovery_inputs_after_partial_send(&inputs, inputs.len()).is_empty());
+    assert!(recovery_inputs_after_partial_send(&inputs, inputs.len() + 3).is_empty());
+
+    // Stopped after releasing the user's Shift: it must be pressed again, never left released.
+    let after_shift_release = recovery_inputs_after_partial_send(&inputs, 1);
+    assert_eq!(after_shift_release.len(), 1);
+    assert_eq!(vk_of(&after_shift_release[0]), (VK_LSHIFT, false));
+
+    // Stopped after pressing V: V must be released and Shift pressed again.
+    let after_v_down = recovery_inputs_after_partial_send(&inputs, 2);
+    let mut released: Vec<_> = after_v_down.iter().map(vk_of).collect();
+    released.sort_by_key(|(vk, _)| vk.0);
+    assert_eq!(released, vec![(VK_V, true), (VK_LSHIFT, false)]);
+
+    // Stopped after V was released: only the held Shift needs restoring.
+    let after_v_up = recovery_inputs_after_partial_send(&inputs, 3);
+    assert_eq!(
+        after_v_up.iter().map(vk_of).collect::<Vec<_>>(),
+        vec![(VK_LSHIFT, false)]
+    );
+
+    // Key tap [Tab down, Tab up] stopped halfway must release Tab.
+    let tap = build_key_tap_inputs(SimulatedKey::Tab);
+    let after_tap_down = recovery_inputs_after_partial_send(&tap, 1);
+    assert_eq!(
+        after_tap_down.iter().map(vk_of).collect::<Vec<_>>(),
+        vec![(VK_TAB, true)]
+    );
+    assert!(recovery_inputs_after_partial_send(&tap, 0).is_empty());
+}
+
 use super::*;
 
 #[test]
