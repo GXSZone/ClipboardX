@@ -1,5 +1,5 @@
 //! Characterization tests locking storage maintenance, merge, retention and CAS lifecycle behavior
-//! ahead of the Phase 2/4 refactor. These tests are intentionally additive and assert only
+//! as a refactor safety net. These tests are intentionally additive and assert only
 //! externally observable contracts (database state, blob presence, returned values).
 
 use std::fs;
@@ -180,7 +180,7 @@ fn characterization_commit_succeeds_when_marker_cleanup_is_blocked_and_gc_defers
     let staged_len = blobs.blob_file_len(&staged);
     assert!(
         staged_len > 0,
-        "fresh leftover marker defers reclaim (documented Phase 0 finding)"
+        "fresh leftover marker defers reclaim (documented baseline finding)"
     );
 
     drop(held);

@@ -1,5 +1,5 @@
 //! Characterization tests locking `AppRuntime` configuration persistence, rollback and hotkey
-//! reload behavior ahead of the Phase 3 runtime component split. Additive tests only; the
+//! reload behavior as a refactor safety net. Additive tests only; the
 //! production runtime is not modified (a test-only host double is injected into a uniquely owned
 //! headless runtime through `Rc::get_mut`).
 

@@ -1,5 +1,5 @@
-//! Characterization tests locking `E2eeSyncCoordinator` stage boundaries ahead of the Phase 4
-//! split of `cbx-sync/src/engine.rs` into per-stage modules. Additive tests only.
+//! Characterization tests locking `E2eeSyncCoordinator` stage boundaries ahead of any
+//! future split of `cbx-sync/src/engine.rs` into per-stage modules. Additive tests only.
 
 use std::fs;
 use std::path::{Path, PathBuf};

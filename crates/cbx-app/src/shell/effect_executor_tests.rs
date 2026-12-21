@@ -426,7 +426,7 @@ fn cross_monitor_cursor_summon_and_screen_center_follow_active_mouse_display() {
     );
 }
 // Characterization tests locking the pure decision surfaces of `shell/effect_executor.rs`
-// ahead of its Phase 4 split. Additive tests only; no production change.
+// as a refactor safety net. Additive tests only; no production change.
 
 use cbx_model::{AppConfig, NativeWindowHandle};
 use cbx_shell_fsm::LogicalRect;

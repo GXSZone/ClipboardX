@@ -1,5 +1,5 @@
-//! Characterization tests locking updater installer/lifecycle behavior ahead of the Phase 4
-//! split of `cbx-updater/src/installer.rs` and `lifecycle.rs`. Additive tests only.
+//! Characterization tests locking updater installer/lifecycle behavior ahead of any
+//! future split of `cbx-updater/src/installer.rs` and `lifecycle.rs`. Additive tests only.
 
 use std::fs;
 use std::io;

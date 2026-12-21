@@ -1,5 +1,5 @@
 //! Characterization tests locking `cbx-model` shortcut resolution/SSOT tables and configuration
-//! serialization/migration behavior ahead of the Phase 3/4 refactor. Additive tests only.
+//! serialization/migration behavior as a refactor safety net. Additive tests only.
 
 use std::collections::BTreeSet;
 
