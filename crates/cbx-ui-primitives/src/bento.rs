@@ -8,8 +8,8 @@
 use cbx_model::{BadgeTone, DsRadius, DsType, LayoutSpec, ThemeTokens};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, Hsla, MouseButton, Role, SharedString,
-    Stateful, Styled, Toggled, Window, div, px,
+    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, Hsla, KeyDownEvent, MouseButton, Role,
+    SharedString, Stateful, Styled, Toggled, Window, div, px,
 };
 
 use crate::assets::{AppIcon, KitIcon, app_icon, kit_icon};
@@ -267,6 +267,13 @@ pub fn bento_switch_card(
     let debug_eid = eid.clone();
     let label_text = label.to_owned();
     let sublabel_text = sublabel.to_owned();
+    // Share one callback across mouse clicks, Enter/Space key activation and the accessibility
+    // `Click` action so assistive technology and keyboard users drive the same toggle path.
+    let on_activate: std::rc::Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)> =
+        std::rc::Rc::new(on_click);
+    let on_click_for_mouse = std::rc::Rc::clone(&on_activate);
+    let on_click_for_key = std::rc::Rc::clone(&on_activate);
+    let on_click_for_a11y = std::rc::Rc::clone(&on_activate);
     div()
         .id(eid)
         .debug_selector(move || debug_eid.to_string())
@@ -305,7 +312,20 @@ pub fn bento_switch_card(
         })
         .on_click(move |ev, win, cx| {
             if !disabled && !was_blind_drag_consumed() {
-                on_click(ev, win, cx);
+                on_click_for_mouse(ev, win, cx);
+            }
+        })
+        .on_key_down(move |ev: &KeyDownEvent, win, cx| {
+            let key = ev.keystroke.key.as_str();
+            if !disabled && !ev.keystroke.modifiers.modified() && (key == "enter" || key == "space")
+            {
+                cx.stop_propagation();
+                on_click_for_key(&ClickEvent::default(), win, cx);
+            }
+        })
+        .on_a11y_action(gpui_kit::accesskit::Action::Click, move |_, win, cx| {
+            if !disabled {
+                on_click_for_a11y(&ClickEvent::default(), win, cx);
             }
         })
         .child(
