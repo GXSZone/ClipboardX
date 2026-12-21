@@ -677,3 +677,115 @@ fn counterexample_import_missing_blob_leaves_zero_orphan_groups()
     let _ = fs::remove_dir_all(dir);
     Ok(())
 }
+
+#[test]
+fn counterexample_import_clears_dangling_thumb_and_format_blob_refs_absent_from_archive_and_cas()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = temp_archive_dir("dangling_refs")?;
+    let src_dir = dir.join("src");
+    let dst_dir = dir.join("dst");
+    fs::create_dir_all(&src_dir)?;
+    fs::create_dir_all(&dst_dir)?;
+
+    let src_history = open_test_history(&src_dir)?;
+    let missing_thumb = "a".repeat(64);
+    let missing_format = "b".repeat(64);
+    let rec = NewClipRecord {
+        content_hash: sha256_hex(b"dangling-ref-clip"),
+        kind: cbx_model::ClipKind::Text,
+        subtype: cbx_model::SmartSubtype::Plain,
+        detected_lang: None,
+        preview_text: "dangling".to_owned(),
+        search_text: "dangling".to_owned(),
+        pinyin_index: String::new(),
+        thumb_ref: Some(missing_thumb.clone()),
+        meta_json: "{}".to_owned(),
+        source_app_name: None,
+        source_app_id: None,
+        byte_size: 8,
+        timestamp_ms: 1_700_000_002_000,
+        formats: vec![cbx_storage::NewFormatRecord {
+            tier: cbx_model::FormatTier::Canonical,
+            os_kind: None,
+            format_name: "application/x-custom-blob".to_owned(),
+            inline_data: None,
+            blob_hash: Some(missing_format.clone()),
+            byte_size: 8,
+        }],
+    };
+    let _src_id = src_history.clips().upsert_item(&rec)?;
+
+    let cbx_path = dir.join("dangling.cbx");
+    let export_stats = CbxArchive::export_to_path(&cbx_path, &src_history, None, None)?;
+    assert_eq!(export_stats.history_exported, 1);
+    assert_eq!(
+        export_stats.blobs_exported, 0,
+        "absent blobs must not be exported"
+    );
+
+    let dst_history = open_test_history(&dst_dir)?;
+    let (stats, _) = CbxArchive::import_from_path_with_config(&cbx_path, &dst_history, None, None)?;
+    assert_eq!(stats.history_imported, 1);
+    assert_eq!(
+        stats.dangling_blob_refs_cleared, 2,
+        "both the missing thumbnail and the missing format blob reference must be cleared and counted"
+    );
+    let imported =
+        dst_history
+            .clips()
+            .query_summary_rows_only(cbx_model::FilterTab::All, None, false, 10)?;
+    assert_eq!(imported.len(), 1);
+    assert_eq!(
+        imported[0].thumb_ref, None,
+        "imported clip must not retain a dangling thumbnail hash"
+    );
+    let full = dst_history.clips().get_item(imported[0].id)?;
+    assert!(
+        full.formats.iter().all(|fmt| fmt.blob_hash.is_none()),
+        "imported formats must not retain dangling blob hashes: {:?}",
+        full.formats
+    );
+
+    // Control: an item whose blob is present in the archive keeps a resolvable reference.
+    let src_ok = open_test_history(&dir.join("src_ok"))?;
+    let payload = b"present-blob-bytes".to_vec();
+    let real_hash = src_ok.blobs().put_bytes(&payload)?;
+    let ok_rec = NewClipRecord {
+        content_hash: sha256_hex(b"present-ref-clip"),
+        kind: cbx_model::ClipKind::Text,
+        subtype: cbx_model::SmartSubtype::Plain,
+        detected_lang: None,
+        preview_text: "present".to_owned(),
+        search_text: "present".to_owned(),
+        pinyin_index: String::new(),
+        thumb_ref: Some(real_hash.clone()),
+        meta_json: "{}".to_owned(),
+        source_app_name: None,
+        source_app_id: None,
+        byte_size: payload.len() as u64,
+        timestamp_ms: 1_700_000_003_000,
+        formats: vec![cbx_storage::NewFormatRecord::canonical_blob(
+            cbx_model::CANONICAL_MIME_TEXT_PLAIN,
+            real_hash.clone(),
+            payload.len() as u64,
+        )],
+    };
+    let _ = src_ok.clips().upsert_item(&ok_rec)?;
+    let ok_cbx = dir.join("present.cbx");
+    let _ = CbxArchive::export_to_path(&ok_cbx, &src_ok, None, None)?;
+    let dst_ok = open_test_history(&dir.join("dst_ok"))?;
+    let (ok_stats, _) = CbxArchive::import_from_path_with_config(&ok_cbx, &dst_ok, None, None)?;
+    assert_eq!(ok_stats.history_imported, 1);
+    assert_eq!(ok_stats.dangling_blob_refs_cleared, 0);
+    let ok_rows =
+        dst_ok
+            .clips()
+            .query_summary_rows_only(cbx_model::FilterTab::All, None, false, 10)?;
+    assert_eq!(ok_rows.len(), 1);
+    assert_eq!(ok_rows[0].thumb_ref.as_deref(), Some(real_hash.as_str()));
+    let ok_full = dst_ok.clips().get_item(ok_rows[0].id)?;
+    assert!(ok_full.formats.iter().any(|fmt| fmt.blob_hash.is_some()));
+
+    let _ = fs::remove_dir_all(dir);
+    Ok(())
+}

@@ -396,7 +396,7 @@ impl OcrPluginManager {
             None,
             true,
         );
-        self.install_from_agent_url(&agent, trimmed_url, expected_sha256, on_progress)
+        self.install_from_agent_url(&agent, trimmed_url, expected_sha256, None, on_progress)
     }
 
     #[cfg(feature = "network")]
@@ -405,6 +405,7 @@ impl OcrPluginManager {
         agent: &Agent,
         url: &str,
         expected_sha256: &str,
+        expected_plugin_id: Option<&str>,
         mut on_progress: impl FnMut(u64, Option<u64>, &'static str),
     ) -> Result<InstalledOcrPlugin, OcrError> {
         let expected = validate_sha256_hex(expected_sha256)?;
@@ -431,7 +432,7 @@ impl OcrPluginManager {
         }
 
         on_progress(downloaded, Some(downloaded), "extracting");
-        self.extract_verified_zip(tmp_zip.path())
+        self.extract_verified_zip_for_plugin(tmp_zip.path(), expected_plugin_id)
     }
 
     /// Downloads and installs a remote OCR plugin catalog after verifying its Ed25519 signature.
@@ -644,7 +645,7 @@ impl OcrPluginManager {
         let target_key = cbx_model::current_release_platform_key()
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH));
-        let (asset_url, asset_sha256) = parse_and_verify_manifest_asset(
+        let asset = parse_and_verify_manifest_asset(
             &raw,
             &target_key,
             policy.verifying_key_hex,
@@ -652,7 +653,15 @@ impl OcrPluginManager {
             policy.enforce_https_asset,
         )?;
 
-        self.install_from_agent_url(download_agent, &asset_url, &asset_sha256, on_progress)
+        // The signature covers the manifest's plugin id; the archive's embedded plugin.json.id
+        // must match it or a valid signed package could overwrite another plugin's directory.
+        self.install_from_agent_url(
+            download_agent,
+            &asset.url,
+            &asset.sha256,
+            Some(&asset.plugin_id),
+            on_progress,
+        )
     }
 
     fn extract_rapidocr_7z_archive(
@@ -744,8 +753,20 @@ impl OcrPluginManager {
     }
 
     fn extract_verified_zip(&self, zip_path: &Path) -> Result<InstalledOcrPlugin, OcrError> {
+        self.extract_verified_zip_for_plugin(zip_path, None)
+    }
+
+    /// Extracts a verified plugin archive. When `expected_plugin_id` is `Some`, the archive's
+    /// root `plugin.json.id` must equal it exactly (used for signed-manifest downloads so a
+    /// signed package cannot silently replace a different installed plugin directory).
+    fn extract_verified_zip_for_plugin(
+        &self,
+        zip_path: &Path,
+        expected_plugin_id: Option<&str>,
+    ) -> Result<InstalledOcrPlugin, OcrError> {
         self.extract_verified_zip_with_limits(
             zip_path,
+            expected_plugin_id,
             MAX_PLUGIN_MANIFEST_BYTES,
             MAX_ZIP_ENTRIES,
             MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES,
@@ -755,6 +776,7 @@ impl OcrPluginManager {
     fn extract_verified_zip_with_limits(
         &self,
         zip_path: &Path,
+        expected_plugin_id: Option<&str>,
         max_manifest_bytes: u64,
         max_entries: usize,
         max_total_bytes: u64,
@@ -794,6 +816,14 @@ impl OcrPluginManager {
         };
 
         validate_plugin_id(&manifest.id)?;
+        if let Some(expected) = expected_plugin_id
+            && manifest.id != expected
+        {
+            return Err(OcrError::PluginInvalid(format!(
+                "plugin archive id `{}` does not match signed manifest plugin id `{expected}`",
+                manifest.id
+            )));
+        }
 
         let target_dir = self.plugins_dir.join(&manifest.id);
         validate_plugin_executable(&target_dir, &manifest.executable)?;
@@ -1235,7 +1265,7 @@ mod tests {
             build_custom_plugin_zip(&many_zip, "many.ocr", "runner.bin", false, 5, b"ok").is_ok()
         );
         assert!(
-            mgr.extract_verified_zip_with_limits(&many_zip, 1024 * 1024, 4, 1024 * 1024)
+            mgr.extract_verified_zip_with_limits(&many_zip, None, 1024 * 1024, 4, 1024 * 1024)
                 .is_err()
         );
 
@@ -1252,7 +1282,7 @@ mod tests {
             .is_ok()
         );
         assert!(
-            mgr.extract_verified_zip_with_limits(&big_manifest_zip, 32, 16, 1024 * 1024)
+            mgr.extract_verified_zip_with_limits(&big_manifest_zip, None, 32, 16, 1024 * 1024)
                 .is_err()
         );
 
@@ -1269,7 +1299,7 @@ mod tests {
             .is_ok()
         );
         assert!(
-            mgr.extract_verified_zip_with_limits(&bomb_zip, 1024 * 1024, 16, 1024)
+            mgr.extract_verified_zip_with_limits(&bomb_zip, None, 1024 * 1024, 16, 1024)
                 .is_err()
         );
 
@@ -1411,4 +1441,6 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+    #[path = "../../installer_id_binding_tests.rs"]
+    mod installer_id_binding_tests;
 }

@@ -34,6 +34,7 @@ use self::codec::{
     MAX_MANIFEST_BYTES, MAX_PAYLOAD_BYTES, NONCE_LEN, build_archive_manifest_aad,
     build_archive_v3_blob_aad, derive_archive_key, derive_archive_key_legacy, is_valid_sha256_hex,
     parse_archived_preferences_tolerant, read_zip_entry_bounded, reconstruct_archived_formats,
+    resolve_archived_blob_ref,
 };
 use crate::pinyin_index::build_pinyin_index;
 use crate::text_hygiene::{
@@ -65,6 +66,9 @@ pub struct CbxImportStats {
     pub encrypted: bool,
     pub config_imported: bool,
     pub source_os: Option<OsKind>,
+    /// Count of `thumb_ref`/format `blob_hash` references that pointed at blobs absent from both
+    /// the archive and the local CAS and were therefore cleared during import.
+    pub dangling_blob_refs_cleared: usize,
 }
 
 /// Computes a length-prefixed SHA-256 fingerprint over all semantic fields of a vault entry so
@@ -635,22 +639,29 @@ impl CbxArchive {
         // 3. Merge history items idempotently by content_hash.
         let mut history_imported = 0usize;
         let mut history_skipped_duplicates = 0usize;
+        let mut dangling_blob_refs_cleared = 0usize;
         for archived in &bundle.history_items {
             let item = &archived.item;
             let mapped_group = item
                 .summary
                 .group_id
                 .and_then(|old_gid| group_map.get(&old_gid.0).copied());
-            let mapped_thumb = item
-                .summary
-                .thumb_ref
-                .as_ref()
-                .map(|old| blob_remap.get(old).cloned().unwrap_or_else(|| old.clone()));
+            // A thumbnail hash missing from both the archive and the local CAS must be dropped
+            // instead of persisting a dangling reference that later reads cannot resolve.
+            let mapped_thumb = item.summary.thumb_ref.as_deref().and_then(|old| {
+                resolve_archived_blob_ref(
+                    history.blobs().as_ref(),
+                    old,
+                    &blob_remap,
+                    &mut dangling_blob_refs_cleared,
+                )
+            });
             let restored_formats = reconstruct_archived_formats(
                 history.blobs().as_ref(),
                 archived,
                 &blob_remap,
                 &bundle.blobs_raw,
+                &mut dangling_blob_refs_cleared,
             )?;
 
             let indexed_text = truncate_utf8_bytes(&item.full_text, SEARCH_TEXT_INDEX_LIMIT_BYTES);
@@ -726,6 +737,12 @@ impl CbxArchive {
             .and_then(parse_archived_preferences_tolerant);
         let config_imported = restored_prefs.is_some();
         let source_os = manifest.source_os.as_deref().and_then(OsKind::parse_code);
+        if dangling_blob_refs_cleared > 0 {
+            tracing::warn!(
+                dangling_blob_refs_cleared,
+                "imported archive referenced blobs absent from both archive and local CAS; references cleared"
+            );
+        }
 
         Ok((
             CbxImportStats {
@@ -737,6 +754,7 @@ impl CbxArchive {
                 encrypted: manifest.encrypted,
                 config_imported,
                 source_os,
+                dangling_blob_refs_cleared,
             },
             restored_prefs,
         ))

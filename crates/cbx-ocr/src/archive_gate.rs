@@ -7,7 +7,7 @@
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -425,17 +425,45 @@ fn trim_ascii_bytes(mut slice: &[u8]) -> &[u8] {
 const ARCHIVE_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ARCHIVE_LIST_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 
+/// Terminates the archive tool together with every grandchild it spawned so no orphan can keep
+/// the inherited stdout pipe open and pin the collector thread after a timeout.
+fn terminate_archive_tool_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        // The tool runs as its own process-group leader (`process_group(0)`), so a negative pid
+        // signals the entire group including grandchildren that inherited stdout.
+        let _ = Command::new("kill")
+            .args(["-s", "KILL", "--", &format!("-{pid}")])
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let pid = child.id();
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn run_archive_tool_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
     max_stdout: usize,
 ) -> Result<(ExitStatus, Vec<u8>), OcrError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
     let mut child = cmd
         .spawn()
         .map_err(|err| OcrError::PluginInvalid(format!("spawn archive tool failed: {err}")))?;
     let stdout = child.stdout.take();
     let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
-    let _reader = thread::spawn(move || {
+    let reader = thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut out) = stdout {
             let mut chunk = [0u8; 8192];
@@ -465,8 +493,10 @@ fn run_archive_tool_with_timeout(
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_archive_tool_tree(&mut child);
+                    // The group is dead so the inherited pipe reaches EOF; join the collector
+                    // briefly so it cannot outlive this call and leak a thread per timeout.
+                    let _ = reader.join();
                     return Err(OcrError::PluginInvalid(
                         "archive tool timed out during listing/extraction".to_owned(),
                     ));
@@ -474,8 +504,8 @@ fn run_archive_tool_with_timeout(
                 thread::sleep(Duration::from_millis(10));
             }
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_archive_tool_tree(&mut child);
+                let _ = reader.join();
                 return Err(OcrError::PluginInvalid(format!(
                     "wait for archive tool failed: {err}"
                 )));
@@ -484,13 +514,21 @@ fn run_archive_tool_with_timeout(
     };
     let stdout = match rx.recv_timeout(Duration::from_secs(2)) {
         Ok(Ok(bytes)) => bytes,
-        Ok(Err(err)) => return Err(OcrError::PluginInvalid(err)),
+        Ok(Err(err)) => {
+            let _ = reader.join();
+            return Err(OcrError::PluginInvalid(err));
+        }
         Err(_) => {
+            // A descendant escaped the process group and still holds the pipe; kill the group
+            // again and do not leave the reader blocked forever on a detached thread.
+            terminate_archive_tool_tree(&mut child);
+            let _ = reader.join();
             return Err(OcrError::PluginInvalid(
                 "archive tool stdout collector timed out".to_owned(),
             ));
         }
     };
+    let _ = reader.join();
     Ok((status, stdout))
 }
 
@@ -800,5 +838,64 @@ mod archive_path_validation_tests {
     fn counterexample_7z_manifest_rejects_duplicate_path_field() {
         let slt = "----------\nPath = ../../evil\nPath = safe\nSize = 1\n";
         assert!(audit_7z_slt_manifest(slt, 10, 1024).is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn counterexample_archive_tool_timeout_kills_process_group_and_reaps_reader() {
+        let pid_file = std::env::temp_dir().join(format!(
+            "cbx_ocr_archive_tree_{}_{}.pid",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let script = format!(
+            "sleep 30 & echo $! > {}; wait",
+            pid_file.to_string_lossy().replace('\'', "'\\''")
+        );
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &script]).stdout(Stdio::piped());
+        let started = Instant::now();
+        let result = run_archive_tool_with_timeout(&mut cmd, Duration::from_millis(250), 4096);
+        let elapsed = started.elapsed();
+        assert!(result.is_err(), "timed-out archive tool must fail");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "timeout handling must not block on the grandchild-held pipe (took {elapsed:?})"
+        );
+        let pid_text = std::fs::read_to_string(&pid_file).unwrap_or_default();
+        let _ = std::fs::remove_file(&pid_file);
+        let grandchild_pid: u32 = pid_text.trim().parse().unwrap_or(0);
+        assert!(grandchild_pid > 0, "grandchild pid must have been recorded");
+        let proc_stat = format!("/proc/{grandchild_pid}/stat");
+        let is_alive = || {
+            std::fs::read_to_string(&proc_stat)
+                .ok()
+                .and_then(|s| {
+                    s.rsplit(')')
+                        .next()
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .map(str::to_owned)
+                })
+                .is_some_and(|state| state != "Z" && state != "X")
+        };
+        let mut alive = is_alive();
+        for _ in 0..50 {
+            if !alive {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+            alive = is_alive();
+        }
+        if alive {
+            // Best-effort cleanup so a failing run does not leave a 30s orphan behind.
+            let _ = Command::new("kill")
+                .args(["-KILL", &grandchild_pid.to_string()])
+                .status();
+        }
+        assert!(
+            !alive,
+            "archive tool timeout must kill grandchildren holding stdout (pid {grandchild_pid} survived)"
+        );
     }
 }

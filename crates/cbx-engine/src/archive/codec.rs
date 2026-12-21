@@ -250,38 +250,57 @@ pub(super) fn derive_archive_key_legacy(
     })
 }
 
+/// Resolves an archived blob hash to a local CAS hash. Returns `Some(new_hash)` when the archive
+/// remapped it during extraction or when an identical blob already exists in the local CAS;
+/// returns `None` for dangling references so callers never persist a hash that cannot be read.
+pub(super) fn resolve_archived_blob_ref(
+    blobs: &dyn cbx_model::BlobStorePort,
+    old_hash: &str,
+    blob_remap: &HashMap<String, String>,
+    dangling_refs_cleared: &mut usize,
+) -> Option<String> {
+    if let Some(new_hash) = blob_remap.get(old_hash) {
+        return Some(new_hash.clone());
+    }
+    if blobs.exists(old_hash) {
+        return Some(old_hash.to_owned());
+    }
+    *dangling_refs_cleared = dangling_refs_cleared.saturating_add(1);
+    None
+}
+
 pub(super) fn reconstruct_archived_formats(
     blobs: &dyn cbx_model::BlobStorePort,
     archived: &CbxArchivedClipItem,
     blob_remap: &HashMap<String, String>,
     blobs_raw: &BTreeMap<String, Vec<u8>>,
+    dangling_refs_cleared: &mut usize,
 ) -> Result<Vec<NewFormatRecord>, ClipboardXError> {
     if !archived.stored_formats.is_empty() {
-        return Ok(archived
-            .stored_formats
-            .iter()
-            .map(|fmt| NewFormatRecord {
+        let mut formats = Vec::with_capacity(archived.stored_formats.len());
+        for fmt in &archived.stored_formats {
+            let blob_hash = match fmt.blob_hash.as_deref() {
+                Some(old) => {
+                    resolve_archived_blob_ref(blobs, old, blob_remap, dangling_refs_cleared)
+                }
+                None => None,
+            };
+            formats.push(NewFormatRecord {
                 tier: fmt.tier,
                 os_kind: fmt.os_kind,
                 format_name: fmt.format_name.clone(),
                 inline_data: fmt.inline_data.clone(),
-                blob_hash: fmt
-                    .blob_hash
-                    .as_ref()
-                    .map(|old| blob_remap.get(old).cloned().unwrap_or_else(|| old.clone())),
+                blob_hash,
                 byte_size: fmt.byte_size,
-            })
-            .collect());
+            });
+        }
+        return Ok(formats);
     }
 
     let item = &archived.item;
     let legacy_blob = archived.blob_ref.as_deref();
-    let mapped_blob = legacy_blob.map(|old| {
-        blob_remap
-            .get(old)
-            .cloned()
-            .unwrap_or_else(|| old.to_owned())
-    });
+    let mapped_blob = legacy_blob
+        .and_then(|old| resolve_archived_blob_ref(blobs, old, blob_remap, dangling_refs_cleared));
 
     match item.summary.kind {
         ClipKind::Image => Ok(mapped_blob

@@ -415,14 +415,28 @@ impl CoreEngine {
         let mut restored_first = None;
         let mut restored_count = 0usize;
         let mut any_top_pinned = false;
+        let mut failure: Option<ClipboardXError> = None;
         for snap in snapshots {
-            if let Some(id) = clip_ops::restore_deleted_item(&self.store, snap)? {
-                restored_count += 1;
-                if restored_first.is_none() {
-                    restored_first = Some(id);
+            match clip_ops::restore_deleted_item(&self.store, snap) {
+                Ok(Some(id)) => {
+                    restored_count += 1;
+                    if restored_first.is_none() {
+                        restored_first = Some(id);
+                    }
+                    any_top_pinned |= snap.item.summary.pin_order.is_some();
+                    if let Err(err) = self.upsert_hot_item_from_storage(id) {
+                        // Keep iterating so already-restored rows stay consistent with SQLite;
+                        // the full effect refresh below reconciles the hot index and snapshot.
+                        failure.get_or_insert(err);
+                    }
                 }
-                any_top_pinned |= snap.item.summary.pin_order.is_some();
-                self.upsert_hot_item_from_storage(id)?;
+                Ok(None) => {}
+                Err(err) => {
+                    // A later snapshot failed after earlier rows were already committed. Record
+                    // the error but still refresh derived state for the committed prefix.
+                    failure.get_or_insert(err);
+                    break;
+                }
             }
         }
         if restored_count > 0 {
@@ -432,9 +446,25 @@ impl CoreEngine {
             if any_top_pinned {
                 effects = effects | MutationEffects::PIN_ORDERS;
             }
-            self.apply_effects(effects)?;
+            // Partial failures may have skipped per-item hot-index upserts; force a full reload
+            // so hot queries and the published snapshot never diverge from committed SQLite rows.
+            if failure.is_some() {
+                effects = effects | MutationEffects::HOT_RELOAD;
+            }
+            if let Err(refresh_err) = self.apply_effects(effects) {
+                tracing::warn!(
+                    error = %refresh_err,
+                    restored_count,
+                    "post-restore cache refresh failed; snapshot marked dirty"
+                );
+                self.snapshot_dirty = true;
+                let _ = self.publish_snapshot();
+            }
         }
-        Ok((restored_count, restored_first))
+        match failure {
+            Some(err) => Err(err),
+            None => Ok((restored_count, restored_first)),
+        }
     }
 
     pub fn clear_unprotected(&mut self) -> Result<usize, ClipboardXError> {
@@ -546,9 +576,18 @@ impl CoreEngine {
     ) -> Result<(CbxImportStats, Option<PortablePreferences>), ClipboardXError> {
         let vault_opt = self.vault.is_unlocked().then_some(&self.vault);
         let outcome =
-            CbxArchive::import_from_path_with_config(path, &self.store, vault_opt, passphrase)?;
-        self.reload_from_storage()?;
-        Ok(outcome)
+            CbxArchive::import_from_path_with_config(path, &self.store, vault_opt, passphrase);
+        // The archive importer commits groups/history/vault entries incrementally, so a mid-way
+        // failure can leave earlier rows in SQLite. Always reload hot index and snapshots so
+        // committed data stays visible and consistent regardless of the import outcome.
+        let reload_res = self.reload_from_storage();
+        match outcome {
+            Ok(stats) => {
+                reload_res?;
+                Ok(stats)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub fn import_ditto(

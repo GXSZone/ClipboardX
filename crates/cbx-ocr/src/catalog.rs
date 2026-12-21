@@ -91,6 +91,17 @@ pub fn verify_ocr_manifest_ed25519_hex(
     })
 }
 
+/// Verified plugin asset selected from a signed OCR plugin manifest.
+#[cfg(feature = "network")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VerifiedManifestAsset {
+    /// Plugin identifier the manifest signature covers; the downloaded package's `plugin.json.id`
+    /// must match this exactly before extraction may replace any plugin directory.
+    pub plugin_id: String,
+    pub url: String,
+    pub sha256: String,
+}
+
 #[cfg(feature = "network")]
 pub(crate) fn parse_and_verify_manifest_asset(
     raw: &[u8],
@@ -98,7 +109,7 @@ pub(crate) fn parse_and_verify_manifest_asset(
     verifying_key_hex: Option<&str>,
     require_signature: bool,
     enforce_https_asset: bool,
-) -> Result<(String, String), OcrError> {
+) -> Result<VerifiedManifestAsset, OcrError> {
     let manifest_json: serde_json::Value = serde_json::from_slice(raw)
         .map_err(|err| OcrError::PluginInvalid(format!("invalid rapidocr manifest JSON: {err}")))?;
     let plugin_id = manifest_json
@@ -144,7 +155,11 @@ pub(crate) fn parse_and_verify_manifest_asset(
         verify_ocr_manifest_ed25519_hex(key_hex, &msg, signature_hex)?;
     }
 
-    Ok((url.trim().to_owned(), sha256.trim().to_owned()))
+    Ok(VerifiedManifestAsset {
+        plugin_id: plugin_id.trim().to_owned(),
+        url: url.trim().to_owned(),
+        sha256: sha256.trim().to_owned(),
+    })
 }
 
 #[cfg(any(feature = "network", test))]

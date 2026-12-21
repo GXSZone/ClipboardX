@@ -178,7 +178,7 @@ fn terminate_warm_worker_tree(child: &mut Child) {
         // The worker is spawned as its own process-group leader (process_group(0)); signal the
         // whole group so grandchildren that inherited stdout cannot keep the reader thread alive.
         let _ = Command::new("kill")
-            .args(["-KILL", &format!("-{pid}")])
+            .args(["-s", "KILL", "--", &format!("-{pid}")])
             .status();
     }
     let _ = child.kill();
