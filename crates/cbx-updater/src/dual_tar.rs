@@ -10,8 +10,8 @@ use flate2::read::GzDecoder;
 
 use crate::installer::{
     MAX_EXTRACTED_BINARY_BYTES, backup_path_for, copy_then_atomic_rename,
-    copy_then_atomic_rename_preserving_source, ensure_executable_permissions, existing_unix_mode,
-    has_msi_ole2_magic, next_temp_id, sanitize_tag,
+    ensure_executable_permissions, existing_unix_mode, has_msi_ole2_magic, next_temp_id,
+    sanitize_tag,
 };
 
 const TAR_BLOCK_SIZE: usize = 512;
@@ -463,7 +463,7 @@ pub fn apply_atomic_dual_binary_replacement(
         snapshot_live_binary_to_backup,
         |staged, target, mode| match fs::rename(staged, target) {
             Ok(()) => Ok(()),
-            Err(_) => copy_then_atomic_rename(staged, target, mode),
+            Err(_) => copy_then_atomic_rename(staged, target, mode, true),
         },
         |backup, target| fs::rename(backup, target),
         |backup| fs::remove_file(backup),
@@ -482,7 +482,7 @@ fn snapshot_live_binary_to_backup(live: &Path, backup: &Path) -> io::Result<()> 
     }
     // Snapshot semantics: copy the live executable without unlinking it, so a later failed
     // second snapshot or replacement cannot leave both live and backup paths missing.
-    copy_then_atomic_rename_preserving_source(live, backup, existing_unix_mode(live))
+    copy_then_atomic_rename(live, backup, existing_unix_mode(live), false)
 }
 
 fn validate_staged_binary_file(path: &Path, role: &str) -> Result<(), UpdaterError> {

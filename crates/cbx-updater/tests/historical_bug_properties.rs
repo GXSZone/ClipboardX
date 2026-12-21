@@ -124,3 +124,52 @@ proptest! {
         prop_assert!(verify_ed25519_hex(&pub_hex, &tampered_msg, &sig_hex).is_err());
     }
 }
+
+/// Regression: when `fs::hard_link` is unsupported (exFAT/FAT32/network shares), the snapshot
+/// fallback must copy the live executable without unlinking it; staged-install copies still
+/// consume their disposable source.
+#[test]
+fn counterexample_updater_snapshot_copy_fallback_preserves_live_executable() {
+    let dir = std::env::temp_dir().join(format!(
+        "cbx-updater-snapshot-preserve-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    assert!(std::fs::create_dir_all(&dir).is_ok());
+    let live = dir.join("clipboardx");
+    let backup = dir.join("clipboardx.old");
+    assert!(std::fs::write(&live, b"live-binary-bytes").is_ok());
+
+    // Mirror the single-binary snapshot fallback: copy live -> sibling temp with remove_source=false.
+    let tmp = backup.with_file_name("clipboardx.old.snapshot.test");
+    let res = cbx_updater::copy_then_atomic_rename_for_test(&live, &tmp, None, false);
+    assert!(res.is_ok(), "snapshot copy fallback failed: {res:?}");
+    assert!(std::fs::rename(&tmp, &backup).is_ok());
+    assert!(
+        live.exists(),
+        "live executable must survive snapshot copy fallback"
+    );
+    assert_eq!(
+        std::fs::read(&live).unwrap_or_default(),
+        b"live-binary-bytes"
+    );
+    assert_eq!(
+        std::fs::read(&backup).unwrap_or_default(),
+        b"live-binary-bytes"
+    );
+
+    // Stage-install semantics still consume the staged source after a successful rename.
+    let staged = dir.join("clipboardx.staged");
+    let target = dir.join("clipboardx.new");
+    assert!(std::fs::write(&staged, b"staged-binary").is_ok());
+    assert!(cbx_updater::copy_then_atomic_rename_for_test(&staged, &target, None, true).is_ok());
+    assert_eq!(std::fs::read(&target).unwrap_or_default(), b"staged-binary");
+    assert!(
+        !staged.exists(),
+        "staged source is removed after successful install copy"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

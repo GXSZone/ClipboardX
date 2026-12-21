@@ -403,7 +403,7 @@ pub fn apply_atomic_binary_replacement(
         snapshot_live_binary_to_backup,
         |staged, target, mode| match fs::rename(staged, target) {
             Ok(()) => Ok(()),
-            Err(_) => copy_then_atomic_rename(staged, target, mode),
+            Err(_) => copy_then_atomic_rename(staged, target, mode, true),
         },
         |backup, target| fs::rename(backup, target),
     )?;
@@ -421,7 +421,7 @@ fn snapshot_live_binary_to_backup(live: &Path, backup: &Path) -> std::io::Result
     let _ = fs::remove_file(&tmp);
     if fs::hard_link(live, &tmp).is_err() {
         // Snapshot semantics: never unlink the live executable when the copy fallback runs.
-        copy_then_atomic_rename_inner(live, &tmp, existing_unix_mode(live), false)?;
+        copy_then_atomic_rename(live, &tmp, existing_unix_mode(live), false)?;
     }
     let _ = fs::remove_file(backup);
     fs::rename(&tmp, backup)
@@ -755,30 +755,11 @@ pub(crate) fn backup_path_for(target: &Path) -> PathBuf {
     target.with_file_name(format!("{name}.old"))
 }
 
-pub(crate) fn copy_then_atomic_rename(
-    staged_binary: &Path,
-    target_binary: &Path,
-    original_mode: Option<u32>,
-) -> std::io::Result<()> {
-    copy_then_atomic_rename_inner(staged_binary, target_binary, original_mode, true)
-}
-
-/// Copies `source` over `target_binary` via a sibling temp file + atomic rename while leaving
-/// `source` in place. Used for non-destructive snapshots of the live executable when hard links
-/// are unsupported.
-pub(crate) fn copy_then_atomic_rename_preserving_source(
-    source: &Path,
-    target_binary: &Path,
-    original_mode: Option<u32>,
-) -> std::io::Result<()> {
-    copy_then_atomic_rename_inner(source, target_binary, original_mode, false)
-}
-
 /// Copies `source` over `target_binary` via a sibling temp file + atomic rename. When
-/// `remove_source` is `true` the source is treated as a disposable staged binary and unlinked
-/// after a successful rename; snapshot callers that copy the live executable must pass `false`
-/// so a hard-link-unsupported filesystem (exFAT/FAT32/network shares) never loses the live path.
-fn copy_then_atomic_rename_inner(
+/// `remove_source` is `true` the source is a disposable staged binary unlinked after a successful
+/// rename; snapshot callers copying the live executable pass `false` so a hard-link-unsupported
+/// filesystem (exFAT/FAT32/network shares) never loses the live path.
+pub(crate) fn copy_then_atomic_rename(
     source: &Path,
     target_binary: &Path,
     original_mode: Option<u32>,
@@ -1512,34 +1493,5 @@ mod tests {
                 }
             }
         }
-    }
-    #[test]
-    fn counterexample_snapshot_copy_fallback_preserves_live_executable() {
-        let dir = make_installer_test_dir("snapshot-preserve");
-        let live = dir.join("clipboardx");
-        let backup = dir.join("clipboardx.old");
-        assert!(fs::write(&live, b"live-binary-bytes").is_ok());
-
-        // Directly exercise the copy fallback used when hard_link is unsupported.
-        let res = copy_then_atomic_rename_preserving_source(&live, &backup, None);
-        assert!(res.is_ok(), "snapshot copy fallback failed: {res:?}");
-        assert!(
-            live.exists(),
-            "live executable must survive snapshot copy fallback"
-        );
-        assert_eq!(fs::read(&live).unwrap_or_default(), b"live-binary-bytes");
-        assert_eq!(fs::read(&backup).unwrap_or_default(), b"live-binary-bytes");
-
-        // Stage-install semantics still consume the staged source after a successful rename.
-        let staged = dir.join("clipboardx.staged");
-        let target = dir.join("clipboardx.new");
-        assert!(fs::write(&staged, b"staged-binary").is_ok());
-        assert!(copy_then_atomic_rename(&staged, &target, None).is_ok());
-        assert_eq!(fs::read(&target).unwrap_or_default(), b"staged-binary");
-        assert!(
-            !staged.exists(),
-            "staged source is removed after successful install copy"
-        );
-        let _ = fs::remove_dir_all(&dir);
     }
 }

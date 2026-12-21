@@ -30,6 +30,18 @@ pub use installer::{
 };
 #[cfg(feature = "network")]
 pub use installer::{download_and_verify_release, download_and_verify_release_with_progress};
+
+/// Test-only re-export of the atomic copy helper so integration tests can exercise the
+/// snapshot fallback without growing the high-cohesion `installer.rs` module past its line budget.
+#[doc(hidden)]
+pub fn copy_then_atomic_rename_for_test(
+    source: &std::path::Path,
+    target: &std::path::Path,
+    original_mode: Option<u32>,
+    remove_source: bool,
+) -> std::io::Result<()> {
+    installer::copy_then_atomic_rename(source, target, original_mode, remove_source)
+}
 pub use lifecycle::{
     STARTUP_HEALTH_TIMEOUT, UpdateApplyOutcome, UpdateRecoveryNotice, UpdateStartupGuard,
     apply_staged_update, begin_startup_session, detect_self_update_strategy,
