@@ -13,8 +13,8 @@ use zip::ZipArchive;
 
 #[cfg(feature = "network")]
 use crate::http::send_get_with_fallback;
-use crate::macos_bundle::StagedBundle;
 use crate::manifest::{canonical_asset_signing_bytes, verify_ed25519_hex};
+use crate::{fault_log as fl, macos_bundle::StagedBundle};
 
 /// Maximum permitted download size for a release archive or raw executable payload (256 MiB).
 pub const MAX_UPDATE_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
@@ -218,7 +218,7 @@ pub fn download_and_verify_release_with_progress(
         platform_key,
         current_exe,
     );
-    let _ = fs::remove_file(&verified_archive);
+    fl::remove_file(&verified_archive, "verified archive cleanup");
     staged_res
 }
 
@@ -237,7 +237,7 @@ pub fn verify_staged_file(
 
     let actual_sha = compute_file_sha256(artifact_path)?;
     if !actual_sha.eq_ignore_ascii_case(info.sha256_hex.trim()) {
-        let _ = fs::remove_file(artifact_path);
+        fl::remove_file(artifact_path, "tampered artifact cleanup");
         return Err(UpdaterError::VerificationFailed);
     }
 
@@ -346,7 +346,7 @@ fn stage_verified_artifact(
         executable_name
     };
     let staged_binary = unique_staged_binary_path(staging_dir, &info.version, staged_name);
-    let _ = fs::remove_file(&staged_binary);
+    fl::remove_file(&staged_binary, "stale staged binary cleanup");
 
     if is_zip {
         extract_binary_from_zip(artifact_path, executable_name, &staged_binary)?;
@@ -418,12 +418,12 @@ fn snapshot_live_binary_to_backup(live: &Path, backup: &Path) -> std::io::Result
         backup.file_name().and_then(|n| n.to_str()).unwrap_or("old"),
         std::process::id()
     ));
-    let _ = fs::remove_file(&tmp);
+    fl::remove_file(&tmp, "backup snapshot temp cleanup");
     if fs::hard_link(live, &tmp).is_err() {
         // Snapshot semantics: never unlink the live executable when the copy fallback runs.
         copy_then_atomic_rename(live, &tmp, existing_unix_mode(live), false)?;
     }
-    let _ = fs::remove_file(backup);
+    fl::remove_file(backup, "backup snapshot replace");
     fs::rename(&tmp, backup)
 }
 
@@ -479,7 +479,7 @@ fn apply_atomic_binary_replacement_with_ops(
 pub fn cleanup_stale_backup(current_exe: &Path) {
     let backup = backup_path_for(current_exe);
     if backup.exists() {
-        let _ = fs::remove_file(backup);
+        fl::remove_file(&backup, "stale backup cleanup");
     }
 }
 
@@ -509,24 +509,24 @@ pub fn mark_staged_update_protected(updates_dir: &Path, staged: &StagedUpdate) {
     }
     let payload = ActiveStagedMarker { entries };
     if let Ok(raw) = serde_json::to_vec(&payload) {
-        let _ = fs::create_dir_all(updates_dir);
+        fl::create_dir_all(updates_dir, "staged marker dir");
         let tmp = updates_dir.join(format!(
             ".{ACTIVE_STAGED_UPDATE_MARKER}.{}.tmp",
             std::process::id()
         ));
         if fs::write(&tmp, raw).is_ok() {
             if fs::rename(&tmp, &marker_path).is_err() {
-                let _ = fs::remove_file(&marker_path);
-                let _ = fs::rename(&tmp, &marker_path);
+                fl::remove_file(&marker_path, "staged marker replace");
+                fl::rename(&tmp, &marker_path, "staged marker replace");
             }
-            let _ = fs::remove_file(&tmp);
+            fl::remove_file(&tmp, "staged marker temp cleanup");
         }
     }
 }
 
 /// Clears the active staged-update protection marker under `updates_dir`.
 pub fn clear_staged_update_protection(updates_dir: &Path) {
-    let _ = fs::remove_file(updates_dir.join(ACTIVE_STAGED_UPDATE_MARKER));
+    fl::clear_staged_marker(updates_dir);
 }
 
 fn load_protected_staging_entries(updates_dir: &Path) -> Vec<String> {
@@ -620,7 +620,7 @@ pub(crate) fn is_directory_writable(dir: &Path) -> bool {
     match File::create_new(&probe) {
         Ok(file) => {
             drop(file);
-            let _ = fs::remove_file(probe);
+            fl::remove_file(&probe, "write probe cleanup");
             true
         }
         Err(_) => false,
@@ -683,14 +683,14 @@ fn stream_download_and_verify_sha256_with_limit<R: Read>(
     if let Some(len) = declared_content_length
         && len > max_bytes
     {
-        let _ = fs::remove_file(unverified_part_path);
+        fl::remove_file(unverified_part_path, "release download cleanup");
         return Err(UpdaterError::network(format!(
             "release archive size ({len} bytes) exceeds maximum allowed limit ({max_bytes} bytes)"
         )));
     }
 
-    let _ = fs::remove_file(unverified_part_path);
-    let _ = fs::remove_file(verified_output_path);
+    fl::remove_file(unverified_part_path, "release download cleanup");
+    fl::remove_file(verified_output_path, "stale verified output cleanup");
     let mut out =
         File::create(unverified_part_path).map_err(|err| UpdaterError::install(err.to_string()))?;
     let mut hasher = Sha256::new();
@@ -702,7 +702,7 @@ fn stream_download_and_verify_sha256_with_limit<R: Read>(
             Ok(n) => n,
             Err(err) => {
                 drop(out);
-                let _ = fs::remove_file(unverified_part_path);
+                fl::remove_file(unverified_part_path, "release download cleanup");
                 return Err(UpdaterError::network(err.to_string()));
             }
         };
@@ -712,7 +712,7 @@ fn stream_download_and_verify_sha256_with_limit<R: Read>(
         let next_downloaded = downloaded.saturating_add(read as u64);
         if next_downloaded > max_bytes {
             drop(out);
-            let _ = fs::remove_file(unverified_part_path);
+            fl::remove_file(unverified_part_path, "release download cleanup");
             return Err(UpdaterError::network(format!(
                 "release archive download exceeded maximum allowed limit ({max_bytes} bytes)"
             )));
@@ -720,7 +720,7 @@ fn stream_download_and_verify_sha256_with_limit<R: Read>(
         hasher.update(&buf[..read]);
         if let Err(err) = out.write_all(&buf[..read]) {
             drop(out);
-            let _ = fs::remove_file(unverified_part_path);
+            fl::remove_file(unverified_part_path, "release download cleanup");
             return Err(UpdaterError::install(err.to_string()));
         }
         downloaded = next_downloaded;
@@ -729,19 +729,19 @@ fn stream_download_and_verify_sha256_with_limit<R: Read>(
 
     if let Err(err) = out.flush().and_then(|()| out.sync_all()) {
         drop(out);
-        let _ = fs::remove_file(unverified_part_path);
+        fl::remove_file(unverified_part_path, "release download cleanup");
         return Err(UpdaterError::install(err.to_string()));
     }
     drop(out);
 
     let actual_sha = hex::encode(hasher.finalize());
     if !actual_sha.eq_ignore_ascii_case(expected_sha256_hex.trim()) {
-        let _ = fs::remove_file(unverified_part_path);
+        fl::remove_file(unverified_part_path, "release download cleanup");
         return Err(UpdaterError::VerificationFailed);
     }
 
     if let Err(err) = fs::rename(unverified_part_path, verified_output_path) {
-        let _ = fs::remove_file(unverified_part_path);
+        fl::remove_file(unverified_part_path, "release download cleanup");
         return Err(UpdaterError::install(err.to_string()));
     }
     Ok(downloaded)
@@ -766,7 +766,7 @@ pub(crate) fn copy_then_atomic_rename(
     remove_source: bool,
 ) -> std::io::Result<()> {
     let temp_target = unique_temp_target_path(target_binary);
-    let _ = fs::remove_file(&temp_target);
+    fl::remove_file(&temp_target, "atomic copy temp pre-clean");
 
     let copy_res = (|| -> std::io::Result<()> {
         let mut src = File::open(source)?;
@@ -777,22 +777,22 @@ pub(crate) fn copy_then_atomic_rename(
     })();
 
     if let Err(err) = copy_res {
-        let _ = fs::remove_file(&temp_target);
+        fl::remove_file(&temp_target, "atomic copy temp cleanup");
         return Err(err);
     }
 
     if let Err(err) = ensure_executable_permissions(&temp_target, original_mode) {
-        let _ = fs::remove_file(&temp_target);
+        fl::remove_file(&temp_target, "atomic copy temp cleanup");
         return Err(std::io::Error::other(err.to_string()));
     }
 
     if let Err(err) = fs::rename(&temp_target, target_binary) {
-        let _ = fs::remove_file(&temp_target);
+        fl::remove_file(&temp_target, "atomic copy temp cleanup");
         return Err(err);
     }
 
     if remove_source {
-        let _ = fs::remove_file(source);
+        fl::remove_file(source, "atomic copy source cleanup");
     }
     Ok(())
 }
@@ -903,14 +903,14 @@ fn extract_binary_from_zip_with_limit(
         drop(out);
         return match copy_res {
             Ok(copied) if copied > max_bytes => {
-                let _ = fs::remove_file(dest_path);
+                fl::remove_file(dest_path, "zip extraction cleanup");
                 Err(UpdaterError::install(format!(
                     "extracted executable exceeds maximum allowed limit ({max_bytes} bytes)"
                 )))
             }
             Ok(_) => Ok(()),
             Err(err) => {
-                let _ = fs::remove_file(dest_path);
+                fl::remove_file(dest_path, "zip extraction cleanup");
                 Err(UpdaterError::install(err.to_string()))
             }
         };

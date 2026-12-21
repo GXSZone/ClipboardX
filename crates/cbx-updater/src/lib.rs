@@ -7,6 +7,7 @@
 //! bundle transaction coordination, and atomic executable / AppImage replacement with rollback.
 
 pub mod dual_tar;
+mod fault_log;
 #[cfg(feature = "network")]
 pub mod github;
 #[cfg(feature = "network")]

@@ -81,7 +81,7 @@ pub(crate) struct SessionFileLock(File);
 
 impl Drop for SessionFileLock {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        crate::fault_log::unlock(&self.0, "startup session lock drop");
     }
 }
 
@@ -347,7 +347,7 @@ impl UpdateStartupGuard {
     /// Explicitly unlocks and closes the session lock file before exiting for a helper handoff.
     pub fn release_session_lock(&mut self) {
         if let Some(lock_file) = self.session_lock.take() {
-            let _ = lock_file.unlock();
+            crate::fault_log::unlock(&lock_file, "startup session lock release");
         }
     }
 
@@ -429,7 +429,10 @@ impl UpdateStartupGuard {
     /// clearing the persisted marker file so it is shown only once.
     pub fn take_recovery_notice(&mut self) -> Option<UpdateRecoveryNotice> {
         let notice = self.recovery_notice.take()?;
-        let _ = fs::remove_file(recovery_notice_path(&self.data_dir));
+        crate::fault_log::remove_file(
+            &recovery_notice_path(&self.data_dir),
+            "recovery notice clear",
+        );
         Some(notice)
     }
 }
@@ -553,7 +556,7 @@ fn begin_startup_session_with_paths(
 }
 
 fn open_and_lock_session_file(data_dir: &Path) -> Option<File> {
-    let _ = fs::create_dir_all(data_dir);
+    crate::fault_log::create_dir_all(data_dir, "startup session lock dir");
     let file = File::options()
         .read(true)
         .write(true)
@@ -747,7 +750,7 @@ fn load_recovery_notice(data_dir: &Path) -> Option<UpdateRecoveryNotice> {
         Ok(notice) => Some(notice),
         Err(err) => {
             tracing::warn!(error = %err, "discarding malformed update recovery notice");
-            let _ = fs::remove_file(path);
+            crate::fault_log::remove_file(&path, "malformed recovery notice cleanup");
             None
         }
     }
