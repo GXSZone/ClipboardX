@@ -39,10 +39,11 @@ cargo test --release -p cbx-engine --test perf_benchmarks perf_hot_mutations -- 
 
 ## 4. 存储一致性、保险箱与解码边界
 
-- **CAS Blob 并发删除安全**：[HistoryStore::gc_blobs_if_unreferenced](../../crates/cbx-storage/src/history_maintenance.rs) 与 `RetentionRepo::sweep_orphan_blobs` 在连接锁持有期间完成引用复检与 blob 删除，防止并发 upsert 复用同哈希后被误删的 TOCTOU。
+- **CAS Blob 并发删除安全**：[HistoryStore::gc_blobs_if_unreferenced](../../crates/cbx-storage/src/history_maintenance.rs) 与 `RetentionRepo::sweep_orphan_blobs` 在连接锁持有期间完成引用复检与 blob 删除，防止并发 upsert 复用同哈希后被误删的 TOCTOU；但该锁仅覆盖同一 `HistoryStore` 连接，[BlobStore::put_bytes](../../crates/cbx-storage/src/crypto.rs) 的先落盘后入库窗口与跨进程并发仍不在锁保护内（残余风险，见 `review/audit-2026-12-21/REPORT.md`）。
 - **OTP 与远端同步事务性**：`purge_expired_otp` 的候选查询、保护列复验与 tombstone 合并进同一 `IMMEDIATE` 事务；`apply_remote_sync_event` 仅在 LWW 守卫通过后才物化远端 inline 图像 CAS；同步组名统一经 `validate_group_name` 校验。
-- **密码保险箱与加密边界**：[VaultStore::init_with_passphrase](../../crates/cbx-storage/src/vault.rs) 在 envelope 写失败时清理新建 `vault.db`、WAL 与 SHM；`toggle_auto_submit` 与 `delete_entry` 对不存在条目返回 `NotFound`；[aead_envelope.rs](../../crates/cbx-storage/src/aead_envelope.rs) 的 AEAD 口令下限为 8 字节；[fs_atomic.rs](../../crates/cbx-storage/src/fs_atomic.rs) 在 Unix 使用 `0o600`、在 Windows 使用 owner-only ACL。
-- **查询与解码上限**：图像解码统一经 `image::Limits`（最大边 `16384`、最大分配 `256 MiB`）的有界 helper；[history_queries.rs](../../crates/cbx-storage/src/history_queries.rs) 的 Rust 后置过滤分支使用有界 overfetch `LIMIT`；[history_sync_export.rs](../../crates/cbx-storage/src/history_sync_export.rs) 批量预加载 items、tags 与 canonical formats，避免逐 UUID N+1 查询。
+- **密码保险箱与加密边界**：[VaultStore::init_with_passphrase](../../crates/cbx-storage/src/vault.rs) 在 `open_with_dek` 或 envelope 写失败时均清理本次新建的 `vault.db`、WAL 与 SHM；`toggle_auto_submit` 与 `delete_entry` 对不存在条目返回 `NotFound`；[aead_envelope.rs](../../crates/cbx-storage/src/aead_envelope.rs) 的 AEAD 口令下限为 8 字节；[fs_atomic.rs](../../crates/cbx-storage/src/fs_atomic.rs) 在 Unix 使用 `0o600`、在 Windows 使用 owner-only ACL。
+- **本地主密钥与凭据清除**：[FileMasterKeyMigration::resolve](../../crates/cbx-storage/src/keyring.rs) 以 create-if-absent（`hard_link` 优先、`O_EXCL` 回退）发布 `.master.key`，并发首启的失败方重读获胜密钥而不覆盖；`clear_vault_trusted_dek` 与 `clear_sync_credentials` 的删除失败向上返回错误（NotFound 视为已清除）。
+- **查询与解码上限**：图像解码统一经 `image::Limits`（最大边 `16384`、最大分配 `256 MiB`）的有界 helper，覆盖 `optimize_image_bytes`、`put_optimized_image_with_thumbnail` 与 Ditto 的 PNG/BMP 解码；[history_queries.rs](../../crates/cbx-storage/src/history_queries.rs) 的 Rust 后置过滤分支使用有界 overfetch `LIMIT`；[history_sync_export.rs](../../crates/cbx-storage/src/history_sync_export.rs) 批量预加载 items、tags 与 canonical formats，避免逐 UUID N+1 查询。
 
 ---
 
@@ -50,5 +51,6 @@ cargo test --release -p cbx-engine --test perf_benchmarks perf_hot_mutations -- 
 
 - [WebDavTransport::list_dir_entries](../../crates/cbx-sync/src/webdav.rs) 用 `PROPFIND Depth: 1` 列出远端节点。集合不存在（`404`）或服务器不支持该方法（`405`、`501`）时回退至根清单；限流、授权失败、其他非成功响应及响应体读取失败均向上报告，严禁折为空目录。
 - [webdav.rs](../../crates/cbx-sync/src/webdav.rs) 不保留进程期 `ensured_dirs` 缓存跳过 `MKCOL`，远端目录被清空后可重新建立；`test_connection` 执行真实写探测并清理；`extract_child_filename_from_href` 校验父级目录段等于 `current_dir_leaf`。
+- [verify_existing_repository_meta](../../crates/cbx-sync/src/engine.rs) 在 `repo_meta.json` 存在但 `key_check.cxs` 缺失时，先对已有加密仓库对象（`manifest.cxs` 或节点清单）认证以证明口令，再以 `put_bytes_if_absent` 补写 verifier；口令不符返回 `InvalidPassphrase` 且不写入任何对象。
 - `compact_local_batches_if_needed` 的错误必须向上传播，不得静默吞错。
 - [sync_card.rs](../../crates/cbx-app/src/settings/sync_card.rs) 在连接测试或手动同步成功后，将当前实际使用的 WebDAV 密码与有效 E2EE 主口令写回凭据存储并通知后台 worker 重新加载；连接测试时若表单 E2EE 主口令为空则保留已保存值；未变化的凭据不重复写入；成功提示明确区分凭据已保存与保存失败。

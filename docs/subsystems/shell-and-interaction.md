@@ -9,6 +9,7 @@
 - [SequentialPasteQueue](../../crates/cbx-shell-fsm/src/paste_queue.rs) 使用 `peek` 读取待贴项，满载时可回收已消费前缀；`retain_items` 稳定过滤并修正游标；停止已耗尽的录制后，下次从空队列开始。
 - [AppRuntime](../../crates/cbx-app/src/runtime/paste_queue_runtime.rs) 是唯一消费方。后台捕获可追加并回收已消费前缀；加载与剪贴板写入期间释放队列锁，写入与派发确认成功并复核队首后再推进游标。`advance_sequential_paste_queue` 通过 `Result` 返回失败，加载或写入失败时保留重试位置。
 - `reconcile_paste_queue` 必须经 [CoreEngineActor::missing_clip_ids](../../crates/cbx-engine/src/actor.rs) 确认记录缺失才清理；搜索结果不可见、分页截断或引擎不可用均不能作为条目已删除的依据。
+- 跨进程 IPC 的写帧等待（500ms）超时不等同于未送达：帧已进入有界写队列，仍可能被 writer 线程刷出并被执行。send_command 与 elaunch_daemon 在写超时后继续等待关联 ACK（总预算不变），否则返回 AckUncertain，避免顺序粘贴队列在 daemon 稍后执行同一命令时重复粘贴。ActiveUiWorker::send 仅在管道真正断开时返回 false，短暂队列满按背压有限重试，不退休健康 worker。
 
 ---
 
@@ -18,6 +19,7 @@
 - [停靠](../../crates/cbx-shell-fsm/src/dock_geometry.rs) 与 [弹窗](../../crates/cbx-shell-fsm/src/popup_geometry.rs) 共用边距规则。开启 `follow_cursor_monitor`（默认开启；`FollowCursor` 模式隐含开启且不覆写已保存值）时，多屏快捷键唤出优先以鼠标所在显示器为目标工作区并按目标屏真实缩放率求解物理尺寸；`ScreenCenter` 居中于目标工作区，`RememberLast` 跨屏时按源/目标屏缩放率与边距做比例重映射。
 - 跨屏唤出同步经 `migrate_capsule_placement_to_monitor` 迁移 GPUI 胶囊停靠边或自由相对位置；macOS 双进程 `PrepareStandbyHandoff` 交接与退回待机时同步更新原生胶囊 `placement` 与持久化坐标；已可见面板在另一块屏触发快捷键时原地重定位至鼠标所在屏。
 - [菜单关闭策略](../../crates/cbx-shell-fsm/src/menu_policy.rs) 统一托盘菜单与单栏外置右键菜单的 80ms 外部点击宽限与 220ms 失焦宽限判定；本进程持有前台且无外部点击时不误关菜单。
+- [next_hover_bridge_action](../../crates/cbx-shell-fsm/src/hover_corridor.rs) 在指针回到主面板（over_main_window）时返回 KeepOpen 并清除调用方的离开时间戳，防止悬停预览在鼠标停留于主窗口时被过期宽限关闭。
 
 ---
 
@@ -31,7 +33,7 @@
 ## 4. UI 原语、无障碍与主题同步
 
 - [window_root.rs](../../crates/cbx-ui-primitives/src/window_root.rs) 与 [controls.rs](../../crates/cbx-ui-primitives/src/controls.rs) 选区复制在捕获阶段处理快捷键、保留首尾空白，并通过统一复制通道触发自写抑制与提示音。
-- [bento.rs](../../crates/cbx-ui-primitives/src/bento.rs) 的开关控件提供 `Role::Switch`、ARIA 状态与描述、tab stop、`Enter`/`Space` 键盘触发和可访问性 Click 动作；禁用状态不可聚焦。
+- [bento.rs](../../crates/cbx-ui-primitives/src/bento.rs) 的开关控件提供 `Role::Switch`、ARIA 状态与描述与 tab stop；`Enter`/`Space` 键盘触发和可访问性 Click 动作尚未接线（残余项，见 `review/audit-2026-12-21/REPORT.md`），禁用状态不可聚焦。
 - [theme.rs](../../crates/cbx-ui-primitives/src/theme.rs) 主题同步在修改组件主题后刷新 Base 语义 token 与窗口，避免主题切换后出现局部残留色。
 
 ---

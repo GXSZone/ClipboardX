@@ -16,7 +16,7 @@
 - **帧边界与抗驱动噪声**：双进程 stdio 管道在 [ipc.rs](../../crates/cbx-app/src/daemon/ipc.rs) 中统一经 `read_next_ipc_frame` 按原始字节流扫描（上限 `MAX_IPC_FRAME_BYTES = 32 MiB`，退出前零化缓冲），忽略图形或输入法驱动向 `stdout` 混入的非 UTF-8 字节而不切断管道。
 - **命令与通知类型隔离**：`WorkerToDaemonMsg` 在类型层拆分为强制回执的 `Command { req_id, command: DaemonCommand }`、被动查询 `QueryVaultDek { req_id }` 与单向 `Notice { notice: DaemonNotice }`（协议版本 `WORKER_IPC_PROTOCOL_VERSION = 2`）。
 - **单一分发与防陈旧执行**：[ipc_dispatch.rs](../../crates/cbx-app/src/daemon/ipc_dispatch.rs) 在 `!is_current` 时入口直接返回，已退休 worker 的滞后命令不再执行；所有 `DaemonCommand` 在唯一出口统一发送 `Ack`。
-- **非阻塞有界写通道**：[worker_bridge.rs](../../crates/cbx-app/src/daemon/worker_bridge.rs) 与 [worker_process.rs](../../crates/cbx-app/src/daemon/worker_process.rs) 使用有界写队列与专用 writer thread，UI 主线程与守护主循环不得在写锁内阻塞；逐帧 ACK 超时返回 `AckUncertain` 以便上层区分未送达与送达状态不确定。
+- **非阻塞有界写通道**：[worker_bridge.rs](../../crates/cbx-app/src/daemon/worker_bridge.rs) 与 [worker_process.rs](../../crates/cbx-app/src/daemon/worker_process.rs) 使用有界写队列与专用 writer thread，UI 主线程与守护主循环不得在写锁内阻塞；逐帧 ACK 超时返回 `AckUncertain` 以便上层区分未送达与送达状态不确定；写帧等待超时同样按不确定处理（帧仍在队列中可能被刷出），`send_command` 继续等待关联 ACK 后才返回结果或 `AckUncertain`。
 
 ---
 
@@ -24,6 +24,7 @@
 
 - **统一线程监督原语**：[worker_supervisor.rs](../../crates/cbx-app/src/runtime/worker_supervisor.rs) 提供 `spawn_named_worker`、编译期强制提供错误处理回调的 `spawn_tracked_task`，以及带原子 `needs_respawn` 标记与弱回通知句柄 `ActorWeakSender` 的 `SelfHealingActor`。生产代码禁止用 `let _ =` 或 `.ok()` 丢弃 OS 线程创建错误。
 - **单进程调度收敛与静置自愈**：单进程周期更新检查并入 [maintenance_worker.rs](../../crates/cbx-app/src/runtime/maintenance_worker.rs) 的最小截止时间统一调度器，减少常驻睡眠线程；`AppRuntime::poll_background_supervisors` 接入外壳自适应心跳，在瞬态 `EAGAIN` 解除后静置期间即可自动恢复维护与同步线程；机密剪贴板写入前必须通过 `ensure_running()` 门禁（Fail-Closed）。
+- **重载路径与启动同构**：[apply_daemon_config_reload](../../crates/cbx-app/src/daemon/config_reload.rs) 在重载/回滚热键时使用与启动一致的 `caps.portal_global_shortcuts` 判定，Wayland portal 的阻塞 D-Bus 注册/绑定不在 daemon 主循环执行；`ActiveUiWorker::send` 仅在管道断开时返回 false，队列短暂满按背压有限重试，不退休健康 worker。
 - **同步与配置一致性**：
   - [sync_worker.rs](../../crates/cbx-app/src/runtime/sync_worker.rs) 在 `sync_in_flight_depth > 0` 时阻塞等待而不再自旋；
   - daemon 的 `HistoryMutated` 仅当 engine revision 实际变化时才记录本地变更，auto-sync pull 后同步更新 `last_seen_revision`；
@@ -39,6 +40,7 @@
   - [dual_tar.rs](../../crates/cbx-updater/src/dual_tar.rs) 支持 Linux `.tar.gz` 双二进制（`clipboardx` + `clipboardx-daemon`）成对校验与累计提取预算控制，按先守护进程后 UI 的顺序原子覆盖，`.old` 备份延后至同版本/同协议 `Ready` 握手后清理；
   - [installer.rs](../../crates/cbx-updater/src/installer.rs) 单二进制更新先做 hardlink 优先、原子 copy 回退的快照而不再提前移走 live 路径；
   - 原地替换二进制或 Linux AppImage 统一返回 `UpdateApplyOutcome::SwappedPendingExitRelaunch`，由宿主在依次释放 `startup_guard`、`log_guard` 与 `instance_guard` 后，经 [relaunch_if_requested](../../crates/cbx-app/src/daemon/launch.rs) 剥离 `.cbx-prev` 后缀并恢复 Clean-Room 环境再拉起继任进程。
+  - [copy_then_atomic_rename](../../crates/cbx-updater/src/installer.rs) 的 `remove_source` 参数区分暂存安装与快照：单二进制与双二进制的 `snapshot_live_binary_to_backup` 在 `hard_link` 不受支持而回退复制时传 `false`，确保 live 可执行文件永不被快照回退删除。
 - **OCR 插件 ID 与归档前置安全闸门**：
   - [validate_plugin_id](../../crates/cbx-ocr/src/catalog.rs) 只接受单个 `Component::Normal` 且不含路径分隔符的插件 ID（拒绝空串、`.`、`..`、尾随点、Windows 保留设备名及含 `/`、`\` 的输入），`uninstall`、安装目录与 `list_installed` 复用同一校验；
   - [normalized_archive_relative_components](../../crates/cbx-ocr/src/archive_gate.rs) 是 ZIP、7z、tar 归档条目的唯一路径校验入口，拒绝控制字符、绝对路径/盘符、`..`、尾随空格/点、Windows 保留设备名、非法字符及归一化小写重复条目（7z 技术清单同时拒绝重复 `Path` 字段）；
