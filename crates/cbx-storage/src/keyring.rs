@@ -350,8 +350,14 @@ impl OsSecretStore {
             SecretStorePolicy::LocalProtectedFileWithKeyringMigration => {
                 if let Some(data_dir) = self.data_dir.as_deref() {
                     let path = data_dir.join(LOCAL_SYNC_CREDENTIALS_FILE);
-                    if path.exists() {
-                        let _ = fs::remove_file(path);
+                    match fs::remove_file(&path) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => {
+                            return Err(StorageError::Keyring(format!(
+                                "clear local sync credentials failed: {err}"
+                            )));
+                        }
                     }
                 }
                 Ok(())

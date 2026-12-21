@@ -539,7 +539,10 @@ impl VaultStore {
             return Err(err);
         }
         if !keep_trusted_cache {
-            let _ = secret_store.clear_vault_trusted_dek();
+            // The passphrase envelope is already committed; surface keyring removal failures so
+            // the caller can warn that the trusted passwordless cache may still be active rather
+            // than silently reporting that it was cleared.
+            secret_store.clear_vault_trusted_dek()?;
         }
         Ok(())
     }
