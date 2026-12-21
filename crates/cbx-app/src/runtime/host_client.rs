@@ -25,6 +25,26 @@ use crate::daemon::shared::request_relaunch_on_exit;
 use crate::daemon::worker_bridge::{RelaunchRequestError, WorkerIpcClient};
 use crate::host::confidential_scrubber::ConfidentialClipboardScrubber;
 
+/// Failure category from [`HostClient::sync_config_reloaded`], used by the runtime to decide
+/// whether an in-memory config rollback is safe or the change already reached disk/daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConfigSyncError {
+    /// Writing `config.toml` failed before the daemon was notified: rolling back memory is safe.
+    PersistFailed(String),
+    /// `config.toml` was persisted but the daemon did not confirm the reload within budget (or
+    /// the IPC channel failed). The on-disk and daemon state may already reflect the new config,
+    /// so the UI must not silently revert memory to a stale snapshot.
+    AckUncertain(String),
+}
+
+impl std::fmt::Display for ConfigSyncError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PersistFailed(msg) | Self::AckUncertain(msg) => f.write_str(msg),
+        }
+    }
+}
+
 /// Uniform contract between the GUI runtime and its authoritative background host.
 pub(crate) trait HostClient: Send + Sync {
     /// Returns `true` when backed by a separate resident thin daemon process.
@@ -80,7 +100,7 @@ pub(crate) trait HostClient: Send + Sync {
         &self,
         config_persister: &ConfigPersister,
         required_hotkey_slot: Option<&str>,
-    ) -> Result<(), String>;
+    ) -> Result<(), ConfigSyncError>;
 
     /// Propagates continuous sequential paste-queue recording mode to the authoritative host.
     fn set_paste_queue_recording(&self, enabled: bool) -> Result<(), PlatformError>;
@@ -238,7 +258,7 @@ impl HostClient for DirectHostClient {
         &self,
         _config_persister: &ConfigPersister,
         _required_hotkey_slot: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<(), ConfigSyncError> {
         if let Some(ref worker) = self.maintenance_worker {
             let _ = worker.send(MaintenanceSignal::ConfigChanged);
         }
@@ -409,11 +429,13 @@ impl HostClient for PipeRpcHostClient {
         &self,
         config_persister: &ConfigPersister,
         required_hotkey_slot: Option<&str>,
-    ) -> Result<(), String> {
-        config_persister.flush_now()?;
+    ) -> Result<(), ConfigSyncError> {
+        config_persister
+            .flush_now()
+            .map_err(ConfigSyncError::PersistFailed)?;
         self.ipc
             .reload_config(required_hotkey_slot)
-            .map_err(|err| err.to_string())
+            .map_err(|err| ConfigSyncError::AckUncertain(err.to_string()))
     }
 
     fn set_paste_queue_recording(&self, enabled: bool) -> Result<(), PlatformError> {

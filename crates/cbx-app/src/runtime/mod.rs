@@ -55,7 +55,7 @@ use crate::image_registry::{
 use self::config_persister::{
     ConfigPersister, PENDING_TOAST_TTL, push_toast_to_slot, take_fresh_toast_from_slot,
 };
-use self::host_client::{DirectHostClient, HostClient, PipeRpcHostClient};
+use self::host_client::{ConfigSyncError, DirectHostClient, HostClient, PipeRpcHostClient};
 use self::maintenance_worker::{MaintenanceDeps, MaintenanceSignal, MaintenanceWorkerHandle};
 use self::paste_executor::PasteExecutor;
 pub use self::services::{LoadedSyncCredentials, RuntimeEventSink};
@@ -507,11 +507,12 @@ impl AppRuntime {
             config_store,
             Arc::clone(&shared_config),
             Arc::new(move |enabled| {
-                if sync_os_autostart
-                    && let Err(err) = desktop_for_autostart.sync_launch_at_startup(enabled)
-                {
-                    tracing::warn!(error = %err, "launch-at-startup synchronization failed");
+                if !sync_os_autostart {
+                    return Ok(());
                 }
+                desktop_for_autostart
+                    .sync_launch_at_startup(enabled)
+                    .map_err(|err| err.to_string())
             }),
         );
 
@@ -1027,7 +1028,6 @@ impl AppRuntime {
         self.sync_tray_labels();
     }
 
-    /// Returns `true` while the one-shot "ignore next copy" privacy bypass is armed.
     pub fn is_ignore_next_copy_armed(&self) -> bool {
         self.capture_gate.is_ignore_next_once_armed()
     }
@@ -1044,7 +1044,7 @@ impl AppRuntime {
         next
     }
 
-    /// Lock-free wait-free atomic load of the latest [`AppConfig`] snapshot (`O(1)`, zero deep clone).
+    /// Lock-free load of the latest [`AppConfig`] snapshot.
     pub fn snapshot_config(&self) -> Arc<AppConfig> {
         self.config.load_full()
     }
@@ -1061,8 +1061,7 @@ impl AppRuntime {
         (next_arc, outcome)
     }
 
-    /// Mutates persistent settings atomically, updates runtime locale/autostart/engine config,
-    /// schedules a serial `config.toml` save off the UI thread, and notifies open UI windows.
+    /// Mutates persistent settings atomically, persists `config.toml`, and syncs the daemon.
     pub fn update_config(&self, mutator: impl FnOnce(&mut AppConfig)) -> AppConfig {
         let previous_snapshot = self.snapshot_config();
         let (snapshot_arc, (prev_locale, prev_startup, prev_ocr_plugin)) = self
@@ -1094,30 +1093,32 @@ impl AppRuntime {
 
         let sync_startup = (snapshot.local.launch_at_startup != prev_startup)
             .then_some(snapshot.local.launch_at_startup);
-        if !self.save_config_and_sync_daemon(sync_startup) {
-            self.rollback_config_update(&previous_snapshot, &snapshot);
-            return (*previous_snapshot).clone();
+        match self.save_config_and_sync_daemon_checked(sync_startup, None) {
+            Ok(()) => snapshot,
+            Err(ConfigSyncError::PersistFailed(err)) => {
+                // Nothing reached disk or daemon; reverting memory is exact.
+                tracing::warn!(error = %err, "failed to persist configuration update");
+                self.push_toast(err);
+                self.rollback_config_update(&previous_snapshot, &snapshot);
+                (*previous_snapshot).clone()
+            }
+            Err(ConfigSyncError::AckUncertain(err)) => {
+                // Disk/daemon may already reflect the change; keep memory aligned with disk.
+                tracing::warn!(error = %err, "config persisted but daemon reload ACK uncertain");
+                self.push_toast(err);
+                snapshot
+            }
         }
-        snapshot
     }
 
     pub(super) fn save_config_and_sync_daemon_checked(
         &self,
         sync_startup: Option<bool>,
         required_hotkey_slot: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<(), ConfigSyncError> {
         self.config_persister.schedule_save(sync_startup);
         self.host
             .sync_config_reloaded(&self.config_persister, required_hotkey_slot)
-    }
-
-    fn save_config_and_sync_daemon(&self, sync_startup: Option<bool>) -> bool {
-        if let Err(err) = self.save_config_and_sync_daemon_checked(sync_startup, None) {
-            tracing::warn!(error = %err, "failed to persist or synchronize configuration update");
-            self.push_toast(err);
-            return false;
-        }
-        true
     }
 
     pub(super) fn save_window_state_and_sync_daemon(&self) {
@@ -1127,8 +1128,7 @@ impl AppRuntime {
         }
     }
 
-    /// Updates user-defined per-application paste rules, persists `config.toml`, and refreshes
-    /// the live [`cbx_platform::QuirkEngine`] immediately.
+    /// Updates user-defined per-application paste rules and refreshes the quirk engine.
     pub fn mutate_app_paste_rules(&self, mutator: impl FnOnce(&mut Vec<cbx_model::AppPasteRule>)) {
         self.update_config(|cfg| mutator(&mut cfg.portable.app_paste_rules));
     }
@@ -1392,7 +1392,7 @@ impl AppRuntime {
                 c.portable.queue_paste_hotkey = prev.portable.queue_paste_hotkey.clone();
             });
             self.notify_ui(UiEvent::ConfigUpdated);
-            return Err(err);
+            return Err(err.to_string());
         }
         let _ = self.engine.update_config((*self.snapshot_config()).clone());
         self.notify_ui(UiEvent::ConfigUpdated);

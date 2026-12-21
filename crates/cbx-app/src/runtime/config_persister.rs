@@ -45,7 +45,7 @@ impl PersistGenerations {
 fn persist_dirty_generations(
     config_store: &ConfigStore,
     config: &Arc<ArcSwap<AppConfig>>,
-    startup_sync: &Arc<dyn Fn(bool) + Send + Sync>,
+    startup_sync: &Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>,
     persist_lock: &Arc<Mutex<()>>,
     generations: &Arc<Mutex<PersistGenerations>>,
 ) -> Result<(), String> {
@@ -100,11 +100,20 @@ fn persist_dirty_generations(
     if let Some(enabled) = startup
         && persist_result.is_ok()
     {
-        startup_sync(enabled);
-        if let Ok(mut g) = generations.lock()
-            && g.pending_startup == Some(enabled)
-        {
-            g.pending_startup = None;
+        // Only clear `pending_startup` when the OS registration actually succeeded; a failed
+        // autostart sync stays pending so the next flush retries it and the error surfaces.
+        match startup_sync(enabled) {
+            Ok(()) => {
+                if let Ok(mut g) = generations.lock()
+                    && g.pending_startup == Some(enabled)
+                {
+                    g.pending_startup = None;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "launch-at-startup synchronization failed; will retry");
+                persist_result = Err(err);
+            }
         }
     }
     persist_result
@@ -121,7 +130,7 @@ fn persist_dirty_generations(
 pub(crate) struct ConfigPersister {
     config_store: ConfigStore,
     config: Arc<ArcSwap<AppConfig>>,
-    startup_sync: Arc<dyn Fn(bool) + Send + Sync>,
+    startup_sync: Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>,
     tx: Arc<Mutex<Option<Sender<ConfigPersistMsg>>>>,
     persist_lock: Arc<Mutex<()>>,
     generations: Arc<Mutex<PersistGenerations>>,
@@ -131,7 +140,7 @@ impl ConfigPersister {
     pub(crate) fn spawn(
         config_store: ConfigStore,
         config: Arc<ArcSwap<AppConfig>>,
-        startup_sync: Arc<dyn Fn(bool) + Send + Sync>,
+        startup_sync: Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>,
     ) -> Self {
         Self {
             config_store,
@@ -378,7 +387,7 @@ mod tests {
         let store = ConfigStore::new(cfg_path);
         let shared = Arc::new(ArcSwap::from_pointee(AppConfig::default()));
         let persister =
-            ConfigPersister::spawn(store.clone(), Arc::clone(&shared), Arc::new(|_| {}));
+            ConfigPersister::spawn(store.clone(), Arc::clone(&shared), Arc::new(|_| Ok(())));
         assert!(!persister.is_worker_spawned());
         assert!(persister.flush_now().is_ok());
         assert!(!persister.is_worker_spawned());
@@ -417,7 +426,7 @@ mod tests {
         let store = ConfigStore::new(cfg_path.clone());
         let shared = Arc::new(ArcSwap::from_pointee(AppConfig::default()));
         let persister =
-            ConfigPersister::spawn(store.clone(), Arc::clone(&shared), Arc::new(|_| {}));
+            ConfigPersister::spawn(store.clone(), Arc::clone(&shared), Arc::new(|_| Ok(())));
 
         // 1. Spawn fails (EAGAIN), disk is writable: inline fallback persists immediately.
         let mut next = (**shared.load()).clone();
@@ -485,7 +494,7 @@ mod tests {
         let store = ConfigStore::new(cfg_path.clone());
         let shared = Arc::new(ArcSwap::from_pointee(AppConfig::default()));
         let persister =
-            ConfigPersister::spawn(store.clone(), Arc::clone(&shared), Arc::new(|_| {}));
+            ConfigPersister::spawn(store.clone(), Arc::clone(&shared), Arc::new(|_| Ok(())));
 
         // 1. Spawn the real worker with an initial successful save.
         let mut init = (**shared.load()).clone();
@@ -621,7 +630,7 @@ mod tests {
 
         let store = ConfigStore::new(blocker.join("config.toml"));
         let cfg = Arc::new(ArcSwap::from_pointee(AppConfig::default()));
-        let persister = ConfigPersister::spawn(store, cfg, Arc::new(|_| {}));
+        let persister = ConfigPersister::spawn(store, cfg, Arc::new(|_| Ok(())));
         persister.schedule_save(None);
         let flush_res = persister.flush();
         assert!(
@@ -653,6 +662,7 @@ mod tests {
                 if enabled {
                     called_for_closure.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 }
+                Ok(())
             }),
         );
         persister.schedule_save(Some(true));
@@ -682,5 +692,65 @@ mod tests {
             None
         );
         let _ = std::fs::remove_dir_all(&blocker);
+    }
+    #[test]
+    fn counterexample_failed_os_autostart_sync_keeps_pending_startup_and_surfaces_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "cbx_cfg_autostart_retry_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let store = ConfigStore::new(dir.join("config.toml"));
+        let cfg = Arc::new(ArcSwap::from_pointee(AppConfig::default()));
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fail_first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let attempts_c = Arc::clone(&attempts);
+        let fail_c = Arc::clone(&fail_first);
+        let persister = ConfigPersister::spawn(
+            store,
+            cfg,
+            Arc::new(move |enabled| {
+                attempts_c.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                if enabled && fail_c.load(std::sync::atomic::Ordering::Acquire) {
+                    Err("simulated OS autostart registration refusal".to_owned())
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+        persister.schedule_save(Some(true));
+        assert!(
+            persister.flush().is_err(),
+            "OS autostart failure must surface as a persistence error"
+        );
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert_eq!(
+            persister
+                .generations
+                .lock()
+                .ok()
+                .and_then(|g| g.pending_startup),
+            Some(true),
+            "pending_startup must survive a failed OS autostart sync so it retries"
+        );
+
+        // Next flush retries and succeeds once the OS accepts registration; only then is
+        // pending_startup cleared.
+        fail_first.store(false, std::sync::atomic::Ordering::Release);
+        let before = attempts.load(std::sync::atomic::Ordering::Acquire);
+        assert!(persister.flush().is_ok());
+        assert!(attempts.load(std::sync::atomic::Ordering::Acquire) > before);
+        assert_eq!(
+            persister
+                .generations
+                .lock()
+                .ok()
+                .and_then(|g| g.pending_startup),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

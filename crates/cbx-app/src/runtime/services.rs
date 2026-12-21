@@ -1286,7 +1286,7 @@ impl AppRuntime {
                     self.mutate_config_locked(|cfg| cfg.local.launch_at_startup = prev);
                 let _ = self.engine.update_config((*reverted).clone());
                 self.notify_ui(UiEvent::ConfigUpdated);
-                return Err(err);
+                return Err(err.to_string());
             }
             let _ = self.engine.update_config((*next_arc).clone());
             self.notify_ui(UiEvent::ConfigUpdated);
@@ -1299,7 +1299,7 @@ impl AppRuntime {
                 self.mutate_config_locked(|cfg| cfg.local.launch_at_startup = prev);
             let _ = self.engine.update_config((*reverted).clone());
             self.notify_ui(UiEvent::ConfigUpdated);
-            return Err(err);
+            return Err(err.to_string());
         }
         let _ = self.engine.update_config((*next_arc).clone());
         self.notify_ui(UiEvent::ConfigUpdated);
