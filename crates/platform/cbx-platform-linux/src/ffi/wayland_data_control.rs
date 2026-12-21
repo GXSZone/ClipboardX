@@ -204,6 +204,61 @@ mod linux_imp {
         Ok(())
     }
 
+    /// Reads a Wayland MIME payload pipe until the producer closes it (EOF) or `max_bytes` is
+    /// reached. Only those two conditions yield a complete payload; hitting `deadline` first
+    /// means the producer stalled mid-transfer, so `TimedOut` is returned instead of a silently
+    /// truncated prefix (which would corrupt text/HTML/images).
+    pub(super) fn read_mime_pipe_until_complete(
+        file: &mut std::fs::File,
+        deadline: Instant,
+        max_bytes: usize,
+        mime: &str,
+    ) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let mut saw_eof = false;
+        let mut reached_cap = false;
+        while Instant::now() < deadline && out.len() < max_bytes {
+            let rem_ms = i32::try_from(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis(),
+            )
+            .unwrap_or(100);
+            let revents = poll_fd(file.as_raw_fd(), POLLIN, rem_ms.max(1))?;
+            if revents == 0 {
+                break;
+            }
+            match file.read(&mut chunk) {
+                Ok(0) => {
+                    saw_eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    let keep = n.min(max_bytes - out.len());
+                    out.extend_from_slice(&chunk[..keep]);
+                    if out.len() >= max_bytes {
+                        reached_cap = true;
+                        if mime.starts_with("text/") || mime == "UTF8_STRING" {
+                            trim_utf8_bytes_to_char_boundary(&mut out);
+                        }
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        if !saw_eof && !reached_cap {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Wayland MIME pipe read timed out before EOF",
+            ));
+        }
+        Ok(out)
+    }
+
     pub(super) fn poll_fd(fd: RawFd, events: i16, timeout_ms: i32) -> io::Result<i16> {
         let mut pfd = PollFd {
             fd,
@@ -542,39 +597,9 @@ mod linux_imp {
             )?;
             drop(write_fd);
 
-            let mut out = Vec::new();
-            let mut chunk = [0u8; 8192];
             let mut file = std::fs::File::from(read_fd);
             let deadline = Instant::now() + MIME_READ_TIMEOUT;
-            while Instant::now() < deadline && out.len() < max_bytes {
-                let rem_ms = i32::try_from(
-                    deadline
-                        .saturating_duration_since(Instant::now())
-                        .as_millis(),
-                )
-                .unwrap_or(100);
-                let revents = poll_fd(file.as_raw_fd(), POLLIN, rem_ms.max(1))?;
-                if revents == 0 {
-                    break;
-                }
-                match file.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let keep = n.min(max_bytes - out.len());
-                        out.extend_from_slice(&chunk[..keep]);
-                        if out.len() >= max_bytes {
-                            if mime.starts_with("text/") || mime == "UTF8_STRING" {
-                                trim_utf8_bytes_to_char_boundary(&mut out);
-                            }
-                            break;
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                    Err(e) => return Err(e),
-                }
-            }
-            Ok(out)
+            read_mime_pipe_until_complete(&mut file, deadline, max_bytes, mime)
         }
 
         fn capture_current_selection_offer(&mut self) -> io::Result<Option<(u32, Vec<String>)>> {

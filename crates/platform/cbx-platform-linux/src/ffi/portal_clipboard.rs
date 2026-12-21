@@ -282,6 +282,10 @@ mod linux_imp {
         let deadline = Instant::now() + PORTAL_PIPE_IO_TIMEOUT;
         let mut out = Vec::new();
         let mut chunk = [0u8; 8192];
+        // A payload is complete only after EOF or when `max_bytes` was reached. Hitting the
+        // deadline mid-stream must not return a truncated prefix as a complete clipboard item.
+        let mut saw_eof = false;
+        let mut reached_cap = false;
 
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -289,11 +293,15 @@ mod linux_imp {
                 break;
             }
             match file.read(&mut chunk) {
-                Ok(0) => break,
+                Ok(0) => {
+                    saw_eof = true;
+                    break;
+                }
                 Ok(n) => {
                     let take = n.min(max_bytes.saturating_sub(out.len()));
                     out.extend_from_slice(&chunk[..take]);
                     if out.len() >= max_bytes {
+                        reached_cap = true;
                         break;
                     }
                 }
@@ -308,6 +316,9 @@ mod linux_imp {
             }
         }
 
+        if !saw_eof && !reached_cap {
+            return None;
+        }
         if out.is_empty() {
             return None;
         }

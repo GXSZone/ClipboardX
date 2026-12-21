@@ -197,6 +197,9 @@ mod linux_imp {
     const BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_millis(160);
     const BRIDGE_RPC_TIMEOUT: Duration = Duration::from_millis(1800);
     const BRIDGE_RPC_QUEUE_CAP: usize = 16;
+    /// Hard per-call D-Bus method timeout configured on the bridge connection. Must be bounded so
+    /// a hung GNOME Shell extension cannot block the single RPC worker forever.
+    pub(super) const BRIDGE_DBUS_METHOD_TIMEOUT: Duration = Duration::from_millis(2500);
 
     type BridgeRpcTask = Box<dyn FnOnce(&mut Option<Connection>) + Send + 'static>;
 
@@ -218,6 +221,16 @@ mod linux_imp {
                     .map(|_| tx)
             })
             .as_ref()
+    }
+
+    /// Builds a session-bus connection whose blocking D-Bus method calls are bounded by
+    /// [`BRIDGE_DBUS_METHOD_TIMEOUT`]. Returns `None` when the session bus is unavailable.
+    pub(super) fn build_bounded_bridge_connection() -> Option<Connection> {
+        zbus::blocking::connection::Builder::session()
+            .ok()?
+            .method_timeout(BRIDGE_DBUS_METHOD_TIMEOUT)
+            .build()
+            .ok()
     }
 
     fn resolve_auth_token() -> Option<String> {
@@ -248,7 +261,7 @@ mod linux_imp {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let job: BridgeRpcTask = Box::new(move |cached_conn| {
             if cached_conn.is_none() {
-                *cached_conn = Connection::session().ok();
+                *cached_conn = build_bounded_bridge_connection();
             }
             let result = cached_conn.as_ref().and_then(op);
             if result.is_none()
@@ -668,5 +681,22 @@ mod tests {
                 prop_assert!(seen.insert(mime.as_str()));
             }
         }
+    }
+    #[test]
+    fn counterexample_gnome_bridge_connection_has_bounded_dbus_method_timeout() {
+        // On a real session bus, the bridge worker's connection must carry an explicit method
+        // timeout so a hung extension cannot block the single RPC thread forever.
+        let Some(conn) = super::linux_imp::build_bounded_bridge_connection() else {
+            // No session bus in this environment (e.g. plain `cargo test`); nothing to assert.
+            return;
+        };
+        assert_eq!(
+            conn.method_timeout(),
+            Some(super::linux_imp::BRIDGE_DBUS_METHOD_TIMEOUT)
+        );
+        assert!(
+            conn.method_timeout()
+                .is_some_and(|t| t <= std::time::Duration::from_secs(5))
+        );
     }
 }

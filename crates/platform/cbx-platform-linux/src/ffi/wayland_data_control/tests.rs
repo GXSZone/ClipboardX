@@ -453,3 +453,54 @@ fn counterexample_persistent_native_reader_reuses_single_socket_across_selection
     assert_eq!(destroyed, vec![0xFF00_0001, 0xFF00_0002]);
     Ok(())
 }
+
+#[test]
+fn counterexample_mime_pipe_timeout_before_eof_reports_timed_out_not_truncated_payload()
+-> io::Result<()> {
+    use super::linux_imp::read_mime_pipe_until_complete;
+    use std::io::Write;
+
+    // 1. Partial payload + producer stalls (write end still open) -> TimedOut, never Ok(partial).
+    let (read_fd, write_fd) = create_nonblocking_pipe()?;
+    let mut reader = std::fs::File::from(read_fd);
+    let mut writer = std::fs::File::from(write_fd);
+    writer.write_all(b"partial-before-stall")?;
+    let res = read_mime_pipe_until_complete(
+        &mut reader,
+        Instant::now() + Duration::from_millis(80),
+        1024,
+        "text/plain;charset=utf-8",
+    );
+    let err = res.expect_err("timed-out pipe read must not return Ok(partial)");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+    // 2. Producer closes the write end -> EOF yields the complete payload.
+    let (read_fd2, write_fd2) = create_nonblocking_pipe()?;
+    let mut reader2 = std::fs::File::from(read_fd2);
+    {
+        let mut writer2 = std::fs::File::from(write_fd2);
+        writer2.write_all(b"complete-payload")?;
+    }
+    let ok = read_mime_pipe_until_complete(
+        &mut reader2,
+        Instant::now() + Duration::from_millis(500),
+        1024,
+        "text/plain;charset=utf-8",
+    )?;
+    assert_eq!(ok, b"complete-payload");
+
+    // 3. Reaching max_bytes is also a complete (capped) payload even without EOF.
+    let (read_fd3, write_fd3) = create_nonblocking_pipe()?;
+    let mut reader3 = std::fs::File::from(read_fd3);
+    let mut writer3 = std::fs::File::from(write_fd3);
+    writer3.write_all(b"0123456789-extra")?;
+    let capped = read_mime_pipe_until_complete(
+        &mut reader3,
+        Instant::now() + Duration::from_millis(500),
+        10,
+        "application/octet-stream",
+    )?;
+    assert_eq!(capped.len(), 10);
+    drop(writer);
+    Ok(())
+}
