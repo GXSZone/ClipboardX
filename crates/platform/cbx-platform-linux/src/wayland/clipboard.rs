@@ -200,7 +200,7 @@ impl LinuxWaylandClipboardBackend {
 fn write_wayland_batch_once(batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
     match write_native_selection_batch(batch) {
         Ok(()) => return Ok(()),
-        Err(PlatformError::unsupported(_)) => {}
+        Err(PlatformError::Unsupported(_)) => {}
         Err(err) => {
             tracing::debug!(error = %err, "native Wayland selection write failed; trying fallbacks");
         }

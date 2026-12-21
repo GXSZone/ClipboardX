@@ -204,8 +204,8 @@ impl InputBackend for LinuxWaylandInputBackend {
                 Arc::clone(&on_issue),
             ) {
                 Ok(sub) => return Ok(sub),
-                Err(PlatformError::hotkey(err)) => return Err(PlatformError::hotkey(err)),
-                Err(PlatformError::unsupported(_)) => {}
+                Err(PlatformError::Hotkey(err)) => return Err(PlatformError::Hotkey(err)),
+                Err(PlatformError::Unsupported(_)) => {}
                 Err(other) => return Err(other),
             }
         }

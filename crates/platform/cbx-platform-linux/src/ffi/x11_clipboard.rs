@@ -1062,7 +1062,7 @@ fn write_x11_claim_transaction(
     reply_rx
         .recv_timeout(Duration::from_secs(2))
         .map_err(|err| PlatformError::clipboard(format!("X11 claim timeout: {err}")))?
-        .map_err(PlatformError::Clipboard)
+        .map_err(PlatformError::clipboard)
 }
 
 pub(crate) fn write_payload(payload: &ClipboardPayload) -> Result<(), PlatformError> {
@@ -1090,7 +1090,7 @@ pub(crate) fn clear_clipboard() -> Result<(), PlatformError> {
     reply_rx
         .recv_timeout(Duration::from_secs(2))
         .map_err(|err| PlatformError::clipboard(format!("X11 clear timeout: {err}")))?
-        .map_err(PlatformError::Clipboard)
+        .map_err(PlatformError::clipboard)
 }
 
 struct X11WatcherSubscription {
