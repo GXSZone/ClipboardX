@@ -528,7 +528,7 @@ pub(crate) fn post_key_event(
         let up = CfGuard::from_owned(up_raw.cast());
 
         let (Some(down), Some(up)) = (down, up) else {
-            return Err(PlatformError::InputSimulation(
+            return Err(PlatformError::input_simulation(
                 "CGEventCreateKeyboardEvent returned null".to_owned(),
             ));
         };

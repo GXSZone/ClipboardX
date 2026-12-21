@@ -78,13 +78,13 @@ where
 {
     let mut stmt = conn
         .prepare(sql)
-        .map_err(|err| StorageError::Database(format!("prepare {context} failed: {err}")))?;
+        .map_err(|err| StorageError::database(format!("prepare {context} failed: {err}")))?;
     let rows = stmt
         .query_map(params, map_row)
-        .map_err(|err| StorageError::Database(format!("execute {context} failed: {err}")))?;
+        .map_err(|err| StorageError::database(format!("execute {context} failed: {err}")))?;
     let mut out = Vec::with_capacity(capacity_hint);
     for row in rows {
-        out.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+        out.push(row.map_err(|err| StorageError::database(err.to_string()))?);
     }
     Ok(out)
 }
@@ -194,16 +194,16 @@ impl ClipRepo<'_> {
         );
         let mut stmt = conn
             .prepare(&sql)
-            .map_err(|err| StorageError::Database(format!("load_hot_candidates failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("load_hot_candidates failed: {err}")))?;
         let rows = stmt
             .query_map(params![limit as i64], map_search_candidate_row)
-            .map_err(|err| StorageError::Database(format!("load_hot_candidates failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("load_hot_candidates failed: {err}")))?;
 
         let mut out = Vec::with_capacity(limit.min(512));
         let mut used_bytes = 0usize;
         let mut ordinary_count = 0usize;
         for row in rows {
-            let cand = row.map_err(|err| StorageError::Database(err.to_string()))?;
+            let cand = row.map_err(|err| StorageError::database(err.to_string()))?;
             let is_ordinary = cand.summary.pin_order.is_none()
                 && !cand.summary.is_favorite
                 && cand.summary.group_id.is_none()
@@ -335,17 +335,17 @@ impl ClipRepo<'_> {
                 .map(|id| rusqlite::types::Value::Integer(id.0))
                 .collect();
             let mut stmt = conn.prepare(&sql).map_err(|err| {
-                StorageError::Database(format!("prepare search_texts_by_id failed: {err}"))
+                StorageError::database(format!("prepare search_texts_by_id failed: {err}"))
             })?;
             let rows = stmt
                 .query_map(rusqlite::params_from_iter(bind_vals), |row| {
                     Ok((ClipItemId(row.get(0)?), row.get::<_, String>(1)?))
                 })
                 .map_err(|err| {
-                    StorageError::Database(format!("execute search_texts_by_id failed: {err}"))
+                    StorageError::database(format!("execute search_texts_by_id failed: {err}"))
                 })?;
             for row in rows {
-                let (id, text) = row.map_err(|err| StorageError::Database(err.to_string()))?;
+                let (id, text) = row.map_err(|err| StorageError::database(err.to_string()))?;
                 out.insert(id, text);
             }
         }
@@ -391,7 +391,7 @@ impl ClipRepo<'_> {
             )
             .optional()
             .map_err(|err| {
-                StorageError::Database(format!("locate_clip_timeline_index target failed: {err}"))
+                StorageError::database(format!("locate_clip_timeline_index target failed: {err}"))
             })?;
         let Some((pin_order, updated_at)) = target else {
             return Ok(None);
@@ -437,7 +437,7 @@ impl ClipRepo<'_> {
                 |row| row.get(0),
             )
             .map_err(|err| {
-                StorageError::Database(format!("locate_clip_timeline_index rank failed: {err}"))
+                StorageError::database(format!("locate_clip_timeline_index rank failed: {err}"))
             })?;
         Ok(Some(before_count.max(0) as usize))
     }
@@ -464,7 +464,7 @@ impl RetentionRepo<'_> {
                 [],
                 |row| row.get(0),
             )
-            .map_err(|err| StorageError::Database(format!("has_active_otp_items failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("has_active_otp_items failed: {err}")))?;
         Ok(exists != 0)
     }
 }
@@ -532,17 +532,17 @@ impl ClipRepo<'_> {
 
         let mut stmt = conn
             .prepare(&sql)
-            .map_err(|err| StorageError::Database(format!("prepare scan query failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("prepare scan query failed: {err}")))?;
         let rows = stmt
             .query_map(
                 rusqlite::params_from_iter(filters.bind_vals.iter()),
                 map_search_candidate_row,
             )
-            .map_err(|err| StorageError::Database(format!("execute scan query failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("execute scan query failed: {err}")))?;
 
         let mut out = Vec::new();
         for row in rows {
-            let cand = row.map_err(|err| StorageError::Database(err.to_string()))?;
+            let cand = row.map_err(|err| StorageError::database(err.to_string()))?;
             if filters.matches_unicode_post_filters(&cand) && predicate(&cand) {
                 out.push(cand);
                 if out.len() >= spec.limit {
@@ -627,16 +627,16 @@ impl ClipRepo<'_> {
             );
             let mut stmt = conn
                 .prepare(&sql)
-                .map_err(|err| StorageError::Database(format!("prepare query failed: {err}")))?;
+                .map_err(|err| StorageError::database(format!("prepare query failed: {err}")))?;
             let rows = stmt
                 .query_map(
                     rusqlite::params_from_iter(filters.bind_vals.iter()),
                     map_search_candidate_row,
                 )
-                .map_err(|err| StorageError::Database(format!("execute query failed: {err}")))?;
+                .map_err(|err| StorageError::database(format!("execute query failed: {err}")))?;
             let mut out = Vec::new();
             for row in rows {
-                out.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+                out.push(row.map_err(|err| StorageError::database(err.to_string()))?);
             }
             return Ok(out);
         }
@@ -660,17 +660,17 @@ impl ClipRepo<'_> {
             );
             let mut stmt = conn
                 .prepare(&sql)
-                .map_err(|err| StorageError::Database(format!("prepare query failed: {err}")))?;
+                .map_err(|err| StorageError::database(format!("prepare query failed: {err}")))?;
             let rows = stmt
                 .query_map(
                     rusqlite::params_from_iter(filters.bind_vals.iter()),
                     map_search_candidate_row,
                 )
-                .map_err(|err| StorageError::Database(format!("execute query failed: {err}")))?;
+                .map_err(|err| StorageError::database(format!("execute query failed: {err}")))?;
             let mut out = Vec::new();
             let mut scanned = 0usize;
             for row in rows {
-                let cand = row.map_err(|err| StorageError::Database(err.to_string()))?;
+                let cand = row.map_err(|err| StorageError::database(err.to_string()))?;
                 scanned += 1;
                 if filters.matches_unicode_post_filters(&cand)
                     && (unicode_tokens_lower.is_empty()
@@ -699,7 +699,7 @@ impl ClipRepo<'_> {
                 [],
                 |r| r.get(0),
             )
-            .map_err(|err| StorageError::Database(format!("count query failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("count query failed: {err}")))?;
         Ok(count.max(0) as u64)
     }
 
@@ -714,14 +714,14 @@ impl ClipRepo<'_> {
         );
         let mut stmt = conn
             .prepare(&sql)
-            .map_err(|err| StorageError::Database(format!("prepare get_item failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("prepare get_item failed: {err}")))?;
 
         let item_opt = stmt
             .query_row(params![id.0], map_clip_item_row)
             .optional()
-            .map_err(|err| StorageError::Database(format!("get_item failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("get_item failed: {err}")))?;
 
-        let mut item = item_opt.ok_or_else(|| StorageError::NotFound(id.to_string()))?;
+        let mut item = item_opt.ok_or_else(|| StorageError::not_found(id.to_string()))?;
         item.formats = load_format_descriptors_conn(&conn, id.0)?;
         Ok(item)
     }
@@ -765,15 +765,15 @@ impl ClipRepo<'_> {
         );
         let mut stmt = conn
             .prepare(&sql)
-            .map_err(|err| StorageError::Database(format!("export prepare failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("export prepare failed: {err}")))?;
 
         let rows = stmt
             .query_map([], map_clip_item_row)
-            .map_err(|err| StorageError::Database(format!("export query failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("export query failed: {err}")))?;
 
         let mut out = Vec::new();
         for row in rows {
-            let mut item = row.map_err(|err| StorageError::Database(err.to_string()))?;
+            let mut item = row.map_err(|err| StorageError::database(err.to_string()))?;
             let formats = crate::history_formats::load_item_formats_conn(&conn, item.summary.id.0)?;
             item.formats = formats
                 .iter()

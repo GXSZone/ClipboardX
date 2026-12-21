@@ -136,7 +136,7 @@ impl ClipRepo<'_> {
             let mut conn = self.lock_conn()?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|err| StorageError::Database(format!("ingest_record tx failed: {err}")))?;
+                .map_err(|err| StorageError::database(format!("ingest_record tx failed: {err}")))?;
 
             let mut stale = BTreeSet::new();
 
@@ -153,7 +153,7 @@ impl ClipRepo<'_> {
                 )
                 .optional()
                 .map_err(|err| {
-                    StorageError::Database(format!("active dedup lookup failed: {err}"))
+                    StorageError::database(format!("active dedup lookup failed: {err}"))
                 })?;
 
             let outcome = if let Some((id, cur_uuid, cur_meta_json)) = active_exact {
@@ -183,7 +183,7 @@ impl ClipRepo<'_> {
                         id,
                     ],
                 )
-                .map_err(|err| StorageError::Database(format!("dedup bump failed: {err}")))?;
+                .map_err(|err| StorageError::database(format!("dedup bump failed: {err}")))?;
 
                 merge_missing_item_formats_tx(&tx, id, &effective_formats)?;
                 for h in effective_formats
@@ -225,7 +225,7 @@ impl ClipRepo<'_> {
                     )
                     .optional()
                     .map_err(|err| {
-                        StorageError::Database(format!(
+                        StorageError::database(format!(
                             "pending_eviction dedup lookup failed: {err}"
                         ))
                     })?;
@@ -253,7 +253,7 @@ impl ClipRepo<'_> {
                         ],
                     )
                     .map_err(|err| {
-                        StorageError::Database(format!("restore pending_eviction hit: {err}"))
+                        StorageError::database(format!("restore pending_eviction hit: {err}"))
                     })?;
 
                     merge_missing_item_formats_tx(&tx, id, &effective_formats)?;
@@ -279,7 +279,7 @@ impl ClipRepo<'_> {
                         )
                         .optional()
                         .map_err(|err| {
-                            StorageError::Database(format!("tombstone dedup lookup failed: {err}"))
+                            StorageError::database(format!("tombstone dedup lookup failed: {err}"))
                         })?;
 
                     if let Some((id, cur_uuid, old_thumb)) = tomb_row {
@@ -333,7 +333,7 @@ impl ClipRepo<'_> {
                             ],
                         )
                         .map_err(|err| {
-                            StorageError::Database(format!("resurrect tombstone failed: {err}"))
+                            StorageError::database(format!("resurrect tombstone failed: {err}"))
                         })?;
 
                         replace_item_formats_tx(&tx, id, &effective_formats)?;
@@ -377,7 +377,7 @@ impl ClipRepo<'_> {
                             ],
                         )
                         .map_err(|err| {
-                            StorageError::Database(format!("insert clip item failed: {err}"))
+                            StorageError::database(format!("insert clip item failed: {err}"))
                         })?;
 
                         let id = tx.last_insert_rowid();
@@ -402,7 +402,7 @@ impl ClipRepo<'_> {
                         |r| r.get(0),
                     )
                     .map_err(|err| {
-                        StorageError::Database(format!("metadata sync_uuid lookup failed: {err}"))
+                        StorageError::database(format!("metadata sync_uuid lookup failed: {err}"))
                     })?;
                 if let Some(alias_val) = trimmed_alias {
                     let meta_hlc = self.next_hlc_sortable(rec.timestamp_ms);
@@ -411,7 +411,7 @@ impl ClipRepo<'_> {
                         params![alias_val, meta_hlc, outcome.id.0],
                     )
                     .map_err(|err| {
-                        StorageError::Database(format!("atomic update_alias failed: {err}"))
+                        StorageError::database(format!("atomic update_alias failed: {err}"))
                     })?;
                     let payload = json!({ "field": "alias" }).to_string();
                     append_sync_oplog_tx(
@@ -430,10 +430,10 @@ impl ClipRepo<'_> {
                         })
                         .optional()
                         .map_err(|err| {
-                            StorageError::Database(format!("verify group existence failed: {err}"))
+                            StorageError::database(format!("verify group existence failed: {err}"))
                         })?;
                     if group_exists.is_none() {
-                        return Err(StorageError::NotFound(format!("group {}", gid.0)));
+                        return Err(StorageError::not_found(format!("group {}", gid.0)));
                     }
                     let meta_hlc = self.next_hlc_sortable(rec.timestamp_ms);
                     tx.execute(
@@ -441,7 +441,7 @@ impl ClipRepo<'_> {
                         params![gid.0, meta_hlc, outcome.id.0],
                     )
                     .map_err(|err| {
-                        StorageError::Database(format!("atomic assign_group failed: {err}"))
+                        StorageError::database(format!("atomic assign_group failed: {err}"))
                     })?;
                     let payload = json!({ "field": "group_id", "value": gid.0 }).to_string();
                     append_sync_oplog_tx(
@@ -456,7 +456,7 @@ impl ClipRepo<'_> {
             }
 
             tx.commit()
-                .map_err(|err| StorageError::Database(format!("ingest_record commit: {err}")))?;
+                .map_err(|err| StorageError::database(format!("ingest_record commit: {err}")))?;
             (outcome, stale)
         };
 
@@ -504,7 +504,7 @@ impl ClipRepo<'_> {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| {
-                    StorageError::Database(format!("merge_into_active_item tx failed: {err}"))
+                    StorageError::database(format!("merge_into_active_item tx failed: {err}"))
                 })?;
 
             let row: Option<RecentActiveTextRow> = tx
@@ -517,7 +517,7 @@ impl ClipRepo<'_> {
                 )
                 .optional()
                 .map_err(|err| {
-                    StorageError::Database(format!("merge_into_active_item lookup: {err}"))
+                    StorageError::database(format!("merge_into_active_item lookup: {err}"))
                 })?;
 
             let Some(prev) = row else {
@@ -542,7 +542,7 @@ impl ClipRepo<'_> {
             )?;
 
             tx.commit().map_err(|err| {
-                StorageError::Database(format!("merge_into_active_item commit: {err}"))
+                StorageError::database(format!("merge_into_active_item commit: {err}"))
             })?;
             (true, stale)
         };
@@ -585,8 +585,8 @@ impl ClipRepo<'_> {
             })
         })
         .optional()
-        .map_err(|err| StorageError::Database(format!("load_hot_candidate_by_id failed: {err}")))?
-        .ok_or_else(|| StorageError::NotFound(id.to_string()))
+        .map_err(|err| StorageError::database(format!("load_hot_candidate_by_id failed: {err}")))?
+        .ok_or_else(|| StorageError::not_found(id.to_string()))
     }
 
     fn try_merge_recent_same_plain_tx(
@@ -620,7 +620,7 @@ impl ClipRepo<'_> {
                 map_recent_active_text_row,
             )
             .optional()
-            .map_err(|err| StorageError::Database(format!("recent text lookup failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("recent text lookup failed: {err}")))?;
 
         let Some(prev) = latest else {
             return Ok(None);
@@ -678,7 +678,7 @@ impl ClipRepo<'_> {
             )
             .optional()
             .map_err(|err| {
-                StorageError::Database(format!("read canonical text/plain format: {err}"))
+                StorageError::database(format!("read canonical text/plain format: {err}"))
             })?;
 
         let Some((inline_opt, blob_opt)) = fmt_row else {
@@ -759,7 +759,7 @@ fn apply_progressive_plain_merge_tx(
             )
             .optional()
             .map_err(|err| {
-                StorageError::Database(format!("check non-active hash conflict: {err}"))
+                StorageError::database(format!("check non-active hash conflict: {err}"))
             })?;
         if let Some((conflict_id, conflict_uuid, conflict_state)) = non_active_conflict {
             if conflict_state == "pending_eviction" {
@@ -775,7 +775,7 @@ fn apply_progressive_plain_merge_tx(
                 params![retired_hash, conflict_id],
             )
             .map_err(|err| {
-                StorageError::Database(format!("retire tombstone hash conflict: {err}"))
+                StorageError::database(format!("retire tombstone hash conflict: {err}"))
             })?;
         }
 
@@ -816,7 +816,7 @@ fn apply_progressive_plain_merge_tx(
                 prev.id,
             ],
         )
-        .map_err(|err| StorageError::Database(format!("upgrade Text to RichText failed: {err}")))?;
+        .map_err(|err| StorageError::database(format!("upgrade Text to RichText failed: {err}")))?;
 
         merge_missing_item_formats_tx(tx, prev.id, effective_formats)?;
         append_upsert_oplog_tx(tx, &sync_uuid, hlc, rec)?;
@@ -850,7 +850,7 @@ fn apply_progressive_plain_merge_tx(
             ],
         )
         .map_err(|err| {
-            StorageError::Database(format!("merge formats into RichText failed: {err}"))
+            StorageError::database(format!("merge formats into RichText failed: {err}"))
         })?;
 
         merge_missing_item_formats_tx(tx, prev.id, effective_formats)?;

@@ -200,7 +200,7 @@ impl LinuxWaylandClipboardBackend {
 fn write_wayland_batch_once(batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
     match write_native_selection_batch(batch) {
         Ok(()) => return Ok(()),
-        Err(PlatformError::Unsupported(_)) => {}
+        Err(PlatformError::unsupported(_)) => {}
         Err(err) => {
             tracing::debug!(error = %err, "native Wayland selection write failed; trying fallbacks");
         }
@@ -790,7 +790,7 @@ fn spawn_wayland_fallback_watcher(
                 let _ = child.kill();
                 let _ = child.wait();
             }
-            PlatformError::Clipboard(format!("spawn Wayland watcher thread failed: {err}"))
+            PlatformError::clipboard(format!("spawn Wayland watcher thread failed: {err}"))
         })?;
 
     Ok(Box::new(WaylandWatchSubscription {
@@ -886,12 +886,12 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
                 NativeClipboardProbe::Ready { .. } | NativeClipboardProbe::ConfidentialBlocked => {
                     Ok(None)
                 }
-                NativeClipboardProbe::Busy(err) => Err(PlatformError::Clipboard(err)),
+                NativeClipboardProbe::Busy(err) => Err(PlatformError::clipboard(err)),
             }
         }
         #[cfg(not(target_os = "linux"))]
         {
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "Linux Wayland clipboard backend is unavailable on non-Linux targets".to_owned(),
             ))
         }
@@ -921,12 +921,12 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
                 NativeClipboardProbe::Ready { .. } | NativeClipboardProbe::ConfidentialBlocked => {
                     Ok(None)
                 }
-                NativeClipboardProbe::Busy(err) => Err(PlatformError::Clipboard(err)),
+                NativeClipboardProbe::Busy(err) => Err(PlatformError::clipboard(err)),
             }
         }
         #[cfg(not(target_os = "linux"))]
         {
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "Linux Wayland clipboard backend is unavailable on non-Linux targets".to_owned(),
             ))
         }
@@ -947,7 +947,7 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (payload, suppressor);
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "Linux Wayland clipboard backend is unavailable on non-Linux targets".to_owned(),
             ))
         }
@@ -970,7 +970,7 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (batch, suppressor);
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "Linux Wayland clipboard backend is unavailable on non-Linux targets".to_owned(),
             ))
         }
@@ -989,7 +989,7 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = suppressor;
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "Linux Wayland clipboard backend is unavailable on non-Linux targets".to_owned(),
             ))
         }
@@ -1006,13 +1006,13 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
         {
             match self.detect_watch_mode() {
                 ClipboardWatchMode::WaylandCompositorRestricted => {
-                    return Err(PlatformError::Unsupported(
+                    return Err(PlatformError::unsupported(
                         "Wayland compositor does not support background data-control clipboard monitoring"
                             .to_owned(),
                     ));
                 }
                 ClipboardWatchMode::Unavailable => {
-                    return Err(PlatformError::Unsupported(
+                    return Err(PlatformError::unsupported(
                         "Wayland clipboard watcher requires WAYLAND_DISPLAY and wl-clipboard (`wl-paste`)"
                             .to_owned(),
                     ));
@@ -1057,7 +1057,7 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (gate, suppressor, foreground_probe, on_event);
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "Linux Wayland clipboard watcher is unavailable on non-Linux targets".to_owned(),
             ))
         }

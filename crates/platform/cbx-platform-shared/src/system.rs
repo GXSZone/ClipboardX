@@ -34,7 +34,7 @@ impl OcrProvider for UnavailableNativeOcrProvider {
     }
 
     fn recognize_png(&self, _: &[u8], _: Option<&str>) -> Result<OcrOutput, OcrError> {
-        Err(OcrError::Unavailable(
+        Err(OcrError::unavailable(
             "no built-in OS OCR on this platform; install an OCR plugin in Settings".to_owned(),
         ))
     }
@@ -123,7 +123,7 @@ pub trait SystemBackend: Send + Sync {
     fn install_desktop_companion_bridge(
         &self,
     ) -> Result<CompanionBridgeInstallReport, PlatformError> {
-        Err(PlatformError::Unsupported(
+        Err(PlatformError::unsupported(
             "desktop companion bridge is not required on this platform".to_owned(),
         ))
     }
@@ -374,7 +374,7 @@ pub fn validate_external_http_url(url: &str) -> Result<&str, PlatformError> {
                 .get(..7)
                 .is_some_and(|p| p.eq_ignore_ascii_case("http://")))
     {
-        return Err(PlatformError::Unsupported(format!(
+        return Err(PlatformError::unsupported(format!(
             "refusing to open non-HTTP(S) URL: {trimmed}"
         )));
     }
@@ -385,7 +385,7 @@ pub fn validate_external_http_url(url: &str) -> Result<&str, PlatformError> {
 pub fn validate_reveal_path(raw_path: &str) -> Result<&str, PlatformError> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-        return Err(PlatformError::Unsupported(
+        return Err(PlatformError::unsupported(
             "cannot reveal empty or control-character path".to_owned(),
         ));
     }

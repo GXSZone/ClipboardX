@@ -150,7 +150,7 @@ fn execute_daemon_command<F: FnOnce()>(
         DaemonCommand::AutoPasteChecked { target, label } => {
             let res = match target {
                 Some(tok) => ctx.platform.verify_and_paste_rapid(tok),
-                None => Err(cbx_model::PlatformError::InputSimulation(
+                None => Err(cbx_model::PlatformError::input_simulation(
                     "no foreground target window for auto-paste".to_owned(),
                 )),
             };

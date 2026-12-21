@@ -93,13 +93,13 @@ pub fn compress_lz77(input: &[u8]) -> Option<Vec<u8>> {
 /// Decompresses a frame produced by [`compress_lz77`] with strict bounds checks.
 pub fn decompress_lz77(frame: &[u8]) -> Result<Vec<u8>, StorageError> {
     if frame.len() < 4 {
-        return Err(StorageError::BlobIo(
+        return Err(StorageError::blob_io(
             "compressed blob frame truncated".to_owned(),
         ));
     }
     let orig_len = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
     if orig_len > MAX_DECOMPRESSED_BYTES {
-        return Err(StorageError::BlobIo(
+        return Err(StorageError::blob_io(
             "compressed blob exceeds maximum allowed size".to_owned(),
         ));
     }
@@ -115,14 +115,14 @@ pub fn decompress_lz77(frame: &[u8]) -> Result<Vec<u8>, StorageError> {
             let lit_len = (tag as usize) + 1;
             let end = cursor
                 .checked_add(lit_len)
-                .ok_or_else(|| StorageError::BlobIo("literal length overflow".to_owned()))?;
+                .ok_or_else(|| StorageError::blob_io("literal length overflow".to_owned()))?;
             if end > frame.len() {
-                return Err(StorageError::BlobIo(
+                return Err(StorageError::blob_io(
                     "compressed blob literal run truncated".to_owned(),
                 ));
             }
             if out.len().saturating_add(lit_len) > orig_len {
-                return Err(StorageError::BlobIo(
+                return Err(StorageError::blob_io(
                     "compressed blob literal run exceeds expected length".to_owned(),
                 ));
             }
@@ -131,19 +131,19 @@ pub fn decompress_lz77(frame: &[u8]) -> Result<Vec<u8>, StorageError> {
         } else {
             let match_len = ((tag & 0x7F) as usize) + MIN_MATCH;
             if cursor + 2 > frame.len() {
-                return Err(StorageError::BlobIo(
+                return Err(StorageError::blob_io(
                     "compressed blob match offset truncated".to_owned(),
                 ));
             }
             let offset = u16::from_le_bytes([frame[cursor], frame[cursor + 1]]) as usize;
             cursor += 2;
             if offset == 0 || offset > out.len() {
-                return Err(StorageError::BlobIo(
+                return Err(StorageError::blob_io(
                     "compressed blob match offset out of range".to_owned(),
                 ));
             }
             if out.len().saturating_add(match_len) > orig_len {
-                return Err(StorageError::BlobIo(
+                return Err(StorageError::blob_io(
                     "compressed blob match exceeds expected length".to_owned(),
                 ));
             }
@@ -156,7 +156,7 @@ pub fn decompress_lz77(frame: &[u8]) -> Result<Vec<u8>, StorageError> {
     }
 
     if out.len() != orig_len {
-        return Err(StorageError::BlobIo(format!(
+        return Err(StorageError::blob_io(format!(
             "compressed blob length mismatch: expected {orig_len}, got {}",
             out.len()
         )));

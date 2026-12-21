@@ -99,7 +99,7 @@ fn wait_until_own_focus_released(
     let deadline = Instant::now() + max_wait;
     while focus.is_own_process_foreground() {
         if Instant::now() >= deadline {
-            return Err(PlatformError::Window(
+            return Err(PlatformError::window(
                 "ClipboardX panel still holds foreground focus; aborting paste".to_owned(),
             ));
         }
@@ -146,11 +146,11 @@ fn wait_for_secure_input_clear(
 
 fn auto_paste_unavailable_error(caps: &PlatformCapabilities) -> PlatformError {
     if caps.is_restricted_wayland() {
-        PlatformError::Unsupported("Wayland session blocks synthetic input".to_owned())
+        PlatformError::unsupported("Wayland session blocks synthetic input".to_owned())
     } else if caps.requires_accessibility_permission() || !caps.accessibility_granted {
         PlatformError::AccessibilityPermissionDenied
     } else {
-        PlatformError::Unsupported("synthetic input unavailable in current session".to_owned())
+        PlatformError::unsupported("synthetic input unavailable in current session".to_owned())
     }
 }
 
@@ -588,7 +588,7 @@ impl PlatformBundle {
         }
 
         if caps.foreground_window_capture && self.window_focus.is_own_process_foreground() {
-            return Err(PlatformError::Window(
+            return Err(PlatformError::window(
                 "ClipboardX panel regained foreground focus; aborting paste".to_owned(),
             ));
         }
@@ -605,7 +605,7 @@ impl PlatformBundle {
         let shortcut = plan.paste_shortcut.unwrap_or(PasteShortcut::PrimaryV);
         match self.input.send_native_paste_with_shortcut(shortcut) {
             Some(res) => res,
-            None => Err(PlatformError::Unsupported(
+            None => Err(PlatformError::unsupported(
                 "native OS paste backend unavailable".to_owned(),
             )),
         }
@@ -732,7 +732,7 @@ impl PlatformBundle {
                 target_token = target.0,
                 "foreground window changed while waiting for modifiers to release; aborting paste"
             );
-            return Err(PlatformError::Window(
+            return Err(PlatformError::window(
                 "target foreground window changed before paste".to_owned(),
             ));
         }
@@ -748,7 +748,7 @@ impl PlatformBundle {
         let shortcut = plan.paste_shortcut.unwrap_or(PasteShortcut::PrimaryV);
         match self.input.send_native_paste_with_shortcut(shortcut) {
             Some(res) => res,
-            None => Err(PlatformError::Unsupported(
+            None => Err(PlatformError::unsupported(
                 "native OS paste backend unavailable".to_owned(),
             )),
         }
@@ -911,7 +911,7 @@ impl AutofillTargetDriver for PlatformBundle {
             MODIFIER_RELEASE_POLL_INTERVAL,
         );
         if caps.foreground_window_capture && self.window_focus.is_own_process_foreground() {
-            return Err(PlatformError::Window(
+            return Err(PlatformError::window(
                 "ClipboardX panel regained foreground focus; aborting key tap".to_owned(),
             ));
         }
@@ -923,7 +923,7 @@ impl AutofillTargetDriver for PlatformBundle {
         }
         match self.input.send_native_key_tap(key) {
             Some(res) => res,
-            None => Err(PlatformError::Unsupported(
+            None => Err(PlatformError::unsupported(
                 "native OS key-tap backend unavailable".to_owned(),
             )),
         }

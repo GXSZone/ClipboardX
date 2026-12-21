@@ -42,7 +42,7 @@ pub trait WindowFocusBackend: Send + Sync {
         &self,
         _token: ForegroundWindowToken,
     ) -> Result<(), PlatformError> {
-        Err(PlatformError::Unsupported(
+        Err(PlatformError::unsupported(
             "compositor forbids external window focus restoration".to_owned(),
         ))
     }
@@ -181,7 +181,7 @@ pub fn verify_foreground_active(
             active = focus.is_foreground_window(target);
         }
         if !active {
-            return Err(PlatformError::Window(
+            return Err(PlatformError::window(
                 "target foreground window did not become active".to_owned(),
             ));
         }
@@ -189,7 +189,7 @@ pub fn verify_foreground_active(
             thread::sleep(timing.settle_delay);
         }
         if !focus.is_foreground_window(target) {
-            return Err(PlatformError::Window(
+            return Err(PlatformError::window(
                 "target foreground window changed before paste".to_owned(),
             ));
         }

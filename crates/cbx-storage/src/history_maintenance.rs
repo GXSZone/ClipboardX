@@ -39,17 +39,17 @@ pub(crate) const UNPROTECTED_ACTIVE_CLAUSE: &str = "
 pub fn validate_group_name(raw: &str) -> Result<&str, StorageError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(StorageError::Database(
+        return Err(StorageError::database(
             "group name cannot be empty".to_owned(),
         ));
     }
     if trimmed.chars().any(char::is_control) {
-        return Err(StorageError::Database(
+        return Err(StorageError::database(
             "group name cannot contain control characters".to_owned(),
         ));
     }
     if trimmed.chars().count() > MAX_GROUP_NAME_CHARS {
-        return Err(StorageError::Database(format!(
+        return Err(StorageError::database(format!(
             "group name cannot exceed {MAX_GROUP_NAME_CHARS} characters"
         )));
     }
@@ -77,16 +77,16 @@ impl HistoryStore {
     pub fn reclaim_disk_space(&self) -> Result<cbx_model::DiskReclaimOutcome, StorageError> {
         let conn = self.lock_conn()?;
         conn.execute_batch("PRAGMA incremental_vacuum;")
-            .map_err(|err| StorageError::Database(format!("incremental_vacuum failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("incremental_vacuum failed: {err}")))?;
         let (busy, log_frames, checkpointed_frames): (i64, i64, i64) = conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })
             .map_err(|err| {
-                StorageError::Database(format!("wal_checkpoint(TRUNCATE) failed: {err}"))
+                StorageError::database(format!("wal_checkpoint(TRUNCATE) failed: {err}"))
             })?;
         conn.execute_batch("PRAGMA shrink_memory;")
-            .map_err(|err| StorageError::Database(format!("shrink_memory failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("shrink_memory failed: {err}")))?;
         let outcome = cbx_model::DiskReclaimOutcome {
             wal_checkpoint_busy: busy != 0,
             wal_log_frames: u64::try_from(log_frames.max(0)).unwrap_or(0),
@@ -112,7 +112,7 @@ impl ClipRepo<'_> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StorageError::Database(format!("toggle_pin tx failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("toggle_pin tx failed: {err}")))?;
 
         let row: Option<(String, i64)> = tx
             .query_row(
@@ -123,10 +123,10 @@ impl ClipRepo<'_> {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
-            .map_err(|err| StorageError::Database(format!("toggle_pin lookup failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("toggle_pin lookup failed: {err}")))?;
 
         let Some((cur_uuid, cur_pinned)) = row else {
-            return Err(StorageError::NotFound(id.to_string()));
+            return Err(StorageError::not_found(id.to_string()));
         };
         let sync_uuid = ensure_uuid(cur_uuid, now_ms);
         let next_pinned = i64::from(cur_pinned == 0);
@@ -135,7 +135,7 @@ impl ClipRepo<'_> {
             "UPDATE clip_items SET is_pinned = ?1, sync_uuid = ?2, hlc_clock = ?3 WHERE id = ?4",
             params![next_pinned, sync_uuid, hlc, id.0],
         )
-        .map_err(|err| StorageError::Database(format!("toggle_pin failed: {err}")))?;
+        .map_err(|err| StorageError::database(format!("toggle_pin failed: {err}")))?;
 
         let payload = json!({ "field": "is_pinned", "value": next_pinned != 0 }).to_string();
         append_sync_oplog_tx(
@@ -148,14 +148,14 @@ impl ClipRepo<'_> {
         )?;
 
         tx.commit()
-            .map_err(|err| StorageError::Database(format!("toggle_pin commit failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("toggle_pin commit failed: {err}")))?;
         Ok(next_pinned != 0)
     }
 
     /// Appends an active item to the independent top-pin list, preserving any existing slot.
     pub fn pin_item(&self, id: ClipItemId) -> Result<i64, StorageError> {
         self.edit_pin(id, PinEdit::Append)?
-            .ok_or_else(|| StorageError::NotFound(id.to_string()))
+            .ok_or_else(|| StorageError::not_found(id.to_string()))
     }
 
     /// Removes a top pin and closes its slot. Returns whether the item was pinned.
@@ -184,7 +184,7 @@ impl ClipRepo<'_> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StorageError::Database(format!("edit pin tx: {err}")))?;
+            .map_err(|err| StorageError::database(format!("edit pin tx: {err}")))?;
         let row: Option<(String, Option<i64>)> = tx
             .query_row(
                 "SELECT COALESCE(sync_uuid, ''), pin_order FROM clip_items
@@ -193,7 +193,7 @@ impl ClipRepo<'_> {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
-            .map_err(|err| StorageError::Database(format!("edit pin lookup: {err}")))?;
+            .map_err(|err| StorageError::database(format!("edit pin lookup: {err}")))?;
         let Some((uuid, old)) = row else {
             return Ok(None);
         };
@@ -221,7 +221,7 @@ impl ClipRepo<'_> {
             "UPDATE clip_items SET pin_order = ?1, sync_uuid = ?2, hlc_clock = ?3 WHERE id = ?4",
             params![next, sync_uuid, hlc, id.0],
         )
-        .map_err(|err| StorageError::Database(format!("edit pin update: {err}")))?;
+        .map_err(|err| StorageError::database(format!("edit pin update: {err}")))?;
         let payload = json!({ "field": "pin_order", "value": next }).to_string();
         append_sync_oplog_tx(
             &tx,
@@ -232,7 +232,7 @@ impl ClipRepo<'_> {
             now_ms,
         )?;
         tx.commit()
-            .map_err(|err| StorageError::Database(format!("edit pin commit: {err}")))?;
+            .map_err(|err| StorageError::database(format!("edit pin commit: {err}")))?;
         Ok(next.or(old))
     }
 
@@ -281,13 +281,13 @@ impl TaxonomyRepo<'_> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StorageError::Database(format!("create_group tx: {err}")))?;
+            .map_err(|err| StorageError::database(format!("create_group tx: {err}")))?;
         let inserted = tx
             .execute(
                 "INSERT OR IGNORE INTO groups (name, created_at) VALUES (?1, ?2)",
                 params![trimmed, now_ms],
             )
-            .map_err(|err| StorageError::Database(format!("create_group failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("create_group failed: {err}")))?;
 
         let id: i64 = tx
             .query_row(
@@ -295,7 +295,7 @@ impl TaxonomyRepo<'_> {
                 params![trimmed],
                 |r| r.get(0),
             )
-            .map_err(|err| StorageError::Database(format!("lookup group failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("lookup group failed: {err}")))?;
 
         if inserted > 0 {
             let hlc = self.next_hlc_sortable(now_ms);
@@ -311,7 +311,7 @@ impl TaxonomyRepo<'_> {
         }
 
         tx.commit()
-            .map_err(|err| StorageError::Database(format!("create_group commit: {err}")))?;
+            .map_err(|err| StorageError::database(format!("create_group commit: {err}")))?;
         Ok(GroupId(id))
     }
 
@@ -326,7 +326,7 @@ impl TaxonomyRepo<'_> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StorageError::Database(format!("rename_group tx: {err}")))?;
+            .map_err(|err| StorageError::database(format!("rename_group tx: {err}")))?;
 
         let current_name: Option<String> = tx
             .query_row(
@@ -335,9 +335,9 @@ impl TaxonomyRepo<'_> {
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|err| StorageError::Database(format!("rename_group lookup: {err}")))?;
+            .map_err(|err| StorageError::database(format!("rename_group lookup: {err}")))?;
         let Some(current_name) = current_name else {
-            return Err(StorageError::NotFound(format!("group {}", id.0)));
+            return Err(StorageError::not_found(format!("group {}", id.0)));
         };
 
         if current_name == trimmed {
@@ -351,9 +351,9 @@ impl TaxonomyRepo<'_> {
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|err| StorageError::Database(format!("rename_group conflict check: {err}")))?;
+            .map_err(|err| StorageError::database(format!("rename_group conflict check: {err}")))?;
         if conflicting.is_some() {
-            return Err(StorageError::Conflict(format!(
+            return Err(StorageError::conflict(format!(
                 "group name '{trimmed}' already exists"
             )));
         }
@@ -362,7 +362,7 @@ impl TaxonomyRepo<'_> {
             "UPDATE groups SET name = ?1 WHERE id = ?2",
             params![trimmed, id.0],
         )
-        .map_err(|err| StorageError::Database(format!("rename_group update: {err}")))?;
+        .map_err(|err| StorageError::database(format!("rename_group update: {err}")))?;
 
         let affected: Vec<(i64, String)> = {
             let mut stmt = tx
@@ -372,16 +372,16 @@ impl TaxonomyRepo<'_> {
                      WHERE group_id = ?1 AND lifecycle_state = 'active'",
                 )
                 .map_err(|err| {
-                    StorageError::Database(format!("rename_group members prepare: {err}"))
+                    StorageError::database(format!("rename_group members prepare: {err}"))
                 })?;
             let rows = stmt
                 .query_map(params![id.0], |r| Ok((r.get(0)?, r.get(1)?)))
                 .map_err(|err| {
-                    StorageError::Database(format!("rename_group members query: {err}"))
+                    StorageError::database(format!("rename_group members query: {err}"))
                 })?;
             let mut list = Vec::new();
             for row in rows {
-                list.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+                list.push(row.map_err(|err| StorageError::database(err.to_string()))?);
             }
             list
         };
@@ -390,14 +390,14 @@ impl TaxonomyRepo<'_> {
             let mut upd = tx
                 .prepare("UPDATE clip_items SET sync_uuid = ?1, hlc_clock = ?2 WHERE id = ?3")
                 .map_err(|err| {
-                    StorageError::Database(format!("rename_group sync stamp prepare: {err}"))
+                    StorageError::database(format!("rename_group sync stamp prepare: {err}"))
                 })?;
             for (item_id, cur_uuid) in affected {
                 let sync_uuid = ensure_uuid(cur_uuid, now_ms);
                 let hlc = self.next_hlc_sortable(now_ms);
                 upd.execute(params![sync_uuid, hlc, item_id])
                     .map_err(|err| {
-                        StorageError::Database(format!("rename_group sync stamp update: {err}"))
+                        StorageError::database(format!("rename_group sync stamp update: {err}"))
                     })?;
                 append_sync_oplog_tx(
                     &tx,
@@ -424,7 +424,7 @@ impl TaxonomyRepo<'_> {
         )?;
 
         tx.commit()
-            .map_err(|err| StorageError::Database(format!("rename_group commit: {err}")))?;
+            .map_err(|err| StorageError::database(format!("rename_group commit: {err}")))?;
         Ok(trimmed.to_owned())
     }
 
@@ -436,7 +436,7 @@ impl TaxonomyRepo<'_> {
         group_id: Option<GroupId>,
     ) -> Result<(), StorageError> {
         if self.assign_group_batch(&[item_id], group_id)? == 0 {
-            return Err(StorageError::NotFound(item_id.to_string()));
+            return Err(StorageError::not_found(item_id.to_string()));
         }
         Ok(())
     }
@@ -460,7 +460,7 @@ impl TaxonomyRepo<'_> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StorageError::Database(format!("assign_group_batch tx: {err}")))?;
+            .map_err(|err| StorageError::database(format!("assign_group_batch tx: {err}")))?;
         {
             let mut lookup_stmt = tx
                 .prepare_cached(
@@ -469,14 +469,14 @@ impl TaxonomyRepo<'_> {
                      WHERE id = ?1 AND lifecycle_state = 'active'",
                 )
                 .map_err(|err| {
-                    StorageError::Database(format!("assign_group_batch prepare lookup: {err}"))
+                    StorageError::database(format!("assign_group_batch prepare lookup: {err}"))
                 })?;
             let mut update_stmt = tx
                 .prepare_cached(
                     "UPDATE clip_items SET group_id = ?1, sync_uuid = ?2, hlc_clock = ?3 WHERE id = ?4",
                 )
                 .map_err(|err| {
-                    StorageError::Database(format!("assign_group_batch prepare update: {err}"))
+                    StorageError::database(format!("assign_group_batch prepare update: {err}"))
                 })?;
 
             for &item_id in ids {
@@ -487,7 +487,7 @@ impl TaxonomyRepo<'_> {
                     .query_row(params![item_id.0], |r| r.get(0))
                     .optional()
                     .map_err(|err| {
-                        StorageError::Database(format!("assign_group_batch lookup: {err}"))
+                        StorageError::database(format!("assign_group_batch lookup: {err}"))
                     })?;
                 let Some(cur_uuid) = cur_uuid else {
                     continue;
@@ -497,7 +497,7 @@ impl TaxonomyRepo<'_> {
                 update_stmt
                     .execute(params![raw_gid, sync_uuid, hlc, item_id.0])
                     .map_err(|err| {
-                        StorageError::Database(format!("assign_group_batch update: {err}"))
+                        StorageError::database(format!("assign_group_batch update: {err}"))
                     })?;
                 append_sync_oplog_tx(
                     &tx,
@@ -511,7 +511,7 @@ impl TaxonomyRepo<'_> {
             }
         }
         tx.commit()
-            .map_err(|err| StorageError::Database(format!("assign_group_batch commit: {err}")))?;
+            .map_err(|err| StorageError::database(format!("assign_group_batch commit: {err}")))?;
         Ok(updated)
     }
 }
@@ -529,7 +529,7 @@ impl ClipRepo<'_> {
             let mut conn = self.lock_conn()?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|err| StorageError::Database(format!("delete_items_batch tx: {err}")))?;
+                .map_err(|err| StorageError::database(format!("delete_items_batch tx: {err}")))?;
             let mut seen = BTreeSet::new();
             let mut blobs = BTreeSet::new();
             let mut any_top_pinned = false;
@@ -547,14 +547,14 @@ impl ClipRepo<'_> {
                              WHERE id = ?1",
                         )
                         .map_err(|err| {
-                            StorageError::Database(format!("delete_items_batch prepare: {err}"))
+                            StorageError::database(format!("delete_items_batch prepare: {err}"))
                         })?;
                     stmt.query_row(params![item_id.0], |r| {
                         Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                     })
                     .optional()
                     .map_err(|err| {
-                        StorageError::Database(format!("delete_items_batch lookup: {err}"))
+                        StorageError::database(format!("delete_items_batch lookup: {err}"))
                     })?
                 };
                 let Some((cur_uuid, pin_order, lifecycle_raw)) = existing else {
@@ -577,7 +577,7 @@ impl ClipRepo<'_> {
             }
 
             tx.commit().map_err(|err| {
-                StorageError::Database(format!("delete_items_batch commit: {err}"))
+                StorageError::database(format!("delete_items_batch commit: {err}"))
             })?;
             (blobs, count)
         };
@@ -597,7 +597,7 @@ impl TaxonomyRepo<'_> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StorageError::Database(format!("delete_group tx: {err}")))?;
+            .map_err(|err| StorageError::database(format!("delete_group tx: {err}")))?;
 
         let affected: Vec<(i64, String)> = {
             let mut stmt = tx
@@ -607,16 +607,16 @@ impl TaxonomyRepo<'_> {
                      WHERE group_id = ?1 AND lifecycle_state = 'active'",
                 )
                 .map_err(|err| {
-                    StorageError::Database(format!("delete_group members prepare: {err}"))
+                    StorageError::database(format!("delete_group members prepare: {err}"))
                 })?;
             let rows = stmt
                 .query_map(params![id.0], |r| Ok((r.get(0)?, r.get(1)?)))
                 .map_err(|err| {
-                    StorageError::Database(format!("delete_group members query: {err}"))
+                    StorageError::database(format!("delete_group members query: {err}"))
                 })?;
             let mut list = Vec::new();
             for row in rows {
-                list.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+                list.push(row.map_err(|err| StorageError::database(err.to_string()))?);
             }
             list
         };
@@ -628,23 +628,23 @@ impl TaxonomyRepo<'_> {
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|err| StorageError::Database(format!("delete_group lookup: {err}")))?;
+            .map_err(|err| StorageError::database(format!("delete_group lookup: {err}")))?;
 
         tx.execute("DELETE FROM groups WHERE id = ?1", params![id.0])
-            .map_err(|err| StorageError::Database(format!("delete_group failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("delete_group failed: {err}")))?;
 
         if !affected.is_empty() {
             let mut upd = tx
                 .prepare("UPDATE clip_items SET sync_uuid = ?1, hlc_clock = ?2 WHERE id = ?3")
                 .map_err(|err| {
-                    StorageError::Database(format!("delete_group sync stamp prepare: {err}"))
+                    StorageError::database(format!("delete_group sync stamp prepare: {err}"))
                 })?;
             for (item_id, cur_uuid) in affected {
                 let sync_uuid = ensure_uuid(cur_uuid, now_ms);
                 let hlc = self.next_hlc_sortable(now_ms);
                 upd.execute(params![sync_uuid, hlc, item_id])
                     .map_err(|err| {
-                        StorageError::Database(format!("delete_group sync stamp update: {err}"))
+                        StorageError::database(format!("delete_group sync stamp update: {err}"))
                     })?;
                 append_sync_oplog_tx(
                     &tx,
@@ -664,7 +664,7 @@ impl TaxonomyRepo<'_> {
         }
 
         tx.commit()
-            .map_err(|err| StorageError::Database(format!("delete_group commit: {err}")))?;
+            .map_err(|err| StorageError::database(format!("delete_group commit: {err}")))?;
         Ok(())
     }
 }
@@ -686,7 +686,7 @@ pub(crate) fn record_group_clock_tx(
          WHERE excluded.last_hlc > sync_group_clocks.last_hlc",
         params![group_name, hlc, i64::from(is_deleted)],
     )
-    .map_err(|err| StorageError::Database(format!("record sync_group_clocks failed: {err}")))?;
+    .map_err(|err| StorageError::database(format!("record sync_group_clocks failed: {err}")))?;
     Ok(())
 }
 
@@ -703,7 +703,7 @@ pub(crate) fn group_clock_allows_tx(
             |r| r.get(0),
         )
         .optional()
-        .map_err(|err| StorageError::Database(format!("query sync_group_clocks failed: {err}")))?;
+        .map_err(|err| StorageError::database(format!("query sync_group_clocks failed: {err}")))?;
     Ok(existing_hlc
         .as_deref()
         .is_none_or(|local_hlc| remote_hlc > local_hlc))
@@ -719,7 +719,7 @@ impl RetentionRepo<'_> {
             let mut conn = self.lock_conn()?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|err| StorageError::Database(format!("clear_unpinned tx: {err}")))?;
+                .map_err(|err| StorageError::database(format!("clear_unpinned tx: {err}")))?;
             let targets: Vec<(i64, String)> = {
                 let sql = format!(
                     "SELECT id, COALESCE(sync_uuid, '')
@@ -727,16 +727,16 @@ impl RetentionRepo<'_> {
                      WHERE {UNPROTECTED_ACTIVE_CLAUSE}"
                 );
                 let mut stmt = tx.prepare(&sql).map_err(|err| {
-                    StorageError::Database(format!("clear_unpinned prepare: {err}"))
+                    StorageError::database(format!("clear_unpinned prepare: {err}"))
                 })?;
                 let rows = stmt
                     .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
                     .map_err(|err| {
-                        StorageError::Database(format!("clear_unpinned query: {err}"))
+                        StorageError::database(format!("clear_unpinned query: {err}"))
                     })?;
                 let mut list = Vec::new();
                 for row in rows {
-                    list.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+                    list.push(row.map_err(|err| StorageError::database(err.to_string()))?);
                 }
                 list
             };
@@ -744,7 +744,7 @@ impl RetentionRepo<'_> {
             let blobs = self.0.tombstone_targets_tx(&tx, &targets, now_ms)?;
             let count = targets.len();
             tx.commit()
-                .map_err(|err| StorageError::Database(format!("clear_unpinned commit: {err}")))?;
+                .map_err(|err| StorageError::database(format!("clear_unpinned commit: {err}")))?;
             (blobs, count)
         };
 
@@ -763,7 +763,7 @@ impl RetentionRepo<'_> {
             let mut conn = self.lock_conn()?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|err| StorageError::Database(format!("purge_otp tx: {err}")))?;
+                .map_err(|err| StorageError::database(format!("purge_otp tx: {err}")))?;
             let sql = format!(
                 "SELECT id, COALESCE(sync_uuid, ''), meta_json
                  FROM clip_items
@@ -775,7 +775,7 @@ impl RetentionRepo<'_> {
             {
                 let mut stmt = tx
                     .prepare(&sql)
-                    .map_err(|err| StorageError::Database(format!("purge_otp prepare: {err}")))?;
+                    .map_err(|err| StorageError::database(format!("purge_otp prepare: {err}")))?;
                 let rows = stmt
                     .query_map(params![cutoff_updated_ms], |r| {
                         Ok((
@@ -784,10 +784,10 @@ impl RetentionRepo<'_> {
                             r.get::<_, String>(2)?,
                         ))
                     })
-                    .map_err(|err| StorageError::Database(format!("purge_otp query: {err}")))?;
+                    .map_err(|err| StorageError::database(format!("purge_otp query: {err}")))?;
                 for row in rows {
                     let (id, uuid, meta) =
-                        row.map_err(|err| StorageError::Database(err.to_string()))?;
+                        row.map_err(|err| StorageError::database(err.to_string()))?;
                     let is_otp = serde_json::from_str::<serde_json::Value>(&meta)
                         .ok()
                         .and_then(|v| v["is_otp"].as_bool())
@@ -802,7 +802,7 @@ impl RetentionRepo<'_> {
             }
             let blobs = self.0.tombstone_targets_tx(&tx, &candidates, now_ms)?;
             tx.commit()
-                .map_err(|err| StorageError::Database(format!("purge_otp commit: {err}")))?;
+                .map_err(|err| StorageError::database(format!("purge_otp commit: {err}")))?;
             (candidates, blobs)
         };
 
@@ -902,15 +902,15 @@ impl RetentionRepo<'_> {
             "SELECT blob_hash FROM item_formats WHERE blob_hash IS NOT NULL",
         ] {
             let mut stmt = conn.prepare(sql).map_err(|err| {
-                StorageError::Database(format!("sweep_orphan_blobs prepare: {err}"))
+                StorageError::database(format!("sweep_orphan_blobs prepare: {err}"))
             })?;
             let rows = stmt
                 .query_map([], |r| r.get::<_, String>(0))
                 .map_err(|err| {
-                    StorageError::Database(format!("sweep_orphan_blobs query: {err}"))
+                    StorageError::database(format!("sweep_orphan_blobs query: {err}"))
                 })?;
             for row in rows {
-                let hash = row.map_err(|err| StorageError::Database(err.to_string()))?;
+                let hash = row.map_err(|err| StorageError::database(err.to_string()))?;
                 live_refs.insert(hash.to_ascii_lowercase());
             }
         }
@@ -964,12 +964,12 @@ impl HistoryStore {
         let _lifecycle_lease = self.blobs().lock_blob_lifecycle()?;
         let mut stmt = conn
             .prepare_cached(GC_BLOB_REFERENCED_EXISTS_SQL)
-            .map_err(|err| StorageError::Database(format!("gc ref prepare failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("gc ref prepare failed: {err}")))?;
         let mut dead = Vec::with_capacity(candidates.len());
         for hash in candidates {
             let referenced: bool = stmt
                 .query_row(params![hash.as_str()], |r| r.get(0))
-                .map_err(|err| StorageError::Database(format!("gc ref check failed: {err}")))?;
+                .map_err(|err| StorageError::database(format!("gc ref check failed: {err}")))?;
             if referenced {
                 // The staging writer committed its reference; clear its pending marker lazily.
                 self.blobs()
@@ -1021,7 +1021,7 @@ pub(crate) fn shift_pin_neighbors(
                 [],
                 |r| r.get(0),
             )
-            .map_err(|err| StorageError::Database(format!("last pin slot: {err}")))?;
+            .map_err(|err| StorageError::database(format!("last pin slot: {err}")))?;
         let upper = last.saturating_add(i64::from(old.is_none())).max(1);
         let target = slot.clamp(1, upper);
         if target > last {
@@ -1043,7 +1043,7 @@ pub(crate) fn shift_pin_neighbors(
          WHERE lifecycle_state = 'active' AND pin_order BETWEEN ?1 AND ?2",
         params![lo, hi, delta],
     )
-    .map_err(|err| StorageError::Database(format!("shift pin slots: {err}")))?;
+    .map_err(|err| StorageError::database(format!("shift pin slots: {err}")))?;
     Ok(next)
 }
 
@@ -1059,7 +1059,7 @@ pub(crate) fn compact_pin_orders(conn: &Connection) -> Result<(), StorageError> 
          WHERE clip_items.id = ranks.id AND clip_items.pin_order != ranks.slot",
         [],
     )
-    .map_err(|err| StorageError::Database(format!("compact pin slots: {err}")))?;
+    .map_err(|err| StorageError::database(format!("compact pin slots: {err}")))?;
     Ok(())
 }
 

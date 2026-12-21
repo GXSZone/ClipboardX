@@ -135,7 +135,7 @@ impl SyncOplogRepo<'_> {
                  ORDER BY seq ASC
                  LIMIT ?2",
             )
-            .map_err(|err| StorageError::Database(format!("prepare export_sync_events: {err}")))?;
+            .map_err(|err| StorageError::database(format!("prepare export_sync_events: {err}")))?;
 
         let rows = stmt
             .query_map(params![after_seq, limit as i64], |r| {
@@ -148,7 +148,7 @@ impl SyncOplogRepo<'_> {
                     r.get::<_, i64>(5)?,
                 ))
             })
-            .map_err(|err| StorageError::Database(format!("query export_sync_events: {err}")))?;
+            .map_err(|err| StorageError::database(format!("query export_sync_events: {err}")))?;
 
         let mut max_seq = after_seq;
         let mut by_uuid: BTreeMap<String, CoalescedOplogEntry> = BTreeMap::new();
@@ -156,7 +156,7 @@ impl SyncOplogRepo<'_> {
 
         for row in rows {
             let (seq, sync_uuid, op_raw, hlc_clock, payload_json, created_at_ms) =
-                row.map_err(|err| StorageError::Database(err.to_string()))?;
+                row.map_err(|err| StorageError::database(err.to_string()))?;
             if seq > max_seq {
                 max_seq = seq;
             }
@@ -166,7 +166,7 @@ impl SyncOplogRepo<'_> {
             if sync_uuid.starts_with(GROUP_SYNC_OP_UUID_PREFIX) {
                 let group_op =
                     serde_json::from_str::<SyncGroupOp>(&payload_json).map_err(|err| {
-                        StorageError::Database(format!(
+                        StorageError::database(format!(
                             "corrupt outbound sync group op seq={seq} uuid={sync_uuid}: {err}"
                         ))
                     })?;
@@ -229,7 +229,7 @@ impl SyncOplogRepo<'_> {
                 |r| r.get::<_, String>(0),
             )
             .optional()
-            .map_err(|err| StorageError::Database(format!("read local push watermark: {err}")))?
+            .map_err(|err| StorageError::database(format!("read local push watermark: {err}")))?
             .and_then(|raw| raw.trim().parse::<i64>().ok())
             .unwrap_or(0);
         let mut previously_synced_uuids: BTreeMap<String, bool> = BTreeMap::new();
@@ -241,13 +241,13 @@ impl SyncOplogRepo<'_> {
                      LIMIT 1",
                 )
                 .map_err(|err| {
-                    StorageError::Database(format!("prepare prior upsert probe: {err}"))
+                    StorageError::database(format!("prepare prior upsert probe: {err}"))
                 })?;
             for entry in by_uuid.values() {
                 let exists = exists_stmt
                     .exists(params![entry.sync_uuid, prior_pushed_seq])
                     .map_err(|err| {
-                        StorageError::Database(format!(
+                        StorageError::database(format!(
                             "probe prior upsert for {}: {err}",
                             entry.sync_uuid
                         ))
@@ -486,7 +486,7 @@ fn load_export_items_by_uuids_conn(
         );
         let mut stmt = conn
             .prepare(&sql)
-            .map_err(|err| StorageError::Database(format!("prepare batch export items: {err}")))?;
+            .map_err(|err| StorageError::database(format!("prepare batch export items: {err}")))?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
                 let sync_uuid: String = r.get(0)?;
@@ -519,9 +519,9 @@ fn load_export_items_by_uuids_conn(
                     },
                 ))
             })
-            .map_err(|err| StorageError::Database(format!("query batch export items: {err}")))?;
+            .map_err(|err| StorageError::database(format!("query batch export items: {err}")))?;
         for row in rows {
-            let (uuid, item) = row.map_err(|err| StorageError::Database(err.to_string()))?;
+            let (uuid, item) = row.map_err(|err| StorageError::database(err.to_string()))?;
             out.insert(uuid, item);
         }
     }
@@ -544,14 +544,14 @@ fn load_item_tags_by_ids_conn(
         );
         let mut stmt = conn
             .prepare(&sql)
-            .map_err(|err| StorageError::Database(format!("prepare batch tags: {err}")))?;
+            .map_err(|err| StorageError::database(format!("prepare batch tags: {err}")))?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
             })
-            .map_err(|err| StorageError::Database(format!("query batch tags: {err}")))?;
+            .map_err(|err| StorageError::database(format!("query batch tags: {err}")))?;
         for row in rows {
-            let (id, name) = row.map_err(|err| StorageError::Database(err.to_string()))?;
+            let (id, name) = row.map_err(|err| StorageError::database(err.to_string()))?;
             out.entry(id).or_default().push(name);
         }
     }
@@ -572,7 +572,7 @@ fn load_canonical_formats_by_ids_conn(
             sql_placeholders(chunk.len())
         );
         let mut stmt = conn.prepare(&sql).map_err(|err| {
-            StorageError::Database(format!("prepare batch canonical formats: {err}"))
+            StorageError::database(format!("prepare batch canonical formats: {err}"))
         })?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
@@ -589,10 +589,10 @@ fn load_canonical_formats_by_ids_conn(
                 ))
             })
             .map_err(|err| {
-                StorageError::Database(format!("query batch canonical formats: {err}"))
+                StorageError::database(format!("query batch canonical formats: {err}"))
             })?;
         for row in rows {
-            let (id, format) = row.map_err(|err| StorageError::Database(err.to_string()))?;
+            let (id, format) = row.map_err(|err| StorageError::database(err.to_string()))?;
             out.entry(id).or_default().push(format);
         }
     }

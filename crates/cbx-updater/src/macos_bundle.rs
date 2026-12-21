@@ -718,7 +718,7 @@ mod tests {
         );
         assert_eq!(acquired, Some("ok"));
 
-        let err = UpdaterError::Install("db migration failed".to_owned());
+        let err = UpdaterError::install("db migration failed".to_owned());
         let (zh_title, _, zh_btn) =
             format_recovery_dialog(Some("zh-CN"), &err, Path::new("/tmp/ClipboardX.app"));
         assert_eq!(zh_title, "ClipboardX 未能完成更新");

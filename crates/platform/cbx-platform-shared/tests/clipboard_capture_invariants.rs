@@ -78,7 +78,7 @@ impl ClipboardBackend for StubClipboardBackend {
         _foreground_probe: ForegroundWindowProbe,
         _on_event: cbx_model::ClipboardEventHandler,
     ) -> Result<Box<dyn ClipboardWatchSubscription>, PlatformError> {
-        Err(PlatformError::Clipboard("stub".to_owned()))
+        Err(PlatformError::clipboard("stub".to_owned()))
     }
 }
 

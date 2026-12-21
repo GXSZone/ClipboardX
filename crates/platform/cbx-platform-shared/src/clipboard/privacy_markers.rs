@@ -1040,7 +1040,7 @@ pub fn validate_macos_richtext_write_outcome(
     if wrote_plain || wrote_html || wrote_rtf {
         Ok(())
     } else {
-        Err(cbx_model::PlatformError::Clipboard(
+        Err(cbx_model::PlatformError::clipboard(
             "NSPasteboard RichText write failed for all representations".to_owned(),
         ))
     }

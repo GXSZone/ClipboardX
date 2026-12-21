@@ -132,7 +132,7 @@ fn invoke_tesseract_stdin(
 
     let mut child = cmd
         .spawn()
-        .map_err(|err| OcrError::Unavailable(format!("spawn tesseract failed: {err}")))?;
+        .map_err(|err| OcrError::unavailable(format!("spawn tesseract failed: {err}")))?;
     let payload = png_bytes.to_vec();
     let writer = child.stdin.take().map(|mut stdin| {
         thread::spawn(move || {
@@ -172,7 +172,7 @@ fn invoke_tesseract_stdin(
                     if let Some(h) = stderr_reader {
                         let _ = h.join();
                     }
-                    return Err(OcrError::Inference(
+                    return Err(OcrError::inference(
                         "Linux Tesseract OCR timed out".to_owned(),
                     ));
                 }
@@ -181,7 +181,7 @@ fn invoke_tesseract_stdin(
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(OcrError::Inference(format!(
+                return Err(OcrError::inference(format!(
                     "wait for tesseract OCR failed: {err}"
                 )));
             }
@@ -223,12 +223,12 @@ impl OcrProvider for LinuxTesseractOcrProvider {
         lang_hint: Option<&str>,
     ) -> Result<OcrOutput, OcrError> {
         if png_bytes.is_empty() {
-            return Err(OcrError::Inference("empty image buffer".to_owned()));
+            return Err(OcrError::inference("empty image buffer".to_owned()));
         }
         #[cfg(target_os = "linux")]
         {
             let Some(bin) = resolved_tesseract_path() else {
-                return Err(OcrError::Unavailable(
+                return Err(OcrError::unavailable(
                     "tesseract is not installed in PATH; install tesseract-ocr or an OCR plugin"
                         .to_owned(),
                 ));
@@ -245,7 +245,7 @@ impl OcrProvider for LinuxTesseractOcrProvider {
             }
             if !output.status.success() {
                 let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-                return Err(OcrError::Inference(format!(
+                return Err(OcrError::inference(format!(
                     "Tesseract OCR exited with error: {err_msg}"
                 )));
             }
@@ -258,7 +258,7 @@ impl OcrProvider for LinuxTesseractOcrProvider {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = lang_hint;
-            Err(OcrError::Unavailable(
+            Err(OcrError::unavailable(
                 "Linux Tesseract OCR is unavailable on non-Linux targets".to_owned(),
             ))
         }
@@ -480,7 +480,7 @@ mod linux_imp {
         let mut cmd = Command::new("xdg-open");
         cmd.arg(build_xdg_open_path_arg(dir));
         spawn_detached_shell_command(&mut cmd)
-            .map_err(|err| PlatformError::Unsupported(format!("open directory failed: {err}")))?;
+            .map_err(|err| PlatformError::unsupported(format!("open directory failed: {err}")))?;
         Ok(())
     }
 
@@ -499,7 +499,7 @@ mod linux_imp {
             if let Some(parent) = target.parent().filter(|p| p.exists()) {
                 return open_directory_with_xdg(parent);
             }
-            return Err(PlatformError::Unsupported(
+            return Err(PlatformError::unsupported(
                 "target file or directory does not exist".to_owned(),
             ));
         }
@@ -519,7 +519,7 @@ mod linux_imp {
         let mut cmd = Command::new("xdg-open");
         cmd.arg(validated_url);
         spawn_detached_shell_command(&mut cmd)
-            .map_err(|err| PlatformError::Unsupported(format!("open browser failed: {err}")))?;
+            .map_err(|err| PlatformError::unsupported(format!("open browser failed: {err}")))?;
         Ok(())
     }
 
@@ -777,7 +777,7 @@ impl SystemBackend for LinuxSystemBackend {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = valid;
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "Linux xdg-open browser launcher is unavailable on non-Linux target".to_owned(),
             ))
         }
@@ -792,7 +792,7 @@ impl SystemBackend for LinuxSystemBackend {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = valid;
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "Linux file manager reveal is unavailable on non-Linux target".to_owned(),
             ))
         }
@@ -841,7 +841,7 @@ impl SystemBackend for LinuxSystemBackend {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "GNOME Shell companion bridge installation is unavailable on non-Linux targets"
                     .to_owned(),
             ))

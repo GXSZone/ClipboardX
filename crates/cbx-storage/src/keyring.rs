@@ -30,7 +30,7 @@ fn derive_local_sync_credentials_key(
     let mut subkey = Zeroizing::new([0u8; 32]);
     hk.expand(SYNC_CREDENTIALS_HKDF_INFO, subkey.as_mut())
         .map_err(|err| {
-            StorageError::Crypto(format!("HKDF sync credentials key expand failed: {err}"))
+            StorageError::crypto(format!("HKDF sync credentials key expand failed: {err}"))
         })?;
     Ok(subkey)
 }
@@ -156,18 +156,18 @@ impl OsSecretStore {
     ) -> Result<(), StorageError> {
         let serialized = Zeroizing::new(
             serde_json::to_vec(record)
-                .map_err(|err| StorageError::Crypto(format!("encode sync credentials: {err}")))?,
+                .map_err(|err| StorageError::crypto(format!("encode sync credentials: {err}")))?,
         );
         match self.policy {
             SecretStorePolicy::OsKeyring => {
                 let entry = Self::entry(SYNC_CREDENTIALS_ACCOUNT)?;
                 entry.set_secret(&serialized).map_err(|err| {
-                    StorageError::Keyring(format!("save sync credentials failed: {err}"))
+                    StorageError::keyring(format!("save sync credentials failed: {err}"))
                 })
             }
             SecretStorePolicy::LocalProtectedFileWithKeyringMigration => {
                 let data_dir = self.data_dir.as_deref().ok_or_else(|| {
-                    StorageError::Keyring(
+                    StorageError::keyring(
                         "local protected key policy requires a configured data_dir".to_owned(),
                     )
                 })?;
@@ -185,7 +185,7 @@ impl OsSecretStore {
                         },
                     )
                     .map_err(|_| {
-                        StorageError::Crypto("encrypt local sync credentials failed".to_owned())
+                        StorageError::crypto("encrypt local sync credentials failed".to_owned())
                     })?;
                 let mut sealed = Vec::with_capacity(24 + ct.len());
                 sealed.extend_from_slice(&nonce);
@@ -206,7 +206,7 @@ impl OsSecretStore {
                     Ok(bytes) if !bytes.is_empty() => Zeroizing::new(bytes),
                     Ok(_) | Err(keyring::Error::NoEntry) => return Ok(None),
                     Err(err) => {
-                        return Err(StorageError::Keyring(format!(
+                        return Err(StorageError::keyring(format!(
                             "load sync credentials failed: {err}"
                         )));
                     }
@@ -221,7 +221,7 @@ impl OsSecretStore {
                     return Ok(None);
                 }
                 let sealed = fs::read(&path).map_err(|err| {
-                    StorageError::Keyring(format!("read sealed sync credentials: {err}"))
+                    StorageError::keyring(format!("read sealed sync credentials: {err}"))
                 })?;
                 if sealed.len() <= 24 {
                     return Ok(None);
@@ -242,14 +242,14 @@ impl OsSecretStore {
                         },
                     )
                     .map_err(|_| {
-                        StorageError::Crypto("decrypt local sync credentials failed".to_owned())
+                        StorageError::crypto("decrypt local sync credentials failed".to_owned())
                     })?;
                 Zeroizing::new(pt)
             }
         };
 
         let parsed: StoredSyncCredentials = serde_json::from_slice(&raw_json)
-            .map_err(|err| StorageError::Crypto(format!("parse sync credentials: {err}")))?;
+            .map_err(|err| StorageError::crypto(format!("parse sync credentials: {err}")))?;
         Ok(Some(parsed))
     }
 
@@ -268,7 +268,7 @@ impl OsSecretStore {
             return Ok(None);
         };
         let e2ee_bytes = hex::decode(&parsed.e2ee_passphrase_hex)
-            .map_err(|err| StorageError::Crypto(format!("decode sync passphrase hex: {err}")))?;
+            .map_err(|err| StorageError::crypto(format!("decode sync passphrase hex: {err}")))?;
         let webdav_pw = std::mem::take(&mut parsed.webdav_password);
         let cached_key = match (
             parsed.cached_passphrase_sha256_hex.take(),
@@ -342,7 +342,7 @@ impl OsSecretStore {
                 let entry = Self::entry(SYNC_CREDENTIALS_ACCOUNT)?;
                 match entry.delete_credential() {
                     Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-                    Err(err) => Err(StorageError::Keyring(format!(
+                    Err(err) => Err(StorageError::keyring(format!(
                         "clear sync credentials failed: {err}"
                     ))),
                 }
@@ -354,7 +354,7 @@ impl OsSecretStore {
                         Ok(()) => {}
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                         Err(err) => {
-                            return Err(StorageError::Keyring(format!(
+                            return Err(StorageError::keyring(format!(
                                 "clear local sync credentials failed: {err}"
                             )));
                         }
@@ -369,7 +369,7 @@ impl OsSecretStore {
     /// migration without ever generating or persisting a random replacement key when absent.
     fn entry(account: &str) -> Result<Entry, StorageError> {
         Entry::new(KEYRING_SERVICE, account)
-            .map_err(|err| StorageError::Keyring(format!("create keyring entry failed: {err}")))
+            .map_err(|err| StorageError::keyring(format!("create keyring entry failed: {err}")))
     }
 
     fn get_or_create_os_keyring_master_key() -> Result<Zeroizing<Vec<u8>>, StorageError> {
@@ -377,16 +377,16 @@ impl OsSecretStore {
         match entry.get_secret() {
             Ok(secret) if !secret.is_empty() => decode_master_key_bytes(Zeroizing::new(secret))
                 .ok_or_else(|| {
-                    StorageError::Keyring("stored master key has unexpected length".to_owned())
+                    StorageError::keyring("stored master key has unexpected length".to_owned())
                 }),
             Ok(_) | Err(keyring::Error::NoEntry) => {
                 let key = generate_random_master_key();
                 entry.set_secret(&key).map_err(|err| {
-                    StorageError::Keyring(format!("persist master key failed: {err}"))
+                    StorageError::keyring(format!("persist master key failed: {err}"))
                 })?;
                 Ok(key)
             }
-            Err(err) => Err(StorageError::Keyring(format!(
+            Err(err) => Err(StorageError::keyring(format!(
                 "read master key failed: {err}"
             ))),
         }
@@ -399,7 +399,7 @@ impl SecretStore for OsSecretStore {
             SecretStorePolicy::OsKeyring => Self::get_or_create_os_keyring_master_key(),
             SecretStorePolicy::LocalProtectedFileWithKeyringMigration => {
                 let data_dir = self.data_dir.as_deref().ok_or_else(|| {
-                    StorageError::Keyring(
+                    StorageError::keyring(
                         "local protected key file policy requires a configured data_dir".to_owned(),
                     )
                 })?;
@@ -419,11 +419,11 @@ impl SecretStore for OsSecretStore {
             SecretStorePolicy::OsKeyring => {
                 let entry = Self::entry(VAULT_DEK_ACCOUNT)?;
                 entry.set_secret(dek).map_err(|err| {
-                    StorageError::Keyring(format!("save trusted vault DEK failed: {err}"))
+                    StorageError::keyring(format!("save trusted vault DEK failed: {err}"))
                 })
             }
             SecretStorePolicy::LocalProtectedFileWithKeyringMigration => {
-                Err(StorageError::Keyring(
+                Err(StorageError::keyring(
                     "trusted passwordless vault unlock is unavailable because the current \
                      runtime does not provide a stable OS keyring; unlock the vault with your \
                      master passphrase instead"
@@ -439,7 +439,7 @@ impl SecretStore for OsSecretStore {
     ///   directly without touching the OS credential store so startup never triggers spurious
     ///   re-authorization dialogs.
     /// - Under [`SecretStorePolicy::OsKeyring`], returns `Ok(None)` on `keyring::Error::NoEntry`,
-    ///   and surfaces credential-store access errors as `Err(StorageError::Keyring(_))` so callers
+    ///   and surfaces credential-store access errors as `Err(StorageError::keyring(_))` so callers
     ///   never overwrite an existing vault.
     fn load_vault_trusted_dek(&self) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
         match self.policy {
@@ -461,7 +461,7 @@ impl SecretStore for OsSecretStore {
                 let entry = Self::entry(VAULT_DEK_ACCOUNT)?;
                 match entry.delete_credential() {
                     Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-                    Err(err) => Err(StorageError::Keyring(format!(
+                    Err(err) => Err(StorageError::keyring(format!(
                         "clear trusted vault DEK failed: {err}"
                     ))),
                 }
@@ -492,7 +492,7 @@ fn decode_master_key_bytes(raw: Zeroizing<Vec<u8>>) -> Option<Zeroizing<Vec<u8>>
 }
 
 fn format_trusted_dek_load_error(err_msg: &str) -> StorageError {
-    StorageError::Keyring(format!(
+    StorageError::keyring(format!(
         "load trusted vault DEK from OS credential store failed ({err_msg}); \
          trusted passwordless unlock is unavailable until you unlock the vault \
          with your master passphrase"
@@ -580,7 +580,7 @@ mod file_migration {
                         decoded
                     }
                     None => {
-                        return Err(StorageError::Keyring(
+                        return Err(StorageError::keyring(
                             "legacy OS keyring master key has unexpected length or encoding"
                                 .to_owned(),
                         ));
@@ -595,7 +595,7 @@ mod file_migration {
                     generate_random_master_key()
                 }
                 LegacyKeyLookup::Error(err) => {
-                    return Err(StorageError::Keyring(format!(
+                    return Err(StorageError::keyring(format!(
                         "read legacy OS keyring master key failed ({err}). \
                          Please allow one-time credential store access for ClipboardX so your \
                          existing encryption key can be automatically migrated to the local \
@@ -619,10 +619,10 @@ mod file_migration {
         key: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, StorageError> {
         let parent = target_path.parent().ok_or_else(|| {
-            StorageError::Keyring("local master key path has no parent directory".to_owned())
+            StorageError::keyring("local master key path has no parent directory".to_owned())
         })?;
         fs::create_dir_all(parent).map_err(|err| {
-            StorageError::Keyring(format!("create master key directory failed: {err}"))
+            StorageError::keyring(format!("create master key directory failed: {err}"))
         })?;
 
         let tmp_path = stage_master_key_temp_file(parent, key)?;
@@ -632,7 +632,7 @@ mod file_migration {
             Ok(()) => Ok(Zeroizing::new(key.to_vec())),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 read_master_key_file(target_path)?.ok_or_else(|| {
-                    StorageError::Keyring(
+                    StorageError::keyring(
                         "local master key file vanished during concurrent creation".to_owned(),
                     )
                 })
@@ -655,7 +655,7 @@ mod file_migration {
                         drop(file);
                         if let Err(err) = write_res {
                             let _ = fs::remove_file(target_path);
-                            return Err(StorageError::Keyring(format!(
+                            return Err(StorageError::keyring(format!(
                                 "write local master key file failed: {err}"
                             )));
                         }
@@ -664,13 +664,13 @@ mod file_migration {
                     }
                     Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                         read_master_key_file(target_path)?.ok_or_else(|| {
-                            StorageError::Keyring(
+                            StorageError::keyring(
                                 "local master key file vanished during concurrent creation"
                                     .to_owned(),
                             )
                         })
                     }
-                    Err(err) => Err(StorageError::Keyring(format!(
+                    Err(err) => Err(StorageError::keyring(format!(
                         "create local master key file failed: {err}"
                     ))),
                 }
@@ -696,7 +696,7 @@ mod file_migration {
         }
 
         let mut file = options.open(&tmp_path).map_err(|err| {
-            StorageError::Keyring(format!("create temporary master key file failed: {err}"))
+            StorageError::keyring(format!("create temporary master key file failed: {err}"))
         })?;
         let write_res = (|| -> std::io::Result<()> {
             file.write_all(key)?;
@@ -705,7 +705,7 @@ mod file_migration {
         drop(file);
         if let Err(err) = write_res {
             let _ = fs::remove_file(&tmp_path);
-            return Err(StorageError::Keyring(format!(
+            return Err(StorageError::keyring(format!(
                 "write temporary master key file failed: {err}"
             )));
         }
@@ -721,14 +721,14 @@ mod file_migration {
             Ok(bytes) => Zeroizing::new(bytes),
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => {
-                return Err(StorageError::Keyring(format!(
+                return Err(StorageError::keyring(format!(
                     "read local master key file failed: {err}"
                 )));
             }
         };
 
         let key = decode_master_key_bytes(bytes).ok_or_else(|| {
-            StorageError::Keyring(format!(
+            StorageError::keyring(format!(
                 "local master key file ({MASTER_KEY_FILE_NAME}) is corrupted or has unexpected length"
             ))
         })?;
@@ -741,16 +741,16 @@ mod file_migration {
         key: &[u8],
     ) -> Result<(), StorageError> {
         let parent = target_path.parent().ok_or_else(|| {
-            StorageError::Keyring("local master key path has no parent directory".to_owned())
+            StorageError::keyring("local master key path has no parent directory".to_owned())
         })?;
         fs::create_dir_all(parent).map_err(|err| {
-            StorageError::Keyring(format!("create master key directory failed: {err}"))
+            StorageError::keyring(format!("create master key directory failed: {err}"))
         })?;
 
         let tmp_path = stage_master_key_temp_file(parent, key)?;
         if let Err(err) = fs::rename(&tmp_path, target_path) {
             let _ = fs::remove_file(&tmp_path);
-            return Err(StorageError::Keyring(format!(
+            return Err(StorageError::keyring(format!(
                 "commit local master key file failed: {err}"
             )));
         }
@@ -762,12 +762,12 @@ mod file_migration {
         use std::os::unix::fs::PermissionsExt;
 
         let metadata = fs::metadata(path).map_err(|err| {
-            StorageError::Keyring(format!("inspect master key file permissions failed: {err}"))
+            StorageError::keyring(format!("inspect master key file permissions failed: {err}"))
         })?;
         let mode = metadata.permissions().mode() & 0o777;
         if mode != 0o600 {
             fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|err| {
-                StorageError::Keyring(format!("tighten master key file permissions failed: {err}"))
+                StorageError::keyring(format!("tighten master key file permissions failed: {err}"))
             })?;
         }
         Ok(())
@@ -990,7 +990,8 @@ mod tests {
             LegacyKeyLookup::Error("errSecAuthFailed: user canceled authorization".to_owned())
         });
         assert!(matches!(result, Err(StorageError::Keyring(_))));
-        if let Err(StorageError::Keyring(msg)) = result {
+        if let Err(StorageError::Keyring(detail)) = result {
+            let msg = detail.message();
             assert!(msg.contains("errSecAuthFailed"));
             assert!(msg.contains(MASTER_KEY_FILE_NAME));
             assert!(msg.contains("one-time credential store access"));

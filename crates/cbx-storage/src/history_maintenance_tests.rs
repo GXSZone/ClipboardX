@@ -378,7 +378,7 @@ fn counterexample_noop_pin_move_writes_zero_sync_oplog_entries() -> TestResult {
     let oplog_count = || -> Result<i64, StorageError> {
         let conn = store.lock_conn()?;
         conn.query_row("SELECT COUNT(*) FROM sync_oplog", [], |r| r.get(0))
-            .map_err(|err| StorageError::Database(err.to_string()))
+            .map_err(|err| StorageError::database(err.to_string()))
     };
     let hlc_of = |id: ClipItemId| -> Result<String, StorageError> {
         let conn = store.lock_conn()?;
@@ -387,7 +387,7 @@ fn counterexample_noop_pin_move_writes_zero_sync_oplog_entries() -> TestResult {
             params![id.0],
             |r| r.get(0),
         )
-        .map_err(|err| StorageError::Database(err.to_string()))
+        .map_err(|err| StorageError::database(err.to_string()))
     };
 
     let baseline_ops = oplog_count()?;

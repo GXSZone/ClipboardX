@@ -965,7 +965,7 @@ mod linux_imp {
                         client_opt = connect_client();
                     }
                     let Some(client) = client_opt.as_mut() else {
-                        let err = Err(PlatformError::Unsupported(
+                        let err = Err(PlatformError::unsupported(
                             "native Wayland data-control unavailable".to_owned(),
                         ));
                         match cmd {
@@ -999,7 +999,7 @@ mod linux_imp {
                                 live_source_ids.clear();
                             }
                             let _ = reply.send(res.map_err(|e| {
-                                PlatformError::Clipboard(format!(
+                                PlatformError::clipboard(format!(
                                     "native Wayland clear failed: {e}"
                                 ))
                             }));
@@ -1053,7 +1053,7 @@ mod linux_imp {
                                 Err(err) => {
                                     client_opt = None;
                                     live_source_ids.clear();
-                                    let _ = reply.send(Err(PlatformError::Clipboard(format!(
+                                    let _ = reply.send(Err(PlatformError::clipboard(format!(
                                         "native Wayland selection write failed: {err}"
                                     ))));
                                 }
@@ -1212,7 +1212,7 @@ mod linux_imp {
         batch: &ClipboardWriteBatch,
     ) -> Result<(), PlatformError> {
         let Some(srv) = global_source_server() else {
-            return Err(PlatformError::Unsupported(
+            return Err(PlatformError::unsupported(
                 "Wayland native selection server unavailable".to_owned(),
             ));
         };
@@ -1221,24 +1221,24 @@ mod linux_imp {
         srv.tx
             .lock()
             .map_err(|_| {
-                PlatformError::Clipboard("Wayland source server mutex poisoned".to_owned())
+                PlatformError::clipboard("Wayland source server mutex poisoned".to_owned())
             })?
             .send(SourceCommand::Set {
                 entries,
                 reply: reply_tx,
             })
             .map_err(|_| {
-                PlatformError::Clipboard("Wayland source server channel closed".to_owned())
+                PlatformError::clipboard("Wayland source server channel closed".to_owned())
             })?;
         libc_write_wake(srv.wake_write.as_raw_fd());
         reply_rx
             .recv_timeout(Duration::from_secs(2))
-            .map_err(|_| PlatformError::Clipboard("Wayland selection write timed out".to_owned()))?
+            .map_err(|_| PlatformError::clipboard("Wayland selection write timed out".to_owned()))?
     }
 
     pub(crate) fn clear_native_selection() -> Result<(), PlatformError> {
         let Some(srv) = global_source_server() else {
-            return Err(PlatformError::Unsupported(
+            return Err(PlatformError::unsupported(
                 "Wayland native selection server unavailable".to_owned(),
             ));
         };
@@ -1246,16 +1246,16 @@ mod linux_imp {
         srv.tx
             .lock()
             .map_err(|_| {
-                PlatformError::Clipboard("Wayland source server mutex poisoned".to_owned())
+                PlatformError::clipboard("Wayland source server mutex poisoned".to_owned())
             })?
             .send(SourceCommand::Clear { reply: reply_tx })
             .map_err(|_| {
-                PlatformError::Clipboard("Wayland source server channel closed".to_owned())
+                PlatformError::clipboard("Wayland source server channel closed".to_owned())
             })?;
         libc_write_wake(srv.wake_write.as_raw_fd());
         reply_rx
             .recv_timeout(Duration::from_secs(2))
-            .map_err(|_| PlatformError::Clipboard("Wayland selection clear timed out".to_owned()))?
+            .map_err(|_| PlatformError::clipboard("Wayland selection clear timed out".to_owned()))?
     }
 
     /// Running zero-subprocess Wayland data-control watcher handle.

@@ -223,7 +223,7 @@ mod tests {
         }
 
         fn recognize_png(&self, _: &[u8], _: Option<&str>) -> Result<OcrOutput, OcrError> {
-            Err(OcrError::Unavailable("stub".to_owned()))
+            Err(OcrError::unavailable("stub".to_owned()))
         }
     }
 

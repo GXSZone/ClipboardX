@@ -93,7 +93,7 @@ fn encode_fast_png(img: &image::DynamicImage) -> Result<Vec<u8>, StorageError> {
         PngEncoder::new_with_quality(&mut out, CompressionType::Fast, PngFilterType::NoFilter);
     encoder
         .write_image(rgba.as_raw(), w, h, image::ExtendedColorType::Rgba8)
-        .map_err(|err| StorageError::BlobIo(format!("encode fast png failed: {err}")))?;
+        .map_err(|err| StorageError::blob_io(format!("encode fast png failed: {err}")))?;
     out.shrink_to_fit();
     Ok(out)
 }
@@ -234,7 +234,7 @@ pub struct BlobStore {
 impl BlobStore {
     pub fn new(root_dir: PathBuf) -> Result<Self, StorageError> {
         fs::create_dir_all(&root_dir)
-            .map_err(|err| StorageError::BlobIo(format!("create blob root failed: {err}")))?;
+            .map_err(|err| StorageError::blob_io(format!("create blob root failed: {err}")))?;
         Ok(Self { root_dir })
     }
 
@@ -281,13 +281,13 @@ impl BlobStore {
         let _lease = self.lock_blob_lifecycle()?;
         self.mark_blob_pending(&hash)?;
         write_bytes_atomic_if_absent(&path, on_disk_bytes)
-            .map_err(|err| StorageError::BlobIo(format!("write blob failed: {err}")))?;
+            .map_err(|err| StorageError::blob_io(format!("write blob failed: {err}")))?;
         Ok(hash)
     }
 
     fn pending_marker_path(&self, hash: &str) -> Result<PathBuf, StorageError> {
         if hash.len() < 4 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(StorageError::BlobIo("malformed content hash".to_owned()));
+            return Err(StorageError::blob_io("malformed content hash".to_owned()));
         }
         Ok(self
             .root_dir
@@ -347,13 +347,13 @@ impl BlobStore {
         {
             Ok(file) => file,
             Err(err) => {
-                return Err(StorageError::BlobIo(format!(
+                return Err(StorageError::blob_io(format!(
                     "open blob lifecycle lock failed: {err}"
                 )));
             }
         };
         if let Err(err) = file.lock() {
-            return Err(StorageError::BlobIo(format!(
+            return Err(StorageError::blob_io(format!(
                 "acquire blob lifecycle lock failed: {err}"
             )));
         }
@@ -370,7 +370,7 @@ impl BlobStore {
     pub fn get_bytes(&self, hash: &str) -> Result<Vec<u8>, StorageError> {
         let path = self.blob_path(hash)?;
         let raw = fs::read(&path)
-            .map_err(|err| StorageError::BlobIo(format!("read blob {hash} failed: {err}")))?;
+            .map_err(|err| StorageError::blob_io(format!("read blob {hash} failed: {err}")))?;
 
         // Fast collision-free check: any raw uncompressed payload (even one starting with `CXPZ`)
         // matches its exact SHA-256 content address directly.
@@ -380,14 +380,14 @@ impl BlobStore {
 
         if let Some(compressed_body) = raw.strip_prefix(PLAIN_COMPRESSED_MAGIC) {
             let plaintext = decompress_lz77(compressed_body).map_err(|err| {
-                StorageError::BlobIo(format!("compressed blob decompression failed: {err}"))
+                StorageError::blob_io(format!("compressed blob decompression failed: {err}"))
             })?;
             if sha256_hex(&plaintext) == hash {
                 return Ok(plaintext);
             }
         }
 
-        Err(StorageError::BlobIo(format!(
+        Err(StorageError::blob_io(format!(
             "blob {hash} content digest mismatch"
         )))
     }
@@ -480,7 +480,7 @@ impl BlobStore {
             return Ok(raw);
         }
         let decoded = decode_image_bounded(&raw).ok_or_else(|| {
-            StorageError::BlobIo(format!(
+            StorageError::blob_io(format!(
                 "decode slimmed image blob {hash} failed or exceeded limits"
             ))
         })?;
@@ -488,7 +488,7 @@ impl BlobStore {
         decoded
             .write_to(&mut out, ImageFormat::Png)
             .map_err(|err| {
-                StorageError::BlobIo(format!("re-encode image blob to PNG failed: {err}"))
+                StorageError::blob_io(format!("re-encode image blob to PNG failed: {err}"))
             })?;
         Ok(out.into_inner())
     }
@@ -496,7 +496,7 @@ impl BlobStore {
     /// Generates and stores a fast PNG thumbnail (max edge 256px) for image payloads.
     pub fn put_image_thumbnail(&self, png_bytes: &[u8]) -> Result<String, StorageError> {
         let decoded = decode_image_bounded(png_bytes).ok_or_else(|| {
-            StorageError::BlobIo("decode image for thumb failed or exceeded limits".to_owned())
+            StorageError::blob_io("decode image for thumb failed or exceeded limits".to_owned())
         })?;
         let (tw, th) =
             compute_downscaled_dimensions(decoded.width(), decoded.height(), THUMB_MAX_EDGE);
@@ -519,7 +519,7 @@ impl BlobStore {
         let path = self.blob_path(hash)?;
         if path.exists() {
             fs::remove_file(&path)
-                .map_err(|err| StorageError::BlobIo(format!("remove blob failed: {err}")))?;
+                .map_err(|err| StorageError::blob_io(format!("remove blob failed: {err}")))?;
         }
         self.mark_blobs_committed(&[hash.to_owned()]);
         Ok(())
@@ -544,7 +544,7 @@ impl BlobStore {
 
     fn blob_path(&self, hash: &str) -> Result<PathBuf, StorageError> {
         if hash.len() < 4 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(StorageError::BlobIo("malformed content hash".to_owned()));
+            return Err(StorageError::blob_io("malformed content hash".to_owned()));
         }
         Ok(self.root_dir.join(&hash[..2]).join(format!("{hash}.blob")))
     }
@@ -598,7 +598,7 @@ impl BlobStorePort for BlobStore {
         let path = self.pending_marker_path(hash)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|err| {
-                StorageError::BlobIo(format!("create pending blob dir failed: {err}"))
+                StorageError::blob_io(format!("create pending blob dir failed: {err}"))
             })?;
         }
         let now = std::time::SystemTime::now();
@@ -610,10 +610,10 @@ impl BlobStorePort for BlobStore {
             .truncate(false)
             .open(&path)
             .map_err(|err| {
-                StorageError::BlobIo(format!("open pending blob marker failed: {err}"))
+                StorageError::blob_io(format!("open pending blob marker failed: {err}"))
             })?;
         file.set_modified(now).map_err(|err| {
-            StorageError::BlobIo(format!("refresh pending blob marker failed: {err}"))
+            StorageError::blob_io(format!("refresh pending blob marker failed: {err}"))
         })?;
         Ok(())
     }

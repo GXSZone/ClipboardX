@@ -36,7 +36,7 @@ impl SecretStore for MemorySecretStore {
         let mut guard = self
             .trusted_dek
             .lock()
-            .map_err(|_| StorageError::Keyring("lock failed".to_owned()))?;
+            .map_err(|_| StorageError::keyring("lock failed".to_owned()))?;
         *guard = Some(dek.to_vec());
         Ok(())
     }
@@ -45,7 +45,7 @@ impl SecretStore for MemorySecretStore {
         let guard = self
             .trusted_dek
             .lock()
-            .map_err(|_| StorageError::Keyring("lock failed".to_owned()))?;
+            .map_err(|_| StorageError::keyring("lock failed".to_owned()))?;
         Ok(guard.as_ref().map(|v| Zeroizing::new(v.clone())))
     }
 
@@ -53,7 +53,7 @@ impl SecretStore for MemorySecretStore {
         let mut guard = self
             .trusted_dek
             .lock()
-            .map_err(|_| StorageError::Keyring("lock failed".to_owned()))?;
+            .map_err(|_| StorageError::keyring("lock failed".to_owned()))?;
         *guard = None;
         Ok(())
     }
@@ -247,10 +247,10 @@ fn trusted_dek_keyring_failure_keeps_vault_locked_without_clobbering_db() -> Tes
             Ok(Zeroizing::new(vec![0xCD; 32]))
         }
         fn save_vault_trusted_dek(&self, _dek: &[u8]) -> Result<(), StorageError> {
-            Err(StorageError::Keyring("unexpected write".to_owned()))
+            Err(StorageError::keyring("unexpected write".to_owned()))
         }
         fn load_vault_trusted_dek(&self) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
-            Err(StorageError::Keyring("errSecAuthFailed".to_owned()))
+            Err(StorageError::keyring("errSecAuthFailed".to_owned()))
         }
         fn clear_vault_trusted_dek(&self) -> Result<(), StorageError> {
             Ok(())

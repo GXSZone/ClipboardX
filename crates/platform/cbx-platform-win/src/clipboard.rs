@@ -604,7 +604,7 @@ mod win_native {
             NativeClipboardProbe::Ready { .. } | NativeClipboardProbe::ConfidentialBlocked => {
                 Ok(None)
             }
-            NativeClipboardProbe::Busy(err) => Err(PlatformError::Clipboard(err)),
+            NativeClipboardProbe::Busy(err) => Err(PlatformError::clipboard(err)),
         }
     }
 
@@ -629,7 +629,7 @@ mod win_native {
             NativeClipboardProbe::Ready { .. } | NativeClipboardProbe::ConfidentialBlocked => {
                 Ok(None)
             }
-            NativeClipboardProbe::Busy(err) => Err(PlatformError::Clipboard(err)),
+            NativeClipboardProbe::Busy(err) => Err(PlatformError::clipboard(err)),
         }
     }
 
@@ -646,12 +646,12 @@ mod win_native {
 
     pub(super) fn clear_clipboard() -> Result<(), PlatformError> {
         let _guard = ClipboardOpenGuard::open().ok_or_else(|| {
-            PlatformError::Clipboard("OpenClipboard failed while clearing clipboard".to_owned())
+            PlatformError::clipboard("OpenClipboard failed while clearing clipboard".to_owned())
         })?;
         // SAFETY: `_guard` opened the clipboard with a valid non-null thread message window HWND.
         unsafe {
             EmptyClipboard()
-                .map_err(|err| PlatformError::Clipboard(format!("EmptyClipboard failed: {err}")))
+                .map_err(|err| PlatformError::clipboard(format!("EmptyClipboard failed: {err}")))
         }
     }
 
@@ -675,12 +675,12 @@ mod win_native {
         };
 
         let _guard = ClipboardOpenGuard::open().ok_or_else(|| {
-            PlatformError::Clipboard("OpenClipboard failed while writing payload".to_owned())
+            PlatformError::clipboard("OpenClipboard failed while writing payload".to_owned())
         })?;
         // SAFETY: `_guard` opened the clipboard with a valid non-null thread message window HWND.
         unsafe {
             EmptyClipboard()
-                .map_err(|err| PlatformError::Clipboard(format!("EmptyClipboard failed: {err}")))?;
+                .map_err(|err| PlatformError::clipboard(format!("EmptyClipboard failed: {err}")))?;
         }
 
         let custom = cached_custom_formats();
@@ -731,7 +731,7 @@ mod win_native {
                         false
                     };
                     if !png_ok && !dib_ok {
-                        return Err(PlatformError::Clipboard(
+                        return Err(PlatformError::clipboard(
                             "failed to write both PNG and CF_DIB image formats".to_owned(),
                         ));
                     }
@@ -927,7 +927,7 @@ mod win_native {
                 drop(msg_win);
             })
             .map_err(|err| {
-                PlatformError::Clipboard(format!("spawn Win32 clipboard watcher failed: {err}"))
+                PlatformError::clipboard(format!("spawn Win32 clipboard watcher failed: {err}"))
             })?;
 
         match init_rx.recv() {
@@ -938,11 +938,11 @@ mod win_native {
             })),
             Ok(Err(err)) => {
                 let _ = handle.join();
-                Err(PlatformError::Clipboard(err))
+                Err(PlatformError::clipboard(err))
             }
             Err(err) => {
                 let _ = handle.join();
-                Err(PlatformError::Clipboard(format!(
+                Err(PlatformError::clipboard(format!(
                     "Win32 clipboard watcher initialization channel closed: {err}"
                 )))
             }
@@ -1067,13 +1067,13 @@ impl ClipboardBackend for WinClipboardBackend {
     }
 
     fn read_snapshot(&self) -> Result<Option<ClipboardPayload>, PlatformError> {
-        Err(PlatformError::Unsupported(
+        Err(PlatformError::unsupported(
             "Windows clipboard backend is unavailable on non-Windows targets".to_owned(),
         ))
     }
 
     fn read_batch_snapshot(&self) -> Result<Option<ClipboardWriteBatch>, PlatformError> {
-        Err(PlatformError::Unsupported(
+        Err(PlatformError::unsupported(
             "Windows clipboard backend is unavailable on non-Windows targets".to_owned(),
         ))
     }
@@ -1083,7 +1083,7 @@ impl ClipboardBackend for WinClipboardBackend {
         _payload: &ClipboardPayload,
         _suppressor: &SelfWriteSuppressor,
     ) -> Result<(), PlatformError> {
-        Err(PlatformError::Unsupported(
+        Err(PlatformError::unsupported(
             "Windows clipboard backend is unavailable on non-Windows targets".to_owned(),
         ))
     }
@@ -1093,13 +1093,13 @@ impl ClipboardBackend for WinClipboardBackend {
         _batch: &ClipboardWriteBatch,
         _suppressor: &SelfWriteSuppressor,
     ) -> Result<(), PlatformError> {
-        Err(PlatformError::Unsupported(
+        Err(PlatformError::unsupported(
             "Windows clipboard backend is unavailable on non-Windows targets".to_owned(),
         ))
     }
 
     fn clear(&self, _suppressor: &SelfWriteSuppressor) -> Result<(), PlatformError> {
-        Err(PlatformError::Unsupported(
+        Err(PlatformError::unsupported(
             "Windows clipboard backend is unavailable on non-Windows targets".to_owned(),
         ))
     }
@@ -1111,7 +1111,7 @@ impl ClipboardBackend for WinClipboardBackend {
         _foreground_probe: ForegroundWindowProbe,
         _on_event: ClipboardEventHandler,
     ) -> Result<Box<dyn ClipboardWatchSubscription>, PlatformError> {
-        Err(PlatformError::Unsupported(
+        Err(PlatformError::unsupported(
             "Windows clipboard backend is unavailable on non-Windows targets".to_owned(),
         ))
     }

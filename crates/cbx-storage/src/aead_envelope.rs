@@ -93,12 +93,12 @@ impl AeadEnvelopeKey {
             return Err(StorageError::VaultPassphraseTooShort);
         }
         let params = Params::new(m_cost_kib, t_cost, 1, Some(AEAD_KEY_LEN))
-            .map_err(|err| StorageError::Crypto(format!("invalid argon2id params: {err}")))?;
+            .map_err(|err| StorageError::crypto(format!("invalid argon2id params: {err}")))?;
         let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
         let mut derived = Zeroizing::new([0u8; AEAD_KEY_LEN]);
         argon2
             .hash_password_into(passphrase, salt, &mut *derived)
-            .map_err(|err| StorageError::Crypto(format!("argon2id KDF failed: {err}")))?;
+            .map_err(|err| StorageError::crypto(format!("argon2id KDF failed: {err}")))?;
         Ok(Self { key: derived })
     }
 
@@ -148,7 +148,7 @@ impl AeadEnvelopeKey {
         let hk = Hkdf::<Sha256>::new(Some(salt), ikm.as_bytes());
         let mut expanded = Zeroizing::new([0u8; AEAD_KEY_LEN]);
         hk.expand(hkdf_info, &mut *expanded)
-            .map_err(|err| StorageError::Crypto(format!("HKDF-SHA256 expand failed: {err}")))?;
+            .map_err(|err| StorageError::crypto(format!("HKDF-SHA256 expand failed: {err}")))?;
         Ok(Self { key: expanded })
     }
 
@@ -192,7 +192,7 @@ impl AeadEnvelope {
                     aad,
                 },
             )
-            .map_err(|err| StorageError::Crypto(format!("XChaCha20-Poly1305 seal failed: {err}")))
+            .map_err(|err| StorageError::crypto(format!("XChaCha20-Poly1305 seal failed: {err}")))
     }
 
     /// Authenticates and decrypts `ciphertext` under `(key, nonce, aad)` into a zeroizing buffer.
@@ -243,12 +243,12 @@ impl AeadEnvelope {
     ) -> Result<Zeroizing<Vec<u8>>, StorageError> {
         let header_len = expected_magic.len() + AEAD_NONCE_LEN;
         if framed.len() < header_len + AEAD_TAG_LEN {
-            return Err(StorageError::Crypto(
+            return Err(StorageError::crypto(
                 "AEAD framed envelope truncated below minimum header + tag length".to_owned(),
             ));
         }
         if &framed[..expected_magic.len()] != expected_magic {
-            return Err(StorageError::Crypto(
+            return Err(StorageError::crypto(
                 "AEAD framed envelope header magic mismatch".to_owned(),
             ));
         }

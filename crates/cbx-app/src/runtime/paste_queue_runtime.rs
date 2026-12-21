@@ -202,7 +202,7 @@ impl AppRuntime {
         let queue = || {
             self.paste_queue
                 .lock()
-                .map_err(|_| ClipboardXError::Validation("paste queue unavailable".into()))
+                .map_err(|_| ClipboardXError::validation("paste queue unavailable"))
         };
         // The UI owns the consumer. Capture may append or compact consumed slots during I/O.
         let Some(item_id) = queue()?.peek() else {
@@ -276,9 +276,7 @@ impl AppRuntime {
                     expected_item_id = item_id.0,
                     "sequential queue head changed before commit"
                 );
-                return Err(ClipboardXError::Validation(
-                    "paste queue head changed".into(),
-                ));
+                return Err(ClipboardXError::validation("paste queue head changed"));
             }
             q.advance()
         };
@@ -366,9 +364,8 @@ mod tests {
             ingest_text(rt, "alpha", "Editor", 1_700_000_101_000);
             let id = rt.render_snapshot().clips[0].id;
             rt.enqueue_sequential_paste(vec![id]);
-            let failure = rt.advance_sequential_paste_queue_with(|_| {
-                Err(PlatformError::Clipboard("busy".into()))
-            });
+            let failure =
+                rt.advance_sequential_paste_queue_with(|_| Err(PlatformError::clipboard("busy")));
             assert_eq!(rt.paste_queue_snapshot().badge_fraction(), (1, 1));
             assert!(matches!(
                 failure,
@@ -421,7 +418,7 @@ mod tests {
         with_queue(|rt| {
             assert!(!rt.paste_queue_snapshot().capture_recording);
             let after = rt.toggle_sequential_queue_recording_with(|_| {
-                Err(PlatformError::Clipboard("broken pipe".into()))
+                Err(PlatformError::clipboard("broken pipe"))
             });
             assert!(!after);
             assert!(!rt.paste_queue_snapshot().capture_recording);
@@ -472,7 +469,7 @@ mod tests {
             if rt.capabilities().auto_paste {
                 let err = rt.advance_sequential_paste_queue_with_ops(
                     |_| Ok(()),
-                    |_| Err(PlatformError::InputSimulation("pipe closed".into())),
+                    |_| Err(PlatformError::input_simulation("pipe closed")),
                 );
                 assert!(err.is_err());
                 assert_eq!(rt.paste_queue_snapshot().badge_fraction(), (1, 1));
@@ -506,9 +503,8 @@ mod tests {
             let _ = rt.take_pending_toast();
 
             // Host fails to acknowledge stopping recording: local queue and recording flag must stay intact.
-            let cleared = rt.clear_sequential_paste_queue_with(|| {
-                Err(PlatformError::Clipboard("broken pipe".into()))
-            });
+            let cleared = rt
+                .clear_sequential_paste_queue_with(|| Err(PlatformError::clipboard("broken pipe")));
             assert!(!cleared);
             let snap = rt.paste_queue_snapshot();
             assert!(snap.capture_recording);

@@ -764,15 +764,15 @@ pub fn encode_png_to_win32_dib(png_bytes: &[u8]) -> Result<Vec<u8>, PlatformErro
 
     let mut reader = image::ImageReader::new(Cursor::new(png_bytes))
         .with_guessed_format()
-        .map_err(|err| PlatformError::Clipboard(format!("probe image format failed: {err}")))?;
+        .map_err(|err| PlatformError::clipboard(format!("probe image format failed: {err}")))?;
     reader.limits(limits);
     let dyn_img = reader
         .decode()
-        .map_err(|err| PlatformError::Clipboard(format!("decode png for DIB failed: {err}")))?;
+        .map_err(|err| PlatformError::clipboard(format!("decode png for DIB failed: {err}")))?;
     let width = dyn_img.width();
     let height = dyn_img.height();
     if !dimensions_within_decode_budget(width, height) {
-        return Err(PlatformError::Clipboard(format!(
+        return Err(PlatformError::clipboard(format!(
             "image dimensions {width}x{height} exceed clipboard budget"
         )));
     }

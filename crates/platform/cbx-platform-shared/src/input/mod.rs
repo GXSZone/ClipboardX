@@ -340,12 +340,12 @@ pub fn validate_hotkey_policy(
         || parsed.modifiers.shift
         || parsed.modifiers.meta;
     if !has_modifier && !is_function_key_vk(parsed.vk) {
-        return Err(PlatformError::Hotkey(format!(
+        return Err(PlatformError::hotkey(format!(
             "global shortcut '{spec}' requires at least one modifier key"
         )));
     }
     if is_reserved_system_key(parsed.modifiers, parsed.vk) {
-        return Err(PlatformError::Hotkey(format!(
+        return Err(PlatformError::hotkey(format!(
             "reserved system security shortcut '{spec}' cannot be overridden"
         )));
     }
@@ -354,9 +354,9 @@ pub fn validate_hotkey_policy(
 
 pub fn parse_global_hotkey_spec(spec: &str) -> Result<ParsedGlobalHotkey, PlatformError> {
     let parsed = parse_hotkey_spec(spec)
-        .ok_or_else(|| PlatformError::Hotkey(format!("unsupported hotkey '{spec}'")))?;
+        .ok_or_else(|| PlatformError::hotkey(format!("unsupported hotkey '{spec}'")))?;
     let code = canonical_key_to_global_code(parsed.key)
-        .ok_or_else(|| PlatformError::Hotkey(format!("unsupported key in '{spec}'")))?;
+        .ok_or_else(|| PlatformError::hotkey(format!("unsupported key in '{spec}'")))?;
     Ok(ParsedGlobalHotkey {
         modifiers: parsed.modifiers,
         code,
@@ -403,7 +403,7 @@ fn parse_and_validate_core_slots(
     slots: &GlobalHotkeySlots,
 ) -> Result<Vec<ParsedSlotEntry>, PlatformError> {
     if slots.toggle.trim().is_empty() {
-        return Err(PlatformError::Hotkey(
+        return Err(PlatformError::hotkey(
             "toggle shortcut cannot be empty".to_owned(),
         ));
     }
@@ -416,7 +416,7 @@ fn parse_and_validate_core_slots(
             .iter()
             .any(|existing: &ParsedSlotEntry| existing.hotkey.id() == hotkey.id())
         {
-            return Err(PlatformError::Hotkey(
+            return Err(PlatformError::hotkey(
                 "duplicate shortcut assigned to multiple actions".to_owned(),
             ));
         }
@@ -514,7 +514,7 @@ where
                 }
                 if required {
                     rollback_fn(&registered);
-                    return Err(PlatformError::Hotkey(format!(
+                    return Err(PlatformError::hotkey(format!(
                         "register {} failed: {err}",
                         entry.spec
                     )));

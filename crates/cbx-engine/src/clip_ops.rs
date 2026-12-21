@@ -346,7 +346,7 @@ pub fn restore_deleted_item(
             if let Some(new_hash) = blob_remap.get(old_hash) {
                 next.blob_hash = Some(new_hash.clone());
             } else if blobs.blob_file_len(old_hash) == 0 {
-                return Err(ClipboardXError::Storage(StorageError::Database(format!(
+                return Err(ClipboardXError::Storage(StorageError::database(format!(
                     "cannot restore deleted clip: referenced format blob '{old_hash}' is missing"
                 ))));
             }
@@ -360,7 +360,7 @@ pub fn restore_deleted_item(
         if blobs.blob_file_len(existing_hash) > 0 {
             Some(existing_hash.to_owned())
         } else if item.summary.kind == ClipKind::Image {
-            return Err(ClipboardXError::Storage(StorageError::Database(format!(
+            return Err(ClipboardXError::Storage(StorageError::database(format!(
                 "cannot restore deleted image clip: thumbnail blob '{existing_hash}' is missing"
             ))));
         } else {

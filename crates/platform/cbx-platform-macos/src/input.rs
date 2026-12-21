@@ -189,7 +189,7 @@ fn register_hotkey_slots(
     on_issue: HotkeyRegistrationIssueCallback,
 ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
     let manager = GlobalHotKeyManager::new()
-        .map_err(|err| PlatformError::Hotkey(format!("init hotkey manager failed: {err}")))?;
+        .map_err(|err| PlatformError::hotkey(format!("init hotkey manager failed: {err}")))?;
 
     let plan = plan_and_register_global_hotkeys(
         slots,
@@ -401,13 +401,13 @@ impl InputBackend for MacosInputBackend {
         &self,
         _shortcut: PasteShortcut,
     ) -> Option<Result<(), PlatformError>> {
-        Some(Err(PlatformError::Unsupported(
+        Some(Err(PlatformError::unsupported(
             "macOS input backend requires macOS".to_owned(),
         )))
     }
 
     fn send_native_key_tap(&self, _key: SimulatedKey) -> Option<Result<(), PlatformError>> {
-        Some(Err(PlatformError::Unsupported(
+        Some(Err(PlatformError::unsupported(
             "macOS input backend requires macOS".to_owned(),
         )))
     }
@@ -418,7 +418,7 @@ impl InputBackend for MacosInputBackend {
         _required_slot: Option<HotkeyEventKind>,
         _on_issue: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
-        Err(PlatformError::Unsupported(
+        Err(PlatformError::unsupported(
             "macOS input backend requires macOS".to_owned(),
         ))
     }

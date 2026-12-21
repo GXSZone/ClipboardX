@@ -868,7 +868,7 @@ mod tests {
                 _foreground_probe: ForegroundWindowProbe,
                 _on_event: ClipboardEventHandler,
             ) -> Result<Box<dyn ClipboardWatchSubscription>, PlatformError> {
-                Err(PlatformError::Unsupported("mock".to_owned()))
+                Err(PlatformError::unsupported("mock".to_owned()))
             }
         }
 
@@ -1065,7 +1065,7 @@ mod tests {
                 _foreground_probe: ForegroundWindowProbe,
                 _on_event: ClipboardEventHandler,
             ) -> Result<Box<dyn ClipboardWatchSubscription>, PlatformError> {
-                Err(PlatformError::Unsupported("mock".to_owned()))
+                Err(PlatformError::unsupported("mock".to_owned()))
             }
         }
 
@@ -1213,7 +1213,7 @@ mod tests {
                 _foreground_probe: ForegroundWindowProbe,
                 _on_event: ClipboardEventHandler,
             ) -> Result<Box<dyn ClipboardWatchSubscription>, PlatformError> {
-                Err(PlatformError::Unsupported("mock".to_owned()))
+                Err(PlatformError::unsupported("mock".to_owned()))
             }
         }
 

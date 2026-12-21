@@ -36,7 +36,7 @@ pub(crate) fn write_passphrase_envelope(
 ) -> Result<(), StorageError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
-            .map_err(|err| StorageError::BlobIo(format!("create vault envelope dir: {err}")))?;
+            .map_err(|err| StorageError::blob_io(format!("create vault envelope dir: {err}")))?;
     }
 
     let salt = generate_aead_salt();
@@ -51,10 +51,10 @@ pub(crate) fn write_passphrase_envelope(
         wrapped_dek_hex: hex::encode(wrapped),
     };
     let json = serde_json::to_vec_pretty(&envelope)
-        .map_err(|err| StorageError::BlobIo(format!("serialize envelope failed: {err}")))?;
+        .map_err(|err| StorageError::blob_io(format!("serialize envelope failed: {err}")))?;
 
     write_bytes_atomic_owner_only(path, &json)
-        .map_err(|err| StorageError::BlobIo(format!("persist vault envelope failed: {err}")))?;
+        .map_err(|err| StorageError::blob_io(format!("persist vault envelope failed: {err}")))?;
     Ok(())
 }
 
@@ -63,25 +63,25 @@ pub(crate) fn unwrap_passphrase_envelope(
     passphrase: &[u8],
 ) -> Result<Zeroizing<[u8; DEK_LEN]>, StorageError> {
     if !path.exists() {
-        return Err(StorageError::NotFound(
+        return Err(StorageError::not_found(
             "vault passphrase envelope missing".to_owned(),
         ));
     }
 
     let raw = fs::read(path)
-        .map_err(|err| StorageError::BlobIo(format!("read vault envelope failed: {err}")))?;
+        .map_err(|err| StorageError::blob_io(format!("read vault envelope failed: {err}")))?;
     let envelope: PassphraseEnvelope = serde_json::from_slice(&raw)
-        .map_err(|err| StorageError::Crypto(format!("corrupt vault envelope: {err}")))?;
+        .map_err(|err| StorageError::crypto(format!("corrupt vault envelope: {err}")))?;
 
     let salt = hex::decode(&envelope.salt_hex)
-        .map_err(|err| StorageError::Crypto(format!("decode salt failed: {err}")))?;
+        .map_err(|err| StorageError::crypto(format!("decode salt failed: {err}")))?;
     let nonce_raw = hex::decode(&envelope.nonce_hex)
-        .map_err(|err| StorageError::Crypto(format!("decode nonce failed: {err}")))?;
+        .map_err(|err| StorageError::crypto(format!("decode nonce failed: {err}")))?;
     let wrapped = hex::decode(&envelope.wrapped_dek_hex)
-        .map_err(|err| StorageError::Crypto(format!("decode wrapped DEK failed: {err}")))?;
+        .map_err(|err| StorageError::crypto(format!("decode wrapped DEK failed: {err}")))?;
 
     if nonce_raw.len() != AEAD_NONCE_LEN {
-        return Err(StorageError::Crypto(
+        return Err(StorageError::crypto(
             "invalid vault envelope nonce length".to_owned(),
         ));
     }
@@ -91,7 +91,7 @@ pub(crate) fn unwrap_passphrase_envelope(
     let kek = AeadEnvelopeKey::derive_argon2id_legacy(passphrase, &salt)?;
     let plain = AeadEnvelope::open_detached(&kek, &nonce_arr, ENVELOPE_AAD, &wrapped)?;
     if plain.len() != DEK_LEN {
-        return Err(StorageError::Crypto(
+        return Err(StorageError::crypto(
             "decrypted vault DEK has invalid length".to_owned(),
         ));
     }

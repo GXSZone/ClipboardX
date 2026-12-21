@@ -344,7 +344,7 @@ fn resolve_os_data_root(
                     .join("Local")
                     .join("ClipboardX"));
             }
-            Err(ClipboardXError::Config(
+            Err(ClipboardXError::config(
                 "neither LOCALAPPDATA nor USERPROFILE is set".to_owned(),
             ))
         }
@@ -355,7 +355,7 @@ fn resolve_os_data_root(
                     .join("Application Support")
                     .join("ClipboardX"));
             }
-            Err(ClipboardXError::Config("HOME is not set".to_owned()))
+            Err(ClipboardXError::config("HOME is not set".to_owned()))
         }
         OsKind::Linux => {
             if let Some(xdg) = non_empty_env(&get_env, "XDG_DATA_HOME") {
@@ -367,7 +367,7 @@ fn resolve_os_data_root(
                     .join("share")
                     .join("clipboardx"));
             }
-            Err(ClipboardXError::Config("HOME is not set".to_owned()))
+            Err(ClipboardXError::config("HOME is not set".to_owned()))
         }
     }
 }

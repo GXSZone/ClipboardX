@@ -453,13 +453,13 @@ mod linux_imp {
         allow_saved_token: bool,
     ) -> Result<(Arc<ActivePortalClipboardSession>, MessageIterator), PlatformError> {
         if !has_live_dbus_session_bus() {
-            return Err(PlatformError::Unsupported(
+            return Err(PlatformError::unsupported(
                 "D-Bus session bus unavailable for Portal Clipboard".to_owned(),
             ));
         }
 
         let conn = Connection::session().map_err(|err| {
-            PlatformError::Unsupported(format!("Portal Clipboard D-Bus connect failed: {err}"))
+            PlatformError::unsupported(format!("Portal Clipboard D-Bus connect failed: {err}"))
         })?;
         let _ = register_portal_app_id_best_effort(&conn);
 
@@ -469,20 +469,20 @@ mod linux_imp {
             PORTAL_OBJECT_PATH,
             PORTAL_REMOTE_DESKTOP_IFACE,
         )
-        .map_err(|err| PlatformError::Unsupported(format!("RemoteDesktop proxy failed: {err}")))?;
+        .map_err(|err| PlatformError::unsupported(format!("RemoteDesktop proxy failed: {err}")))?;
         let clip_proxy = Proxy::new(
             &conn,
             PORTAL_DEST,
             PORTAL_OBJECT_PATH,
             PORTAL_CLIPBOARD_IFACE,
         )
-        .map_err(|err| PlatformError::Unsupported(format!("Clipboard proxy failed: {err}")))?;
+        .map_err(|err| PlatformError::unsupported(format!("Clipboard proxy failed: {err}")))?;
 
         let clip_ver: u32 = clip_proxy.get_property("version").map_err(|err| {
-            PlatformError::Unsupported(format!("Portal Clipboard unavailable: {err}"))
+            PlatformError::unsupported(format!("Portal Clipboard unavailable: {err}"))
         })?;
         if clip_ver < 1 {
-            return Err(PlatformError::Unsupported(
+            return Err(PlatformError::unsupported(
                 "Portal Clipboard reported version 0".to_owned(),
             ));
         }
@@ -490,7 +490,7 @@ mod linux_imp {
         let stop_never = AtomicBool::new(false);
         let mut sig_iter =
             subscribe_portal_signals(&conn, PORTAL_REQUEST_IFACE).map_err(|err| {
-                PlatformError::Clipboard(format!(
+                PlatformError::clipboard(format!(
                     "Portal Clipboard signal subscription failed: {err}"
                 ))
             })?;
@@ -504,7 +504,7 @@ mod linux_imp {
         let create_req_path = rd_proxy
             .call::<_, _, OwnedObjectPath>("CreateSession", &(create_opts,))
             .map_err(|err| {
-                PlatformError::Clipboard(format!("Portal Clipboard CreateSession failed: {err}"))
+                PlatformError::clipboard(format!("Portal Clipboard CreateSession failed: {err}"))
             })?;
 
         let session_path = match wait_for_portal_response(
@@ -515,21 +515,21 @@ mod linux_imp {
             CREATE_SESSION_TIMEOUT,
         ) {
             Ok((0, results)) => extract_session_handle(&results).ok_or_else(|| {
-                PlatformError::Clipboard(
+                PlatformError::clipboard(
                     "Portal Clipboard CreateSession returned empty session_handle".to_owned(),
                 )
             })?,
             Ok((code, _)) => {
-                return Err(PlatformError::Clipboard(format!(
+                return Err(PlatformError::clipboard(format!(
                     "Portal Clipboard CreateSession rejected (code {code})"
                 )));
             }
-            Err(err) => return Err(PlatformError::Clipboard(err)),
+            Err(err) => return Err(PlatformError::clipboard(err)),
         };
 
         let Ok(session_obj) = ObjectPath::try_from(session_path.as_str()) else {
             close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-            return Err(PlatformError::Clipboard(
+            return Err(PlatformError::clipboard(
                 "invalid Portal Clipboard session handle".to_owned(),
             ));
         };
@@ -561,7 +561,7 @@ mod linux_imp {
             Ok(path) => path,
             Err(err) => {
                 close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-                return Err(PlatformError::Clipboard(format!(
+                return Err(PlatformError::clipboard(format!(
                     "Portal SelectDevices failed: {err}"
                 )));
             }
@@ -576,13 +576,13 @@ mod linux_imp {
             Ok((0, _)) => {}
             Ok((code, _)) => {
                 close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-                return Err(PlatformError::Unsupported(format!(
+                return Err(PlatformError::unsupported(format!(
                     "Portal SelectDevices declined or failed (code {code})"
                 )));
             }
             Err(reason) => {
                 close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-                return Err(PlatformError::Clipboard(reason));
+                return Err(PlatformError::clipboard(reason));
             }
         }
 
@@ -591,7 +591,7 @@ mod linux_imp {
             clip_proxy.call::<_, _, ()>("RequestClipboard", &(session_obj.clone(), req_clip_opts))
         {
             close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-            return Err(PlatformError::Unsupported(format!(
+            return Err(PlatformError::unsupported(format!(
                 "Portal RequestClipboard failed: {err}"
             )));
         }
@@ -606,12 +606,12 @@ mod linux_imp {
             .map(|b| b.build())
             .map_err(|err| {
                 close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-                PlatformError::Clipboard(format!("Portal Clipboard match rule failed: {err}"))
+                PlatformError::clipboard(format!("Portal Clipboard match rule failed: {err}"))
             })?;
         let clip_stream =
             MessageIterator::for_match_rule(clip_rule, &conn, Some(64)).map_err(|err| {
                 close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-                PlatformError::Clipboard(format!("Portal Clipboard signal stream failed: {err}"))
+                PlatformError::clipboard(format!("Portal Clipboard signal stream failed: {err}"))
             })?;
 
         let start_token = next_portal_token("cbx_clip_start");
@@ -624,7 +624,7 @@ mod linux_imp {
             Ok(p) => p,
             Err(err) => {
                 close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-                return Err(PlatformError::Clipboard(format!(
+                return Err(PlatformError::clipboard(format!(
                     "Portal Clipboard Start failed: {err}"
                 )));
             }
@@ -646,20 +646,20 @@ mod linux_imp {
                     }
                     return establish_portal_clipboard_session(false);
                 }
-                return Err(PlatformError::Unsupported(format!(
+                return Err(PlatformError::unsupported(format!(
                     "Portal Clipboard session declined or failed (code {code})"
                 )));
             }
             Err(reason) => {
                 close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-                return Err(PlatformError::Clipboard(reason));
+                return Err(PlatformError::clipboard(reason));
             }
         };
         drop(sig_iter);
 
         if !extract_bool_result(&start_results, "clipboard_enabled").unwrap_or(false) {
             close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-            return Err(PlatformError::Unsupported(
+            return Err(PlatformError::unsupported(
                 "Portal session started without clipboard_enabled permission".to_owned(),
             ));
         }
@@ -684,7 +684,7 @@ mod linux_imp {
 
     pub(crate) fn portal_clipboard_list_mimes() -> Result<Vec<String>, PlatformError> {
         let Some(session) = current_session() else {
-            return Err(PlatformError::Unsupported(
+            return Err(PlatformError::unsupported(
                 "Portal Clipboard session is not active".to_owned(),
             ));
         };
@@ -716,7 +716,7 @@ mod linux_imp {
         batch: &ClipboardWriteBatch,
     ) -> Result<(), PlatformError> {
         let Some(session) = current_session() else {
-            return Err(PlatformError::Unsupported(
+            return Err(PlatformError::unsupported(
                 "Portal Clipboard session is not active".to_owned(),
             ));
         };
@@ -726,7 +726,7 @@ mod linux_imp {
             *guard = indexed;
         }
         let session_obj = ObjectPath::try_from(session.session_path.as_str()).map_err(|_| {
-            PlatformError::Clipboard("invalid Portal Clipboard session path".to_owned())
+            PlatformError::clipboard("invalid Portal Clipboard session path".to_owned())
         })?;
         let proxy = Proxy::new(
             &session.conn,
@@ -734,18 +734,18 @@ mod linux_imp {
             PORTAL_OBJECT_PATH,
             PORTAL_CLIPBOARD_IFACE,
         )
-        .map_err(|err| PlatformError::Clipboard(format!("Portal Clipboard proxy failed: {err}")))?;
+        .map_err(|err| PlatformError::clipboard(format!("Portal Clipboard proxy failed: {err}")))?;
 
         let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
         opts.insert("mime_types", Value::from(mime_list));
         proxy
             .call::<_, _, ()>("SetSelection", &(session_obj, opts))
-            .map_err(|err| PlatformError::Clipboard(format!("Portal SetSelection failed: {err}")))
+            .map_err(|err| PlatformError::clipboard(format!("Portal SetSelection failed: {err}")))
     }
 
     pub(crate) fn portal_clipboard_clear() -> Result<(), PlatformError> {
         let Some(session) = current_session() else {
-            return Err(PlatformError::Unsupported(
+            return Err(PlatformError::unsupported(
                 "Portal Clipboard session is not active".to_owned(),
             ));
         };
@@ -753,7 +753,7 @@ mod linux_imp {
             guard.clear();
         }
         let session_obj = ObjectPath::try_from(session.session_path.as_str()).map_err(|_| {
-            PlatformError::Clipboard("invalid Portal Clipboard session path".to_owned())
+            PlatformError::clipboard("invalid Portal Clipboard session path".to_owned())
         })?;
         let proxy = Proxy::new(
             &session.conn,
@@ -761,7 +761,7 @@ mod linux_imp {
             PORTAL_OBJECT_PATH,
             PORTAL_CLIPBOARD_IFACE,
         )
-        .map_err(|err| PlatformError::Clipboard(format!("Portal Clipboard proxy failed: {err}")))?;
+        .map_err(|err| PlatformError::clipboard(format!("Portal Clipboard proxy failed: {err}")))?;
 
         let empty: Vec<String> = Vec::new();
         let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
@@ -769,7 +769,7 @@ mod linux_imp {
         proxy
             .call::<_, _, ()>("SetSelection", &(session_obj, opts))
             .map_err(|err| {
-                PlatformError::Clipboard(format!("Portal SetSelection clear failed: {err}"))
+                PlatformError::clipboard(format!("Portal SetSelection clear failed: {err}"))
             })
     }
 
@@ -843,7 +843,7 @@ mod linux_imp {
         F: FnMut(PortalSelectionOwnerEvent) + Send + 'static,
     {
         if !is_portal_clipboard_fallback_allowed() {
-            return Err(PlatformError::Unsupported(
+            return Err(PlatformError::unsupported(
                 "Portal Clipboard fallback not opted-in or unavailable".to_owned(),
             ));
         }
@@ -913,7 +913,7 @@ mod linux_imp {
                 {
                     *slot = None;
                 }
-                PlatformError::Clipboard(format!("spawn Portal Clipboard worker failed: {err}"))
+                PlatformError::clipboard(format!("spawn Portal Clipboard worker failed: {err}"))
             })?;
 
         Ok(PortalClipboardWatcherHandle {

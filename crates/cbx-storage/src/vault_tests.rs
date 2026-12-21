@@ -23,7 +23,7 @@ impl SecretStore for MemorySecretStore {
         let mut guard = self
             .trusted_dek
             .lock()
-            .map_err(|_| StorageError::Keyring("memory secret mutex poisoned".to_owned()))?;
+            .map_err(|_| StorageError::keyring("memory secret mutex poisoned".to_owned()))?;
         *guard = Some(dek.to_vec());
         Ok(())
     }
@@ -32,7 +32,7 @@ impl SecretStore for MemorySecretStore {
         let guard = self
             .trusted_dek
             .lock()
-            .map_err(|_| StorageError::Keyring("memory secret mutex poisoned".to_owned()))?;
+            .map_err(|_| StorageError::keyring("memory secret mutex poisoned".to_owned()))?;
         Ok(guard.clone().map(Zeroizing::new))
     }
 
@@ -40,7 +40,7 @@ impl SecretStore for MemorySecretStore {
         let mut guard = self
             .trusted_dek
             .lock()
-            .map_err(|_| StorageError::Keyring("memory secret mutex poisoned".to_owned()))?;
+            .map_err(|_| StorageError::keyring("memory secret mutex poisoned".to_owned()))?;
         *guard = None;
         Ok(())
     }
@@ -164,7 +164,7 @@ fn vault_db_sets_busy_timeout_and_waits_out_transient_write_lock() -> TestResult
                     .conn
                     .query_row("PRAGMA journal_size_limit;", [], |r| r.get(0));
                 b.and_then(|bv| l.map(|lv| (bv, lv)))
-                    .map_err(|e| StorageError::Database(e.to_string()))
+                    .map_err(|e| StorageError::database(e.to_string()))
             })?;
     assert_eq!(
         (timeout_ms, journal_limit),
@@ -217,14 +217,14 @@ fn export_all_entries_returns_all_records_beyond_2000_cap() -> TestResult {
             let tx = sess
                 .conn
                 .transaction()
-                .map_err(|e| StorageError::Database(e.to_string()))?;
+                .map_err(|e| StorageError::database(e.to_string()))?;
             {
                 let mut stmt = tx
                     .prepare(
                         "INSERT INTO vault_entries (title, username, password, note, auto_submit, pinyin_index, updated_at)
                          VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
                     )
-                    .map_err(|e| StorageError::Database(e.to_string()))?;
+                    .map_err(|e| StorageError::database(e.to_string()))?;
                 for i in 0..TOTAL {
                     stmt.execute(params![
                         format!("Entry-{i:04}"),
@@ -234,11 +234,11 @@ fn export_all_entries_returns_all_records_beyond_2000_cap() -> TestResult {
                         "entry",
                         i as i64,
                     ])
-                    .map_err(|e| StorageError::Database(e.to_string()))?;
+                    .map_err(|e| StorageError::database(e.to_string()))?;
                 }
             }
             tx.commit()
-                .map_err(|e| StorageError::Database(e.to_string()))?;
+                .map_err(|e| StorageError::database(e.to_string()))?;
             Ok(())
         })?;
 

@@ -215,7 +215,7 @@ impl ClipboardBackend for MockBackend {
         _: ForegroundWindowProbe,
         _: ClipboardEventHandler,
     ) -> Result<Box<dyn ClipboardWatchSubscription>, PlatformError> {
-        Err(PlatformError::Unsupported("mock".to_owned()))
+        Err(PlatformError::unsupported("mock".to_owned()))
     }
 }
 
@@ -268,7 +268,7 @@ impl InputBackend for MockBackend {
         _: Option<HotkeyEventKind>,
         _: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
-        Err(PlatformError::Unsupported("mock".to_owned()))
+        Err(PlatformError::unsupported("mock".to_owned()))
     }
 }
 
@@ -280,7 +280,7 @@ impl DragBackend for MockBackend {
 
 impl DesktopBackend for MockBackend {
     fn create_tray(&self, _: &NativeTrayLabels) -> Result<Box<dyn TrayController>, PlatformError> {
-        Err(PlatformError::Unsupported("mock".to_owned()))
+        Err(PlatformError::unsupported("mock".to_owned()))
     }
     fn sync_launch_at_startup(&self, _: bool) -> Result<(), PlatformError> {
         Ok(())
@@ -458,7 +458,7 @@ fn property_autofill_paste_and_key_tap_enforce_identical_permission_and_security
                 ClipboardWatchMode::WaylandDataControlEventStream,
             ),
             false,
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "Wayland session blocks synthetic input".to_owned(),
             )),
         ),

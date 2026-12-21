@@ -398,7 +398,7 @@ mod foreground {
     ) -> Result<(), PlatformError> {
         let hwnd = HWND(token.0 as *mut core::ffi::c_void);
         if hwnd.0.is_null() {
-            return Err(PlatformError::Window("invalid null HWND token".to_owned()));
+            return Err(PlatformError::window("invalid null HWND token".to_owned()));
         }
 
         // SAFETY: Validates window liveness, restores minimized windows, attempts direct foreground
@@ -406,7 +406,7 @@ mod foreground {
         // by Windows foreground lock.
         unsafe {
             if !IsWindow(Some(hwnd)).as_bool() {
-                return Err(PlatformError::Window(
+                return Err(PlatformError::window(
                     "target foreground window no longer exists".to_owned(),
                 ));
             }
@@ -429,7 +429,7 @@ mod foreground {
             if SetForegroundWindow(hwnd).as_bool() || GetForegroundWindow() == hwnd {
                 Ok(())
             } else {
-                Err(PlatformError::Window(
+                Err(PlatformError::window(
                     "SetForegroundWindow returned false".to_owned(),
                 ))
             }
@@ -1037,7 +1037,7 @@ impl WindowFocusBackend for WinWindowFocusBackend {
         &self,
         _token: ForegroundWindowToken,
     ) -> Result<(), PlatformError> {
-        Err(PlatformError::Unsupported(
+        Err(PlatformError::unsupported(
             "Windows focus backend is unavailable on non-Windows targets".to_owned(),
         ))
     }

@@ -68,7 +68,7 @@ pub(crate) fn resolve_or_insert_tag_tx(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
-        .map_err(|err| StorageError::Database(format!("lookup existing tag failed: {err}")))?;
+        .map_err(|err| StorageError::database(format!("lookup existing tag failed: {err}")))?;
 
     if let Some(found) = existing {
         return Ok(found);
@@ -78,14 +78,14 @@ pub(crate) fn resolve_or_insert_tag_tx(
         "INSERT OR IGNORE INTO tags (name, created_at) VALUES (?1, ?2)",
         params![normalized, now_ms],
     )
-    .map_err(|err| StorageError::Database(format!("insert tag failed: {err}")))?;
+    .map_err(|err| StorageError::database(format!("insert tag failed: {err}")))?;
 
     tx.query_row(
         "SELECT id, name FROM tags WHERE name = ?1",
         params![normalized],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
-    .map_err(|err| StorageError::Database(format!("read inserted tag failed: {err}")))
+    .map_err(|err| StorageError::database(format!("read inserted tag failed: {err}")))
 }
 
 impl RetentionRepo<'_> {
@@ -138,7 +138,7 @@ impl RetentionRepo<'_> {
                 let mut conn = self.lock_conn()?;
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(|err| StorageError::Database(format!("prune_retention tx: {err}")))?;
+                    .map_err(|err| StorageError::database(format!("prune_retention tx: {err}")))?;
 
                 let mut moved_this_batch = 0usize;
 
@@ -165,7 +165,7 @@ impl RetentionRepo<'_> {
                             })
                             .optional()
                             .map_err(|err| {
-                                StorageError::Database(format!(
+                                StorageError::database(format!(
                                     "prune stage1 boundary lookup failed: {err}"
                                 ))
                             })?;
@@ -197,7 +197,7 @@ impl RetentionRepo<'_> {
 
                         let stage1_targets: Vec<(i64, String)> = {
                             let mut stmt = tx.prepare(&stage1_sql).map_err(|err| {
-                                StorageError::Database(format!(
+                                StorageError::database(format!(
                                     "prune stage1 prepare failed: {err}"
                                 ))
                             })?;
@@ -206,14 +206,14 @@ impl RetentionRepo<'_> {
                                     Ok((r.get(0)?, r.get(1)?))
                                 })
                                 .map_err(|err| {
-                                    StorageError::Database(format!(
+                                    StorageError::database(format!(
                                         "prune stage1 query failed: {err}"
                                     ))
                                 })?;
                             let mut list = Vec::new();
                             for row in rows {
                                 list.push(
-                                    row.map_err(|err| StorageError::Database(err.to_string()))?,
+                                    row.map_err(|err| StorageError::database(err.to_string()))?,
                                 );
                             }
                             list
@@ -231,7 +231,7 @@ impl RetentionRepo<'_> {
                                      WHERE id = ?4",
                                 )
                                 .map_err(|err| {
-                                    StorageError::Database(format!(
+                                    StorageError::database(format!(
                                         "prune stage1 update prepare: {err}"
                                     ))
                                 })?;
@@ -241,7 +241,7 @@ impl RetentionRepo<'_> {
                                 let hlc = self.next_hlc_sortable(now_ms);
                                 upd.execute(params![now_ms, sync_uuid, hlc, id]).map_err(
                                     |err| {
-                                        StorageError::Database(format!(
+                                        StorageError::database(format!(
                                             "prune stage1 update {id}: {err}"
                                         ))
                                     },
@@ -264,7 +264,7 @@ impl RetentionRepo<'_> {
                              ORDER BY COALESCE(deleted_at, 0) ASC, updated_at ASC, id ASC",
                         )
                         .map_err(|err| {
-                            StorageError::Database(format!("prune stage2 prepare failed: {err}"))
+                            StorageError::database(format!("prune stage2 prepare failed: {err}"))
                         })?;
                     let rows = stmt
                         .query_map([], |r| {
@@ -272,11 +272,11 @@ impl RetentionRepo<'_> {
                             Ok((r.get(0)?, r.get(1)?, r.get(2)?, size_i64.max(0) as u64))
                         })
                         .map_err(|err| {
-                            StorageError::Database(format!("prune stage2 query failed: {err}"))
+                            StorageError::database(format!("prune stage2 query failed: {err}"))
                         })?;
                     let mut list = Vec::new();
                     for row in rows {
-                        list.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+                        list.push(row.map_err(|err| StorageError::database(err.to_string()))?);
                     }
                     list
                 };
@@ -315,7 +315,7 @@ impl RetentionRepo<'_> {
                 }
 
                 tx.commit().map_err(|err| {
-                    StorageError::Database(format!("prune_retention commit failed: {err}"))
+                    StorageError::database(format!("prune_retention commit failed: {err}"))
                 })?;
                 moved_this_batch
             };
@@ -363,7 +363,7 @@ impl RetentionRepo<'_> {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .map_err(|err| {
-                StorageError::Database(format!("pending_eviction_stats query failed: {err}"))
+                StorageError::database(format!("pending_eviction_stats query failed: {err}"))
             })?;
 
         let item_count = count.max(0) as u64;
@@ -381,7 +381,7 @@ impl RetentionRepo<'_> {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| {
-                StorageError::Database(format!("restore_all_pending_eviction tx: {err}"))
+                StorageError::database(format!("restore_all_pending_eviction tx: {err}"))
             })?;
 
         let rows: Vec<(i64, String, String)> = {
@@ -393,16 +393,16 @@ impl RetentionRepo<'_> {
                      ORDER BY updated_at ASC, id ASC",
                 )
                 .map_err(|err| {
-                    StorageError::Database(format!("restore_all_pending_eviction prepare: {err}"))
+                    StorageError::database(format!("restore_all_pending_eviction prepare: {err}"))
                 })?;
             let mapped = stmt
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .map_err(|err| {
-                    StorageError::Database(format!("restore_all_pending_eviction query: {err}"))
+                    StorageError::database(format!("restore_all_pending_eviction query: {err}"))
                 })?;
             let mut list = Vec::new();
             for row in mapped {
-                list.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+                list.push(row.map_err(|err| StorageError::database(err.to_string()))?);
             }
             list
         };
@@ -423,7 +423,7 @@ impl RetentionRepo<'_> {
                      WHERE id = ?3",
                 )
                 .map_err(|err| {
-                    StorageError::Database(format!(
+                    StorageError::database(format!(
                         "restore_all_pending_eviction update prepare: {err}"
                     ))
                 })?;
@@ -432,7 +432,7 @@ impl RetentionRepo<'_> {
                 let sync_uuid = ensure_item_uuid(cur_uuid, now_ms);
                 let hlc = self.next_hlc_sortable(now_ms);
                 upd.execute(params![sync_uuid, hlc, id]).map_err(|err| {
-                    StorageError::Database(format!("restore pending item {id} failed: {err}"))
+                    StorageError::database(format!("restore pending item {id} failed: {err}"))
                 })?;
                 let payload = json!({
                     "content_hash": content_hash,
@@ -444,7 +444,7 @@ impl RetentionRepo<'_> {
         }
 
         tx.commit().map_err(|err| {
-            StorageError::Database(format!("restore_all_pending_eviction commit: {err}"))
+            StorageError::database(format!("restore_all_pending_eviction commit: {err}"))
         })?;
         Ok(restored_count)
     }
@@ -460,7 +460,7 @@ impl RetentionRepo<'_> {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| {
-                StorageError::Database(format!("restore_pending_eviction_item tx: {err}"))
+                StorageError::database(format!("restore_pending_eviction_item tx: {err}"))
             })?;
 
         let row: Option<(String, String)> = tx
@@ -473,7 +473,7 @@ impl RetentionRepo<'_> {
             )
             .optional()
             .map_err(|err| {
-                StorageError::Database(format!("restore_pending_eviction_item lookup: {err}"))
+                StorageError::database(format!("restore_pending_eviction_item lookup: {err}"))
             })?;
 
         let Some((cur_uuid, content_hash)) = row else {
@@ -492,7 +492,7 @@ impl RetentionRepo<'_> {
             params![sync_uuid, hlc, id.0],
         )
         .map_err(|err| {
-            StorageError::Database(format!("restore_pending_eviction_item update: {err}"))
+            StorageError::database(format!("restore_pending_eviction_item update: {err}"))
         })?;
 
         let payload = json!({
@@ -503,7 +503,7 @@ impl RetentionRepo<'_> {
         append_sync_oplog_tx(&tx, &sync_uuid, SyncOpKind::Upsert, &hlc, &payload, now_ms)?;
 
         tx.commit().map_err(|err| {
-            StorageError::Database(format!("restore_pending_eviction_item commit: {err}"))
+            StorageError::database(format!("restore_pending_eviction_item commit: {err}"))
         })?;
         Ok(true)
     }
@@ -516,7 +516,7 @@ impl RetentionRepo<'_> {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| {
-                    StorageError::Database(format!("purge_pending_eviction_now tx: {err}"))
+                    StorageError::database(format!("purge_pending_eviction_now tx: {err}"))
                 })?;
 
             let targets: Vec<(i64, String)> = {
@@ -527,16 +527,16 @@ impl RetentionRepo<'_> {
                          WHERE lifecycle_state = 'pending_eviction'",
                     )
                     .map_err(|err| {
-                        StorageError::Database(format!("purge_pending_eviction_now prepare: {err}"))
+                        StorageError::database(format!("purge_pending_eviction_now prepare: {err}"))
                     })?;
                 let rows = stmt
                     .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
                     .map_err(|err| {
-                        StorageError::Database(format!("purge_pending_eviction_now query: {err}"))
+                        StorageError::database(format!("purge_pending_eviction_now query: {err}"))
                     })?;
                 let mut list = Vec::new();
                 for row in rows {
-                    list.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+                    list.push(row.map_err(|err| StorageError::database(err.to_string()))?);
                 }
                 list
             };
@@ -551,7 +551,7 @@ impl RetentionRepo<'_> {
             }
             let count = targets.len();
             tx.commit().map_err(|err| {
-                StorageError::Database(format!("purge_pending_eviction_now commit: {err}"))
+                StorageError::database(format!("purge_pending_eviction_now commit: {err}"))
             })?;
             (blobs, count)
         };
@@ -582,7 +582,7 @@ impl TaxonomyRepo<'_> {
                  HAVING cnt > 0
                  ORDER BY cnt DESC, t.name ASC",
             )
-            .map_err(|err| StorageError::Database(format!("prepare list_all_tags: {err}")))?;
+            .map_err(|err| StorageError::database(format!("prepare list_all_tags: {err}")))?;
 
         let rows = stmt
             .query_map([], |r| {
@@ -593,11 +593,11 @@ impl TaxonomyRepo<'_> {
                     item_count: cnt.max(0) as u64,
                 })
             })
-            .map_err(|err| StorageError::Database(format!("query list_all_tags: {err}")))?;
+            .map_err(|err| StorageError::database(format!("query list_all_tags: {err}")))?;
 
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+            out.push(row.map_err(|err| StorageError::database(err.to_string()))?);
         }
         Ok(out)
     }
@@ -623,7 +623,7 @@ impl TaxonomyRepo<'_> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StorageError::Database(format!("set_item_tags tx failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("set_item_tags tx failed: {err}")))?;
 
         let cur_uuid: Option<String> = tx
             .query_row(
@@ -634,10 +634,10 @@ impl TaxonomyRepo<'_> {
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|err| StorageError::Database(format!("set_item_tags item lookup: {err}")))?;
+            .map_err(|err| StorageError::database(format!("set_item_tags item lookup: {err}")))?;
 
         let Some(cur_uuid) = cur_uuid else {
-            return Err(StorageError::NotFound(item_id.to_string()));
+            return Err(StorageError::not_found(item_id.to_string()));
         };
 
         let existing_pairs: Vec<(i64, String)> = {
@@ -650,16 +650,16 @@ impl TaxonomyRepo<'_> {
                      ORDER BY t.name ASC",
                 )
                 .map_err(|err| {
-                    StorageError::Database(format!("set_item_tags read current prepare: {err}"))
+                    StorageError::database(format!("set_item_tags read current prepare: {err}"))
                 })?;
             let rows = stmt
                 .query_map(params![item_id.0], |r| Ok((r.get(0)?, r.get(1)?)))
                 .map_err(|err| {
-                    StorageError::Database(format!("set_item_tags read current query: {err}"))
+                    StorageError::database(format!("set_item_tags read current query: {err}"))
                 })?;
             let mut list = Vec::new();
             for row in rows {
-                list.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+                list.push(row.map_err(|err| StorageError::database(err.to_string()))?);
             }
             list
         };
@@ -677,7 +677,7 @@ impl TaxonomyRepo<'_> {
                     params![item_id.0, tid],
                 )
                 .map_err(|err| {
-                    StorageError::Database(format!("set_item_tags delete {tname}: {err}"))
+                    StorageError::database(format!("set_item_tags delete {tname}: {err}"))
                 })?;
                 removed_names.push(tname.clone());
             }
@@ -696,7 +696,7 @@ impl TaxonomyRepo<'_> {
                     params![item_id.0, tag_id],
                 )
                 .map_err(|err| {
-                    StorageError::Database(format!("set_item_tags link {canonical_name}: {err}"))
+                    StorageError::database(format!("set_item_tags link {canonical_name}: {err}"))
                 })?;
                 added_names.push(canonical_name.clone());
                 final_tags.push(canonical_name);
@@ -713,7 +713,7 @@ impl TaxonomyRepo<'_> {
                 "UPDATE clip_items SET sync_uuid = ?1, hlc_clock = ?2 WHERE id = ?3",
                 params![sync_uuid, hlc, item_id.0],
             )
-            .map_err(|err| StorageError::Database(format!("set_item_tags update hlc: {err}")))?;
+            .map_err(|err| StorageError::database(format!("set_item_tags update hlc: {err}")))?;
 
             let payload = json!({
                 "field": "tags",
@@ -732,7 +732,7 @@ impl TaxonomyRepo<'_> {
         }
 
         tx.commit()
-            .map_err(|err| StorageError::Database(format!("set_item_tags commit failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("set_item_tags commit failed: {err}")))?;
         Ok(final_tags)
     }
 }

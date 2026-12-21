@@ -155,22 +155,22 @@ pub fn validate_macos_restore_outcome(
     activated: bool,
 ) -> Result<(), PlatformError> {
     let Ok(pid) = i32::try_from(token.0) else {
-        return Err(PlatformError::Window(
+        return Err(PlatformError::window(
             "invalid macOS target process token".to_owned(),
         ));
     };
     if pid <= 0 {
-        return Err(PlatformError::Window(
+        return Err(PlatformError::window(
             "invalid non-positive macOS target process token".to_owned(),
         ));
     }
     if !app_found {
-        return Err(PlatformError::Window(
+        return Err(PlatformError::window(
             "target macOS application no longer exists".to_owned(),
         ));
     }
     if !activated {
-        return Err(PlatformError::Window(
+        return Err(PlatformError::window(
             "NSRunningApplication activateWithOptions returned false".to_owned(),
         ));
     }
@@ -574,7 +574,7 @@ mod macos_impl {
                     }
                 })
             else {
-                return Err(PlatformError::Window(
+                return Err(PlatformError::window(
                     "timed out waiting for AppKit main thread to activate target application"
                         .to_owned(),
                 ));

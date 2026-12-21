@@ -103,7 +103,7 @@ fn read_and_verify_v3_blob(
     remaining_budget: &mut u64,
 ) -> Result<Zeroizing<Vec<u8>>, ClipboardXError> {
     if !is_valid_sha256_hex(hash) {
-        return Err(ArchiveError::InvalidFormat(format!(
+        return Err(ArchiveError::invalid_format(format!(
             "invalid SHA-256 blob identifier in archive: {hash}"
         ))
         .into());
@@ -114,12 +114,12 @@ fn read_and_verify_v3_blob(
         let max_entry = remaining_budget.saturating_add(framing_overhead);
         let sealed = {
             let mut bf = zip.by_name(&entry_name).map_err(|err| {
-                ArchiveError::InvalidFormat(format!(
+                ArchiveError::invalid_format(format!(
                     "missing encrypted blob entry {entry_name}: {err}"
                 ))
             })?;
             if bf.size() > max_entry {
-                return Err(ArchiveError::InvalidFormat(format!(
+                return Err(ArchiveError::invalid_format(format!(
                     "{entry_name} exceeds maximum allowed size of {} bytes",
                     *remaining_budget
                 ))
@@ -133,10 +133,10 @@ fn read_and_verify_v3_blob(
     } else {
         let entry_name = format!("blobs/{hash}.bin");
         let mut bf = zip.by_name(&entry_name).map_err(|err| {
-            ArchiveError::InvalidFormat(format!("missing blob entry {entry_name}: {err}"))
+            ArchiveError::invalid_format(format!("missing blob entry {entry_name}: {err}"))
         })?;
         if bf.size() > *remaining_budget {
-            return Err(ArchiveError::InvalidFormat(format!(
+            return Err(ArchiveError::invalid_format(format!(
                 "{entry_name} exceeds maximum allowed size of {} bytes",
                 *remaining_budget
             ))
@@ -151,14 +151,14 @@ fn read_and_verify_v3_blob(
 
     let plain_len = plain_bytes.len() as u64;
     if plain_len > *remaining_budget {
-        return Err(ArchiveError::InvalidFormat(
+        return Err(ArchiveError::invalid_format(
             "cumulative archive blobs exceed maximum allowed size".to_owned(),
         )
         .into());
     }
     *remaining_budget -= plain_len;
     if sha256_hex(&plain_bytes) != *hash {
-        return Err(ArchiveError::InvalidFormat(format!(
+        return Err(ArchiveError::invalid_format(format!(
             "archive blob {hash} SHA-256 content digest mismatch"
         ))
         .into());
@@ -211,7 +211,7 @@ impl CbxArchive {
     ) -> Result<CbxExportStats, ClipboardXError> {
         if let Some(parent) = output_path.parent() {
             fs::create_dir_all(parent)
-                .map_err(|err| ArchiveError::Io(format!("create backup dir failed: {err}")))?;
+                .map_err(|err| ArchiveError::io(format!("create backup dir failed: {err}")))?;
         }
 
         let groups = history.taxonomy().list_groups()?;
@@ -278,7 +278,9 @@ impl CbxArchive {
 
         let app_config = match config {
             Some(cfg) => Some(serde_json::to_value(&cfg.portable).map_err(|err| {
-                ArchiveError::InvalidFormat(format!("serialize portable preferences failed: {err}"))
+                ArchiveError::invalid_format(format!(
+                    "serialize portable preferences failed: {err}"
+                ))
             })?),
             None => None,
         };
@@ -305,7 +307,7 @@ impl CbxArchive {
         };
 
         let bundle_json = Zeroizing::new(serde_json::to_vec(&bundle).map_err(|err| {
-            ArchiveError::InvalidFormat(format!("serialize bundle failed: {err}"))
+            ArchiveError::invalid_format(format!("serialize bundle failed: {err}"))
         })?);
 
         let now_ms = SystemTime::now()
@@ -315,7 +317,7 @@ impl CbxArchive {
 
         let (manifest, derived_key, encrypted_payload) = if let Some(pass) = passphrase {
             if pass.len() < MIN_AEAD_PASSPHRASE_BYTES {
-                return Err(ArchiveError::InvalidFormat(
+                return Err(ArchiveError::invalid_format(
                     "archive passphrase must be at least 8 bytes".to_owned(),
                 )
                 .into());
@@ -339,7 +341,7 @@ impl CbxArchive {
             let key = derive_archive_key(pass, &salt)?;
             let ciphertext = AeadEnvelope::seal_detached(&key, &nonce_bytes, &aad, &bundle_json)
                 .map_err(|err| {
-                    ArchiveError::InvalidFormat(format!("encrypt archive failed: {err}"))
+                    ArchiveError::invalid_format(format!("encrypt archive failed: {err}"))
                 })?;
             (m, Some(key), Some(ciphertext))
         } else {
@@ -362,36 +364,37 @@ impl CbxArchive {
         let tmp_path = unique_temp_path(output_path, "archive.cbx");
         let write_res = (|| -> Result<(), ArchiveError> {
             let file = File::create(&tmp_path)
-                .map_err(|err| ArchiveError::Io(format!("create cbx archive failed: {err}")))?;
+                .map_err(|err| ArchiveError::io(format!("create cbx archive failed: {err}")))?;
             let mut zip = ZipWriter::new(file);
             let deflated_opts =
                 SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
             let stored_opts =
                 SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
 
-            let manifest_bytes = serde_json::to_vec_pretty(&manifest)
-                .map_err(|err| ArchiveError::InvalidFormat(format!("serialize manifest: {err}")))?;
+            let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|err| {
+                ArchiveError::invalid_format(format!("serialize manifest: {err}"))
+            })?;
             zip.start_file("manifest.json", deflated_opts)
-                .map_err(|err| ArchiveError::Io(format!("zip manifest start: {err}")))?;
+                .map_err(|err| ArchiveError::io(format!("zip manifest start: {err}")))?;
             zip.write_all(&manifest_bytes)
-                .map_err(|err| ArchiveError::Io(format!("zip manifest write: {err}")))?;
+                .map_err(|err| ArchiveError::io(format!("zip manifest write: {err}")))?;
 
             if let Some(cipher_bytes) = encrypted_payload {
                 zip.start_file("payload.enc", stored_opts)
-                    .map_err(|err| ArchiveError::Io(format!("zip payload start: {err}")))?;
+                    .map_err(|err| ArchiveError::io(format!("zip payload start: {err}")))?;
                 zip.write_all(&cipher_bytes)
-                    .map_err(|err| ArchiveError::Io(format!("zip payload write: {err}")))?;
+                    .map_err(|err| ArchiveError::io(format!("zip payload write: {err}")))?;
             } else {
                 zip.start_file("payload.json", deflated_opts)
-                    .map_err(|err| ArchiveError::Io(format!("zip payload start: {err}")))?;
+                    .map_err(|err| ArchiveError::io(format!("zip payload start: {err}")))?;
                 zip.write_all(&bundle_json)
-                    .map_err(|err| ArchiveError::Io(format!("zip payload write: {err}")))?;
+                    .map_err(|err| ArchiveError::io(format!("zip payload write: {err}")))?;
             }
 
             // Stream CAS blobs one entry at a time so peak memory stays bounded to 1 blob.
             for hash in &bundle.blob_hashes {
                 let plain_blob = history.blobs().get_bytes(hash).map_err(|err| {
-                    ArchiveError::Io(format!("read CAS blob {hash} for export failed: {err}"))
+                    ArchiveError::io(format!("read CAS blob {hash} for export failed: {err}"))
                 })?;
                 if let Some(ref key) = derived_key {
                     let blob_aad = build_archive_v3_blob_aad(hash);
@@ -402,33 +405,33 @@ impl CbxArchive {
                         &plain_blob,
                     )
                     .map_err(|err| {
-                        ArchiveError::InvalidFormat(format!(
+                        ArchiveError::invalid_format(format!(
                             "encrypt CAS blob {hash} failed: {err}"
                         ))
                     })?;
                     let entry_name = format!("blobs/{hash}.enc");
                     zip.start_file(&entry_name, stored_opts).map_err(|err| {
-                        ArchiveError::Io(format!("zip blob start {entry_name}: {err}"))
+                        ArchiveError::io(format!("zip blob start {entry_name}: {err}"))
                     })?;
                     zip.write_all(&sealed).map_err(|err| {
-                        ArchiveError::Io(format!("zip blob write {entry_name}: {err}"))
+                        ArchiveError::io(format!("zip blob write {entry_name}: {err}"))
                     })?;
                 } else {
                     let entry_name = format!("blobs/{hash}.bin");
                     zip.start_file(&entry_name, deflated_opts).map_err(|err| {
-                        ArchiveError::Io(format!("zip blob start {entry_name}: {err}"))
+                        ArchiveError::io(format!("zip blob start {entry_name}: {err}"))
                     })?;
                     zip.write_all(&plain_blob).map_err(|err| {
-                        ArchiveError::Io(format!("zip blob write {entry_name}: {err}"))
+                        ArchiveError::io(format!("zip blob write {entry_name}: {err}"))
                     })?;
                 }
             }
 
             let file = zip
                 .finish()
-                .map_err(|err| ArchiveError::Io(format!("zip finalize failed: {err}")))?;
+                .map_err(|err| ArchiveError::io(format!("zip finalize failed: {err}")))?;
             file.sync_all()
-                .map_err(|err| ArchiveError::Io(format!("sync cbx archive failed: {err}")))?;
+                .map_err(|err| ArchiveError::io(format!("sync cbx archive failed: {err}")))?;
             Ok(())
         })();
         if let Err(err) = write_res {
@@ -438,7 +441,7 @@ impl CbxArchive {
 
         if let Err(err) = rename_replacing_with_retry(&tmp_path, output_path) {
             let _ = fs::remove_file(&tmp_path);
-            return Err(ArchiveError::Io(format!("commit cbx file failed: {err}")).into());
+            return Err(ArchiveError::io(format!("commit cbx file failed: {err}")).into());
         }
 
         Ok(stats)
@@ -482,31 +485,31 @@ impl CbxArchive {
         max_payload_bytes: u64,
     ) -> Result<(CbxImportStats, Option<PortablePreferences>), ClipboardXError> {
         let file = File::open(input_path)
-            .map_err(|err| ArchiveError::Io(format!("open cbx archive failed: {err}")))?;
+            .map_err(|err| ArchiveError::io(format!("open cbx archive failed: {err}")))?;
         let mut zip = ZipArchive::new(file).map_err(|err| {
-            ArchiveError::InvalidFormat(format!("read zip container failed: {err}"))
+            ArchiveError::invalid_format(format!("read zip container failed: {err}"))
         })?;
 
         let manifest: CbxManifest = {
             let mut mf = zip.by_name("manifest.json").map_err(|err| {
-                ArchiveError::InvalidFormat(format!("missing manifest.json: {err}"))
+                ArchiveError::invalid_format(format!("missing manifest.json: {err}"))
             })?;
             if mf.size() > max_manifest_bytes {
-                return Err(ArchiveError::InvalidFormat(format!(
+                return Err(ArchiveError::invalid_format(format!(
                     "manifest.json exceeds maximum allowed size of {max_manifest_bytes} bytes"
                 ))
                 .into());
             }
             let raw = read_zip_entry_bounded(&mut mf, "manifest.json", max_manifest_bytes)?;
             serde_json::from_slice(&raw)
-                .map_err(|err| ArchiveError::InvalidFormat(format!("corrupt manifest: {err}")))?
+                .map_err(|err| ArchiveError::invalid_format(format!("corrupt manifest: {err}")))?
         };
 
         if !matches!(
             manifest.format_version,
             ARCHIVE_FORMAT_VERSION_V1 | ARCHIVE_FORMAT_VERSION_V2 | ARCHIVE_FORMAT_VERSION_V3
         ) {
-            return Err(ArchiveError::InvalidFormat(format!(
+            return Err(ArchiveError::invalid_format(format!(
                 "unsupported archive format_version {}",
                 manifest.format_version
             ))
@@ -516,29 +519,30 @@ impl CbxArchive {
         let (derived_key, bundle_bytes): (Option<_>, Zeroizing<Vec<u8>>) = if manifest.encrypted {
             let pass = passphrase.ok_or(ArchiveError::BadPassphrase)?;
             let salt_hex = manifest.salt_hex.as_deref().ok_or_else(|| {
-                ArchiveError::InvalidFormat("missing salt in manifest".to_owned())
+                ArchiveError::invalid_format("missing salt in manifest".to_owned())
             })?;
             let nonce_hex = manifest.nonce_hex.as_deref().ok_or_else(|| {
-                ArchiveError::InvalidFormat("missing nonce in manifest".to_owned())
+                ArchiveError::invalid_format("missing nonce in manifest".to_owned())
             })?;
             let salt = hex::decode(salt_hex)
-                .map_err(|err| ArchiveError::InvalidFormat(format!("decode salt: {err}")))?;
+                .map_err(|err| ArchiveError::invalid_format(format!("decode salt: {err}")))?;
             let nonce_raw = hex::decode(nonce_hex)
-                .map_err(|err| ArchiveError::InvalidFormat(format!("decode nonce: {err}")))?;
+                .map_err(|err| ArchiveError::invalid_format(format!("decode nonce: {err}")))?;
             if nonce_raw.len() != NONCE_LEN {
-                return Err(
-                    ArchiveError::InvalidFormat("invalid archive nonce length".to_owned()).into(),
-                );
+                return Err(ArchiveError::invalid_format(
+                    "invalid archive nonce length".to_owned(),
+                )
+                .into());
             }
             let mut nonce_arr = [0u8; NONCE_LEN];
             nonce_arr.copy_from_slice(&nonce_raw);
 
             let cipher_bytes = {
                 let mut pf = zip.by_name("payload.enc").map_err(|err| {
-                    ArchiveError::InvalidFormat(format!("missing payload.enc: {err}"))
+                    ArchiveError::invalid_format(format!("missing payload.enc: {err}"))
                 })?;
                 if pf.size() > max_payload_bytes {
-                    return Err(ArchiveError::InvalidFormat(format!(
+                    return Err(ArchiveError::invalid_format(format!(
                         "payload.enc exceeds maximum allowed size of {max_payload_bytes} bytes"
                     ))
                     .into());
@@ -553,10 +557,10 @@ impl CbxArchive {
             (Some(key), opened)
         } else {
             let mut pf = zip.by_name("payload.json").map_err(|err| {
-                ArchiveError::InvalidFormat(format!("missing payload.json: {err}"))
+                ArchiveError::invalid_format(format!("missing payload.json: {err}"))
             })?;
             if pf.size() > max_payload_bytes {
-                return Err(ArchiveError::InvalidFormat(format!(
+                return Err(ArchiveError::invalid_format(format!(
                     "payload.json exceeds maximum allowed size of {max_payload_bytes} bytes"
                 ))
                 .into());
@@ -566,15 +570,16 @@ impl CbxArchive {
         };
 
         let initial_blob_budget = max_payload_bytes.saturating_sub(bundle_bytes.len() as u64);
-        let bundle: CbxBundle = serde_json::from_slice(&bundle_bytes)
-            .map_err(|err| ArchiveError::InvalidFormat(format!("corrupt bundle payload: {err}")))?;
+        let bundle: CbxBundle = serde_json::from_slice(&bundle_bytes).map_err(|err| {
+            ArchiveError::invalid_format(format!("corrupt bundle payload: {err}"))
+        })?;
 
         // 1. Validate every streaming v3 blob entry (presence, size budget, AEAD auth, and SHA-256)
         //    and unlocked vault readability before mutating groups, blobs, or history records so a
         //    corrupt or truncated archive never leaves orphaned groups in SQLite.
         if manifest.format_version >= ARCHIVE_FORMAT_VERSION_V3 {
             if bundle.blob_hashes.len() != manifest.blob_count {
-                return Err(ArchiveError::InvalidFormat(format!(
+                return Err(ArchiveError::invalid_format(format!(
                     "archive blob_count mismatch: manifest={} bundle={}",
                     manifest.blob_count,
                     bundle.blob_hashes.len()

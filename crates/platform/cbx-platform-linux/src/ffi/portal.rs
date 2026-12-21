@@ -569,15 +569,15 @@ mod linux_imp {
         on_issue: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
         let toggle_trigger = to_xdg_portal_preferred_trigger(toggle_spec)
-            .ok_or_else(|| PlatformError::Hotkey(format!("unsupported hotkey '{toggle_spec}'")))?;
+            .ok_or_else(|| PlatformError::hotkey(format!("unsupported hotkey '{toggle_spec}'")))?;
         let compact_trigger = to_xdg_portal_preferred_trigger(compact_spec)
-            .ok_or_else(|| PlatformError::Hotkey(format!("unsupported hotkey '{compact_spec}'")))?;
+            .ok_or_else(|| PlatformError::hotkey(format!("unsupported hotkey '{compact_spec}'")))?;
         let pause_trigger = to_xdg_portal_preferred_trigger(pause_spec)
-            .ok_or_else(|| PlatformError::Hotkey(format!("unsupported hotkey '{pause_spec}'")))?;
+            .ok_or_else(|| PlatformError::hotkey(format!("unsupported hotkey '{pause_spec}'")))?;
         let queue_pair = match queue_spec.map(str::trim).filter(|s| !s.is_empty()) {
             Some(q_spec) => {
                 let q_trigger = to_xdg_portal_preferred_trigger(q_spec).ok_or_else(|| {
-                    PlatformError::Hotkey(format!("unsupported hotkey '{q_spec}'"))
+                    PlatformError::hotkey(format!("unsupported hotkey '{q_spec}'"))
                 })?;
                 Some((q_spec.to_owned(), q_trigger))
             }
@@ -585,13 +585,13 @@ mod linux_imp {
         };
 
         if !has_live_dbus_session_bus() {
-            return Err(PlatformError::Unsupported(
+            return Err(PlatformError::unsupported(
                 "D-Bus session bus is unavailable".to_owned(),
             ));
         }
 
         let conn = Connection::session().map_err(|err| {
-            PlatformError::Unsupported(format!("D-Bus session unavailable: {err}"))
+            PlatformError::unsupported(format!("D-Bus session unavailable: {err}"))
         })?;
         let desktop_entry_changed = register_portal_app_id_best_effort(&conn);
         let portal_proxy = Proxy::new(
@@ -600,15 +600,15 @@ mod linux_imp {
             PORTAL_OBJECT_PATH,
             PORTAL_GLOBAL_SHORTCUTS_IFACE,
         )
-        .map_err(|err| PlatformError::Unsupported(format!("Portal proxy failed: {err}")))?;
+        .map_err(|err| PlatformError::unsupported(format!("Portal proxy failed: {err}")))?;
 
         let version: u32 = portal_proxy.get_property("version").map_err(|err| {
-            PlatformError::Unsupported(format!(
+            PlatformError::unsupported(format!(
                 "XDG Desktop Portal GlobalShortcuts unavailable on this compositor: {err}"
             ))
         })?;
         if version == 0 {
-            return Err(PlatformError::Unsupported(
+            return Err(PlatformError::unsupported(
                 "XDG Desktop Portal GlobalShortcuts reported version 0".to_owned(),
             ));
         }
@@ -655,7 +655,7 @@ mod linux_imp {
                 run_portal_session_worker(params);
             })
             .map_err(|err| {
-                PlatformError::Hotkey(format!("spawn Wayland portal hotkey worker failed: {err}"))
+                PlatformError::hotkey(format!("spawn Wayland portal hotkey worker failed: {err}"))
             })?;
 
         Ok(Box::new(PortalHotkeySubscription {

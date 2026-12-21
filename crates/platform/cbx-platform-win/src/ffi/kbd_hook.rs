@@ -510,12 +510,12 @@ impl LowLevelKeyboardHook {
                     }
                 }
             })
-            .map_err(|err| PlatformError::Hotkey(format!("spawn {label} thread failed: {err}")))?;
+            .map_err(|err| PlatformError::hotkey(format!("spawn {label} thread failed: {err}")))?;
 
         let thread_id = ready_rx
             .recv()
-            .map_err(|_| PlatformError::Hotkey(format!("{thread_name} thread exited before init")))?
-            .map_err(PlatformError::Hotkey)?;
+            .map_err(|_| PlatformError::hotkey(format!("{thread_name} thread exited before init")))?
+            .map_err(PlatformError::hotkey)?;
 
         Ok(Self {
             thread_id,
@@ -1129,7 +1129,7 @@ impl PowerAwareMessagePump {
                     state.teardown();
                 }
             })
-            .map_err(|err| PlatformError::Hotkey(format!("spawn {label} thread failed: {err}")))?;
+            .map_err(|err| PlatformError::hotkey(format!("spawn {label} thread failed: {err}")))?;
 
         match ready_rx.recv() {
             Ok(Ok((thread_id, meta))) => Ok((
@@ -1145,7 +1145,7 @@ impl PowerAwareMessagePump {
             }
             Err(_) => {
                 let _ = handle.join();
-                Err(PlatformError::Hotkey(format!(
+                Err(PlatformError::hotkey(format!(
                     "{thread_name} thread exited before init"
                 )))
             }
@@ -1414,7 +1414,7 @@ fn build_key_tap_inputs(key: SimulatedKey) -> [INPUT; 2] {
 pub(crate) fn send_native_paste_chord(shortcut: PasteShortcut) -> Result<(), PlatformError> {
     let inputs = build_paste_inputs_for_state(shortcut, sample_held_modifier_keys());
     if let Err(sent) = send_batch_recovering_on_partial(&inputs) {
-        return Err(PlatformError::InputSimulation(format!(
+        return Err(PlatformError::input_simulation(format!(
             "SendInput({shortcut:?}) injected {sent}/{} events",
             inputs.len()
         )));
@@ -1426,7 +1426,7 @@ pub(crate) fn send_native_paste_chord(shortcut: PasteShortcut) -> Result<(), Pla
 pub(crate) fn send_native_key_tap(key: SimulatedKey) -> Result<(), PlatformError> {
     let inputs = build_key_tap_inputs(key);
     if let Err(sent) = send_batch_recovering_on_partial(&inputs) {
-        return Err(PlatformError::InputSimulation(format!(
+        return Err(PlatformError::input_simulation(format!(
             "SendInput({key:?}) injected {sent}/{} events",
             inputs.len()
         )));

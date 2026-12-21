@@ -385,11 +385,11 @@ mod win_impl {
 
     fn build_brand_tray_icon() -> Result<Icon, PlatformError> {
         let decoded = image::load_from_memory(BRAND_TRAY_ICON_PNG)
-            .map_err(|err| PlatformError::Tray(format!("decode brand tray icon failed: {err}")))?
+            .map_err(|err| PlatformError::tray(format!("decode brand tray icon failed: {err}")))?
             .to_rgba8();
         let (width, height) = decoded.dimensions();
         Icon::from_rgba(decoded.into_raw(), width, height)
-            .map_err(|err| PlatformError::Tray(format!("build tray icon pixels failed: {err}")))
+            .map_err(|err| PlatformError::tray(format!("build tray icon pixels failed: {err}")))
     }
 
     fn build_native_tray_icon() -> Result<TrayIcon, PlatformError> {
@@ -399,7 +399,7 @@ mod win_impl {
             .with_tooltip(TRAY_APP_TITLE)
             .with_icon(icon)
             .build()
-            .map_err(|err| PlatformError::Tray(format!("create tray icon failed: {err}")))
+            .map_err(|err| PlatformError::tray(format!("create tray icon failed: {err}")))
     }
 
     fn recreate_hosted_tray_on_taskbar_created() {
@@ -598,15 +598,15 @@ mod win_impl {
                     });
                 })
                 .map_err(|err| {
-                    PlatformError::Tray(format!("spawn desktop lifecycle thread failed: {err}"))
+                    PlatformError::tray(format!("spawn desktop lifecycle thread failed: {err}"))
                 })?;
 
             let hwnd_raw = ready_rx
                 .recv()
                 .map_err(|_| {
-                    PlatformError::Tray("desktop lifecycle thread exited before init".to_owned())
+                    PlatformError::tray("desktop lifecycle thread exited before init".to_owned())
                 })?
-                .map_err(PlatformError::Tray)?;
+                .map_err(PlatformError::tray)?;
 
             Ok(Self {
                 hwnd_raw,
@@ -641,7 +641,7 @@ mod win_impl {
     pub(super) fn ensure_global_lifecycle_host() -> Result<Arc<WinLifecycleHost>, PlatformError> {
         let mut guard = GLOBAL_LIFECYCLE_HOST
             .lock()
-            .map_err(|_| PlatformError::Tray("lifecycle host mutex poisoned".to_owned()))?;
+            .map_err(|_| PlatformError::tray("lifecycle host mutex poisoned".to_owned()))?;
         if let Some(existing) = guard.as_ref() {
             // SAFETY: Read-only liveness check on the cached lifecycle host `HWND`.
             let alive = unsafe { IsWindow(Some(existing.hwnd())).as_bool() };
@@ -756,7 +756,7 @@ mod win_impl {
             return Ok(None);
         }
         if open_status != ERROR_SUCCESS {
-            return Err(PlatformError::Hotkey(format!(
+            return Err(PlatformError::hotkey(format!(
                 "open registry key HKCU\\{subkey} failed (Win32 error {})",
                 open_status.0
             )));
@@ -803,12 +803,12 @@ mod win_impl {
             if retry_status == ERROR_SUCCESS {
                 return Ok(Some(decode_reg_sz_utf16(&heap_units, retry_bytes)));
             }
-            return Err(PlatformError::Hotkey(format!(
+            return Err(PlatformError::hotkey(format!(
                 "read registry value DisabledHotkeys failed on retry (Win32 error {})",
                 retry_status.0
             )));
         }
-        Err(PlatformError::Hotkey(format!(
+        Err(PlatformError::hotkey(format!(
             "read registry value DisabledHotkeys failed (Win32 error {})",
             status.0
         )))
@@ -846,7 +846,7 @@ mod win_impl {
                     )
                 };
                 if create_status != ERROR_SUCCESS {
-                    return Err(PlatformError::Hotkey(format!(
+                    return Err(PlatformError::hotkey(format!(
                         "create or open registry key HKCU\\{subkey} failed (Win32 error {})",
                         create_status.0
                     )));
@@ -870,7 +870,7 @@ mod win_impl {
                     )
                 };
                 if set_status != ERROR_SUCCESS {
-                    return Err(PlatformError::Hotkey(format!(
+                    return Err(PlatformError::hotkey(format!(
                         "write registry value DisabledHotkeys failed (Win32 error {})",
                         set_status.0
                     )));
@@ -893,7 +893,7 @@ mod win_impl {
                     return Ok(());
                 }
                 if open_status != ERROR_SUCCESS {
-                    return Err(PlatformError::Hotkey(format!(
+                    return Err(PlatformError::hotkey(format!(
                         "open registry key HKCU\\{subkey} for delete failed (Win32 error {})",
                         open_status.0
                     )));
@@ -907,7 +907,7 @@ mod win_impl {
                 if del_status == ERROR_SUCCESS || del_status == ERROR_FILE_NOT_FOUND {
                     Ok(())
                 } else {
-                    Err(PlatformError::Hotkey(format!(
+                    Err(PlatformError::hotkey(format!(
                         "delete registry value DisabledHotkeys failed (Win32 error {})",
                         del_status.0
                     )))
@@ -982,7 +982,7 @@ mod win_impl {
         let host = ensure_global_lifecycle_host()?;
         let _op_guard = TRAY_OP_LOCK
             .lock()
-            .map_err(|_| PlatformError::Tray("tray operation mutex poisoned".to_owned()))?;
+            .map_err(|_| PlatformError::tray("tray operation mutex poisoned".to_owned()))?;
         if let Ok(mut err_slot) = LAST_TRAY_CREATE_ERROR.lock() {
             *err_slot = None;
         }
@@ -1002,7 +1002,7 @@ mod win_impl {
                 .ok()
                 .and_then(|mut g| g.take())
                 .unwrap_or_else(|| "create tray icon on lifecycle host failed".to_owned());
-            return Err(PlatformError::Tray(detail));
+            return Err(PlatformError::tray(detail));
         }
         let owns_dispatch = AtomicBool::new(TRAY_DISPATCH_SLOT.ensure_single_dispatcher());
         Ok(Box::new(WinTrayController {
@@ -1066,7 +1066,7 @@ impl DesktopBackend for WinDesktopBackend {
     }
 
     fn sync_launch_at_startup(&self, _enabled: bool) -> Result<(), PlatformError> {
-        Err(PlatformError::Unsupported(
+        Err(PlatformError::unsupported(
             "Windows desktop backend is unavailable on non-Windows targets".to_owned(),
         ))
     }
@@ -1079,7 +1079,7 @@ impl DesktopBackend for WinDesktopBackend {
         &self,
         _initial_labels: &NativeTrayLabels,
     ) -> Result<Box<dyn TrayController>, PlatformError> {
-        Err(PlatformError::Unsupported(
+        Err(PlatformError::unsupported(
             "Windows desktop backend is unavailable on non-Windows targets".to_owned(),
         ))
     }

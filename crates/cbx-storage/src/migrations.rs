@@ -217,7 +217,7 @@ fn table_exists(conn: &Connection, table_name: &str) -> Result<bool, StorageErro
             params![table_name],
             |row| row.get(0),
         )
-        .map_err(|err| StorageError::Database(format!("inspect table {table_name}: {err}")))?;
+        .map_err(|err| StorageError::database(format!("inspect table {table_name}: {err}")))?;
     Ok(exists != 0)
 }
 
@@ -228,11 +228,11 @@ pub fn migrate_history_db(
 ) -> Result<(), StorageError> {
     if !table_exists(conn, "clip_items")? {
         conn.execute_batch(HISTORY_SCHEMA_V4_FRESH).map_err(|err| {
-            StorageError::Database(format!("history schema v4 init failed: {err}"))
+            StorageError::database(format!("history schema v4 init failed: {err}"))
         })?;
         conn.execute_batch(CLIP_ITEMS_INDEXES_AND_TRIGGERS_V4)
             .map_err(|err| {
-                StorageError::Database(format!("history schema v4 triggers failed: {err}"))
+                StorageError::database(format!("history schema v4 triggers failed: {err}"))
             })?;
         ensure_v4_covering_indexes(conn)?;
         ensure_sync_group_clocks_table(conn)?;
@@ -240,7 +240,7 @@ pub fn migrate_history_db(
             "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', '4');",
         )
         .map_err(|err| {
-            StorageError::Database(format!("history schema v4 version stamp failed: {err}"))
+            StorageError::database(format!("history schema v4 version stamp failed: {err}"))
         })?;
         return Ok(());
     }
@@ -254,7 +254,7 @@ pub fn migrate_history_db(
     } else {
         conn.execute_batch(CLIP_ITEMS_INDEXES_AND_TRIGGERS_V4)
             .map_err(|err| {
-                StorageError::Database(format!("history schema v4 trigger refresh failed: {err}"))
+                StorageError::database(format!("history schema v4 trigger refresh failed: {err}"))
             })?;
         crate::history_maintenance::compact_pin_orders(conn)?;
         ensure_v4_covering_indexes(conn)?;
@@ -263,7 +263,7 @@ pub fn migrate_history_db(
             "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', '4');",
         )
         .map_err(|err| {
-            StorageError::Database(format!("history schema v4 version update failed: {err}"))
+            StorageError::database(format!("history schema v4 version update failed: {err}"))
         })?;
     }
 
@@ -279,7 +279,7 @@ fn ensure_sync_group_clocks_table(conn: &Connection) -> Result<(), StorageError>
         );",
     )
     .map_err(|err| {
-        StorageError::Database(format!("ensure sync_group_clocks table failed: {err}"))
+        StorageError::database(format!("ensure sync_group_clocks table failed: {err}"))
     })?;
 
     let checked: Option<String> = conn
@@ -289,7 +289,7 @@ fn ensure_sync_group_clocks_table(conn: &Connection) -> Result<(), StorageError>
             |r| r.get(0),
         )
         .optional()
-        .map_err(|err| StorageError::Database(format!("read group_hlc_backfill_checked: {err}")))?;
+        .map_err(|err| StorageError::database(format!("read group_hlc_backfill_checked: {err}")))?;
     if checked.as_deref() == Some("1") {
         return Ok(());
     }
@@ -304,13 +304,13 @@ fn ensure_sync_group_clocks_table(conn: &Connection) -> Result<(), StorageError>
             |r| r.get(0),
         )
         .map_err(|err| {
-            StorageError::Database(format!("check legacy remote sync cursors: {err}"))
+            StorageError::database(format!("check legacy remote sync cursors: {err}"))
         })?;
     let has_group_clocks: i64 = conn
         .query_row("SELECT EXISTS(SELECT 1 FROM sync_group_clocks)", [], |r| {
             r.get(0)
         })
-        .map_err(|err| StorageError::Database(format!("check sync_group_clocks rows: {err}")))?;
+        .map_err(|err| StorageError::database(format!("check sync_group_clocks rows: {err}")))?;
 
     if has_remote_cursors != 0 && has_group_clocks == 0 {
         conn.execute(
@@ -318,14 +318,14 @@ fn ensure_sync_group_clocks_table(conn: &Connection) -> Result<(), StorageError>
             [],
         )
         .map_err(|err| {
-            StorageError::Database(format!("mark sync_group_clock_replay_pending: {err}"))
+            StorageError::database(format!("mark sync_group_clock_replay_pending: {err}"))
         })?;
     }
     conn.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('group_hlc_backfill_checked', '1')",
         [],
     )
-    .map_err(|err| StorageError::Database(format!("mark group_hlc_backfill_checked: {err}")))?;
+    .map_err(|err| StorageError::database(format!("mark group_hlc_backfill_checked: {err}")))?;
     Ok(())
 }
 
@@ -333,12 +333,12 @@ fn read_clip_items_columns(conn: &Connection) -> Result<BTreeSet<String>, Storag
     let mut existing_cols = BTreeSet::new();
     let mut stmt = conn
         .prepare("PRAGMA table_info(clip_items)")
-        .map_err(|err| StorageError::Database(format!("inspect clip_items schema: {err}")))?;
+        .map_err(|err| StorageError::database(format!("inspect clip_items schema: {err}")))?;
     let rows = stmt
         .query_map([], |row| row.get::<_, String>(1))
-        .map_err(|err| StorageError::Database(format!("read clip_items columns: {err}")))?;
+        .map_err(|err| StorageError::database(format!("read clip_items columns: {err}")))?;
     for col in rows {
-        existing_cols.insert(col.map_err(|err| StorageError::Database(err.to_string()))?);
+        existing_cols.insert(col.map_err(|err| StorageError::database(err.to_string()))?);
     }
     Ok(existing_cols)
 }
@@ -369,7 +369,7 @@ fn migrate_history_v2(conn: &Connection) -> Result<(), StorageError> {
     for (col_name, ddl) in additions {
         if !existing_cols.contains(col_name) {
             conn.execute_batch(ddl).map_err(|err| {
-                StorageError::Database(format!("history migration v2 add {col_name} failed: {err}"))
+                StorageError::database(format!("history migration v2 add {col_name} failed: {err}"))
             })?;
         }
     }
@@ -390,7 +390,7 @@ fn migrate_history_v2(conn: &Connection) -> Result<(), StorageError> {
         "#,
     )
     .map_err(|err| {
-        StorageError::Database(format!("history migration v2 finalize failed: {err}"))
+        StorageError::database(format!("history migration v2 finalize failed: {err}"))
     })?;
 
     Ok(())
@@ -428,7 +428,7 @@ fn migrate_history_v3(conn: &Connection) -> Result<(), StorageError> {
     for (col_name, ddl) in additions {
         if !existing_cols.contains(col_name) {
             conn.execute_batch(ddl).map_err(|err| {
-                StorageError::Database(format!("history migration v3 add {col_name} failed: {err}"))
+                StorageError::database(format!("history migration v3 add {col_name} failed: {err}"))
             })?;
         }
     }
@@ -479,11 +479,11 @@ fn migrate_history_v3(conn: &Connection) -> Result<(), StorageError> {
         CREATE INDEX IF NOT EXISTS idx_sync_oplog_hlc ON sync_oplog(hlc_clock ASC);
         "#,
     )
-    .map_err(|err| StorageError::Database(format!("history migration v3 tables failed: {err}")))?;
+    .map_err(|err| StorageError::database(format!("history migration v3 tables failed: {err}")))?;
 
     conn.execute_batch("SAVEPOINT cbx_migrate_v3_backfill;")
         .map_err(|err| {
-            StorageError::Database(format!("begin migrate_v3 backfill savepoint: {err}"))
+            StorageError::database(format!("begin migrate_v3 backfill savepoint: {err}"))
         })?;
 
     let backfill_res = (|| -> Result<(), StorageError> {
@@ -495,7 +495,7 @@ fn migrate_history_v3(conn: &Connection) -> Result<(), StorageError> {
                      WHERE sync_uuid IS NULL OR sync_uuid = '' OR hlc_clock = ''",
                 )
                 .map_err(|err| {
-                    StorageError::Database(format!("prepare legacy sync_uuid scan: {err}"))
+                    StorageError::database(format!("prepare legacy sync_uuid scan: {err}"))
                 })?;
             let rows = stmt
                 .query_map([], |r| {
@@ -509,11 +509,11 @@ fn migrate_history_v3(conn: &Connection) -> Result<(), StorageError> {
                     ))
                 })
                 .map_err(|err| {
-                    StorageError::Database(format!("query legacy sync_uuid scan: {err}"))
+                    StorageError::database(format!("query legacy sync_uuid scan: {err}"))
                 })?;
             let mut out = Vec::new();
             for row in rows {
-                out.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+                out.push(row.map_err(|err| StorageError::database(err.to_string()))?);
             }
             out
         };
@@ -522,7 +522,7 @@ fn migrate_history_v3(conn: &Connection) -> Result<(), StorageError> {
             let mut upd = conn
                 .prepare("UPDATE clip_items SET sync_uuid = ?1, hlc_clock = ?2 WHERE id = ?3")
                 .map_err(|err| {
-                    StorageError::Database(format!("prepare legacy sync_uuid backfill: {err}"))
+                    StorageError::database(format!("prepare legacy sync_uuid backfill: {err}"))
                 })?;
             for (id, content_hash, created_at, updated_at, cur_uuid, cur_hlc) in legacy_rows {
                 let next_uuid = match cur_uuid.filter(|s| !s.is_empty()) {
@@ -537,7 +537,7 @@ fn migrate_history_v3(conn: &Connection) -> Result<(), StorageError> {
                 };
                 upd.execute(params![next_uuid, next_hlc, id])
                     .map_err(|err| {
-                        StorageError::Database(format!("backfill sync_uuid for {id}: {err}"))
+                        StorageError::database(format!("backfill sync_uuid for {id}: {err}"))
                     })?;
             }
         }
@@ -551,7 +551,7 @@ fn migrate_history_v3(conn: &Connection) -> Result<(), StorageError> {
              WHERE is_pinned != 0 OR pin_order IS NOT NULL",
             [],
         )
-        .map_err(|err| StorageError::Database(format!("backfill favorite_locks failed: {err}")))?;
+        .map_err(|err| StorageError::database(format!("backfill favorite_locks failed: {err}")))?;
 
         Ok(())
     })();
@@ -564,7 +564,7 @@ fn migrate_history_v3(conn: &Connection) -> Result<(), StorageError> {
     }
 
     conn.execute_batch("RELEASE SAVEPOINT cbx_migrate_v3_backfill;")
-        .map_err(|err| StorageError::Database(format!("release migrate_v3 savepoint: {err}")))?;
+        .map_err(|err| StorageError::database(format!("release migrate_v3 savepoint: {err}")))?;
 
     Ok(())
 }
@@ -742,7 +742,7 @@ fn migrate_history_v4(conn: &Connection, blobs: &dyn BlobStorePort) -> Result<()
                        )
                    )",
             )
-            .map_err(|err| StorageError::Database(format!("prepare v4 format backfill: {err}")))?;
+            .map_err(|err| StorageError::database(format!("prepare v4 format backfill: {err}")))?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(LegacyRow {
@@ -754,10 +754,10 @@ fn migrate_history_v4(conn: &Connection, blobs: &dyn BlobStorePort) -> Result<()
                     search_text: r.get(5)?,
                 })
             })
-            .map_err(|err| StorageError::Database(format!("query v4 format backfill: {err}")))?;
+            .map_err(|err| StorageError::database(format!("query v4 format backfill: {err}")))?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+            out.push(row.map_err(|err| StorageError::database(err.to_string()))?);
         }
         out
     };
@@ -769,7 +769,7 @@ fn migrate_history_v4(conn: &Connection, blobs: &dyn BlobStorePort) -> Result<()
                     item_id, tier, os_kind, format_name, inline_data, blob_hash, byte_size, sort_order
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )
-            .map_err(|err| StorageError::Database(format!("prepare v4 format insert: {err}")))?;
+            .map_err(|err| StorageError::database(format!("prepare v4 format insert: {err}")))?;
         for row in backfill_rows {
             let kind = ClipKind::parse(&row.kind_raw).unwrap_or(ClipKind::Text);
             let derived = backfill_formats_from_legacy_columns(
@@ -793,7 +793,7 @@ fn migrate_history_v4(conn: &Connection, blobs: &dyn BlobStorePort) -> Result<()
                         order as i64,
                     ])
                     .map_err(|err| {
-                        StorageError::Database(format!(
+                        StorageError::database(format!(
                             "backfill v4 format for clip {}: {err}",
                             row.id
                         ))
@@ -814,16 +814,16 @@ fn migrate_history_v4(conn: &Connection, blobs: &dyn BlobStorePort) -> Result<()
                    AND meta_json LIKE '%\"masked_preview\"%'",
             )
             .map_err(|err| {
-                StorageError::Database(format!("prepare v4 masked_preview scan: {err}"))
+                StorageError::database(format!("prepare v4 masked_preview scan: {err}"))
             })?;
         let rows = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .map_err(|err| {
-                StorageError::Database(format!("query v4 masked_preview scan: {err}"))
+                StorageError::database(format!("query v4 masked_preview scan: {err}"))
             })?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+            out.push(row.map_err(|err| StorageError::database(err.to_string()))?);
         }
         out
     };
@@ -832,7 +832,7 @@ fn migrate_history_v4(conn: &Connection, blobs: &dyn BlobStorePort) -> Result<()
         let mut upd = conn
             .prepare("UPDATE clip_items SET preview_text = ?1, meta_json = ?2 WHERE id = ?3")
             .map_err(|err| {
-                StorageError::Database(format!("prepare v4 masked_preview update: {err}"))
+                StorageError::database(format!("prepare v4 masked_preview update: {err}"))
             })?;
         for (id, preview_text, search_text, meta_json) in masked_rows {
             let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&meta_json) else {
@@ -862,7 +862,7 @@ fn migrate_history_v4(conn: &Connection, blobs: &dyn BlobStorePort) -> Result<()
             let next_meta = serde_json::Value::Object(std::mem::take(obj)).to_string();
             upd.execute(params![next_preview, next_meta, id])
                 .map_err(|err| {
-                    StorageError::Database(format!("update v4 masked_preview {id}: {err}"))
+                    StorageError::database(format!("update v4 masked_preview {id}: {err}"))
                 })?;
         }
     }
@@ -870,7 +870,7 @@ fn migrate_history_v4(conn: &Connection, blobs: &dyn BlobStorePort) -> Result<()
     // 3. Rebuild `clip_items` without `payload_inline` and `blob_ref`. `PRAGMA foreign_keys = OFF`
     //    must execute outside any active transaction in SQLite.
     conn.execute_batch("PRAGMA foreign_keys = OFF;")
-        .map_err(|err| StorageError::Database(format!("disable fk for v4 rebuild: {err}")))?;
+        .map_err(|err| StorageError::database(format!("disable fk for v4 rebuild: {err}")))?;
 
     let rebuild_res = (|| -> Result<(), StorageError> {
         conn.execute_batch(
@@ -938,16 +938,16 @@ fn migrate_history_v4(conn: &Connection, blobs: &dyn BlobStorePort) -> Result<()
             ALTER TABLE clip_items_v4 RENAME TO clip_items;
             "#,
         )
-        .map_err(|err| StorageError::Database(format!("v4 clip_items rebuild failed: {err}")))?;
+        .map_err(|err| StorageError::database(format!("v4 clip_items rebuild failed: {err}")))?;
 
         conn.execute_batch(CLIP_ITEMS_INDEXES_AND_TRIGGERS_V4)
-            .map_err(|err| StorageError::Database(format!("v4 restore triggers failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("v4 restore triggers failed: {err}")))?;
         conn.execute_batch(
             "INSERT INTO clip_items_fts(clip_items_fts) VALUES ('rebuild');
              INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', '4');
              COMMIT;",
         )
-        .map_err(|err| StorageError::Database(format!("v4 commit failed: {err}")))?;
+        .map_err(|err| StorageError::database(format!("v4 commit failed: {err}")))?;
         Ok(())
     })();
 
@@ -958,14 +958,14 @@ fn migrate_history_v4(conn: &Connection, blobs: &dyn BlobStorePort) -> Result<()
     }
 
     conn.execute_batch("PRAGMA foreign_keys = ON;")
-        .map_err(|err| StorageError::Database(format!("re-enable fk after v4 rebuild: {err}")))?;
+        .map_err(|err| StorageError::database(format!("re-enable fk after v4 rebuild: {err}")))?;
 
     let fk_violation: Option<String> = conn
         .query_row("PRAGMA foreign_key_check", [], |r| r.get::<_, String>(0))
         .optional()
-        .map_err(|err| StorageError::Database(format!("v4 foreign_key_check failed: {err}")))?;
+        .map_err(|err| StorageError::database(format!("v4 foreign_key_check failed: {err}")))?;
     if let Some(table) = fk_violation {
-        return Err(StorageError::Database(format!(
+        return Err(StorageError::database(format!(
             "v4 migration detected foreign key violation in table {table}"
         )));
     }
@@ -978,7 +978,7 @@ fn ensure_v4_covering_indexes(conn: &Connection) -> Result<(), StorageError> {
         "DROP INDEX IF EXISTS idx_items_pinned_updated;
          DROP INDEX IF EXISTS idx_items_blob_ref;",
     )
-    .map_err(|err| StorageError::Database(format!("drop obsolete legacy indexes: {err}")))?;
+    .map_err(|err| StorageError::database(format!("drop obsolete legacy indexes: {err}")))?;
     ensure_index_definition(
         conn,
         "idx_items_group_updated",
@@ -1037,7 +1037,7 @@ fn ensure_index_definition(
             |row| row.get(0),
         )
         .optional()
-        .map_err(|err| StorageError::Database(format!("inspect index {index_name}: {err}")))?;
+        .map_err(|err| StorageError::database(format!("inspect index {index_name}: {err}")))?;
 
     if existing_sql
         .as_deref()
@@ -1047,14 +1047,14 @@ fn ensure_index_definition(
     }
 
     conn.execute_batch(&format!("DROP INDEX IF EXISTS {index_name}; {create_sql};"))
-        .map_err(|err| StorageError::Database(format!("upgrade index {index_name}: {err}")))?;
+        .map_err(|err| StorageError::database(format!("upgrade index {index_name}: {err}")))?;
     Ok(())
 }
 
 /// Applies idempotent schema migrations for `vault.db` (v1 -> v2).
 pub fn migrate_vault_db(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(VAULT_SCHEMA_V1)
-        .map_err(|err| StorageError::Database(format!("vault migration v1 failed: {err}")))?;
+        .map_err(|err| StorageError::database(format!("vault migration v1 failed: {err}")))?;
     migrate_vault_v2(conn)
 }
 
@@ -1062,12 +1062,12 @@ fn migrate_vault_v2(conn: &Connection) -> Result<(), StorageError> {
     let mut existing_cols = BTreeSet::new();
     let mut stmt = conn
         .prepare("PRAGMA table_info(vault_entries)")
-        .map_err(|err| StorageError::Database(format!("inspect vault_entries schema: {err}")))?;
+        .map_err(|err| StorageError::database(format!("inspect vault_entries schema: {err}")))?;
     let rows = stmt
         .query_map([], |row| row.get::<_, String>(1))
-        .map_err(|err| StorageError::Database(format!("read vault_entries columns: {err}")))?;
+        .map_err(|err| StorageError::database(format!("read vault_entries columns: {err}")))?;
     for col in rows {
-        existing_cols.insert(col.map_err(|err| StorageError::Database(err.to_string()))?);
+        existing_cols.insert(col.map_err(|err| StorageError::database(err.to_string()))?);
     }
 
     let additions = [
@@ -1088,7 +1088,7 @@ fn migrate_vault_v2(conn: &Connection) -> Result<(), StorageError> {
     for (col_name, ddl) in additions {
         if !existing_cols.contains(col_name) {
             conn.execute_batch(ddl).map_err(|err| {
-                StorageError::Database(format!("vault migration v2 add {col_name} failed: {err}"))
+                StorageError::database(format!("vault migration v2 add {col_name} failed: {err}"))
             })?;
         }
     }
@@ -1100,7 +1100,7 @@ fn migrate_vault_v2(conn: &Connection) -> Result<(), StorageError> {
         INSERT OR REPLACE INTO vault_meta(key, value) VALUES ('version', '2');
         "#,
     )
-    .map_err(|err| StorageError::Database(format!("vault migration v2 finalize failed: {err}")))?;
+    .map_err(|err| StorageError::database(format!("vault migration v2 finalize failed: {err}")))?;
 
     Ok(())
 }

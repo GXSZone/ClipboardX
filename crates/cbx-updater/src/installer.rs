@@ -178,7 +178,7 @@ pub fn download_and_verify_release_with_progress(
         .to_ascii_lowercase()
         .starts_with("https://")
     {
-        return Err(UpdaterError::Network(
+        return Err(UpdaterError::network(
             "release download URL must use https://".to_owned(),
         ));
     }
@@ -187,7 +187,7 @@ pub fn download_and_verify_release_with_progress(
     let canonical = canonical_asset_signing_bytes(&info.version, platform_key, &info.sha256_hex);
     verify_ed25519_hex(public_key_hex, &canonical, &info.signature_hex)?;
 
-    fs::create_dir_all(staging_dir).map_err(|err| UpdaterError::Install(err.to_string()))?;
+    fs::create_dir_all(staging_dir).map_err(|err| UpdaterError::install(err.to_string()))?;
 
     let unverified_part = unique_part_path(staging_dir, &info.version);
     let verified_archive = unique_verified_archive_path(staging_dir, &info.version);
@@ -296,18 +296,18 @@ fn stage_verified_artifact(
     if platform_key.ends_with("-tarball") {
         let (primary_target, daemon_target) =
             crate::lifecycle::sibling_dual_binary_pair(current_exe).ok_or_else(|| {
-                UpdaterError::Install(
+                UpdaterError::install(
                     "cannot derive dual-binary filenames from current executable path".to_owned(),
                 )
             })?;
         let primary_name = primary_target
             .file_name()
             .and_then(|n| n.to_str())
-            .ok_or_else(|| UpdaterError::Install("missing primary binary name".to_owned()))?;
+            .ok_or_else(|| UpdaterError::install("missing primary binary name".to_owned()))?;
         let daemon_name = daemon_target
             .file_name()
             .and_then(|n| n.to_str())
-            .ok_or_else(|| UpdaterError::Install("missing daemon binary name".to_owned()))?;
+            .ok_or_else(|| UpdaterError::install("missing daemon binary name".to_owned()))?;
         let (staging_root, primary_binary, daemon_binary) =
             crate::dual_tar::stage_dual_binary_tarball(
                 artifact_path,
@@ -333,8 +333,8 @@ fn stage_verified_artifact(
     let executable_name = current_exe
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| UpdaterError::Install("missing current executable name".to_owned()))?;
-    fs::create_dir_all(staging_dir).map_err(|err| UpdaterError::Install(err.to_string()))?;
+        .ok_or_else(|| UpdaterError::install("missing current executable name".to_owned()))?;
+    fs::create_dir_all(staging_dir).map_err(|err| UpdaterError::install(err.to_string()))?;
 
     let is_zip = is_zip_archive(artifact_path)?;
     let is_win_msi = platform_key.starts_with("windows-")
@@ -352,7 +352,7 @@ fn stage_verified_artifact(
         extract_binary_from_zip(artifact_path, executable_name, &staged_binary)?;
     } else {
         fs::copy(artifact_path, &staged_binary)
-            .map_err(|err| UpdaterError::Install(err.to_string()))?;
+            .map_err(|err| UpdaterError::install(err.to_string()))?;
     }
 
     if !is_win_msi {
@@ -376,16 +376,16 @@ pub fn apply_atomic_binary_replacement(
     target_binary: &Path,
 ) -> Result<PathBuf, UpdaterError> {
     let meta = fs::metadata(staged_binary)
-        .map_err(|err| UpdaterError::Install(format!("staged binary inaccessible: {err}")))?;
+        .map_err(|err| UpdaterError::install(format!("staged binary inaccessible: {err}")))?;
     if meta.len() == 0 {
-        return Err(UpdaterError::Install("staged binary is empty".to_owned()));
+        return Err(UpdaterError::install("staged binary is empty".to_owned()));
     }
     let target_is_msi = target_binary
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("msi"));
     if !target_is_msi && has_msi_ole2_magic(staged_binary) {
-        return Err(UpdaterError::Install(
+        return Err(UpdaterError::install(
             "refusing to overwrite executable binary with an MSI installer package".to_owned(),
         ));
     }
@@ -449,7 +449,7 @@ fn apply_atomic_binary_replacement_with_ops(
     let had_target = target_exists();
     if had_target {
         stage_backup(target_binary, backup_path).map_err(|err| {
-            UpdaterError::Install(format!(
+            UpdaterError::install(format!(
                 "cannot move current executable aside (check folder write permissions): {err}"
             ))
         })?;
@@ -458,16 +458,16 @@ fn apply_atomic_binary_replacement_with_ops(
     if let Err(err) = install_replacement(staged_binary, target_binary, original_mode) {
         if had_target {
             return match restore_backup(backup_path, target_binary) {
-                Ok(()) => Err(UpdaterError::Install(format!(
+                Ok(()) => Err(UpdaterError::install(format!(
                     "failed to install updated binary (restored previous executable): {err}"
                 ))),
-                Err(rb_err) => Err(UpdaterError::Install(format!(
+                Err(rb_err) => Err(UpdaterError::install(format!(
                     "failed to install updated binary ({err}); rollback from {} also failed ({rb_err}) — previous executable remains at backup path",
                     backup_path.display()
                 ))),
             };
         }
-        return Err(UpdaterError::Install(format!(
+        return Err(UpdaterError::install(format!(
             "failed to install updated binary: {err}"
         )));
     }
@@ -684,7 +684,7 @@ fn stream_download_and_verify_sha256_with_limit<R: Read>(
         && len > max_bytes
     {
         let _ = fs::remove_file(unverified_part_path);
-        return Err(UpdaterError::Network(format!(
+        return Err(UpdaterError::network(format!(
             "release archive size ({len} bytes) exceeds maximum allowed limit ({max_bytes} bytes)"
         )));
     }
@@ -692,7 +692,7 @@ fn stream_download_and_verify_sha256_with_limit<R: Read>(
     let _ = fs::remove_file(unverified_part_path);
     let _ = fs::remove_file(verified_output_path);
     let mut out =
-        File::create(unverified_part_path).map_err(|err| UpdaterError::Install(err.to_string()))?;
+        File::create(unverified_part_path).map_err(|err| UpdaterError::install(err.to_string()))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 16 * 1024];
     let mut downloaded = 0u64;
@@ -703,7 +703,7 @@ fn stream_download_and_verify_sha256_with_limit<R: Read>(
             Err(err) => {
                 drop(out);
                 let _ = fs::remove_file(unverified_part_path);
-                return Err(UpdaterError::Network(err.to_string()));
+                return Err(UpdaterError::network(err.to_string()));
             }
         };
         if read == 0 {
@@ -713,7 +713,7 @@ fn stream_download_and_verify_sha256_with_limit<R: Read>(
         if next_downloaded > max_bytes {
             drop(out);
             let _ = fs::remove_file(unverified_part_path);
-            return Err(UpdaterError::Network(format!(
+            return Err(UpdaterError::network(format!(
                 "release archive download exceeded maximum allowed limit ({max_bytes} bytes)"
             )));
         }
@@ -721,7 +721,7 @@ fn stream_download_and_verify_sha256_with_limit<R: Read>(
         if let Err(err) = out.write_all(&buf[..read]) {
             drop(out);
             let _ = fs::remove_file(unverified_part_path);
-            return Err(UpdaterError::Install(err.to_string()));
+            return Err(UpdaterError::install(err.to_string()));
         }
         downloaded = next_downloaded;
         on_progress(downloaded, declared_content_length);
@@ -730,7 +730,7 @@ fn stream_download_and_verify_sha256_with_limit<R: Read>(
     if let Err(err) = out.flush().and_then(|()| out.sync_all()) {
         drop(out);
         let _ = fs::remove_file(unverified_part_path);
-        return Err(UpdaterError::Install(err.to_string()));
+        return Err(UpdaterError::install(err.to_string()));
     }
     drop(out);
 
@@ -742,7 +742,7 @@ fn stream_download_and_verify_sha256_with_limit<R: Read>(
 
     if let Err(err) = fs::rename(unverified_part_path, verified_output_path) {
         let _ = fs::remove_file(unverified_part_path);
-        return Err(UpdaterError::Install(err.to_string()));
+        return Err(UpdaterError::install(err.to_string()));
     }
     Ok(downloaded)
 }
@@ -813,13 +813,13 @@ pub(crate) fn existing_unix_mode(path: &Path) -> Option<u32> {
 }
 
 fn compute_file_sha256(path: &Path) -> Result<String, UpdaterError> {
-    let mut file = File::open(path).map_err(|err| UpdaterError::Install(err.to_string()))?;
+    let mut file = File::open(path).map_err(|err| UpdaterError::install(err.to_string()))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 16 * 1024];
     loop {
         let n = file
             .read(&mut buf)
-            .map_err(|err| UpdaterError::Install(err.to_string()))?;
+            .map_err(|err| UpdaterError::install(err.to_string()))?;
         if n == 0 {
             break;
         }
@@ -829,11 +829,11 @@ fn compute_file_sha256(path: &Path) -> Result<String, UpdaterError> {
 }
 
 fn is_zip_archive(path: &Path) -> Result<bool, UpdaterError> {
-    let mut file = File::open(path).map_err(|err| UpdaterError::Install(err.to_string()))?;
+    let mut file = File::open(path).map_err(|err| UpdaterError::install(err.to_string()))?;
     let mut magic = [0u8; 4];
     let n = file
         .read(&mut magic)
-        .map_err(|err| UpdaterError::Install(err.to_string()))?;
+        .map_err(|err| UpdaterError::install(err.to_string()))?;
     Ok(n == 4 && &magic == b"PK\x03\x04")
 }
 
@@ -856,9 +856,9 @@ fn extract_binary_from_zip_with_limit(
     dest_path: &Path,
     max_bytes: u64,
 ) -> Result<(), UpdaterError> {
-    let file = File::open(zip_path).map_err(|err| UpdaterError::Install(err.to_string()))?;
+    let file = File::open(zip_path).map_err(|err| UpdaterError::install(err.to_string()))?;
     let mut archive =
-        ZipArchive::new(file).map_err(|err| UpdaterError::Install(err.to_string()))?;
+        ZipArchive::new(file).map_err(|err| UpdaterError::install(err.to_string()))?;
 
     let target_lower = executable_name.to_ascii_lowercase();
     let mut fallback_idx: Option<usize> = None;
@@ -867,7 +867,7 @@ fn extract_binary_from_zip_with_limit(
     for idx in 0..archive.len() {
         let entry = archive
             .by_index(idx)
-            .map_err(|err| UpdaterError::Install(err.to_string()))?;
+            .map_err(|err| UpdaterError::install(err.to_string()))?;
         if entry.is_dir() {
             continue;
         }
@@ -894,29 +894,29 @@ fn extract_binary_from_zip_with_limit(
     if let Some(idx) = selected_idx.or(fallback_idx) {
         let entry = archive
             .by_index(idx)
-            .map_err(|err| UpdaterError::Install(err.to_string()))?;
+            .map_err(|err| UpdaterError::install(err.to_string()))?;
         let mut limited = entry.take(max_bytes.saturating_add(1));
         let mut out =
-            File::create(dest_path).map_err(|err| UpdaterError::Install(err.to_string()))?;
+            File::create(dest_path).map_err(|err| UpdaterError::install(err.to_string()))?;
         let copy_res =
             std::io::copy(&mut limited, &mut out).and_then(|copied| out.flush().map(|()| copied));
         drop(out);
         return match copy_res {
             Ok(copied) if copied > max_bytes => {
                 let _ = fs::remove_file(dest_path);
-                Err(UpdaterError::Install(format!(
+                Err(UpdaterError::install(format!(
                     "extracted executable exceeds maximum allowed limit ({max_bytes} bytes)"
                 )))
             }
             Ok(_) => Ok(()),
             Err(err) => {
                 let _ = fs::remove_file(dest_path);
-                Err(UpdaterError::Install(err.to_string()))
+                Err(UpdaterError::install(err.to_string()))
             }
         };
     }
 
-    Err(UpdaterError::Install(format!(
+    Err(UpdaterError::install(format!(
         "executable '{executable_name}' not found inside release archive"
     )))
 }
@@ -932,7 +932,7 @@ pub(crate) fn ensure_executable_permissions(
             .map(|m| (m & 0o0777) | 0o700)
             .unwrap_or(0o755);
         let perms = fs::Permissions::from_mode(mode);
-        fs::set_permissions(path, perms).map_err(|err| UpdaterError::Install(err.to_string()))?;
+        fs::set_permissions(path, perms).map_err(|err| UpdaterError::install(err.to_string()))?;
     }
     #[cfg(not(unix))]
     {
@@ -1356,7 +1356,7 @@ mod tests {
             &backup,
             Some(0o755),
             || target.exists(),
-            |_, _| Err(UpdaterError::Install("simulated chmod EPERM".to_owned())),
+            |_, _| Err(UpdaterError::install("simulated chmod EPERM".to_owned())),
             |from, to| fs::rename(from, to),
             |from, to, _| fs::rename(from, to),
             |from, to| fs::rename(from, to),
@@ -1448,7 +1448,7 @@ mod tests {
                             || target.exists(),
                             |_, _| {
                                 if fail_perm {
-                                    Err(UpdaterError::Install("chmod err".to_owned()))
+                                    Err(UpdaterError::install("chmod err".to_owned()))
                                 } else {
                                     Ok(())
                                 }

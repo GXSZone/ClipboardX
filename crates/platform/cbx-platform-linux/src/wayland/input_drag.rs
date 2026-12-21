@@ -158,7 +158,7 @@ impl InputBackend for LinuxWaylandInputBackend {
             );
         }
         let _ = shortcut;
-        Some(Err(PlatformError::Unsupported(
+        Some(Err(PlatformError::unsupported(
             "Wayland compositor blocks unauthorized global synthetic paste".to_owned(),
         )))
     }
@@ -170,7 +170,7 @@ impl InputBackend for LinuxWaylandInputBackend {
             return Some(crate::ffi::portal_remote_desktop::send_wayland_portal_eis_steps(&steps));
         }
         let _ = key;
-        Some(Err(PlatformError::Unsupported(
+        Some(Err(PlatformError::unsupported(
             "Wayland compositor blocks unauthorized global synthetic key taps".to_owned(),
         )))
     }
@@ -204,8 +204,8 @@ impl InputBackend for LinuxWaylandInputBackend {
                 Arc::clone(&on_issue),
             ) {
                 Ok(sub) => return Ok(sub),
-                Err(PlatformError::Hotkey(err)) => return Err(PlatformError::Hotkey(err)),
-                Err(PlatformError::Unsupported(_)) => {}
+                Err(PlatformError::hotkey(err)) => return Err(PlatformError::hotkey(err)),
+                Err(PlatformError::unsupported(_)) => {}
                 Err(other) => return Err(other),
             }
         }
@@ -217,7 +217,7 @@ impl InputBackend for LinuxWaylandInputBackend {
             shortcut,
             reason: reason.clone(),
         });
-        Err(PlatformError::Unsupported(reason))
+        Err(PlatformError::unsupported(reason))
     }
 }
 

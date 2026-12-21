@@ -256,12 +256,12 @@ impl ClipboardBackend for MacosClipboardBackend {
                 NativeClipboardProbe::Ready { .. } | NativeClipboardProbe::ConfidentialBlocked => {
                     Ok(None)
                 }
-                NativeClipboardProbe::Busy(err) => Err(PlatformError::Clipboard(err)),
+                NativeClipboardProbe::Busy(err) => Err(PlatformError::clipboard(err)),
             }
         }
         #[cfg(not(target_os = "macos"))]
         {
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "macOS pasteboard backend is unavailable on non-macOS targets".to_owned(),
             ))
         }
@@ -291,12 +291,12 @@ impl ClipboardBackend for MacosClipboardBackend {
                 NativeClipboardProbe::Ready { .. } | NativeClipboardProbe::ConfidentialBlocked => {
                     Ok(None)
                 }
-                NativeClipboardProbe::Busy(err) => Err(PlatformError::Clipboard(err)),
+                NativeClipboardProbe::Busy(err) => Err(PlatformError::clipboard(err)),
             }
         }
         #[cfg(not(target_os = "macos"))]
         {
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "macOS pasteboard backend is unavailable on non-macOS targets".to_owned(),
             ))
         }
@@ -316,7 +316,7 @@ impl ClipboardBackend for MacosClipboardBackend {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (payload, suppressor);
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "macOS pasteboard backend is unavailable on non-macOS targets".to_owned(),
             ))
         }
@@ -336,7 +336,7 @@ impl ClipboardBackend for MacosClipboardBackend {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (batch, suppressor);
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "macOS pasteboard backend is unavailable on non-macOS targets".to_owned(),
             ))
         }
@@ -350,7 +350,7 @@ impl ClipboardBackend for MacosClipboardBackend {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = suppressor;
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "macOS pasteboard backend is unavailable on non-macOS targets".to_owned(),
             ))
         }
@@ -413,7 +413,7 @@ impl ClipboardBackend for MacosClipboardBackend {
                     }
                 })
                 .map_err(|err| {
-                    PlatformError::Clipboard(format!(
+                    PlatformError::clipboard(format!(
                         "spawn macOS pasteboard watcher failed: {err}"
                     ))
                 })?;
@@ -426,7 +426,7 @@ impl ClipboardBackend for MacosClipboardBackend {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (gate, suppressor, foreground_probe, on_event);
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "macOS pasteboard watcher is unavailable on non-macOS targets".to_owned(),
             ))
         }

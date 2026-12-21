@@ -70,24 +70,24 @@ pub fn verify_ocr_manifest_ed25519_hex(
     signature_hex: &str,
 ) -> Result<(), OcrError> {
     let key_bytes = hex::decode(verifying_key_hex.trim()).map_err(|_| {
-        OcrError::PluginInvalid("invalid OCR manifest verifying key hex".to_owned())
+        OcrError::plugin_invalid("invalid OCR manifest verifying key hex".to_owned())
     })?;
     let key_array: [u8; 32] = key_bytes.try_into().map_err(|_| {
-        OcrError::PluginInvalid("OCR manifest verifying key must be 32 bytes".to_owned())
+        OcrError::plugin_invalid("OCR manifest verifying key must be 32 bytes".to_owned())
     })?;
     let verifying_key = VerifyingKey::from_bytes(&key_array).map_err(|_| {
-        OcrError::PluginInvalid("malformed Ed25519 OCR manifest public key".to_owned())
+        OcrError::plugin_invalid("malformed Ed25519 OCR manifest public key".to_owned())
     })?;
 
     let sig_bytes = hex::decode(signature_hex.trim())
-        .map_err(|_| OcrError::PluginInvalid("invalid OCR manifest signature hex".to_owned()))?;
+        .map_err(|_| OcrError::plugin_invalid("invalid OCR manifest signature hex".to_owned()))?;
     let sig_array: [u8; 64] = sig_bytes.try_into().map_err(|_| {
-        OcrError::PluginInvalid("OCR manifest Ed25519 signature must be 64 bytes".to_owned())
+        OcrError::plugin_invalid("OCR manifest Ed25519 signature must be 64 bytes".to_owned())
     })?;
     let signature = Signature::from_bytes(&sig_array);
 
     verifying_key.verify(message, &signature).map_err(|_| {
-        OcrError::PluginInvalid("OCR plugin manifest Ed25519 signature mismatch".to_owned())
+        OcrError::plugin_invalid("OCR plugin manifest Ed25519 signature mismatch".to_owned())
     })
 }
 
@@ -110,8 +110,9 @@ pub(crate) fn parse_and_verify_manifest_asset(
     require_signature: bool,
     enforce_https_asset: bool,
 ) -> Result<VerifiedManifestAsset, OcrError> {
-    let manifest_json: serde_json::Value = serde_json::from_slice(raw)
-        .map_err(|err| OcrError::PluginInvalid(format!("invalid rapidocr manifest JSON: {err}")))?;
+    let manifest_json: serde_json::Value = serde_json::from_slice(raw).map_err(|err| {
+        OcrError::plugin_invalid(format!("invalid rapidocr manifest JSON: {err}"))
+    })?;
     let plugin_id = manifest_json
         .get("id")
         .and_then(serde_json::Value::as_str)
@@ -125,19 +126,19 @@ pub(crate) fn parse_and_verify_manifest_asset(
         .get("platforms")
         .and_then(|p| p.get(target_key))
         .ok_or_else(|| {
-            OcrError::PluginInvalid(format!("no rapidocr package for platform {target_key}"))
+            OcrError::plugin_invalid(format!("no rapidocr package for platform {target_key}"))
         })?;
     let url = asset
         .get("url")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| OcrError::PluginInvalid("manifest missing asset url".to_owned()))?;
+        .ok_or_else(|| OcrError::plugin_invalid("manifest missing asset url".to_owned()))?;
     if enforce_https_asset {
         validate_https_url(url, "remote OCR plugin asset")?;
     }
     let sha256 = asset
         .get("sha256")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| OcrError::PluginInvalid("manifest missing asset sha256".to_owned()))?;
+        .ok_or_else(|| OcrError::plugin_invalid("manifest missing asset sha256".to_owned()))?;
     validate_sha256_hex(sha256)?;
 
     let sig_opt = asset
@@ -148,7 +149,9 @@ pub(crate) fn parse_and_verify_manifest_asset(
 
     if require_signature || sig_opt.is_some() {
         let signature_hex = sig_opt.ok_or_else(|| {
-            OcrError::PluginInvalid("signed OCR manifest is missing asset signature_hex".to_owned())
+            OcrError::plugin_invalid(
+                "signed OCR manifest is missing asset signature_hex".to_owned(),
+            )
         })?;
         let key_hex = verifying_key_hex.unwrap_or(DEFAULT_OCR_MANIFEST_PUBLIC_KEY_HEX);
         let msg = canonical_ocr_plugin_signing_bytes(plugin_id, version, target_key, sha256);
@@ -166,7 +169,7 @@ pub(crate) fn parse_and_verify_manifest_asset(
 pub(crate) fn validate_https_url<'a>(url: &'a str, context: &str) -> Result<&'a str, OcrError> {
     let trimmed = url.trim();
     if !trimmed.to_ascii_lowercase().starts_with("https://") {
-        return Err(OcrError::PluginInvalid(format!(
+        return Err(OcrError::plugin_invalid(format!(
             "{context} requires https:// URL"
         )));
     }
@@ -177,7 +180,7 @@ pub(crate) fn validate_https_url<'a>(url: &'a str, context: &str) -> Result<&'a 
 pub(crate) fn validate_sha256_hex(expected_sha256: &str) -> Result<&str, OcrError> {
     let expected = expected_sha256.trim();
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(OcrError::PluginInvalid(
+        return Err(OcrError::plugin_invalid(
             "remote plugin installation requires a valid 64-char SHA-256 checksum".to_owned(),
         ));
     }
@@ -217,7 +220,7 @@ pub(crate) fn resolve_rapidocr_download_sources(
 pub(crate) fn verify_archive_magic_or_remove(archive_path: &Path) -> Result<(), OcrError> {
     if !(is_7z_archive(archive_path)? || is_zip_archive(archive_path)?) {
         let _ = fs::remove_file(archive_path);
-        return Err(OcrError::PluginInvalid(
+        return Err(OcrError::plugin_invalid(
             "unexpected non-archive response after download".to_owned(),
         ));
     }
@@ -238,13 +241,13 @@ pub(crate) fn verify_downloaded_rapidocr_archive(
 
 pub(crate) fn read_file_with_limit(path: &Path, max_bytes: u64) -> Result<Vec<u8>, OcrError> {
     let file = File::open(path)
-        .map_err(|err| OcrError::PluginInvalid(format!("open file failed: {err}")))?;
+        .map_err(|err| OcrError::plugin_invalid(format!("open file failed: {err}")))?;
     let mut raw = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut raw)
-        .map_err(|err| OcrError::PluginInvalid(format!("read file failed: {err}")))?;
+        .map_err(|err| OcrError::plugin_invalid(format!("read file failed: {err}")))?;
     if raw.len() as u64 > max_bytes {
-        return Err(OcrError::PluginInvalid(format!(
+        return Err(OcrError::plugin_invalid(format!(
             "file exceeds maximum size ({max_bytes} bytes)"
         )));
     }
@@ -254,12 +257,12 @@ pub(crate) fn read_file_with_limit(path: &Path, max_bytes: u64) -> Result<Vec<u8
 /// Streams `path` through SHA-256 and returns the lowercase hexadecimal digest.
 pub fn compute_file_sha256_hex(path: &Path) -> Result<String, OcrError> {
     let mut file = File::open(path)
-        .map_err(|err| OcrError::PluginInvalid(format!("open file for sha256 failed: {err}")))?;
+        .map_err(|err| OcrError::plugin_invalid(format!("open file for sha256 failed: {err}")))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 8192];
     loop {
         let n = file.read(&mut buf).map_err(|err| {
-            OcrError::PluginInvalid(format!("read file for sha256 failed: {err}"))
+            OcrError::plugin_invalid(format!("read file for sha256 failed: {err}"))
         })?;
         if n == 0 {
             break;
@@ -272,7 +275,7 @@ pub fn compute_file_sha256_hex(path: &Path) -> Result<String, OcrError> {
 pub(crate) fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(), OcrError> {
     let actual = compute_file_sha256_hex(path)?;
     if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
-        return Err(OcrError::PluginInvalid(format!(
+        return Err(OcrError::plugin_invalid(format!(
             "SHA-256 mismatch: expected {}, got {actual}",
             expected_hex.trim()
         )));
@@ -296,7 +299,7 @@ pub(crate) fn validate_plugin_id(id: &str) -> Result<(), OcrError> {
         && !id.ends_with('.')
         && !is_windows_reserved_device_name(id);
     if !valid {
-        return Err(OcrError::PluginInvalid(format!("invalid plugin id: {id}")));
+        return Err(OcrError::plugin_invalid(format!("invalid plugin id: {id}")));
     }
     Ok(())
 }
@@ -434,11 +437,11 @@ pub(crate) fn stream_download_to_file(
 
 fn read_magic_header(path: &Path) -> Result<[u8; 6], OcrError> {
     let mut f = File::open(path)
-        .map_err(|err| OcrError::PluginInvalid(format!("open archive header failed: {err}")))?;
+        .map_err(|err| OcrError::plugin_invalid(format!("open archive header failed: {err}")))?;
     let mut header = [0u8; 6];
     let n = f
         .read(&mut header)
-        .map_err(|err| OcrError::PluginInvalid(format!("read archive header failed: {err}")))?;
+        .map_err(|err| OcrError::plugin_invalid(format!("read archive header failed: {err}")))?;
     if n < 4 {
         return Ok([0u8; 6]);
     }
@@ -510,23 +513,23 @@ fn replace_plugin_dir_with_ops(
             let _ = remove_dir(backup_dir);
         }
         rename_dir(target_dir, backup_dir).map_err(|err| {
-            OcrError::PluginInvalid(format!("stage backup of existing plugin failed: {err}"))
+            OcrError::plugin_invalid(format!("stage backup of existing plugin failed: {err}"))
         })?;
     }
 
     if let Err(err) = rename_dir(staged_dir, target_dir) {
         if had_existing {
             return match rename_dir(backup_dir, target_dir) {
-                Ok(()) => Err(OcrError::PluginInvalid(format!(
+                Ok(()) => Err(OcrError::plugin_invalid(format!(
                     "finalize plugin install failed (restored previous plugin): {err}"
                 ))),
-                Err(rb_err) => Err(OcrError::PluginInvalid(format!(
+                Err(rb_err) => Err(OcrError::plugin_invalid(format!(
                     "finalize plugin install failed ({err}); rollback from {} also failed ({rb_err}) — previous plugin remains at backup path",
                     backup_dir.display()
                 ))),
             };
         }
-        return Err(OcrError::PluginInvalid(format!(
+        return Err(OcrError::plugin_invalid(format!(
             "finalize plugin install failed: {err}"
         )));
     }

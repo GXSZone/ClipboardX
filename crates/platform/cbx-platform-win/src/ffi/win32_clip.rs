@@ -499,14 +499,14 @@ pub(crate) unsafe fn set_clipboard_bytes_unlocked(
     bytes: &[u8],
 ) -> Result<(), PlatformError> {
     if format_id == 0 {
-        return Err(PlatformError::Clipboard(
+        return Err(PlatformError::clipboard(
             "invalid zero Win32 clipboard format ID".to_owned(),
         ));
     }
     // SAFETY: Allocates moveable global heap block sized to `bytes.len().max(1)`.
     let hglobal = unsafe {
         GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len().max(1))
-            .map_err(|err| PlatformError::Clipboard(format!("GlobalAlloc failed: {err}")))?
+            .map_err(|err| PlatformError::clipboard(format!("GlobalAlloc failed: {err}")))?
     };
     // SAFETY: Locks newly allocated `hglobal` to copy `bytes`.
     let locked = unsafe { GlobalLock(hglobal) };
@@ -515,7 +515,7 @@ pub(crate) unsafe fn set_clipboard_bytes_unlocked(
         unsafe {
             let _ = GlobalFree(Some(hglobal));
         }
-        return Err(PlatformError::Clipboard(
+        return Err(PlatformError::clipboard(
             "GlobalLock returned null".to_owned(),
         ));
     }
@@ -537,7 +537,7 @@ pub(crate) unsafe fn set_clipboard_bytes_unlocked(
         unsafe {
             let _ = GlobalFree(Some(hglobal));
         }
-        return Err(PlatformError::Clipboard(format!(
+        return Err(PlatformError::clipboard(format!(
             "SetClipboardData({format_id}) failed: {err}"
         )));
     }
@@ -562,7 +562,7 @@ pub(crate) unsafe fn write_confidential_markers_unlocked() -> Result<(), Platfor
             .map(|&(_, id)| id)
             .unwrap_or_else(|| register_format_id(marker.format_name));
         if fmt_id == 0 {
-            return Err(PlatformError::Clipboard(format!(
+            return Err(PlatformError::clipboard(format!(
                 "register Win32 privacy format `{}` failed",
                 marker.format_name
             )));

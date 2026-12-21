@@ -548,12 +548,12 @@ impl CoreEngine {
     pub fn verify_hot_index_matches_sqlite(&self) -> Result<(), ClipboardXError> {
         self.hot_index
             .validate_invariants()
-            .map_err(ClipboardXError::Validation)?;
+            .map_err(ClipboardXError::validation)?;
 
         let clips = self.store.clips();
         let db_total = clips.total_count()?;
         if self.hot_index.total_db_count() != db_total {
-            return Err(ClipboardXError::Validation(format!(
+            return Err(ClipboardXError::validation(format!(
                 "HotIndex total_db_count ({}) diverges from SQLite active count ({db_total})",
                 self.hot_index.total_db_count()
             )));
@@ -561,7 +561,7 @@ impl CoreEngine {
 
         for hot_sum in self.hot_index.resident_summaries() {
             let db_item = clips.get_item(hot_sum.id).map_err(|_| {
-                ClipboardXError::Validation(format!(
+                ClipboardXError::validation(format!(
                     "HotIndex resident {:?} missing or non-active in SQLite",
                     hot_sum.id
                 ))
@@ -574,7 +574,7 @@ impl CoreEngine {
                 || hot_sum.derived_text != db_sum.derived_text
                 || hot_sum.tags != db_sum.tags
             {
-                return Err(ClipboardXError::Validation(format!(
+                return Err(ClipboardXError::validation(format!(
                     "HotIndex resident {:?} metadata drift vs SQLite: hot=(favorite={}, pin_order={:?}, group={:?}, alias={:?}, derived={:?}, tags={:?}) vs db=(favorite={}, pin_order={:?}, group={:?}, alias={:?}, derived={:?}, tags={:?})",
                     hot_sum.id,
                     hot_sum.is_favorite,
@@ -596,12 +596,12 @@ impl CoreEngine {
         for (idx, pinned_id) in clips.list_pinned_ids()?.into_iter().enumerate() {
             let expected_order = Some((idx + 1) as i64);
             let Some(hot_sum) = self.hot_index.get_summary(pinned_id) else {
-                return Err(ClipboardXError::Validation(format!(
+                return Err(ClipboardXError::validation(format!(
                     "SQLite top-pinned item {pinned_id:?} missing from HotIndex"
                 )));
             };
             if hot_sum.pin_order != expected_order {
-                return Err(ClipboardXError::Validation(format!(
+                return Err(ClipboardXError::validation(format!(
                     "SQLite top-pinned item {pinned_id:?} has order {:?} in HotIndex, expected {expected_order:?}",
                     hot_sum.pin_order
                 )));

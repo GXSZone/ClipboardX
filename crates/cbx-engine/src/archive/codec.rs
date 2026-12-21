@@ -223,9 +223,9 @@ pub(super) fn read_zip_entry_bounded<R: Read>(
     entry
         .take(limit)
         .read_to_end(&mut raw)
-        .map_err(|err| ArchiveError::Io(format!("read {entry_name} failed: {err}")))?;
+        .map_err(|err| ArchiveError::io(format!("read {entry_name} failed: {err}")))?;
     if raw.len() as u64 > max_bytes {
-        return Err(ArchiveError::InvalidFormat(format!(
+        return Err(ArchiveError::invalid_format(format!(
             "{entry_name} exceeds maximum allowed size of {max_bytes} bytes"
         )));
     }
@@ -237,7 +237,7 @@ pub(super) fn derive_archive_key(
     salt: &[u8],
 ) -> Result<AeadEnvelopeKey, ClipboardXError> {
     AeadEnvelopeKey::derive_argon2id(passphrase, salt).map_err(|err| {
-        ArchiveError::InvalidFormat(format!("archive key derivation failed: {err}")).into()
+        ArchiveError::invalid_format(format!("archive key derivation failed: {err}")).into()
     })
 }
 
@@ -246,7 +246,7 @@ pub(super) fn derive_archive_key_legacy(
     salt: &[u8],
 ) -> Result<AeadEnvelopeKey, ClipboardXError> {
     AeadEnvelopeKey::derive_argon2id_legacy(passphrase, salt).map_err(|err| {
-        ArchiveError::InvalidFormat(format!("archive key derivation failed: {err}")).into()
+        ArchiveError::invalid_format(format!("archive key derivation failed: {err}")).into()
     })
 }
 

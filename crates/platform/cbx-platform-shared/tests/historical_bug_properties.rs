@@ -324,7 +324,7 @@ fn counterexample_default_write_batch_preserves_staged_file_suppression_and_conf
             _foreground_probe: ForegroundWindowProbe,
             _on_event: cbx_model::ClipboardEventHandler,
         ) -> Result<Box<dyn ClipboardWatchSubscription>, cbx_model::PlatformError> {
-            Err(cbx_model::PlatformError::Unsupported("stub".to_owned()))
+            Err(cbx_model::PlatformError::unsupported("stub".to_owned()))
         }
     }
 

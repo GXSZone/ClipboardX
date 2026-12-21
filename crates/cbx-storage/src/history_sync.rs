@@ -39,7 +39,7 @@ pub(crate) fn append_group_sync_op_tx(
 ) -> Result<(), StorageError> {
     let sync_uuid = format!("{GROUP_SYNC_OP_UUID_PREFIX}{hlc_clock}");
     let payload = serde_json::to_string(op)
-        .map_err(|err| StorageError::Database(format!("serialize SyncGroupOp: {err}")))?;
+        .map_err(|err| StorageError::database(format!("serialize SyncGroupOp: {err}")))?;
     append_sync_oplog_tx(
         tx,
         &sync_uuid,
@@ -174,7 +174,7 @@ impl SyncOplogRepo<'_> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StorageError::Database(format!("local_sync_node_id tx: {err}")))?;
+            .map_err(|err| StorageError::database(format!("local_sync_node_id tx: {err}")))?;
 
         let existing: Option<String> = tx
             .query_row(
@@ -183,7 +183,7 @@ impl SyncOplogRepo<'_> {
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|err| StorageError::Database(format!("read sync_node_id: {err}")))?;
+            .map_err(|err| StorageError::database(format!("read sync_node_id: {err}")))?;
 
         if let Some(id) =
             existing.filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -199,9 +199,9 @@ impl SyncOplogRepo<'_> {
             "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
             params![SYNC_NODE_ID_META_KEY, node_id],
         )
-        .map_err(|err| StorageError::Database(format!("persist sync_node_id: {err}")))?;
+        .map_err(|err| StorageError::database(format!("persist sync_node_id: {err}")))?;
         tx.commit()
-            .map_err(|err| StorageError::Database(format!("commit sync_node_id: {err}")))?;
+            .map_err(|err| StorageError::database(format!("commit sync_node_id: {err}")))?;
         Ok(node_id)
     }
 
@@ -210,7 +210,7 @@ impl SyncOplogRepo<'_> {
     pub fn get_sync_watermark(&self, key: &str) -> Result<i64, StorageError> {
         let trimmed = key.trim();
         if trimmed.is_empty() {
-            return Err(StorageError::Database(
+            return Err(StorageError::database(
                 "sync watermark key cannot be empty".to_owned(),
             ));
         }
@@ -223,13 +223,13 @@ impl SyncOplogRepo<'_> {
             )
             .optional()
             .map_err(|err| {
-                StorageError::Database(format!("read sync watermark {trimmed}: {err}"))
+                StorageError::database(format!("read sync watermark {trimmed}: {err}"))
             })?;
 
         match raw {
             None => Ok(0),
             Some(val) => val.trim().parse::<i64>().map_err(|err| {
-                StorageError::Database(format!("invalid sync watermark {trimmed}={val:?}: {err}"))
+                StorageError::database(format!("invalid sync watermark {trimmed}={val:?}: {err}"))
             }),
         }
     }
@@ -245,16 +245,16 @@ impl SyncOplogRepo<'_> {
         let mut stmt = conn
             .prepare("SELECT key, value FROM schema_meta WHERE key LIKE ?1")
             .map_err(|err| {
-                StorageError::Database(format!("prepare list sync watermarks: {err}"))
+                StorageError::database(format!("prepare list sync watermarks: {err}"))
             })?;
         let rows = stmt
             .query_map(params![like_pattern], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })
-            .map_err(|err| StorageError::Database(format!("query list sync watermarks: {err}")))?;
+            .map_err(|err| StorageError::database(format!("query list sync watermarks: {err}")))?;
         let mut out = BTreeMap::new();
         for row in rows {
-            let (key, val) = row.map_err(|err| StorageError::Database(err.to_string()))?;
+            let (key, val) = row.map_err(|err| StorageError::database(err.to_string()))?;
             if let Some(suffix) = key.strip_prefix(prefix)
                 && let Ok(seq) = val.trim().parse::<i64>()
             {
@@ -268,7 +268,7 @@ impl SyncOplogRepo<'_> {
     pub fn set_sync_watermark(&self, key: &str, seq: i64) -> Result<(), StorageError> {
         let trimmed = key.trim();
         if trimmed.is_empty() {
-            return Err(StorageError::Database(
+            return Err(StorageError::database(
                 "sync watermark key cannot be empty".to_owned(),
             ));
         }
@@ -277,7 +277,7 @@ impl SyncOplogRepo<'_> {
             "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
             params![trimmed, seq.to_string()],
         )
-        .map_err(|err| StorageError::Database(format!("write sync watermark {trimmed}: {err}")))?;
+        .map_err(|err| StorageError::database(format!("write sync watermark {trimmed}: {err}")))?;
         Ok(())
     }
 }

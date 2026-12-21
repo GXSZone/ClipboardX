@@ -55,7 +55,7 @@ pub fn normalize_windows_explorer_path(raw_path: &str) -> Result<String, Platfor
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
     {
         let path = decode_file_uri_path(trimmed).ok_or_else(|| {
-            PlatformError::Unsupported("invalid file:// URI for Windows explorer reveal".to_owned())
+            PlatformError::unsupported("invalid file:// URI for Windows explorer reveal".to_owned())
         })?;
         validate_reveal_path(&path)?.to_owned()
     } else {
@@ -63,7 +63,7 @@ pub fn normalize_windows_explorer_path(raw_path: &str) -> Result<String, Platfor
     };
 
     if decoded.contains('"') {
-        return Err(PlatformError::Unsupported(
+        return Err(PlatformError::unsupported(
             "Windows explorer reveal path cannot contain double quotes".to_owned(),
         ));
     }
@@ -74,7 +74,7 @@ pub fn normalize_windows_explorer_path(raw_path: &str) -> Result<String, Platfor
         normalized.pop();
     }
     if normalized.is_empty() || normalized == r"\\" {
-        return Err(PlatformError::Unsupported(
+        return Err(PlatformError::unsupported(
             "Windows explorer reveal path must point to a concrete target".to_owned(),
         ));
     }
@@ -339,7 +339,7 @@ mod win_impl {
                     );
                 }
             })
-            .map_err(|err| PlatformError::Unsupported(format!("spawn url opener failed: {err}")))?;
+            .map_err(|err| PlatformError::unsupported(format!("spawn url opener failed: {err}")))?;
         Ok(())
     }
 
@@ -355,7 +355,7 @@ mod win_impl {
         let mut cmd = Command::new("explorer.exe");
         cmd.arg(normalized).creation_flags(CREATE_NO_WINDOW);
         spawn_detached_shell_command(&mut cmd)
-            .map_err(|err| PlatformError::Unsupported(format!("open directory failed: {err}")))?;
+            .map_err(|err| PlatformError::unsupported(format!("open directory failed: {err}")))?;
         Ok(())
     }
 
@@ -366,7 +366,7 @@ mod win_impl {
             let mut cmd = Command::new("explorer.exe");
             cmd.raw_arg(select_arg).creation_flags(CREATE_NO_WINDOW);
             spawn_detached_shell_command(&mut cmd).map_err(|err| {
-                PlatformError::Unsupported(format!("reveal network file failed: {err}"))
+                PlatformError::unsupported(format!("reveal network file failed: {err}"))
             })?;
             return Ok(());
         }
@@ -383,7 +383,7 @@ mod win_impl {
             if let Some(parent) = target.parent().filter(|p| p.exists()) {
                 return open_directory_in_explorer(parent);
             }
-            return Err(PlatformError::Unsupported(
+            return Err(PlatformError::unsupported(
                 "target file or directory does not exist".to_owned(),
             ));
         }
@@ -396,7 +396,7 @@ mod win_impl {
         let mut cmd = Command::new("explorer.exe");
         cmd.raw_arg(select_arg).creation_flags(CREATE_NO_WINDOW);
         spawn_detached_shell_command(&mut cmd)
-            .map_err(|err| PlatformError::Unsupported(format!("reveal file failed: {err}")))?;
+            .map_err(|err| PlatformError::unsupported(format!("reveal file failed: {err}")))?;
         Ok(())
     }
 
@@ -473,7 +473,7 @@ mod winrt_ocr {
         lang_hint: Option<&str>,
     ) -> Result<OcrOutput, OcrError> {
         if png_bytes.is_empty() {
-            return Err(OcrError::Inference("empty image buffer".to_owned()));
+            return Err(OcrError::inference("empty image buffer".to_owned()));
         }
         if std::env::var_os(ISOLATED_WORKER_ENV).is_none()
             && let Ok(exe) = std::env::current_exe()
@@ -542,7 +542,7 @@ mod winrt_ocr {
                         if let Some(h) = stderr_reader {
                             let _ = h.join();
                         }
-                        return Some(Err(OcrError::Inference(format!(
+                        return Some(Err(OcrError::inference(format!(
                             "isolated Windows native OCR worker timed out after {}s",
                             ISOLATED_WORKER_TIMEOUT.as_secs()
                         ))));
@@ -552,7 +552,7 @@ mod winrt_ocr {
                 Err(err) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Some(Err(OcrError::Inference(format!(
+                    return Some(Err(OcrError::inference(format!(
                         "wait for Windows native OCR worker failed: {err}"
                     ))));
                 }
@@ -570,7 +570,7 @@ mod winrt_ocr {
             .unwrap_or_default();
         if !status.success() {
             let err_msg = String::from_utf8_lossy(&stderr).trim().to_owned();
-            return Some(Err(OcrError::Inference(if err_msg.is_empty() {
+            return Some(Err(OcrError::inference(if err_msg.is_empty() {
                 format!("isolated Windows native OCR worker failed ({status})")
             } else {
                 err_msg
@@ -592,7 +592,7 @@ mod winrt_ocr {
             return Ok(engine);
         }
         OcrEngine::TryCreateFromUserProfileLanguages()
-            .map_err(|err| OcrError::Unavailable(format!("init WinRT OcrEngine failed: {err}")))
+            .map_err(|err| OcrError::unavailable(format!("init WinRT OcrEngine failed: {err}")))
     }
 
     fn recognize_png_in_process(
@@ -601,33 +601,33 @@ mod winrt_ocr {
         lang_hint: Option<&str>,
     ) -> Result<OcrOutput, OcrError> {
         let stream = InMemoryRandomAccessStream::new().map_err(|err| {
-            OcrError::Inference(format!("create WinRT memory stream failed: {err}"))
+            OcrError::inference(format!("create WinRT memory stream failed: {err}"))
         })?;
         let writer = DataWriter::CreateDataWriter(&stream)
-            .map_err(|err| OcrError::Inference(format!("create DataWriter failed: {err}")))?;
+            .map_err(|err| OcrError::inference(format!("create DataWriter failed: {err}")))?;
         writer
             .WriteBytes(png_bytes)
-            .map_err(|err| OcrError::Inference(format!("write image bytes failed: {err}")))?;
+            .map_err(|err| OcrError::inference(format!("write image bytes failed: {err}")))?;
         writer
             .StoreAsync()
-            .map_err(|err| OcrError::Inference(format!("store WinRT buffer failed: {err}")))?
+            .map_err(|err| OcrError::inference(format!("store WinRT buffer failed: {err}")))?
             .join()
-            .map_err(|err| OcrError::Inference(format!("await store buffer failed: {err}")))?;
+            .map_err(|err| OcrError::inference(format!("await store buffer failed: {err}")))?;
         let _ = writer.DetachStream();
         stream
             .Seek(0)
-            .map_err(|err| OcrError::Inference(format!("seek stream failed: {err}")))?;
+            .map_err(|err| OcrError::inference(format!("seek stream failed: {err}")))?;
 
         let decoder = BitmapDecoder::CreateAsync(&stream)
-            .map_err(|err| OcrError::Inference(format!("create BitmapDecoder failed: {err}")))?
+            .map_err(|err| OcrError::inference(format!("create BitmapDecoder failed: {err}")))?
             .join()
-            .map_err(|err| OcrError::Inference(format!("await BitmapDecoder failed: {err}")))?;
+            .map_err(|err| OcrError::inference(format!("await BitmapDecoder failed: {err}")))?;
 
         let max_dim = OcrEngine::MaxImageDimension().unwrap_or(FALLBACK_MAX_OCR_DIMENSION);
         let raw_w = decoder.PixelWidth().unwrap_or(0);
         let raw_h = decoder.PixelHeight().unwrap_or(0);
         let transform = BitmapTransform::new()
-            .map_err(|err| OcrError::Inference(format!("create BitmapTransform failed: {err}")))?;
+            .map_err(|err| OcrError::inference(format!("create BitmapTransform failed: {err}")))?;
         if let Some((scaled_w, scaled_h)) = compute_ocr_scaled_dimensions(raw_w, raw_h, max_dim) {
             let _ = transform.SetScaledWidth(scaled_w);
             let _ = transform.SetScaledHeight(scaled_h);
@@ -642,17 +642,17 @@ mod winrt_ocr {
                 ExifOrientationMode::RespectExifOrientation,
                 ColorManagementMode::DoNotColorManage,
             )
-            .map_err(|err| OcrError::Inference(format!("decode SoftwareBitmap failed: {err}")))?
+            .map_err(|err| OcrError::inference(format!("decode SoftwareBitmap failed: {err}")))?
             .join()
-            .map_err(|err| OcrError::Inference(format!("await SoftwareBitmap failed: {err}")))?;
+            .map_err(|err| OcrError::inference(format!("await SoftwareBitmap failed: {err}")))?;
 
         let engine = create_ocr_engine(lang_hint)?;
 
         let result = engine
             .RecognizeAsync(&bitmap)
-            .map_err(|err| OcrError::Inference(format!("start RecognizeAsync failed: {err}")))?
+            .map_err(|err| OcrError::inference(format!("start RecognizeAsync failed: {err}")))?
             .join()
-            .map_err(|err| OcrError::Inference(format!("await RecognizeAsync failed: {err}")))?;
+            .map_err(|err| OcrError::inference(format!("await RecognizeAsync failed: {err}")))?;
 
         let text = extract_structured_ocr_lines(&result)?;
 
@@ -666,7 +666,7 @@ mod winrt_ocr {
         let Ok(lines) = result.Lines() else {
             let fallback = result
                 .Text()
-                .map_err(|err| OcrError::Inference(format!("extract OCR text failed: {err}")))?;
+                .map_err(|err| OcrError::inference(format!("extract OCR text failed: {err}")))?;
             return Ok(fallback.to_string_lossy().trim().to_owned());
         };
 
@@ -737,7 +737,7 @@ impl OcrProvider for WindowsNativeOcrProvider {
         #[cfg(not(target_os = "windows"))]
         {
             let _ = (png_bytes, lang_hint);
-            Err(OcrError::Unavailable(
+            Err(OcrError::unavailable(
                 "Windows WinRT OCR is unavailable on non-Windows targets".to_owned(),
             ))
         }
@@ -835,14 +835,14 @@ impl SystemBackend for WinSystemBackend {
 
     fn open_external_url(&self, url: &str) -> Result<(), PlatformError> {
         let _ = validate_external_http_url(url)?;
-        Err(PlatformError::Unsupported(
+        Err(PlatformError::unsupported(
             "Windows browser launcher is unavailable on non-Windows targets".to_owned(),
         ))
     }
 
     fn reveal_file_in_os(&self, raw_path: &str) -> Result<(), PlatformError> {
         let _ = validate_reveal_path(raw_path)?;
-        Err(PlatformError::Unsupported(
+        Err(PlatformError::unsupported(
             "Windows Explorer reveal is unavailable on non-Windows targets".to_owned(),
         ))
     }

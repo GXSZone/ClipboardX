@@ -1114,13 +1114,13 @@ mod linux_imp {
             let _ = ensure_or_create_gnome_bridge_token_at(&token_path);
         }
         let root = resolve_extensions_root_from_env().ok_or_else(|| {
-            PlatformError::Unsupported(
+            PlatformError::unsupported(
                 "cannot resolve GNOME Shell extensions directory (HOME and XDG_DATA_HOME unset)"
                     .to_owned(),
             )
         })?;
         let ext_dir = install_gnome_bridge_extension_to(&root).map_err(|err| {
-            PlatformError::Unsupported(format!(
+            PlatformError::unsupported(format!(
                 "failed to write GNOME Shell companion extension files: {err}"
             ))
         })?;

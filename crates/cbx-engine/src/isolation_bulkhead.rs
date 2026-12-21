@@ -21,7 +21,7 @@ where
                 stage,
                 "isolated parser bulkhead caught panic on untrusted input"
             );
-            Err(ClipboardXError::Validation(format!(
+            Err(ClipboardXError::validation(format!(
                 "untrusted payload parser fault in {stage}"
             )))
         }
@@ -49,7 +49,7 @@ mod tests {
 
         assert_eq!(
             res,
-            Err(ClipboardXError::Validation(
+            Err(ClipboardXError::validation(
                 "untrusted payload parser fault in simulated_malformed_decoder".to_owned()
             ))
         );

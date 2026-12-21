@@ -27,7 +27,7 @@ const VAULT_META_SELECT_COLUMNS: &str = "id, title, username, login_url, categor
 
 fn decode_trusted_dek(bytes: &[u8]) -> Result<Zeroizing<[u8; DEK_LEN]>, StorageError> {
     if bytes.len() != DEK_LEN {
-        return Err(StorageError::Keyring(
+        return Err(StorageError::keyring(
             "stored trusted vault DEK has unexpected length".to_owned(),
         ));
     }
@@ -143,7 +143,7 @@ mod session_gate {
         fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, GateState>, StorageError> {
             self.inner
                 .lock()
-                .map_err(|_| StorageError::Database("vault mutex poisoned".to_owned()))
+                .map_err(|_| StorageError::database("vault mutex poisoned".to_owned()))
         }
 
         fn total_idle_elapsed(sess: &VaultSession, now: Instant) -> Duration {
@@ -393,7 +393,7 @@ impl VaultStore {
                 sess.conn
                     .query_row("PRAGMA temp_store;", [], |r| r.get(0))
                     .map_err(|err| {
-                        StorageError::Database(format!("query vault temp_store failed: {err}"))
+                        StorageError::database(format!("query vault temp_store failed: {err}"))
                     })
             })
     }
@@ -456,12 +456,12 @@ impl VaultStore {
     ) -> Result<(), StorageError> {
         validate_passphrase(passphrase)?;
         if self.envelope_path.exists() {
-            return Err(StorageError::Database(
+            return Err(StorageError::database(
                 "vault passphrase envelope already exists".to_owned(),
             ));
         }
         if self.db_path.exists() {
-            return Err(StorageError::VaultKeyMismatch(
+            return Err(StorageError::vault_key_mismatch(
                 "verify vault.db key failed: existing vault.db requires its original key"
                     .to_owned(),
             ));
@@ -519,13 +519,13 @@ impl VaultStore {
     ) -> Result<(), StorageError> {
         validate_passphrase(passphrase)?;
         if self.envelope_path.exists() {
-            return Err(StorageError::Database(
+            return Err(StorageError::database(
                 "vault passphrase envelope already exists".to_owned(),
             ));
         }
 
         let raw_dek = secret_store.load_vault_trusted_dek()?.ok_or_else(|| {
-            StorageError::VaultKeyMismatch(
+            StorageError::vault_key_mismatch(
                 "verify vault.db key failed: trusted keyring DEK missing for existing vault.db"
                     .to_owned(),
             )
@@ -556,7 +556,7 @@ impl VaultStore {
         for path in [&self.db_path, &wal_path, &shm_path, &self.envelope_path] {
             if path.exists() {
                 fs::remove_file(path).map_err(|err| {
-                    StorageError::BlobIo(format!("remove vault artifact failed: {err}"))
+                    StorageError::blob_io(format!("remove vault artifact failed: {err}"))
                 })?;
             }
         }
@@ -647,7 +647,7 @@ impl VaultStore {
     ) -> Result<VaultEntryId, StorageError> {
         let title = draft.title.trim();
         if title.is_empty() || draft.username.trim().is_empty() {
-            return Err(StorageError::Database(
+            return Err(StorageError::database(
                 "vault entry requires non-empty title and username".to_owned(),
             ));
         }
@@ -675,7 +675,7 @@ impl VaultStore {
                         ],
                     )
                     .map_err(|err| {
-                        StorageError::Database(format!("insert vault entry failed: {err}"))
+                        StorageError::database(format!("insert vault entry failed: {err}"))
                     })?;
 
                 Ok(VaultEntryId(sess.conn.last_insert_rowid()))
@@ -692,7 +692,7 @@ impl VaultStore {
     ) -> Result<(), StorageError> {
         let title = draft.title.trim();
         if title.is_empty() || draft.username.trim().is_empty() {
-            return Err(StorageError::Database(
+            return Err(StorageError::database(
                 "vault entry requires non-empty title and username".to_owned(),
             ));
         }
@@ -722,11 +722,11 @@ impl VaultStore {
                         ],
                     )
                     .map_err(|err| {
-                        StorageError::Database(format!("update vault entry failed: {err}"))
+                        StorageError::database(format!("update vault entry failed: {err}"))
                     })?;
 
                 if affected == 0 {
-                    return Err(StorageError::NotFound(id.to_string()));
+                    return Err(StorageError::not_found(id.to_string()));
                 }
                 Ok(())
             })
@@ -746,10 +746,10 @@ impl VaultStore {
                         params![now_ms, id.0],
                     )
                     .map_err(|err| {
-                        StorageError::Database(format!("toggle auto_submit failed: {err}"))
+                        StorageError::database(format!("toggle auto_submit failed: {err}"))
                     })?;
                 if affected == 0 {
-                    return Err(StorageError::NotFound(id.to_string()));
+                    return Err(StorageError::not_found(id.to_string()));
                 }
 
                 let val: i64 = sess
@@ -760,7 +760,7 @@ impl VaultStore {
                         |r| r.get(0),
                     )
                     .map_err(|err| {
-                        StorageError::Database(format!("read auto_submit failed: {err}"))
+                        StorageError::database(format!("read auto_submit failed: {err}"))
                     })?;
                 Ok(val != 0)
             })
@@ -774,10 +774,10 @@ impl VaultStore {
                     .conn
                     .execute("DELETE FROM vault_entries WHERE id = ?1", params![id.0])
                     .map_err(|err| {
-                        StorageError::Database(format!("delete vault entry failed: {err}"))
+                        StorageError::database(format!("delete vault entry failed: {err}"))
                     })?;
                 if affected == 0 {
-                    return Err(StorageError::NotFound(id.to_string()));
+                    return Err(StorageError::not_found(id.to_string()));
                 }
                 Ok(())
             })
@@ -868,10 +868,10 @@ impl VaultStore {
                 )
                 .optional()
                 .map_err(|err| {
-                    StorageError::Database(format!("get_secret_detail failed: {err}"))
+                    StorageError::database(format!("get_secret_detail failed: {err}"))
                 })?;
 
-            detail.ok_or_else(|| StorageError::NotFound(id.to_string()))
+            detail.ok_or_else(|| StorageError::not_found(id.to_string()))
         })
     }
 
@@ -921,14 +921,14 @@ impl VaultStore {
     ) -> Result<(), StorageError> {
         if let Some(parent) = self.db_path.parent() {
             fs::create_dir_all(parent)
-                .map_err(|err| StorageError::Database(format!("create vault dir failed: {err}")))?;
+                .map_err(|err| StorageError::database(format!("create vault dir failed: {err}")))?;
         }
 
         let conn = Connection::open(&self.db_path)
-            .map_err(|err| StorageError::Database(format!("open vault.db failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("open vault.db failed: {err}")))?;
         conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
             .map_err(|err| {
-                StorageError::Database(format!("set vault.db busy_timeout failed: {err}"))
+                StorageError::database(format!("set vault.db busy_timeout failed: {err}"))
             })?;
         let dek_hex = Zeroizing::new(hex::encode(*dek));
         let pragma_sql = Zeroizing::new(format!(
@@ -937,13 +937,13 @@ impl VaultStore {
             crate::SQLITE_JOURNAL_SIZE_LIMIT_BYTES
         ));
         conn.execute_batch(&pragma_sql).map_err(|err| {
-            StorageError::VaultKeyMismatch(format!("unlock encrypted vault.db failed: {err}"))
+            StorageError::vault_key_mismatch(format!("unlock encrypted vault.db failed: {err}"))
         })?;
 
         let _: i64 = conn
             .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
             .map_err(|err| {
-                StorageError::VaultKeyMismatch(format!("verify vault.db key failed: {err}"))
+                StorageError::vault_key_mismatch(format!("verify vault.db key failed: {err}"))
             })?;
 
         migrate_vault_db(&conn)?;

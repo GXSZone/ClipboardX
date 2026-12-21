@@ -34,12 +34,12 @@ impl ImagePasteStaging {
     /// refreshing their modification timestamp so immediate budget pruning cannot evict them.
     pub fn stage_png(staging_dir: &Path, png_bytes: &[u8]) -> Result<PathBuf, ClipboardXError> {
         if png_bytes.is_empty() {
-            return Err(ClipboardXError::Validation(
+            return Err(ClipboardXError::validation(
                 "cannot stage empty PNG bytes for dual-channel paste".to_owned(),
             ));
         }
         fs::create_dir_all(staging_dir).map_err(|err| {
-            ClipboardXError::Storage(StorageError::BlobIo(format!(
+            ClipboardXError::Storage(StorageError::blob_io(format!(
                 "create image paste staging directory failed: {err}"
             )))
         })?;
@@ -67,7 +67,7 @@ impl ImagePasteStaging {
         ));
 
         fs::write(&tmp_path, png_bytes).map_err(|err| {
-            ClipboardXError::Storage(StorageError::BlobIo(format!(
+            ClipboardXError::Storage(StorageError::blob_io(format!(
                 "write staged PNG temporary file failed: {err}"
             )))
         })?;
@@ -78,7 +78,7 @@ impl ImagePasteStaging {
                 let _ = refresh_staged_file_mtime(&target_path);
                 return Ok(target_path);
             }
-            return Err(ClipboardXError::Storage(StorageError::BlobIo(format!(
+            return Err(ClipboardXError::Storage(StorageError::blob_io(format!(
                 "commit staged PNG file failed: {err}"
             ))));
         }

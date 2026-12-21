@@ -178,7 +178,7 @@ fn verify_target_still_focused(
             target_token = target.0,
             "foreground window changed mid-autofill; aborting remaining keystrokes"
         );
-        return Err(PlatformError::Window(
+        return Err(PlatformError::window(
             "target foreground window changed during autofill".to_owned(),
         )
         .into());
@@ -366,7 +366,7 @@ mod tests {
                 if let Ok(mut ops) = self.ops.lock() {
                     ops.push(format!("write_fail:{plain}"));
                 }
-                return Err(PlatformError::Clipboard(
+                return Err(PlatformError::clipboard(
                     "simulated write failure".to_owned(),
                 ));
             }
@@ -410,7 +410,7 @@ mod tests {
                 && *remaining > 0
             {
                 *remaining -= 1;
-                return Err(PlatformError::Clipboard(
+                return Err(PlatformError::clipboard(
                     "simulated clipboard clear failure".to_owned(),
                 ));
             }
@@ -431,7 +431,7 @@ mod tests {
                 ops.push("focus".to_owned());
             }
             if !self.is_foreground_window(target) || !self.is_foreground_window(target) {
-                return Err(PlatformError::Window(
+                return Err(PlatformError::window(
                     "target foreground window did not become active".to_owned(),
                 ));
             }

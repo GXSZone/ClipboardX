@@ -41,7 +41,7 @@ pub fn send_get_with_fallback(
 ) -> Result<Response<Body>, UpdaterError> {
     let trimmed = url.trim();
     if !trimmed.to_ascii_lowercase().starts_with("https://") {
-        return Err(UpdaterError::Network(
+        return Err(UpdaterError::network(
             "update endpoint must use HTTPS".to_owned(),
         ));
     }
@@ -65,12 +65,12 @@ pub fn send_get_with_fallback(
                             error = %second_summary,
                             "direct fallback request failed"
                         );
-                        return Err(UpdaterError::Network(second_summary));
+                        return Err(UpdaterError::network(second_summary));
                     }
                 }
             }
 
-            Err(UpdaterError::Network(first_summary))
+            Err(UpdaterError::network(first_summary))
         }
     }
 }

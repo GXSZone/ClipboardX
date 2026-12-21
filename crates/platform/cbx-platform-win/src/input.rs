@@ -1194,7 +1194,7 @@ mod win_hotkey {
 
         let (pump, meta) = PowerAwareMessagePump::start("clipboardx-hotkey-pump", move || {
             let manager = GlobalHotKeyManager::new().map_err(|err| {
-                PlatformError::Hotkey(format!("init hotkey manager failed: {err}"))
+                PlatformError::hotkey(format!("init hotkey manager failed: {err}"))
             })?;
             let plan = plan_and_register_global_hotkeys(
                 &slots_owned,
@@ -1435,7 +1435,7 @@ impl InputBackend for WinInputBackend {
         _required_slot: Option<HotkeyEventKind>,
         _on_issue: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
-        Err(PlatformError::Unsupported(
+        Err(PlatformError::unsupported(
             "Windows input backend is unavailable on non-Windows targets".to_owned(),
         ))
     }

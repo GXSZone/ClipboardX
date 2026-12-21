@@ -28,7 +28,7 @@ impl LinuxX11WindowFocusBackend {
 /// of silently returning `Ok(())` or casting negative values into large XIDs.
 pub fn validate_x11_restore_token(token: ForegroundWindowToken) -> Result<usize, PlatformError> {
     if token.0 <= 0 {
-        return Err(PlatformError::Window(
+        return Err(PlatformError::window(
             "invalid non-positive X11 target window token".to_owned(),
         ));
     }
@@ -145,7 +145,7 @@ mod imp {
         let win = usize_to_ulong(raw);
         let outcome = with_x11(|conn| {
             if conn.window_rect(win).is_none() {
-                return Err(PlatformError::Window(
+                return Err(PlatformError::window(
                     "target X11 window no longer exists".to_owned(),
                 ));
             }
@@ -154,7 +154,7 @@ mod imp {
         });
         match outcome {
             Some(res) => res,
-            None => Err(PlatformError::Unsupported(
+            None => Err(PlatformError::unsupported(
                 "X11 display unavailable for focus restoration".to_owned(),
             )),
         }
@@ -530,7 +530,7 @@ impl WindowFocusBackend for LinuxX11WindowFocusBackend {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = validate_x11_restore_token(token)?;
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "Linux X11 focus restoration unavailable on non-Linux target".to_owned(),
             ))
         }

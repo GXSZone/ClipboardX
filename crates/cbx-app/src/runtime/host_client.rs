@@ -171,7 +171,7 @@ impl HostClient for DirectHostClient {
                     error = %err,
                     "refusing confidential clipboard write: background maintenance scrubber unavailable"
                 );
-                PlatformError::Clipboard(format!(
+                PlatformError::clipboard(format!(
                     "confidential clipboard auto-clear worker unavailable: {err}"
                 ))
             })?;
@@ -187,7 +187,7 @@ impl HostClient for DirectHostClient {
             );
             let _ = self.platform.clear_clipboard();
             self.confidential_scrubber.disarm();
-            return Err(PlatformError::Clipboard(
+            return Err(PlatformError::clipboard(
                 "confidential clipboard auto-clear worker unavailable".to_owned(),
             ));
         }
@@ -211,7 +211,7 @@ impl HostClient for DirectHostClient {
         _label: &'static str,
     ) -> Result<(), PlatformError> {
         let Some(tok) = target else {
-            return Err(PlatformError::InputSimulation(
+            return Err(PlatformError::input_simulation(
                 "no foreground target window for auto-paste".to_owned(),
             ));
         };

@@ -68,7 +68,7 @@ pub fn validate_plugin_executable(
 ) -> Result<PathBuf, OcrError> {
     let trimmed = executable.trim();
     if trimmed.is_empty() || trimmed != executable || executable.contains('\0') {
-        return Err(OcrError::PluginInvalid(
+        return Err(OcrError::plugin_invalid(
             "plugin executable path must be a non-empty relative path".to_owned(),
         ));
     }
@@ -81,7 +81,7 @@ pub fn validate_plugin_executable(
         || has_drive_prefix
         || executable.contains(':')
     {
-        return Err(OcrError::PluginInvalid(format!(
+        return Err(OcrError::plugin_invalid(format!(
             "plugin executable must not be absolute or include a drive prefix: {executable}"
         )));
     }
@@ -90,7 +90,7 @@ pub fn validate_plugin_executable(
     let mut segment_count = 0usize;
     for segment in executable.split(['/', '\\']) {
         if segment.is_empty() || segment == "." || segment == ".." {
-            return Err(OcrError::PluginInvalid(format!(
+            return Err(OcrError::plugin_invalid(format!(
                 "plugin executable contains forbidden path segment: {executable}"
             )));
         }
@@ -99,7 +99,7 @@ pub fn validate_plugin_executable(
     }
 
     if segment_count == 0 {
-        return Err(OcrError::PluginInvalid(
+        return Err(OcrError::plugin_invalid(
             "plugin executable path must not be empty".to_owned(),
         ));
     }
@@ -109,7 +109,7 @@ pub fn validate_plugin_executable(
         match component {
             Component::Normal(_) => component_count += 1,
             _ => {
-                return Err(OcrError::PluginInvalid(format!(
+                return Err(OcrError::plugin_invalid(format!(
                     "plugin executable contains non-normal path component: {executable}"
                 )));
             }
@@ -117,14 +117,14 @@ pub fn validate_plugin_executable(
     }
 
     if component_count == 0 {
-        return Err(OcrError::PluginInvalid(
+        return Err(OcrError::plugin_invalid(
             "plugin executable path contains no normal components".to_owned(),
         ));
     }
 
     let resolved = install_dir.join(&normalized);
     if !resolved.starts_with(install_dir) {
-        return Err(OcrError::PluginInvalid(format!(
+        return Err(OcrError::plugin_invalid(format!(
             "plugin executable escapes install directory: {executable}"
         )));
     }
@@ -135,7 +135,7 @@ pub fn validate_plugin_executable(
             (fs::canonicalize(install_dir), fs::canonicalize(&resolved))
         && !canon_exe.starts_with(&canon_dir)
     {
-        return Err(OcrError::PluginInvalid(format!(
+        return Err(OcrError::plugin_invalid(format!(
             "plugin executable symlink escapes install directory: {executable}"
         )));
     }
@@ -208,7 +208,7 @@ pub(crate) fn spawn_with_etxtbsy_retry(cmd: &mut Command) -> Result<Child, OcrEr
                 attempt += 1;
             }
             Err(err) => {
-                return Err(OcrError::Unavailable(format!(
+                return Err(OcrError::unavailable(format!(
                     "spawn OCR plugin failed: {err}"
                 )));
             }
@@ -280,7 +280,7 @@ fn spawn_stdout_reader(stdout: ChildStdout) -> Result<Receiver<WorkerLineEvent>,
                 }
             }
         })
-        .map_err(|err| OcrError::Unavailable(format!("spawn OCR stdout reader failed: {err}")))?;
+        .map_err(|err| OcrError::unavailable(format!("spawn OCR stdout reader failed: {err}")))?;
     Ok(rx)
 }
 
@@ -292,7 +292,7 @@ fn recv_line_before(
     match rx.recv_timeout(remaining) {
         Ok(event) => Ok(event),
         Err(RecvTimeoutError::Timeout) => {
-            Err(OcrError::Inference("OCR worker timed out".to_owned()))
+            Err(OcrError::inference("OCR worker timed out".to_owned()))
         }
         Err(RecvTimeoutError::Disconnected) => Ok(WorkerLineEvent::Eof),
     }
@@ -376,11 +376,11 @@ impl TempPngGuard {
         }
         let mut file = opts
             .open(&path)
-            .map_err(|err| OcrError::Inference(format!("create temp OCR image failed: {err}")))?;
+            .map_err(|err| OcrError::inference(format!("create temp OCR image failed: {err}")))?;
         if let Err(err) = file.write_all(bytes) {
             drop(file);
             let _ = fs::remove_file(&path);
-            return Err(OcrError::Inference(format!(
+            return Err(OcrError::inference(format!(
                 "write temp OCR image failed: {err}"
             )));
         }
@@ -477,7 +477,7 @@ impl JsonRpcOcrProvider {
         let executable_path =
             validate_plugin_executable(&self.working_dir, &self.manifest.executable)?;
         if !executable_path.exists() {
-            return Err(OcrError::Unavailable(format!(
+            return Err(OcrError::unavailable(format!(
                 "OCR plugin binary not found: {}",
                 executable_path.display()
             )));
@@ -504,11 +504,11 @@ impl JsonRpcOcrProvider {
         let stdin = child
             .stdin
             .take()
-            .ok_or_else(|| OcrError::Unavailable("plugin stdin pipe missing".to_owned()))?;
+            .ok_or_else(|| OcrError::unavailable("plugin stdin pipe missing".to_owned()))?;
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| OcrError::Unavailable("plugin stdout pipe missing".to_owned()))?;
+            .ok_or_else(|| OcrError::unavailable("plugin stdout pipe missing".to_owned()))?;
 
         let stdout_rx = match spawn_stdout_reader(stdout) {
             Ok(rx) => rx,
@@ -554,7 +554,7 @@ impl OcrProvider for JsonRpcOcrProvider {
         lang_hint: Option<&str>,
     ) -> Result<OcrOutput, OcrError> {
         if png_bytes.is_empty() {
-            return Err(OcrError::Inference("empty image buffer".to_owned()));
+            return Err(OcrError::inference("empty image buffer".to_owned()));
         }
 
         let langs: Vec<&str> = match lang_hint {
@@ -581,7 +581,7 @@ impl OcrProvider for JsonRpcOcrProvider {
         let mut guard = self
             .worker
             .lock()
-            .map_err(|_| OcrError::Inference("OCR worker lock poisoned".to_owned()))?;
+            .map_err(|_| OcrError::inference("OCR worker lock poisoned".to_owned()))?;
 
         // Reclaim stale or exited workers before issuing the next request.
         if let Some(existing) = guard.as_mut() {
@@ -597,7 +597,7 @@ impl OcrProvider for JsonRpcOcrProvider {
 
         let rpc_res = {
             let Some(worker) = guard.as_mut() else {
-                return Err(OcrError::Unavailable(
+                return Err(OcrError::unavailable(
                     "failed to allocate OCR worker".to_owned(),
                 ));
             };
@@ -636,7 +636,7 @@ fn write_worker_line_with_timeout(
     timeout: Duration,
 ) -> Result<(), OcrError> {
     let Some(mut stdin) = worker.stdin.take() else {
-        return Err(OcrError::Inference(
+        return Err(OcrError::inference(
             "OCR worker stdin unavailable after a previous write timeout".to_owned(),
         ));
     };
@@ -649,7 +649,7 @@ fn write_worker_line_with_timeout(
             let _ = tx.send((stdin, result));
         });
     if spawn.is_err() {
-        return Err(OcrError::Inference(
+        return Err(OcrError::inference(
             "spawn OCR worker stdin writer failed".to_owned(),
         ));
     }
@@ -658,10 +658,10 @@ fn write_worker_line_with_timeout(
             worker.stdin = Some(stdin);
             Ok(())
         }
-        Ok((_, Err(err))) => Err(OcrError::Inference(format!(
+        Ok((_, Err(err))) => Err(OcrError::inference(format!(
             "write OCR request failed: {err}"
         ))),
-        Err(_) => Err(OcrError::Inference(
+        Err(_) => Err(OcrError::inference(
             "OCR worker stdin write timed out".to_owned(),
         )),
     }
@@ -687,7 +687,7 @@ fn send_rpc_request(
     });
 
     let mut line = serde_json::to_string(&payload)
-        .map_err(|err| OcrError::Inference(format!("serialize RPC request: {err}")))?;
+        .map_err(|err| OcrError::inference(format!("serialize RPC request: {err}")))?;
     line.push('\n');
 
     write_worker_line_with_timeout(worker, line.as_bytes(), timeout)?;
@@ -696,24 +696,24 @@ fn send_rpc_request(
     let resp_line = match recv_line_before(&worker.stdout_rx, deadline)? {
         WorkerLineEvent::Line(text) => text,
         WorkerLineEvent::Eof => {
-            return Err(OcrError::Inference("OCR worker returned EOF".to_owned()));
+            return Err(OcrError::inference("OCR worker returned EOF".to_owned()));
         }
         WorkerLineEvent::IoError(err) => {
-            return Err(OcrError::Inference(format!(
+            return Err(OcrError::inference(format!(
                 "read RPC response failed: {err}"
             )));
         }
     };
 
     if resp_line.trim().is_empty() {
-        return Err(OcrError::Inference("OCR worker returned EOF".to_owned()));
+        return Err(OcrError::inference("OCR worker returned EOF".to_owned()));
     }
 
     let resp: serde_json::Value = serde_json::from_str(resp_line.trim())
-        .map_err(|err| OcrError::Inference(format!("invalid RPC JSON response: {err}")))?;
+        .map_err(|err| OcrError::inference(format!("invalid RPC JSON response: {err}")))?;
 
     if resp["id"].as_u64() != Some(req_id) {
-        return Err(OcrError::Inference("RPC response id mismatch".to_owned()));
+        return Err(OcrError::inference("RPC response id mismatch".to_owned()));
     }
 
     if let Some(err_obj) = resp.get("error").filter(|v| !v.is_null()) {
@@ -721,13 +721,13 @@ fn send_rpc_request(
             .as_str()
             .unwrap_or("unknown plugin error")
             .to_owned();
-        return Err(OcrError::Inference(msg));
+        return Err(OcrError::inference(msg));
     }
 
     worker.last_used = Instant::now();
     let text = resp["result"]["text"]
         .as_str()
-        .ok_or_else(|| OcrError::Inference("missing result.text field in OCR response".to_owned()))?
+        .ok_or_else(|| OcrError::inference("missing result.text field in OCR response".to_owned()))?
         .trim()
         .to_owned();
 
@@ -750,12 +750,12 @@ fn wait_for_rapidocr_ready(
             WorkerLineEvent::Line(text) => text,
             WorkerLineEvent::Eof => {
                 let detail = banner_lines.join(" | ");
-                return Err(OcrError::Unavailable(format!(
+                return Err(OcrError::unavailable(format!(
                     "RapidOCR exited before ready: {detail}"
                 )));
             }
             WorkerLineEvent::IoError(err) => {
-                return Err(OcrError::Unavailable(format!(
+                return Err(OcrError::unavailable(format!(
                     "read RapidOCR init failed: {err}"
                 )));
             }
@@ -768,7 +768,7 @@ fn wait_for_rapidocr_ready(
             banner_lines.push(trimmed.to_owned());
         }
     }
-    Err(OcrError::Unavailable(
+    Err(OcrError::unavailable(
         "RapidOCR did not emit ready banner within 64 lines".to_owned(),
     ))
 }
@@ -784,7 +784,7 @@ fn send_rapidocr_json_request(
     let b64 = cbx_model::encode_base64_standard(png_bytes);
     let payload = json!({ "image_base64": b64 });
     let mut line = serde_json::to_string(&payload)
-        .map_err(|err| OcrError::Inference(format!("serialize RapidOCR request: {err}")))?;
+        .map_err(|err| OcrError::inference(format!("serialize RapidOCR request: {err}")))?;
     line.push('\n');
 
     write_worker_line_with_timeout(worker, line.as_bytes(), timeout)?;
@@ -795,12 +795,12 @@ fn send_rapidocr_json_request(
         resp_line = match recv_line_before(&worker.stdout_rx, deadline)? {
             WorkerLineEvent::Line(text) => text,
             WorkerLineEvent::Eof => {
-                return Err(OcrError::Inference(
+                return Err(OcrError::inference(
                     "RapidOCR worker returned EOF".to_owned(),
                 ));
             }
             WorkerLineEvent::IoError(err) => {
-                return Err(OcrError::Inference(format!(
+                return Err(OcrError::inference(format!(
                     "read RapidOCR response failed: {err}"
                 )));
             }
@@ -812,13 +812,13 @@ fn send_rapidocr_json_request(
 
     let trimmed = resp_line.trim();
     if trimmed.is_empty() {
-        return Err(OcrError::Inference(
+        return Err(OcrError::inference(
             "RapidOCR worker returned empty output".to_owned(),
         ));
     }
 
     let resp: serde_json::Value = serde_json::from_str(trimmed)
-        .map_err(|err| OcrError::Inference(format!("invalid RapidOCR JSON response: {err}")))?;
+        .map_err(|err| OcrError::inference(format!("invalid RapidOCR JSON response: {err}")))?;
 
     worker.last_used = Instant::now();
     let code = resp["code"].as_i64().unwrap_or(-1);
@@ -849,7 +849,7 @@ fn send_rapidocr_json_request(
                 .as_str()
                 .unwrap_or("RapidOCR recognition error")
                 .to_owned();
-            Err(OcrError::Inference(format!("RapidOCR code {other}: {msg}")))
+            Err(OcrError::inference(format!("RapidOCR code {other}: {msg}")))
         }
     }
 }
@@ -1130,7 +1130,7 @@ mod tests {
             started.elapsed()
         );
         assert!(
-            matches!(res, Err(OcrError::Inference(ref msg)) if msg == "OCR worker timed out"),
+            matches!(res, Err(OcrError::Inference(ref detail)) if detail.message() == "OCR worker timed out"),
             "unexpected timeout result: {res:?}"
         );
         let cleared = provider.worker.lock().ok().is_some_and(|g| g.is_none());
@@ -1183,7 +1183,7 @@ mod tests {
             started.elapsed()
         );
         assert!(
-            matches!(res, Err(OcrError::Inference(ref msg)) if msg == "OCR worker timed out"),
+            matches!(res, Err(OcrError::Inference(ref detail)) if detail.message() == "OCR worker timed out"),
             "unexpected init timeout result: {res:?}"
         );
 
@@ -1235,7 +1235,7 @@ mod tests {
             started.elapsed()
         );
         assert!(
-            matches!(res, Err(OcrError::Inference(ref msg)) if msg == "OCR worker timed out"),
+            matches!(res, Err(OcrError::Inference(ref detail)) if detail.message() == "OCR worker timed out"),
             "unexpected request timeout result: {res:?}"
         );
         let cleared = provider.worker.lock().ok().is_some_and(|g| g.is_none());

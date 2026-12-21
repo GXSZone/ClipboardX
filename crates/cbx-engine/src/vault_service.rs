@@ -329,7 +329,7 @@ mod tests {
             *self
                 .0
                 .lock()
-                .map_err(|_| StorageError::Keyring("poisoned".to_owned()))? = Some(dek.to_vec());
+                .map_err(|_| StorageError::keyring("poisoned".to_owned()))? = Some(dek.to_vec());
             Ok(())
         }
 
@@ -337,7 +337,7 @@ mod tests {
             Ok(self
                 .0
                 .lock()
-                .map_err(|_| StorageError::Keyring("poisoned".to_owned()))?
+                .map_err(|_| StorageError::keyring("poisoned".to_owned()))?
                 .clone()
                 .map(Zeroizing::new))
         }
@@ -346,7 +346,7 @@ mod tests {
             *self
                 .0
                 .lock()
-                .map_err(|_| StorageError::Keyring("poisoned".to_owned()))? = None;
+                .map_err(|_| StorageError::keyring("poisoned".to_owned()))? = None;
             Ok(())
         }
     }

@@ -269,7 +269,7 @@ fn spawn_update_download_with<F>(
         move || {
             let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
             let staged = std::env::current_exe()
-                .map_err(|err| cbx_model::UpdaterError::Install(err.to_string()))
+                .map_err(|err| cbx_model::UpdaterError::install(err.to_string()))
                 .and_then(|current_exe| {
                     download_and_verify_release(
                         &info,

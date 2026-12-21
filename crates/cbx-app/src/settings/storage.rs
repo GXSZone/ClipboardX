@@ -1364,7 +1364,7 @@ mod tests {
 
     #[test]
     fn counterexample_eviction_restore_error_surfaces_error_instead_of_zero_restored() {
-        let err = cbx_model::ClipboardXError::Storage(cbx_model::StorageError::Database(
+        let err = cbx_model::ClipboardXError::Storage(cbx_model::StorageError::database(
             "database is locked".to_owned(),
         ));
         let (msg, is_error) = format_eviction_restore_feedback(Err(err));

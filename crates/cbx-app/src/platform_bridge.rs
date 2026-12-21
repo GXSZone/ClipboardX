@@ -91,7 +91,7 @@ pub fn resolve_headless_test_platform_bundle() -> Arc<PlatformBundle> {
             let guard = self
                 .batch
                 .lock()
-                .map_err(|_| PlatformError::Clipboard("test clipboard lock poisoned".to_owned()))?;
+                .map_err(|_| PlatformError::clipboard("test clipboard lock poisoned".to_owned()))?;
             Ok(guard.as_ref().map(|b| b.primary.clone()))
         }
 
@@ -99,7 +99,7 @@ pub fn resolve_headless_test_platform_bundle() -> Arc<PlatformBundle> {
             let guard = self
                 .batch
                 .lock()
-                .map_err(|_| PlatformError::Clipboard("test clipboard lock poisoned".to_owned()))?;
+                .map_err(|_| PlatformError::clipboard("test clipboard lock poisoned".to_owned()))?;
             Ok(guard.clone())
         }
 
@@ -122,7 +122,7 @@ pub fn resolve_headless_test_platform_bundle() -> Arc<PlatformBundle> {
             let mut guard = self
                 .batch
                 .lock()
-                .map_err(|_| PlatformError::Clipboard("test clipboard lock poisoned".to_owned()))?;
+                .map_err(|_| PlatformError::clipboard("test clipboard lock poisoned".to_owned()))?;
             *guard = Some(batch.clone());
             let next_seq = self.seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
             suppressor.suppress_observed_sequence(Some(next_seq));
@@ -133,7 +133,7 @@ pub fn resolve_headless_test_platform_bundle() -> Arc<PlatformBundle> {
             let mut guard = self
                 .batch
                 .lock()
-                .map_err(|_| PlatformError::Clipboard("test clipboard lock poisoned".to_owned()))?;
+                .map_err(|_| PlatformError::clipboard("test clipboard lock poisoned".to_owned()))?;
             *guard = None;
             let next_seq = self.seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
             suppressor.suppress_observed_sequence(Some(next_seq));
@@ -147,7 +147,7 @@ pub fn resolve_headless_test_platform_bundle() -> Arc<PlatformBundle> {
             _foreground_probe: ForegroundWindowProbe,
             _on_event: ClipboardEventHandler,
         ) -> Result<Box<dyn ClipboardWatchSubscription>, PlatformError> {
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "in-memory headless test clipboard does not run an OS watcher".to_owned(),
             ))
         }

@@ -55,7 +55,7 @@ impl CoreEngineActor {
             .name("cbx-core-engine".to_owned())
             .spawn(move || run_actor_loop(engine, rx))
             .map_err(|err| {
-                ClipboardXError::Storage(StorageError::Database(format!(
+                ClipboardXError::Storage(StorageError::database(format!(
                     "spawn CoreEngineActor thread failed: {err}"
                 )))
             })?;
@@ -705,7 +705,7 @@ impl CoreEngineActor {
 }
 
 fn actor_closed_error() -> ClipboardXError {
-    ClipboardXError::Storage(StorageError::Database(
+    ClipboardXError::Storage(StorageError::database(
         "CoreEngineActor command channel is closed".to_owned(),
     ))
 }

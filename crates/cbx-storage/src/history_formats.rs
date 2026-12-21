@@ -154,7 +154,7 @@ pub(crate) fn replace_item_formats_tx(
         "DELETE FROM item_formats WHERE item_id = ?1",
         params![item_id],
     )
-    .map_err(|err| StorageError::Database(format!("clear item_formats failed: {err}")))?;
+    .map_err(|err| StorageError::database(format!("clear item_formats failed: {err}")))?;
     insert_item_formats_tx(tx, item_id, formats, false)
 }
 
@@ -182,7 +182,7 @@ fn insert_item_formats_tx(
             params![item_id],
             |r| r.get(0),
         )
-        .map_err(|err| StorageError::Database(format!("read max format sort_order: {err}")))?
+        .map_err(|err| StorageError::database(format!("read max format sort_order: {err}")))?
     } else {
         0
     };
@@ -199,7 +199,7 @@ fn insert_item_formats_tx(
 
     let mut stmt = tx
         .prepare(sql)
-        .map_err(|err| StorageError::Database(format!("prepare item_formats insert: {err}")))?;
+        .map_err(|err| StorageError::database(format!("prepare item_formats insert: {err}")))?;
 
     for (idx, fmt) in formats.iter().enumerate() {
         stmt.execute(params![
@@ -212,7 +212,7 @@ fn insert_item_formats_tx(
             fmt.byte_size as i64,
             base_order + (idx as i64),
         ])
-        .map_err(|err| StorageError::Database(format!("insert item_format failed: {err}")))?;
+        .map_err(|err| StorageError::database(format!("insert item_format failed: {err}")))?;
     }
     Ok(())
 }
@@ -223,13 +223,13 @@ pub(crate) fn collect_item_format_blob_hashes_tx(
 ) -> Result<Vec<String>, StorageError> {
     let mut stmt = tx
         .prepare("SELECT blob_hash FROM item_formats WHERE item_id = ?1 AND blob_hash IS NOT NULL")
-        .map_err(|err| StorageError::Database(format!("prepare format blob_hash query: {err}")))?;
+        .map_err(|err| StorageError::database(format!("prepare format blob_hash query: {err}")))?;
     let rows = stmt
         .query_map(params![item_id], |r| r.get::<_, String>(0))
-        .map_err(|err| StorageError::Database(format!("query format blob_hashes: {err}")))?;
+        .map_err(|err| StorageError::database(format!("query format blob_hashes: {err}")))?;
     let mut out = Vec::new();
     for row in rows {
-        out.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+        out.push(row.map_err(|err| StorageError::database(err.to_string()))?);
     }
     Ok(out)
 }
@@ -245,7 +245,7 @@ pub(crate) fn load_format_descriptors_conn(
              WHERE item_id = ?1
              ORDER BY sort_order ASC, id ASC",
         )
-        .map_err(|err| StorageError::Database(format!("prepare load_format_descriptors: {err}")))?;
+        .map_err(|err| StorageError::database(format!("prepare load_format_descriptors: {err}")))?;
     let rows = stmt
         .query_map(params![item_id], |row| {
             let tier_raw: String = row.get(0)?;
@@ -261,10 +261,10 @@ pub(crate) fn load_format_descriptors_conn(
                 blob_hash,
             })
         })
-        .map_err(|err| StorageError::Database(format!("query load_format_descriptors: {err}")))?;
+        .map_err(|err| StorageError::database(format!("query load_format_descriptors: {err}")))?;
     let mut out = Vec::new();
     for row in rows {
-        out.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+        out.push(row.map_err(|err| StorageError::database(err.to_string()))?);
     }
     Ok(out)
 }
@@ -298,7 +298,7 @@ fn load_stored_format_rows_conn(
              WHERE item_id = ?1
              ORDER BY sort_order ASC, id ASC",
         )
-        .map_err(|err| StorageError::Database(format!("prepare load_stored_format_rows: {err}")))?;
+        .map_err(|err| StorageError::database(format!("prepare load_stored_format_rows: {err}")))?;
     let rows = stmt
         .query_map(params![item_id], |row| {
             let tier_raw: String = row.get(0)?;
@@ -316,10 +316,10 @@ fn load_stored_format_rows_conn(
                 byte_size: byte_size.max(0) as u64,
             })
         })
-        .map_err(|err| StorageError::Database(format!("query load_stored_format_rows: {err}")))?;
+        .map_err(|err| StorageError::database(format!("query load_stored_format_rows: {err}")))?;
     let mut out = Vec::new();
     for row in rows {
-        out.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+        out.push(row.map_err(|err| StorageError::database(err.to_string()))?);
     }
     Ok(out)
 }
@@ -343,7 +343,7 @@ pub(crate) fn append_sync_oplog_tx(
             created_at_ms,
         ],
     )
-    .map_err(|err| StorageError::Database(format!("append sync_oplog failed: {err}")))?;
+    .map_err(|err| StorageError::database(format!("append sync_oplog failed: {err}")))?;
     Ok(())
 }
 
@@ -360,7 +360,7 @@ impl ClipRepo<'_> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StorageError::Database(format!("set_derived_text tx failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("set_derived_text tx failed: {err}")))?;
 
         let row: Option<(String, String, String)> = tx
             .query_row(
@@ -369,10 +369,10 @@ impl ClipRepo<'_> {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
-            .map_err(|err| StorageError::Database(format!("set_derived_text lookup: {err}")))?;
+            .map_err(|err| StorageError::database(format!("set_derived_text lookup: {err}")))?;
 
         let Some((sync_uuid, existing_meta_json, search_text)) = row else {
-            return Err(StorageError::NotFound(id.to_string()));
+            return Err(StorageError::not_found(id.to_string()));
         };
 
         let effective_text = derived_text.or(Some(search_text.as_str()));
@@ -391,7 +391,7 @@ impl ClipRepo<'_> {
                 params![derived_text, updated_meta_json, now_ms, hlc, id.0],
             )
             .map_err(|err| {
-                StorageError::Database(format!("set_derived_text update failed: {err}"))
+                StorageError::database(format!("set_derived_text update failed: {err}"))
             })?;
         } else {
             tx.execute(
@@ -399,7 +399,7 @@ impl ClipRepo<'_> {
                 params![derived_text, updated_meta_json, hlc, id.0],
             )
             .map_err(|err| {
-                StorageError::Database(format!("set_derived_text update failed: {err}"))
+                StorageError::database(format!("set_derived_text update failed: {err}"))
             })?;
         }
 
@@ -418,7 +418,7 @@ impl ClipRepo<'_> {
         )?;
 
         tx.commit().map_err(|err| {
-            StorageError::Database(format!("set_derived_text commit failed: {err}"))
+            StorageError::database(format!("set_derived_text commit failed: {err}"))
         })?;
         Ok(())
     }
@@ -445,7 +445,7 @@ impl TaxonomyRepo<'_> {
             }
         }
         if normalized_tags.is_empty() {
-            return Err(StorageError::Database(
+            return Err(StorageError::database(
                 "tag name cannot be empty".to_owned(),
             ));
         }
@@ -453,7 +453,7 @@ impl TaxonomyRepo<'_> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StorageError::Database(format!("add_item_tags tx failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("add_item_tags tx failed: {err}")))?;
 
         let sync_uuid: Option<String> = tx
             .query_row(
@@ -462,10 +462,10 @@ impl TaxonomyRepo<'_> {
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|err| StorageError::Database(format!("add_item_tags lookup: {err}")))?;
+            .map_err(|err| StorageError::database(format!("add_item_tags lookup: {err}")))?;
 
         let Some(sync_uuid) = sync_uuid else {
-            return Err(StorageError::NotFound(item_id.to_string()));
+            return Err(StorageError::not_found(item_id.to_string()));
         };
 
         let mut added_names = Vec::new();
@@ -476,7 +476,7 @@ impl TaxonomyRepo<'_> {
                     "INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?1, ?2)",
                     params![item_id.0, tag_id],
                 )
-                .map_err(|err| StorageError::Database(format!("insert item_tag failed: {err}")))?;
+                .map_err(|err| StorageError::database(format!("insert item_tag failed: {err}")))?;
             if inserted > 0 {
                 added_names.push(canonical_name);
             }
@@ -488,7 +488,7 @@ impl TaxonomyRepo<'_> {
                 "UPDATE clip_items SET hlc_clock = ?1 WHERE id = ?2",
                 params![hlc, item_id.0],
             )
-            .map_err(|err| StorageError::Database(format!("update item hlc failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("update item hlc failed: {err}")))?;
             let payload = if added_names.len() == 1 {
                 json!({ "field": "tags", "added": added_names[0] }).to_string()
             } else {
@@ -505,7 +505,7 @@ impl TaxonomyRepo<'_> {
         }
 
         tx.commit()
-            .map_err(|err| StorageError::Database(format!("add_item_tags commit failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("add_item_tags commit failed: {err}")))?;
         Ok(added_names.len())
     }
 
@@ -535,7 +535,7 @@ impl TaxonomyRepo<'_> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StorageError::Database(format!("remove_item_tag tx failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("remove_item_tag tx failed: {err}")))?;
 
         let sync_uuid: Option<String> = tx
             .query_row(
@@ -544,10 +544,10 @@ impl TaxonomyRepo<'_> {
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|err| StorageError::Database(format!("remove_item_tag lookup: {err}")))?;
+            .map_err(|err| StorageError::database(format!("remove_item_tag lookup: {err}")))?;
 
         let Some(sync_uuid) = sync_uuid else {
-            return Err(StorageError::NotFound(item_id.to_string()));
+            return Err(StorageError::not_found(item_id.to_string()));
         };
 
         let normalized_lower = normalized.to_lowercase();
@@ -560,18 +560,18 @@ impl TaxonomyRepo<'_> {
                      WHERE it.item_id = ?1",
                 )
                 .map_err(|err| {
-                    StorageError::Database(format!("remove_item_tag scan prepare: {err}"))
+                    StorageError::database(format!("remove_item_tag scan prepare: {err}"))
                 })?;
             let rows = stmt
                 .query_map(params![item_id.0], |r| {
                     Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
                 })
                 .map_err(|err| {
-                    StorageError::Database(format!("remove_item_tag scan query: {err}"))
+                    StorageError::database(format!("remove_item_tag scan query: {err}"))
                 })?;
             let mut matches = Vec::new();
             for row in rows {
-                let (tid, tname) = row.map_err(|err| StorageError::Database(err.to_string()))?;
+                let (tid, tname) = row.map_err(|err| StorageError::database(err.to_string()))?;
                 if tname == normalized || tname.to_lowercase() == normalized_lower {
                     matches.push((tid, tname));
                 }
@@ -586,7 +586,7 @@ impl TaxonomyRepo<'_> {
                     "DELETE FROM item_tags WHERE item_id = ?1 AND tag_id = ?2",
                     params![item_id.0, tid],
                 )
-                .map_err(|err| StorageError::Database(format!("delete item_tag failed: {err}")))?;
+                .map_err(|err| StorageError::database(format!("delete item_tag failed: {err}")))?;
         }
 
         if removed > 0 {
@@ -599,7 +599,7 @@ impl TaxonomyRepo<'_> {
                 "UPDATE clip_items SET hlc_clock = ?1 WHERE id = ?2",
                 params![hlc, item_id.0],
             )
-            .map_err(|err| StorageError::Database(format!("update item hlc failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("update item hlc failed: {err}")))?;
             let payload = json!({ "field": "tags", "removed": removed_label }).to_string();
             append_sync_oplog_tx(
                 &tx,
@@ -612,7 +612,7 @@ impl TaxonomyRepo<'_> {
         }
 
         tx.commit().map_err(|err| {
-            StorageError::Database(format!("remove_item_tag commit failed: {err}"))
+            StorageError::database(format!("remove_item_tag commit failed: {err}"))
         })?;
         Ok(removed > 0)
     }
@@ -629,13 +629,13 @@ impl TaxonomyRepo<'_> {
                  WHERE it.item_id = ?1 AND c.lifecycle_state = 'active'
                  ORDER BY t.name ASC",
             )
-            .map_err(|err| StorageError::Database(format!("prepare list_item_tags: {err}")))?;
+            .map_err(|err| StorageError::database(format!("prepare list_item_tags: {err}")))?;
         let rows = stmt
             .query_map(params![item_id.0], |r| r.get::<_, String>(0))
-            .map_err(|err| StorageError::Database(format!("query list_item_tags: {err}")))?;
+            .map_err(|err| StorageError::database(format!("query list_item_tags: {err}")))?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+            out.push(row.map_err(|err| StorageError::database(err.to_string()))?);
         }
         Ok(out)
     }
@@ -650,13 +650,13 @@ impl TaxonomyRepo<'_> {
                  WHERE lifecycle_state = 'active' AND group_id IS NOT NULL
                  GROUP BY group_id",
             )
-            .map_err(|err| StorageError::Database(format!("prepare group_counts: {err}")))?;
+            .map_err(|err| StorageError::database(format!("prepare group_counts: {err}")))?;
         let rows = stmt
             .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
-            .map_err(|err| StorageError::Database(format!("query group_counts: {err}")))?;
+            .map_err(|err| StorageError::database(format!("query group_counts: {err}")))?;
         let mut counts = HashMap::new();
         for row in rows {
-            let (gid, cnt) = row.map_err(|err| StorageError::Database(err.to_string()))?;
+            let (gid, cnt) = row.map_err(|err| StorageError::database(err.to_string()))?;
             counts.insert(GroupId(gid), cnt.max(0) as u64);
         }
         Ok(counts)
@@ -683,7 +683,7 @@ impl SyncOplogRepo<'_> {
                  LIMIT ?2",
             )
             .map_err(|err| {
-                StorageError::Database(format!("prepare list_sync_oplog_since: {err}"))
+                StorageError::database(format!("prepare list_sync_oplog_since: {err}"))
             })?;
         let rows = stmt
             .query_map(params![after_seq, limit as i64], |row| {
@@ -695,10 +695,10 @@ impl SyncOplogRepo<'_> {
                     created_at: row.get(4)?,
                 })
             })
-            .map_err(|err| StorageError::Database(format!("query list_sync_oplog_since: {err}")))?;
+            .map_err(|err| StorageError::database(format!("query list_sync_oplog_since: {err}")))?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+            out.push(row.map_err(|err| StorageError::database(err.to_string()))?);
         }
         Ok(out)
     }
@@ -740,10 +740,10 @@ impl ClipRepo<'_> {
                     },
                 )
                 .optional()
-                .map_err(|err| StorageError::Database(format!("load_write_batch lookup: {err}")))?;
+                .map_err(|err| StorageError::database(format!("load_write_batch lookup: {err}")))?;
 
             let Some(row) = row else {
-                return Err(StorageError::NotFound(id.to_string()));
+                return Err(StorageError::not_found(id.to_string()));
             };
             let formats = load_stored_format_rows_conn(&conn, id.0)?;
             (row, formats)
@@ -912,7 +912,7 @@ impl ClipRepo<'_> {
                     })
                     .and_then(|f| f.blob_hash.clone())
                     .ok_or_else(|| {
-                        StorageError::NotFound("missing canonical image/png blob_hash".to_owned())
+                        StorageError::not_found("missing canonical image/png blob_hash".to_owned())
                     })?;
                 let png_bytes = self.blobs().get_image_png_bytes(&hash)?;
                 let meta: serde_json::Value = serde_json::from_str(meta_json).unwrap_or_default();
@@ -936,7 +936,7 @@ impl ClipRepo<'_> {
                         .collect();
                     return Ok(ClipboardPayload::Files { paths });
                 }
-                Err(StorageError::NotFound("missing file paths".to_owned()))
+                Err(StorageError::not_found("missing file paths".to_owned()))
             }
         }
     }

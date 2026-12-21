@@ -124,7 +124,7 @@ where
                 }
                 let _ = emit_key(prev_kc, !prev_press);
             }
-            return Err(PlatformError::InputSimulation(
+            return Err(PlatformError::input_simulation(
                 "XTestFakeKeyEvent paste chord sequence failed".to_owned(),
             ));
         }
@@ -303,14 +303,14 @@ mod imp {
         shortcut: PasteShortcut,
     ) -> Option<Result<(), PlatformError>> {
         if should_use_linux_wayland_backends_from_process() {
-            return Some(Err(PlatformError::Unsupported(
+            return Some(Err(PlatformError::unsupported(
                 "Wayland session blocks XTest synthetic paste".to_owned(),
             )));
         }
 
         let res = with_x11(|conn| {
             if !conn.xtest_supported() {
-                return Err(PlatformError::Unsupported(
+                return Err(PlatformError::unsupported(
                     "libXtst.so.6 or XTEST extension is unavailable".to_owned(),
                 ));
             }
@@ -318,20 +318,20 @@ mod imp {
             let left_ctrl = conn.keysym_to_keycode(u64_to_ulong(XK_CONTROL_L));
             let right_ctrl = conn.keysym_to_keycode(u64_to_ulong(XK_CONTROL_R));
             if left_ctrl == 0 && right_ctrl == 0 {
-                return Err(PlatformError::InputSimulation(
+                return Err(PlatformError::input_simulation(
                     "failed to resolve X11 keycode for Control modifier".to_owned(),
                 ));
             }
             let left_shift = conn.keysym_to_keycode(u64_to_ulong(XK_SHIFT_L));
             let right_shift = conn.keysym_to_keycode(u64_to_ulong(XK_SHIFT_R));
             if shortcut == PasteShortcut::CtrlShiftV && left_shift == 0 && right_shift == 0 {
-                return Err(PlatformError::InputSimulation(
+                return Err(PlatformError::input_simulation(
                     "failed to resolve X11 keycode for Shift modifier".to_owned(),
                 ));
             }
 
             let Some(v_sym) = x11_keysym_for_key(CanonicalKey::KeyV) else {
-                return Err(PlatformError::InputSimulation(
+                return Err(PlatformError::input_simulation(
                     "missing X11 keysym mapping for KeyV".to_owned(),
                 ));
             };
@@ -368,7 +368,7 @@ mod imp {
         });
 
         Some(res.unwrap_or_else(|| {
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "X11 display unavailable for synthetic paste".to_owned(),
             ))
         }))
@@ -376,7 +376,7 @@ mod imp {
 
     pub(super) fn send_native_key_tap(key: SimulatedKey) -> Option<Result<(), PlatformError>> {
         if should_use_linux_wayland_backends_from_process() {
-            return Some(Err(PlatformError::Unsupported(
+            return Some(Err(PlatformError::unsupported(
                 "Wayland session blocks XTest synthetic key taps".to_owned(),
             )));
         }
@@ -388,25 +388,25 @@ mod imp {
 
         let res = with_x11(|conn| {
             if !conn.xtest_supported() {
-                return Err(PlatformError::Unsupported(
+                return Err(PlatformError::unsupported(
                     "libXtst.so.6 or XTEST extension is unavailable".to_owned(),
                 ));
             }
 
             let Some(sym) = x11_keysym_for_key(canonical) else {
-                return Err(PlatformError::InputSimulation(
+                return Err(PlatformError::input_simulation(
                     "missing X11 keysym mapping for simulated key".to_owned(),
                 ));
             };
             let kc = conn.keysym_to_keycode(u64_to_ulong(sym));
             if kc == 0 {
-                return Err(PlatformError::InputSimulation(
+                return Err(PlatformError::input_simulation(
                     "failed to resolve X11 keycode for simulated key".to_owned(),
                 ));
             }
 
             if !conn.xtest_fake_key(kc, true) {
-                return Err(PlatformError::InputSimulation(
+                return Err(PlatformError::input_simulation(
                     "XTestFakeKeyEvent key press failed".to_owned(),
                 ));
             }
@@ -416,14 +416,14 @@ mod imp {
             if released {
                 Ok(())
             } else {
-                Err(PlatformError::InputSimulation(
+                Err(PlatformError::input_simulation(
                     "XTestFakeKeyEvent key release failed".to_owned(),
                 ))
             }
         });
 
         Some(res.unwrap_or_else(|| {
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "X11 display unavailable for synthetic key tap".to_owned(),
             ))
         }))
@@ -492,7 +492,7 @@ mod imp {
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
         init_x11_threads_if_available();
         let manager = GlobalHotKeyManager::new().map_err(|err| {
-            PlatformError::Hotkey(format!("init X11 hotkey manager failed: {err}"))
+            PlatformError::hotkey(format!("init X11 hotkey manager failed: {err}"))
         })?;
 
         let plan = plan_and_register_global_hotkeys(
@@ -622,7 +622,7 @@ impl InputBackend for LinuxX11InputBackend {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = shortcut;
-            Some(Err(PlatformError::Unsupported(
+            Some(Err(PlatformError::unsupported(
                 "Linux XTest backend unavailable on non-Linux target".to_owned(),
             )))
         }
@@ -636,7 +636,7 @@ impl InputBackend for LinuxX11InputBackend {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = key;
-            Some(Err(PlatformError::Unsupported(
+            Some(Err(PlatformError::unsupported(
                 "Linux XTest backend unavailable on non-Linux target".to_owned(),
             )))
         }
@@ -655,7 +655,7 @@ impl InputBackend for LinuxX11InputBackend {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (slots, required_slot, on_issue);
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "Linux X11 global hotkeys are only available on Linux".to_owned(),
             ))
         }

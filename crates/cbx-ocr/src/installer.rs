@@ -135,22 +135,22 @@ pub struct InstalledOcrPlugin {
 pub fn verify_installed_plugin_integrity(plugin: &InstalledOcrPlugin) -> Result<String, OcrError> {
     let exe_path = validate_plugin_executable(&plugin.install_dir, &plugin.manifest.executable)?;
     let meta = fs::metadata(&exe_path).map_err(|err| {
-        OcrError::PluginInvalid(format!("plugin executable missing or unreadable: {err}"))
+        OcrError::plugin_invalid(format!("plugin executable missing or unreadable: {err}"))
     })?;
     if meta.len() == 0 {
-        return Err(OcrError::PluginInvalid(
+        return Err(OcrError::plugin_invalid(
             "plugin executable is empty".to_owned(),
         ));
     }
     let baseline_path = plugin.install_dir.join(EXECUTABLE_SHA256_FILE);
     let baseline_raw = fs::read_to_string(&baseline_path).map_err(|err| {
-        OcrError::PluginInvalid(format!(
+        OcrError::plugin_invalid(format!(
             "installed plugin integrity baseline ({EXECUTABLE_SHA256_FILE}) missing or unreadable: {err}"
         ))
     })?;
     let expected = baseline_raw.trim();
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(OcrError::PluginInvalid(format!(
+        return Err(OcrError::plugin_invalid(format!(
             "installed plugin integrity baseline ({EXECUTABLE_SHA256_FILE}) is malformed"
         )));
     }
@@ -164,10 +164,10 @@ fn record_installed_executable_sha256(
 ) -> Result<String, OcrError> {
     let exe_path = validate_plugin_executable(install_dir, executable)?;
     let meta = fs::metadata(&exe_path).map_err(|err| {
-        OcrError::PluginInvalid(format!("installed plugin executable not found: {err}"))
+        OcrError::plugin_invalid(format!("installed plugin executable not found: {err}"))
     })?;
     if meta.len() == 0 {
-        return Err(OcrError::PluginInvalid(
+        return Err(OcrError::plugin_invalid(
             "installed plugin executable is empty".to_owned(),
         ));
     }
@@ -177,7 +177,7 @@ fn record_installed_executable_sha256(
         format!("{digest}\n"),
     )
     .map_err(|err| {
-        OcrError::PluginInvalid(format!(
+        OcrError::plugin_invalid(format!(
             "write plugin integrity baseline ({EXECUTABLE_SHA256_FILE}) failed: {err}"
         ))
     })?;
@@ -197,23 +197,23 @@ pub(crate) fn audit_extracted_plugin_tree(
 
     while let Some(dir) = stack.pop() {
         for entry_res in fs::read_dir(&dir)
-            .map_err(|err| OcrError::PluginInvalid(format!("audit extracted dir failed: {err}")))?
+            .map_err(|err| OcrError::plugin_invalid(format!("audit extracted dir failed: {err}")))?
         {
             let entry = entry_res.map_err(|err| {
-                OcrError::PluginInvalid(format!("audit extracted entry failed: {err}"))
+                OcrError::plugin_invalid(format!("audit extracted entry failed: {err}"))
             })?;
             entries = entries.saturating_add(1);
             if entries > max_entries {
-                return Err(OcrError::PluginInvalid(format!(
+                return Err(OcrError::plugin_invalid(format!(
                     "plugin archive exceeds maximum entry limit ({max_entries})"
                 )));
             }
             let path = entry.path();
             let meta = fs::symlink_metadata(&path).map_err(|err| {
-                OcrError::PluginInvalid(format!("inspect extracted entry failed: {err}"))
+                OcrError::plugin_invalid(format!("inspect extracted entry failed: {err}"))
             })?;
             if meta.file_type().is_symlink() {
-                return Err(OcrError::PluginInvalid(
+                return Err(OcrError::plugin_invalid(
                     "symbolic links are forbidden inside OCR plugin archives".to_owned(),
                 ));
             }
@@ -222,7 +222,7 @@ pub(crate) fn audit_extracted_plugin_tree(
             } else {
                 total_bytes = total_bytes.saturating_add(meta.len());
                 if total_bytes > max_total_bytes {
-                    return Err(OcrError::PluginInvalid(format!(
+                    return Err(OcrError::plugin_invalid(format!(
                         "plugin archive exceeds maximum extracted size ({max_total_bytes} bytes)"
                     )));
                 }
@@ -288,7 +288,7 @@ impl OcrPluginManager {
         }
 
         let entries = fs::read_dir(&self.plugins_dir)
-            .map_err(|err| OcrError::PluginInvalid(format!("read plugins dir failed: {err}")))?;
+            .map_err(|err| OcrError::plugin_invalid(format!("read plugins dir failed: {err}")))?;
 
         let mut list = Vec::new();
         for entry in entries.flatten() {
@@ -322,7 +322,7 @@ impl OcrPluginManager {
             .into_iter()
             .find(|p| p.manifest.id == plugin_id)
             .ok_or_else(|| {
-                OcrError::Unavailable(format!("OCR plugin not installed: {plugin_id}"))
+                OcrError::unavailable(format!("OCR plugin not installed: {plugin_id}"))
             })?;
         verify_installed_plugin_integrity(&installed)
     }
@@ -335,7 +335,7 @@ impl OcrPluginManager {
             .into_iter()
             .find(|p| p.manifest.id == plugin_id)
             .ok_or_else(|| {
-                OcrError::Unavailable(format!("OCR plugin not installed: {plugin_id}"))
+                OcrError::unavailable(format!("OCR plugin not installed: {plugin_id}"))
             })?;
         let verified_sha256 = verify_installed_plugin_integrity(&installed)?;
         Ok(
@@ -352,7 +352,7 @@ impl OcrPluginManager {
         expected_sha256: Option<&str>,
     ) -> Result<InstalledOcrPlugin, OcrError> {
         if !zip_path.exists() {
-            return Err(OcrError::PluginInvalid(format!(
+            return Err(OcrError::plugin_invalid(format!(
                 "plugin archive not found: {}",
                 zip_path.display()
             )));
@@ -411,7 +411,7 @@ impl OcrPluginManager {
         let expected = validate_sha256_hex(expected_sha256)?;
 
         fs::create_dir_all(&self.plugins_dir)
-            .map_err(|err| OcrError::PluginInvalid(format!("create plugins dir failed: {err}")))?;
+            .map_err(|err| OcrError::plugin_invalid(format!("create plugins dir failed: {err}")))?;
 
         let tmp_zip = TempFileGuard::new(
             self.plugins_dir
@@ -422,11 +422,11 @@ impl OcrPluginManager {
 
         let downloaded =
             stream_download_to_file(agent, url, tmp_zip.path(), expected, &mut on_progress)
-                .map_err(OcrError::PluginInvalid)?;
+                .map_err(OcrError::plugin_invalid)?;
 
         on_progress(downloaded, Some(downloaded), "verifying");
         if !is_zip_archive(tmp_zip.path())? {
-            return Err(OcrError::PluginInvalid(
+            return Err(OcrError::plugin_invalid(
                 "downloaded plugin package is not a valid ZIP archive".to_owned(),
             ));
         }
@@ -512,7 +512,7 @@ impl OcrPluginManager {
         }
 
         if !OsKind::from_std_env().is_windows() {
-            return Err(OcrError::PluginInvalid(
+            return Err(OcrError::plugin_invalid(
                 "automatic RapidOCR-json download is currently provided for Windows; use local archive import on this OS".to_owned(),
             ));
         }
@@ -534,7 +534,7 @@ impl OcrPluginManager {
             resolve_rapidocr_download_sources(custom_url.as_deref(), custom_sha256.as_deref())?;
 
         fs::create_dir_all(&self.plugins_dir)
-            .map_err(|err| OcrError::PluginInvalid(format!("create plugins dir failed: {err}")))?;
+            .map_err(|err| OcrError::plugin_invalid(format!("create plugins dir failed: {err}")))?;
 
         let tmp_archive = TempFileGuard::new(
             self.plugins_dir
@@ -580,7 +580,7 @@ impl OcrPluginManager {
         }
 
         if !downloaded_ok {
-            return Err(OcrError::PluginInvalid(format!(
+            return Err(OcrError::plugin_invalid(format!(
                 "RapidOCR download failed across all mirrors ({last_err}); you can also import a local .7z/.zip package below"
             )));
         }
@@ -613,17 +613,17 @@ impl OcrPluginManager {
             .call()
             .map_err(|err| match err {
                 UreqError::StatusCode(code) => {
-                    OcrError::PluginInvalid(format!("rapidocr manifest unavailable (HTTP {code})"))
+                    OcrError::plugin_invalid(format!("rapidocr manifest unavailable (HTTP {code})"))
                 }
                 other => {
-                    OcrError::PluginInvalid(format!("rapidocr manifest request failed: {other}"))
+                    OcrError::plugin_invalid(format!("rapidocr manifest request failed: {other}"))
                 }
             })?;
 
         if let Some(len) = resp.body().content_length()
             && len > MAX_PLUGIN_MANIFEST_BYTES
         {
-            return Err(OcrError::PluginInvalid(format!(
+            return Err(OcrError::plugin_invalid(format!(
                 "rapidocr manifest exceeds size limit ({len} > {MAX_PLUGIN_MANIFEST_BYTES} bytes)"
             )));
         }
@@ -634,10 +634,10 @@ impl OcrPluginManager {
             .take(MAX_PLUGIN_MANIFEST_BYTES.saturating_add(1))
             .read_to_end(&mut raw)
             .map_err(|err| {
-                OcrError::PluginInvalid(format!("read rapidocr manifest failed: {err}"))
+                OcrError::plugin_invalid(format!("read rapidocr manifest failed: {err}"))
             })?;
         if raw.len() as u64 > MAX_PLUGIN_MANIFEST_BYTES {
-            return Err(OcrError::PluginInvalid(format!(
+            return Err(OcrError::plugin_invalid(format!(
                 "rapidocr manifest exceeds size limit ({MAX_PLUGIN_MANIFEST_BYTES} bytes)"
             )));
         }
@@ -669,7 +669,7 @@ impl OcrPluginManager {
         archive_path: &Path,
     ) -> Result<InstalledOcrPlugin, OcrError> {
         fs::create_dir_all(&self.plugins_dir)
-            .map_err(|err| OcrError::PluginInvalid(format!("create plugins dir failed: {err}")))?;
+            .map_err(|err| OcrError::plugin_invalid(format!("create plugins dir failed: {err}")))?;
 
         let staging_root = TempDirGuard::new(
             self.plugins_dir
@@ -679,7 +679,7 @@ impl OcrPluginManager {
             let _ = fs::remove_dir_all(staging_root.path());
         }
         fs::create_dir_all(staging_root.path())
-            .map_err(|err| OcrError::PluginInvalid(format!("create staging dir failed: {err}")))?;
+            .map_err(|err| OcrError::plugin_invalid(format!("create staging dir failed: {err}")))?;
 
         verify_and_extract_7z_archive(
             archive_path,
@@ -695,18 +695,18 @@ impl OcrPluginManager {
         )?;
 
         let Some((exe_path, exe_name)) = find_rapidocr_executable(staging_root.path()) else {
-            return Err(OcrError::PluginInvalid(
+            return Err(OcrError::plugin_invalid(
                 "extracted archive does not contain RapidOCR-json executable".to_owned(),
             ));
         };
         let Some(package_root) = exe_path.parent().map(Path::to_path_buf) else {
-            return Err(OcrError::PluginInvalid(
+            return Err(OcrError::plugin_invalid(
                 "failed to resolve RapidOCR-json directory".to_owned(),
             ));
         };
         let manifest_dest = package_root.join("plugin.json");
         if fs::symlink_metadata(&manifest_dest).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(OcrError::PluginInvalid(
+            return Err(OcrError::plugin_invalid(
                 "symbolic links are forbidden inside OCR plugin archives".to_owned(),
             ));
         }
@@ -727,9 +727,9 @@ impl OcrPluginManager {
             protocol: OcrPluginProtocol::RapidOcrJson,
         };
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)
-            .map_err(|err| OcrError::PluginInvalid(format!("serialize plugin.json: {err}")))?;
+            .map_err(|err| OcrError::plugin_invalid(format!("serialize plugin.json: {err}")))?;
         fs::write(package_root.join("plugin.json"), manifest_bytes)
-            .map_err(|err| OcrError::PluginInvalid(format!("write plugin.json: {err}")))?;
+            .map_err(|err| OcrError::plugin_invalid(format!("write plugin.json: {err}")))?;
         record_installed_executable_sha256(&package_root, &manifest.executable)?;
 
         let target_dir = self.plugins_dir.join(RAPIDOCR_PLUGIN_ID);
@@ -747,7 +747,7 @@ impl OcrPluginManager {
         let target = self.plugins_dir.join(plugin_id);
         if target.exists() {
             fs::remove_dir_all(&target)
-                .map_err(|err| OcrError::PluginInvalid(format!("remove plugin failed: {err}")))?;
+                .map_err(|err| OcrError::plugin_invalid(format!("remove plugin failed: {err}")))?;
         }
         Ok(())
     }
@@ -782,15 +782,15 @@ impl OcrPluginManager {
         max_total_bytes: u64,
     ) -> Result<InstalledOcrPlugin, OcrError> {
         fs::create_dir_all(&self.plugins_dir)
-            .map_err(|err| OcrError::PluginInvalid(format!("create plugins dir failed: {err}")))?;
+            .map_err(|err| OcrError::plugin_invalid(format!("create plugins dir failed: {err}")))?;
 
         let file = File::open(zip_path)
-            .map_err(|err| OcrError::PluginInvalid(format!("open plugin zip failed: {err}")))?;
+            .map_err(|err| OcrError::plugin_invalid(format!("open plugin zip failed: {err}")))?;
         let mut zip = ZipArchive::new(file)
-            .map_err(|err| OcrError::PluginInvalid(format!("invalid plugin zip: {err}")))?;
+            .map_err(|err| OcrError::plugin_invalid(format!("invalid plugin zip: {err}")))?;
 
         if zip.len() > max_entries {
-            return Err(OcrError::PluginInvalid(format!(
+            return Err(OcrError::plugin_invalid(format!(
                 "plugin archive entry count exceeds limit ({} > {max_entries})",
                 zip.len()
             )));
@@ -798,28 +798,28 @@ impl OcrPluginManager {
 
         let manifest: OcrPluginManifest = {
             let mf = zip.by_name("plugin.json").map_err(|_| {
-                OcrError::PluginInvalid("plugin package missing root plugin.json".to_owned())
+                OcrError::plugin_invalid("plugin package missing root plugin.json".to_owned())
             })?;
             let mut raw = Vec::new();
             mf.take(max_manifest_bytes.saturating_add(1))
                 .read_to_end(&mut raw)
                 .map_err(|err| {
-                    OcrError::PluginInvalid(format!("read plugin.json failed: {err}"))
+                    OcrError::plugin_invalid(format!("read plugin.json failed: {err}"))
                 })?;
             if raw.len() as u64 > max_manifest_bytes {
-                return Err(OcrError::PluginInvalid(format!(
+                return Err(OcrError::plugin_invalid(format!(
                     "plugin.json exceeds maximum size ({max_manifest_bytes} bytes)"
                 )));
             }
             serde_json::from_slice(&raw)
-                .map_err(|err| OcrError::PluginInvalid(format!("invalid plugin.json: {err}")))?
+                .map_err(|err| OcrError::plugin_invalid(format!("invalid plugin.json: {err}")))?
         };
 
         validate_plugin_id(&manifest.id)?;
         if let Some(expected) = expected_plugin_id
             && manifest.id != expected
         {
-            return Err(OcrError::PluginInvalid(format!(
+            return Err(OcrError::plugin_invalid(format!(
                 "plugin archive id `{}` does not match signed manifest plugin id `{expected}`",
                 manifest.id
             )));
@@ -837,23 +837,23 @@ impl OcrPluginManager {
             let _ = fs::remove_dir_all(staging_dir.path());
         }
         fs::create_dir_all(staging_dir.path())
-            .map_err(|err| OcrError::PluginInvalid(format!("create staging dir failed: {err}")))?;
+            .map_err(|err| OcrError::plugin_invalid(format!("create staging dir failed: {err}")))?;
 
         let mut total_extracted = 0u64;
         let mut seen_normalized_paths = HashSet::new();
         for i in 0..zip.len() {
             let entry = zip
                 .by_index(i)
-                .map_err(|err| OcrError::PluginInvalid(format!("read zip entry failed: {err}")))?;
+                .map_err(|err| OcrError::plugin_invalid(format!("read zip entry failed: {err}")))?;
             if entry.is_symlink() {
-                return Err(OcrError::PluginInvalid(
+                return Err(OcrError::plugin_invalid(
                     "symbolic links are forbidden in plugin archives".to_owned(),
                 ));
             }
             let components = normalized_archive_relative_components(entry.name())?;
             let normalized_key = components.join("/").to_ascii_lowercase();
             if !seen_normalized_paths.insert(normalized_key) {
-                return Err(OcrError::PluginInvalid(format!(
+                return Err(OcrError::plugin_invalid(format!(
                     "duplicate archive entry path in plugin package: {}",
                     entry.name()
                 )));
@@ -865,24 +865,25 @@ impl OcrPluginManager {
             let dest = staging_dir.path().join(&rel_path);
             if entry.is_dir() {
                 fs::create_dir_all(&dest)
-                    .map_err(|err| OcrError::PluginInvalid(format!("mkdir failed: {err}")))?;
+                    .map_err(|err| OcrError::plugin_invalid(format!("mkdir failed: {err}")))?;
             } else {
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent)
-                        .map_err(|err| OcrError::PluginInvalid(format!("mkdir failed: {err}")))?;
+                        .map_err(|err| OcrError::plugin_invalid(format!("mkdir failed: {err}")))?;
                 }
                 let unix_mode = entry.unix_mode();
-                let mut out = File::create(&dest)
-                    .map_err(|err| OcrError::PluginInvalid(format!("create file failed: {err}")))?;
+                let mut out = File::create(&dest).map_err(|err| {
+                    OcrError::plugin_invalid(format!("create file failed: {err}"))
+                })?;
                 let remaining = max_total_bytes.saturating_sub(total_extracted);
                 let mut limited = entry.take(remaining.saturating_add(1));
                 let written = io::copy(&mut limited, &mut out).map_err(|err| {
-                    OcrError::PluginInvalid(format!("extract file failed: {err}"))
+                    OcrError::plugin_invalid(format!("extract file failed: {err}"))
                 })?;
                 total_extracted = total_extracted.saturating_add(written);
                 if total_extracted > max_total_bytes {
                     drop(out);
-                    return Err(OcrError::PluginInvalid(format!(
+                    return Err(OcrError::plugin_invalid(format!(
                         "plugin archive uncompressed size exceeds limit ({max_total_bytes} bytes)"
                     )));
                 }
@@ -1405,7 +1406,6 @@ mod tests {
         assert!(fs::write(&exe_path, b"tampered-binary-content").is_ok());
         assert!(verify_installed_plugin_integrity(&plugin).is_err());
 
-        // Restoring content while removing executable.sha256 must fail closed.
         assert!(fs::write(&exe_path, b"binary-content").is_ok());
         assert!(fs::remove_file(plugin.install_dir.join(EXECUTABLE_SHA256_FILE)).is_ok());
         assert!(verify_installed_plugin_integrity(&plugin).is_err());

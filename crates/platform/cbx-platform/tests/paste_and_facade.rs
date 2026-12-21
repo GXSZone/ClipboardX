@@ -246,7 +246,7 @@ impl ClipboardBackend for MockAll {
         _: ForegroundWindowProbe,
         _: ClipboardEventHandler,
     ) -> Result<Box<dyn ClipboardWatchSubscription>, PlatformError> {
-        Err(PlatformError::Unsupported("mock".to_owned()))
+        Err(PlatformError::unsupported("mock".to_owned()))
     }
 }
 
@@ -295,7 +295,7 @@ impl InputBackend for MockAll {
         _: Option<HotkeyEventKind>,
         _: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
-        Err(PlatformError::Unsupported("mock".to_owned()))
+        Err(PlatformError::unsupported("mock".to_owned()))
     }
 }
 
@@ -341,7 +341,7 @@ impl DesktopBackend for MockAll {
         ShutdownHookGuard::noop()
     }
     fn create_tray(&self, _: &NativeTrayLabels) -> Result<Box<dyn TrayController>, PlatformError> {
-        Err(PlatformError::Unsupported("mock".to_owned()))
+        Err(PlatformError::unsupported("mock".to_owned()))
     }
 }
 
@@ -517,7 +517,7 @@ fn own_focus_release_quirk_reload_focus_bounce_and_facade_delegates_work() -> st
     assert_eq!(
         stuck_bundle
             .verify_and_paste_with_timing(ForegroundWindowToken(51), short_timeout, || false,),
-        Err(PlatformError::Window(
+        Err(PlatformError::window(
             "ClipboardX panel still holds foreground focus; aborting paste".to_owned()
         ))
     );

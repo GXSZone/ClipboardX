@@ -222,7 +222,7 @@ fn open_directory_in_finder(dir: &Path) -> Result<(), PlatformError> {
     let mut cmd = Command::new("/usr/bin/open");
     cmd.args(build_macos_open_path_args(dir, false));
     spawn_detached_shell_command(&mut cmd)
-        .map_err(|err| PlatformError::Unsupported(format!("open directory failed: {err}")))?;
+        .map_err(|err| PlatformError::unsupported(format!("open directory failed: {err}")))?;
     Ok(())
 }
 
@@ -307,11 +307,11 @@ impl TempVisionPngGuard {
         }
         let mut file = opts
             .open(&path)
-            .map_err(|err| OcrError::Inference(format!("create temp PNG failed: {err}")))?;
+            .map_err(|err| OcrError::inference(format!("create temp PNG failed: {err}")))?;
         if let Err(err) = file.write_all(bytes) {
             drop(file);
             let _ = fs::remove_file(&path);
-            return Err(OcrError::Inference(format!("write temp PNG failed: {err}")));
+            return Err(OcrError::inference(format!("write temp PNG failed: {err}")));
         }
         Ok(Self { path })
     }
@@ -365,7 +365,7 @@ fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Outp
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| OcrError::Unavailable(format!("spawn swift Vision OCR failed: {err}")))?;
+        .map_err(|err| OcrError::unavailable(format!("spawn swift Vision OCR failed: {err}")))?;
 
     let stdout_handle = spawn_pipe_collector(child.stdout.take());
     let stderr_handle = spawn_pipe_collector(child.stderr.take());
@@ -379,7 +379,7 @@ fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Outp
                     terminate_vision_process_group(&mut child);
                     let _ = stdout_handle.join();
                     let _ = stderr_handle.join();
-                    return Err(OcrError::Inference("macOS Vision OCR timed out".to_owned()));
+                    return Err(OcrError::inference("macOS Vision OCR timed out".to_owned()));
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 thread::sleep(remaining.min(SWIFT_WAIT_POLL_INTERVAL));
@@ -388,7 +388,7 @@ fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Outp
                 terminate_vision_process_group(&mut child);
                 let _ = stdout_handle.join();
                 let _ = stderr_handle.join();
-                return Err(OcrError::Inference(format!(
+                return Err(OcrError::inference(format!(
                     "wait for swift Vision OCR failed: {err}"
                 )));
             }
@@ -423,10 +423,10 @@ impl OcrProvider for MacosNativeOcrProvider {
         lang_hint: Option<&str>,
     ) -> Result<OcrOutput, OcrError> {
         if png_bytes.is_empty() {
-            return Err(OcrError::Inference("empty image buffer".to_owned()));
+            return Err(OcrError::inference("empty image buffer".to_owned()));
         }
         let Some(swift_path) = resolved_swift_path() else {
-            return Err(OcrError::Unavailable(
+            return Err(OcrError::unavailable(
                 "macOS Command Line Tools swift toolchain is not installed".to_owned(),
             ));
         };
@@ -440,7 +440,7 @@ impl OcrProvider for MacosNativeOcrProvider {
         let output = run_command_with_timeout(&mut cmd, SWIFT_OCR_TIMEOUT)?;
         if !output.status.success() {
             let err_msg = String::from_utf8_lossy(&output.stderr);
-            return Err(OcrError::Inference(format!(
+            return Err(OcrError::inference(format!(
                 "Vision OCR exited with error: {}",
                 err_msg.trim()
             )));
@@ -576,13 +576,13 @@ impl SystemBackend for MacosSystemBackend {
             let mut cmd = Command::new("/usr/bin/open");
             cmd.arg(safe_url);
             spawn_detached_shell_command(&mut cmd)
-                .map_err(|err| PlatformError::Unsupported(format!("open browser failed: {err}")))?;
+                .map_err(|err| PlatformError::unsupported(format!("open browser failed: {err}")))?;
             Ok(())
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = safe_url;
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "macOS open_external_url requires macOS".to_owned(),
             ))
         }
@@ -597,7 +597,7 @@ impl SystemBackend for MacosSystemBackend {
                 let mut cmd = Command::new("/usr/bin/open");
                 cmd.args(build_macos_open_path_args(Path::new(trimmed), true));
                 spawn_detached_shell_command(&mut cmd).map_err(|err| {
-                    PlatformError::Unsupported(format!("reveal volume file failed: {err}"))
+                    PlatformError::unsupported(format!("reveal volume file failed: {err}"))
                 })?;
                 return Ok(());
             }
@@ -606,7 +606,7 @@ impl SystemBackend for MacosSystemBackend {
                 if let Some(parent) = target.parent().filter(|p| p.exists()) {
                     return open_directory_in_finder(parent);
                 }
-                return Err(PlatformError::Unsupported(
+                return Err(PlatformError::unsupported(
                     "target file or directory does not exist".to_owned(),
                 ));
             }
@@ -616,13 +616,13 @@ impl SystemBackend for MacosSystemBackend {
             let mut cmd = Command::new("/usr/bin/open");
             cmd.args(build_macos_open_path_args(target, true));
             spawn_detached_shell_command(&mut cmd)
-                .map_err(|err| PlatformError::Unsupported(format!("reveal file failed: {err}")))?;
+                .map_err(|err| PlatformError::unsupported(format!("reveal file failed: {err}")))?;
             Ok(())
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = trimmed;
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "macOS reveal_file_in_os requires macOS".to_owned(),
             ))
         }
@@ -817,7 +817,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(matches!(
             res,
-            Err(OcrError::Inference(ref msg)) if msg == "macOS Vision OCR timed out"
+            Err(OcrError::inference(ref msg)) if msg == "macOS Vision OCR timed out"
         ));
     }
 

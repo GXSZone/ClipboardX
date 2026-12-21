@@ -588,7 +588,7 @@ mod tests {
                 .as_deref()
                 .is_some_and(|s| s.to_ascii_lowercase().contains("accessibility"))
         );
-        assert!(toast_message_for_platform_error(&PlatformError::Window("other".into())).is_none());
+        assert!(toast_message_for_platform_error(&PlatformError::window("other")).is_none());
         crate::i18n::set_locale("zh-CN");
     }
 

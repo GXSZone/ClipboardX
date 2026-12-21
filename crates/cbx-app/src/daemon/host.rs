@@ -518,7 +518,7 @@ pub fn run_thin_daemon(
             },
         )
         .ok_or_else(|| {
-            ClipboardXError::Validation("daemon smoke test failed to spawn UI worker".to_owned())
+            ClipboardXError::validation("daemon smoke test failed to spawn UI worker".to_owned())
         })?;
 
         let ready_deadline = Instant::now() + Duration::from_secs(18);
@@ -554,7 +554,7 @@ pub fn run_thin_daemon(
         }
         shutdown_worker_gracefully(&mut worker);
         if !worker_ready {
-            return Err(ClipboardXError::Validation(
+            return Err(ClipboardXError::validation(
                 "ephemeral UI worker did not signal Ready within 18s during daemon smoke test"
                     .to_owned(),
             ));

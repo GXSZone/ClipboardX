@@ -249,7 +249,7 @@ impl AppRuntime {
             tracing::warn!(error = %msg, "storage switch relaunch request was not confirmed");
             self.push_toast(msg.clone());
             return Err(ClipboardXError::Platform(
-                cbx_model::PlatformError::Clipboard(msg),
+                cbx_model::PlatformError::clipboard(msg),
             ));
         }
         self.notify_ui(UiEvent::ShutdownAndRelaunch);
@@ -1192,7 +1192,7 @@ impl AppRuntime {
                         }
                         self.push_toast(msg.clone());
                         self.notify_ui(UiEvent::UpdateStateChanged);
-                        Err(ClipboardXError::Updater(cbx_model::UpdaterError::Install(
+                        Err(ClipboardXError::Updater(cbx_model::UpdaterError::install(
                             msg,
                         )))
                     }
@@ -1214,7 +1214,7 @@ impl AppRuntime {
                     }
                     self.push_toast(msg.clone());
                     self.notify_ui(UiEvent::UpdateStateChanged);
-                    return Err(ClipboardXError::Updater(cbx_model::UpdaterError::Install(
+                    return Err(ClipboardXError::Updater(cbx_model::UpdaterError::install(
                         msg,
                     )));
                 }
@@ -1372,7 +1372,7 @@ mod launch_startup_tests {
 
         fn sync_launch_at_startup(&self, enabled: bool) -> Result<(), PlatformError> {
             if self.fail_sync.load(Ordering::Acquire) {
-                return Err(PlatformError::Unsupported(
+                return Err(PlatformError::unsupported(
                     "simulated OS startup registry refusal".to_owned(),
                 ));
             }
@@ -1384,7 +1384,7 @@ mod launch_startup_tests {
             &self,
             _initial_labels: &NativeTrayLabels,
         ) -> Result<Box<dyn TrayController>, PlatformError> {
-            Err(PlatformError::Unsupported("test".to_owned()))
+            Err(PlatformError::unsupported("test".to_owned()))
         }
     }
 

@@ -68,7 +68,7 @@ impl UpdateRecoveryNotice {
     pub fn reveal_retained_backup(&self, system: &dyn SystemBackend) -> Result<(), UpdaterError> {
         system
             .reveal_file_in_os(&self.retained_previous_path.to_string_lossy())
-            .map_err(|err| UpdaterError::Install(err.to_string()))
+            .map_err(|err| UpdaterError::install(err.to_string()))
     }
 }
 
@@ -357,12 +357,12 @@ impl UpdateStartupGuard {
     /// automatic rollback after database migrations have started.
     pub fn mark_opening_data(&mut self) -> Result<(), UpdaterError> {
         if self.abort_startup {
-            return Err(UpdaterError::Install(
+            return Err(UpdaterError::install(
                 "invalid ClipboardX update startup request".to_owned(),
             ));
         }
         if self.is_startup_timed_out() {
-            return Err(UpdaterError::Install(format!(
+            return Err(UpdaterError::install(format!(
                 "ClipboardX startup exceeded {}s health deadline before opening databases",
                 STARTUP_HEALTH_TIMEOUT.as_secs()
             )));
@@ -585,7 +585,7 @@ pub fn apply_staged_update(
     system: &dyn SystemBackend,
 ) -> Result<UpdateApplyOutcome, UpdaterError> {
     let current_exe =
-        std::env::current_exe().map_err(|err| UpdaterError::Install(err.to_string()))?;
+        std::env::current_exe().map_err(|err| UpdaterError::install(err.to_string()))?;
     let strategy = detect_self_update_strategy_for(&current_exe);
     let appimage_override = std::env::var_os("APPIMAGE")
         .filter(|v| !v.is_empty())
@@ -603,7 +603,7 @@ pub fn apply_staged_update(
         |url| {
             system
                 .open_external_url(url)
-                .map_err(|err| UpdaterError::Install(err.to_string()))
+                .map_err(|err| UpdaterError::install(err.to_string()))
         },
     )
 }
@@ -622,7 +622,7 @@ fn apply_staged_update_with(
         SelfUpdateStrategy::ExternalManual => {
             let release_url = staged.release_url().trim().to_owned();
             if release_url.is_empty() {
-                return Err(UpdaterError::Install(
+                return Err(UpdaterError::install(
                     "current installation is read-only and no release URL is available".to_owned(),
                 ));
             }
@@ -631,7 +631,7 @@ fn apply_staged_update_with(
         }
         SelfUpdateStrategy::MacOsAppBundleTransaction => {
             let bundle = staged.macos_bundle().ok_or_else(|| {
-                UpdaterError::Install(
+                UpdaterError::install(
                     "staged update does not contain a macOS .app bundle".to_owned(),
                 )
             })?;
@@ -650,12 +650,12 @@ fn apply_staged_update_with(
             let target_appimage = appimage_path
                 .filter(|p| !p.as_os_str().is_empty())
                 .ok_or_else(|| {
-                    UpdaterError::Install(
+                    UpdaterError::install(
                         "APPIMAGE environment variable is missing for AppImage update".to_owned(),
                     )
                 })?;
             let staged_binary = staged.executable_path().ok_or_else(|| {
-                UpdaterError::Install("staged update is missing AppImage binary payload".to_owned())
+                UpdaterError::install("staged update is missing AppImage binary payload".to_owned())
             })?;
             apply_atomic_binary_replacement(staged_binary, target_appimage)?;
             Ok(UpdateApplyOutcome::SwappedPendingExitRelaunch {
@@ -665,12 +665,12 @@ fn apply_staged_update_with(
         SelfUpdateStrategy::LinuxDualBinaryTarSwap => {
             let (target_primary, target_daemon) = sibling_dual_binary_pair(current_exe)
                 .ok_or_else(|| {
-                    UpdaterError::Install(
+                    UpdaterError::install(
                         "cannot resolve paired Linux executables for dual-binary update".to_owned(),
                     )
                 })?;
             let (staged_primary, staged_daemon) = staged.dual_binary_pair().ok_or_else(|| {
-                UpdaterError::Install(
+                UpdaterError::install(
                     "staged update is missing paired Linux dual-binary payload".to_owned(),
                 )
             })?;
@@ -686,7 +686,7 @@ fn apply_staged_update_with(
         }
         SelfUpdateStrategy::AtomicBinarySwap => {
             let staged_binary = staged.executable_path().ok_or_else(|| {
-                UpdaterError::Install("staged update is missing executable payload".to_owned())
+                UpdaterError::install("staged update is missing executable payload".to_owned())
             })?;
             if OsKind::from_std_env().is_windows() && is_windows_msi_installer(staged_binary) {
                 launch_windows_msi_installer(staged_binary, system)?;
@@ -715,7 +715,7 @@ fn launch_windows_msi_installer(
     cmd.arg("/i").arg(msi_path);
     system.configure_background_child_command(&mut cmd);
     cmd.spawn()
-        .map_err(|err| UpdaterError::Install(format!("failed to launch MSI installer: {err}")))?;
+        .map_err(|err| UpdaterError::install(format!("failed to launch MSI installer: {err}")))?;
     Ok(())
 }
 

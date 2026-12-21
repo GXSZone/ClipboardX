@@ -22,7 +22,7 @@ const MAX_INFO_PLIST_BYTES: u64 = 1024 * 1024;
 const MAX_BUNDLE_ARCHIVE_ENTRIES: usize = 4096;
 
 pub(crate) fn install_error(error: impl std::fmt::Display) -> UpdaterError {
-    UpdaterError::Install(error.to_string())
+    UpdaterError::install(error.to_string())
 }
 
 /// Detects whether an executable or bundle path is running inside a read-only

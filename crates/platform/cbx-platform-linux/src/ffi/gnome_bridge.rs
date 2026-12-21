@@ -313,7 +313,7 @@ mod linux_imp {
 
     pub(crate) fn gnome_bridge_list_mimes() -> Result<Vec<String>, PlatformError> {
         let token = resolve_auth_token().ok_or_else(|| {
-            PlatformError::Unsupported("GNOME bridge session token unavailable".to_owned())
+            PlatformError::unsupported("GNOME bridge session token unavailable".to_owned())
         })?;
         run_bridge_rpc(BRIDGE_RPC_TIMEOUT, move |conn| {
             let proxy = make_bridge_proxy(conn)?;
@@ -321,7 +321,7 @@ mod linux_imp {
             Some(sanitize_gnome_mime_list(mimes))
         })
         .ok_or_else(|| {
-            PlatformError::Unsupported("GNOME Shell clipboard bridge unavailable".to_owned())
+            PlatformError::unsupported("GNOME Shell clipboard bridge unavailable".to_owned())
         })
     }
 
@@ -347,7 +347,7 @@ mod linux_imp {
         batch: &ClipboardWriteBatch,
     ) -> Result<(), PlatformError> {
         let token = resolve_auth_token().ok_or_else(|| {
-            PlatformError::Unsupported("GNOME bridge session token unavailable".to_owned())
+            PlatformError::unsupported("GNOME bridge session token unavailable".to_owned())
         })?;
         let payload = build_gnome_bridge_selection_payload(batch);
         let ok = run_bridge_rpc(BRIDGE_RPC_TIMEOUT, move |conn| {
@@ -368,7 +368,7 @@ mod linux_imp {
         if ok {
             Ok(())
         } else {
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "GNOME Shell clipboard bridge write unavailable".to_owned(),
             ))
         }
@@ -376,7 +376,7 @@ mod linux_imp {
 
     pub(crate) fn gnome_bridge_clear() -> Result<(), PlatformError> {
         let token = resolve_auth_token().ok_or_else(|| {
-            PlatformError::Unsupported("GNOME bridge session token unavailable".to_owned())
+            PlatformError::unsupported("GNOME bridge session token unavailable".to_owned())
         })?;
         let ok = run_bridge_rpc(BRIDGE_RPC_TIMEOUT, move |conn| {
             let proxy = make_bridge_proxy(conn)?;
@@ -386,7 +386,7 @@ mod linux_imp {
         if ok {
             Ok(())
         } else {
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "GNOME Shell clipboard bridge clear unavailable".to_owned(),
             ))
         }
@@ -462,13 +462,13 @@ mod linux_imp {
         F: FnMut(u64, Vec<String>) + Send + 'static,
     {
         if !has_live_dbus_session_bus() || !probe_gnome_bridge_active() {
-            return Err(PlatformError::Unsupported(
+            return Err(PlatformError::unsupported(
                 "GNOME Shell clipboard bridge is not active".to_owned(),
             ));
         }
 
         let conn = Connection::session().map_err(|err| {
-            PlatformError::Clipboard(format!("GNOME bridge D-Bus session failed: {err}"))
+            PlatformError::clipboard(format!("GNOME bridge D-Bus session failed: {err}"))
         })?;
         let match_rule = zbus::MatchRule::builder()
             .msg_type(MessageType::Signal)
@@ -477,12 +477,12 @@ mod linux_imp {
             .and_then(|b| b.member("ClipboardChanged"))
             .map(|b| b.build())
             .map_err(|err| {
-                PlatformError::Clipboard(format!("GNOME bridge signal rule failed: {err}"))
+                PlatformError::clipboard(format!("GNOME bridge signal rule failed: {err}"))
             })?;
 
         let stream =
             MessageIterator::for_match_rule(match_rule, &conn, Some(64)).map_err(|err| {
-                PlatformError::Clipboard(format!("GNOME bridge signal subscription failed: {err}"))
+                PlatformError::clipboard(format!("GNOME bridge signal subscription failed: {err}"))
             })?;
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -511,7 +511,7 @@ mod linux_imp {
                 }
             })
             .map_err(|err| {
-                PlatformError::Clipboard(format!("spawn GNOME bridge watcher failed: {err}"))
+                PlatformError::clipboard(format!("spawn GNOME bridge watcher failed: {err}"))
             })?;
 
         Ok(GnomeBridgeWatcherHandle {

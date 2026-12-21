@@ -196,7 +196,7 @@ pub fn storage_location_pointer_path(bootstrap_dir: &Path) -> PathBuf {
 
 /// Loads `<bootstrap_dir>/storage-location.toml` with fail-closed semantics:
 /// - Missing file returns `Ok(StorageLocationConfig::default())`.
-/// - Unreadable or malformed TOML returns `Err(ClipboardXError::Config(...))` rather than
+/// - Unreadable or malformed TOML returns `Err(ClipboardXError::config(...))` rather than
 ///   silently resetting the user back to an empty default directory.
 pub fn load_storage_location_config(
     bootstrap_dir: &Path,
@@ -208,7 +208,7 @@ pub fn load_storage_location_config(
             return Ok(StorageLocationConfig::default());
         }
         Err(err) => {
-            return Err(ClipboardXError::Config(format!(
+            return Err(ClipboardXError::config(format!(
                 "failed to read storage pointer {}: {err}",
                 path.display()
             )));
@@ -216,13 +216,13 @@ pub fn load_storage_location_config(
     };
 
     let mut parsed: StorageLocationConfig = toml::from_str(&raw).map_err(|err| {
-        ClipboardXError::Config(format!(
+        ClipboardXError::config(format!(
             "corrupted storage pointer {}: {err}",
             path.display()
         ))
     })?;
     if parsed.version != POINTER_SCHEMA_VERSION {
-        return Err(ClipboardXError::Config(format!(
+        return Err(ClipboardXError::config(format!(
             "unsupported storage pointer version {} in {} (expected {POINTER_SCHEMA_VERSION})",
             parsed.version,
             path.display()
@@ -244,9 +244,9 @@ pub fn save_storage_location_config_atomic(
 ) -> Result<(), ClipboardXError> {
     let target = storage_location_pointer_path(bootstrap_dir);
     let encoded = toml::to_string_pretty(cfg)
-        .map_err(|err| ClipboardXError::Config(format!("encode storage pointer failed: {err}")))?;
+        .map_err(|err| ClipboardXError::config(format!("encode storage pointer failed: {err}")))?;
     write_bytes_atomic(&target, encoded.as_bytes()).map_err(|err| {
-        ClipboardXError::Config(format!(
+        ClipboardXError::config(format!(
             "failed to persist storage pointer {}: {err}",
             target.display()
         ))

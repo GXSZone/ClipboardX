@@ -80,13 +80,13 @@ pub fn rgba_to_argb32_network_order(rgba: &[u8]) -> Vec<u8> {
 /// Decodes [`BRAND_TRAY_ICON_PNG`] into `(width, height, argb32_network_bytes)`.
 pub fn decode_brand_tray_icon_argb32() -> Result<(i32, i32, Vec<u8>), PlatformError> {
     let rgba = image::load_from_memory(BRAND_TRAY_ICON_PNG)
-        .map_err(|err| PlatformError::Tray(format!("decode brand tray icon failed: {err}")))?
+        .map_err(|err| PlatformError::tray(format!("decode brand tray icon failed: {err}")))?
         .to_rgba8();
     let (raw_w, raw_h) = rgba.dimensions();
     let width = i32::try_from(raw_w)
-        .map_err(|_| PlatformError::Tray("invalid tray icon width".to_owned()))?;
+        .map_err(|_| PlatformError::tray("invalid tray icon width".to_owned()))?;
     let height = i32::try_from(raw_h)
-        .map_err(|_| PlatformError::Tray("invalid tray icon height".to_owned()))?;
+        .map_err(|_| PlatformError::tray("invalid tray icon height".to_owned()))?;
     let argb = rgba_to_argb32_network_order(rgba.as_raw());
     Ok((width, height, argb))
 }
@@ -96,7 +96,7 @@ pub fn decode_brand_tray_icon_argb32() -> Result<(i32, i32, Vec<u8>), PlatformEr
 /// native DPI assets without blur.
 pub fn decode_brand_tray_icons_argb32() -> Result<Vec<(i32, i32, Vec<u8>)>, PlatformError> {
     let base = image::load_from_memory(BRAND_TRAY_ICON_PNG)
-        .map_err(|err| PlatformError::Tray(format!("decode brand tray icon failed: {err}")))?;
+        .map_err(|err| PlatformError::tray(format!("decode brand tray icon failed: {err}")))?;
     let mut icons = Vec::with_capacity(3);
     for side in [22u32, 32u32, 64u32] {
         let resized = if base.width() == side && base.height() == side {
@@ -111,9 +111,9 @@ pub fn decode_brand_tray_icons_argb32() -> Result<Vec<(i32, i32, Vec<u8>)>, Plat
         };
         let (w, h) = resized.dimensions();
         let wi = i32::try_from(w)
-            .map_err(|_| PlatformError::Tray("invalid tray icon width".to_owned()))?;
+            .map_err(|_| PlatformError::tray("invalid tray icon width".to_owned()))?;
         let hi = i32::try_from(h)
-            .map_err(|_| PlatformError::Tray("invalid tray icon height".to_owned()))?;
+            .map_err(|_| PlatformError::tray("invalid tray icon height".to_owned()))?;
         icons.push((wi, hi, rgba_to_argb32_network_order(resized.as_raw())));
     }
     Ok(icons)
@@ -314,7 +314,7 @@ mod ksni_imp {
         let handle = tray
             .assume_sni_available(!watcher_live)
             .spawn()
-            .map_err(|err| PlatformError::Tray(format!("spawn ksni tray failed: {err}")))?;
+            .map_err(|err| PlatformError::tray(format!("spawn ksni tray failed: {err}")))?;
         let guard = TrayDispatchGenerationGuard::claim(
             &TRAY_DISPATCH_SLOT,
             &ACTIVE_TRAY_GEN,
@@ -586,7 +586,7 @@ impl DesktopBackend for LinuxDesktopBackend {
         {
             let _ = initial_labels;
             let _ = decode_brand_tray_icon_argb32()?;
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "Linux KSNI D-Bus system tray is only available on Linux".to_owned(),
             ))
         }

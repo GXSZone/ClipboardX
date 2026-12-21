@@ -588,7 +588,7 @@ fn regression_corrupted_truncated_missing_and_invalid_schema_db_return_err() -> 
     match err_wrong_schema {
         Err(ClipboardXError::Storage(StorageError::Database(msg))) => {
             assert!(
-                msg.contains("Main/Data"),
+                msg.message().contains("Main/Data"),
                 "expected missing Main/Data diagnostic, got `{msg}`"
             );
         }

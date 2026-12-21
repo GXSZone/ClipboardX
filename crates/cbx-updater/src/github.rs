@@ -87,7 +87,7 @@ impl GitHubUpdateClient {
         channel: UpdateChannel,
     ) -> Result<Option<UpdateReleaseInfo>, UpdaterError> {
         let manifest: SignedUpdateManifest = serde_json::from_str(manifest_json)
-            .map_err(|err| UpdaterError::Network(format!("invalid release manifest: {err}")))?;
+            .map_err(|err| UpdaterError::network(format!("invalid release manifest: {err}")))?;
 
         if !matches!(manifest.schema_version, 1 | 2) {
             return Err(UpdaterError::VerificationFailed);
@@ -169,7 +169,7 @@ impl GitHubUpdateClient {
         )?
         .body_mut()
         .read_json()
-        .map_err(|err| UpdaterError::Network(format_http_error(&err)))?;
+        .map_err(|err| UpdaterError::network(format_http_error(&err)))?;
 
         for rel in releases {
             if rel.draft {
@@ -199,7 +199,7 @@ impl GitHubUpdateClient {
             )?
             .body_mut()
             .read_to_string()
-            .map_err(|err| UpdaterError::Network(format_http_error(&err)))?;
+            .map_err(|err| UpdaterError::network(format_http_error(&err)))?;
 
             if let Some(mut verified) = self.evaluate_manifest_json(&manifest_json, channel)? {
                 if rel.html_url.starts_with("https://") {
@@ -240,13 +240,15 @@ impl GitHubUpdateClient {
         let mut manifest_resp =
             match send_get_with_fallback(timeout, user_agent, &manifest_url, None) {
                 Ok(r) => r,
-                Err(UpdaterError::Network(msg)) if msg == "HTTP 404" => return Ok(None),
+                Err(UpdaterError::Network(detail)) if detail.message() == "HTTP 404" => {
+                    return Ok(None);
+                }
                 Err(err) => return Err(err),
             };
         let manifest_json = manifest_resp
             .body_mut()
             .read_to_string()
-            .map_err(|err| UpdaterError::Network(format_http_error(&err)))?;
+            .map_err(|err| UpdaterError::network(format_http_error(&err)))?;
 
         self.evaluate_manifest_json(&manifest_json, channel)
     }
@@ -268,7 +270,7 @@ impl UpdateClient for GitHubUpdateClient {
         channel: UpdateChannel,
     ) -> Result<Option<UpdateReleaseInfo>, UpdaterError> {
         if !self.releases_api_url.starts_with("https://") {
-            return Err(UpdaterError::Network(
+            return Err(UpdaterError::network(
                 "update endpoint must use HTTPS".to_owned(),
             ));
         }

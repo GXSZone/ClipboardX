@@ -484,7 +484,7 @@ impl MacosNativeCapsule {
                 false,
             );
             if panel.is_null() {
-                return Err(PlatformError::Window(
+                return Err(PlatformError::window(
                     "failed to create native macOS standby capsule NSPanel".to_owned(),
                 ));
             }

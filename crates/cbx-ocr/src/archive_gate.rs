@@ -48,7 +48,7 @@ pub(crate) fn normalized_archive_relative_components(raw: &str) -> Result<Vec<St
         || trimmed.starts_with('\\')
         || trimmed.contains(':')
     {
-        return Err(OcrError::PluginInvalid(format!(
+        return Err(OcrError::plugin_invalid(format!(
             "forbidden archive entry path in plugin package: {trimmed}"
         )));
     }
@@ -59,7 +59,7 @@ pub(crate) fn normalized_archive_relative_components(raw: &str) -> Result<Vec<St
             continue;
         }
         if seg == ".." {
-            return Err(OcrError::PluginInvalid(format!(
+            return Err(OcrError::plugin_invalid(format!(
                 "forbidden path traversal in plugin archive: {trimmed}"
             )));
         }
@@ -70,7 +70,7 @@ pub(crate) fn normalized_archive_relative_components(raw: &str) -> Result<Vec<St
                 .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
             || is_windows_reserved_archive_segment(seg)
         {
-            return Err(OcrError::PluginInvalid(format!(
+            return Err(OcrError::plugin_invalid(format!(
                 "forbidden archive path segment in plugin package: {trimmed}"
             )));
         }
@@ -78,7 +78,7 @@ pub(crate) fn normalized_archive_relative_components(raw: &str) -> Result<Vec<St
     }
 
     if components.is_empty() {
-        return Err(OcrError::PluginInvalid(
+        return Err(OcrError::plugin_invalid(
             "empty archive entry path in plugin package".to_owned(),
         ));
     }
@@ -116,7 +116,7 @@ impl SevenZipEntryRecord {
         max_total_bytes: u64,
     ) -> Result<(), OcrError> {
         let Some(ref path) = self.path else {
-            return Err(OcrError::PluginInvalid(
+            return Err(OcrError::plugin_invalid(
                 "malformed 7z technical listing entry missing Path".to_owned(),
             ));
         };
@@ -135,7 +135,7 @@ impl SevenZipEntryRecord {
                 first_token.contains('L') || first_token.contains('l')
             })
         {
-            return Err(OcrError::PluginInvalid(
+            return Err(OcrError::plugin_invalid(
                 "symbolic links or reparse points are forbidden inside OCR plugin archives"
                     .to_owned(),
             ));
@@ -143,14 +143,14 @@ impl SevenZipEntryRecord {
 
         *entries = entries.saturating_add(1);
         if *entries > max_entries {
-            return Err(OcrError::PluginInvalid(format!(
+            return Err(OcrError::plugin_invalid(format!(
                 "plugin archive entry count exceeds limit ({entries} > {max_entries})"
             )));
         }
 
         *total_bytes = total_bytes.saturating_add(self.size);
         if *total_bytes > max_total_bytes {
-            return Err(OcrError::PluginInvalid(format!(
+            return Err(OcrError::plugin_invalid(format!(
                 "plugin archive uncompressed size exceeds limit ({total_bytes} > {max_total_bytes} bytes)"
             )));
         }
@@ -195,7 +195,7 @@ pub(crate) fn audit_7z_slt_manifest(
             match key.trim() {
                 "Path" => {
                     if current.path.is_some() {
-                        return Err(OcrError::PluginInvalid(
+                        return Err(OcrError::plugin_invalid(
                             "duplicate Path field in 7z technical listing entry".to_owned(),
                         ));
                     }
@@ -205,7 +205,7 @@ pub(crate) fn audit_7z_slt_manifest(
                     let trimmed = val.trim();
                     if !trimmed.is_empty() {
                         current.size = trimmed.parse::<u64>().map_err(|_| {
-                            OcrError::PluginInvalid(format!(
+                            OcrError::plugin_invalid(format!(
                                 "invalid entry size in 7z manifest: {trimmed}"
                             ))
                         })?;
@@ -229,7 +229,7 @@ pub(crate) fn audit_7z_slt_manifest(
     }
 
     if entries == 0 {
-        return Err(OcrError::PluginInvalid(
+        return Err(OcrError::plugin_invalid(
             "plugin 7z archive manifest contains zero valid entries".to_owned(),
         ));
     }
@@ -286,13 +286,13 @@ pub(crate) fn audit_tar_verbose_manifest(
         let mode = &line[m_start..m_end];
         let kind = mode.as_bytes().first().copied().unwrap_or(b'?');
         if kind != b'-' && kind != b'd' {
-            return Err(OcrError::PluginInvalid(
+            return Err(OcrError::plugin_invalid(
                 "symbolic links or special files are forbidden inside OCR plugin archives"
                     .to_owned(),
             ));
         }
         if line.contains(" -> ") || line.contains(" link to ") {
-            return Err(OcrError::PluginInvalid(
+            return Err(OcrError::plugin_invalid(
                 "symbolic or hard links are forbidden inside OCR plugin archives".to_owned(),
             ));
         }
@@ -320,7 +320,7 @@ pub(crate) fn audit_tar_verbose_manifest(
                 .unwrap_or(line.len());
             (sz, p_start)
         } else {
-            return Err(OcrError::PluginInvalid(format!(
+            return Err(OcrError::plugin_invalid(format!(
                 "unrecognized tar verbose manifest line: {line}"
             )));
         };
@@ -330,21 +330,21 @@ pub(crate) fn audit_tar_verbose_manifest(
 
         entries = entries.saturating_add(1);
         if entries > max_entries {
-            return Err(OcrError::PluginInvalid(format!(
+            return Err(OcrError::plugin_invalid(format!(
                 "plugin archive entry count exceeds limit ({entries} > {max_entries})"
             )));
         }
 
         total_bytes = total_bytes.saturating_add(entry_size);
         if total_bytes > max_total_bytes {
-            return Err(OcrError::PluginInvalid(format!(
+            return Err(OcrError::plugin_invalid(format!(
                 "plugin archive uncompressed size exceeds limit ({total_bytes} > {max_total_bytes} bytes)"
             )));
         }
     }
 
     if entries == 0 {
-        return Err(OcrError::PluginInvalid(
+        return Err(OcrError::plugin_invalid(
             "plugin archive manifest contains zero valid entries".to_owned(),
         ));
     }
@@ -393,13 +393,13 @@ pub(crate) fn decode_7z_manifest_entries_utf8(raw_stdout: &[u8]) -> Result<Strin
     }
 
     let Some(start) = delim_start else {
-        return Err(OcrError::PluginInvalid(
+        return Err(OcrError::plugin_invalid(
             "7z manifest missing technical entry separator".to_owned(),
         ));
     };
 
     let entries_str = std::str::from_utf8(&raw_stdout[start..]).map_err(|_| {
-        OcrError::PluginInvalid("7z manifest contains non-UTF-8 entry paths".to_owned())
+        OcrError::plugin_invalid("7z manifest contains non-UTF-8 entry paths".to_owned())
     })?;
     Ok(entries_str.to_owned())
 }
@@ -460,7 +460,7 @@ fn run_archive_tool_with_timeout(
     }
     let mut child = cmd
         .spawn()
-        .map_err(|err| OcrError::PluginInvalid(format!("spawn archive tool failed: {err}")))?;
+        .map_err(|err| OcrError::plugin_invalid(format!("spawn archive tool failed: {err}")))?;
     let stdout = child.stdout.take();
     let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
     let reader = thread::spawn(move || {
@@ -497,7 +497,7 @@ fn run_archive_tool_with_timeout(
                     // The group is dead so the inherited pipe reaches EOF; join the collector
                     // briefly so it cannot outlive this call and leak a thread per timeout.
                     let _ = reader.join();
-                    return Err(OcrError::PluginInvalid(
+                    return Err(OcrError::plugin_invalid(
                         "archive tool timed out during listing/extraction".to_owned(),
                     ));
                 }
@@ -506,7 +506,7 @@ fn run_archive_tool_with_timeout(
             Err(err) => {
                 terminate_archive_tool_tree(&mut child);
                 let _ = reader.join();
-                return Err(OcrError::PluginInvalid(format!(
+                return Err(OcrError::plugin_invalid(format!(
                     "wait for archive tool failed: {err}"
                 )));
             }
@@ -516,14 +516,14 @@ fn run_archive_tool_with_timeout(
         Ok(Ok(bytes)) => bytes,
         Ok(Err(err)) => {
             let _ = reader.join();
-            return Err(OcrError::PluginInvalid(err));
+            return Err(OcrError::plugin_invalid(err));
         }
         Err(_) => {
             // A descendant escaped the process group and still holds the pipe; kill the group
             // again and do not leave the reader blocked forever on a detached thread.
             terminate_archive_tool_tree(&mut child);
             let _ = reader.join();
-            return Err(OcrError::PluginInvalid(
+            return Err(OcrError::plugin_invalid(
                 "archive tool stdout collector timed out".to_owned(),
             ));
         }
@@ -577,12 +577,12 @@ pub(crate) fn verify_and_extract_7z_archive(
                 MAX_ARCHIVE_LIST_STDOUT_BYTES,
             )
             .map_err(|err| {
-                OcrError::PluginInvalid(format!("failed to run 7z extraction: {err}"))
+                OcrError::plugin_invalid(format!("failed to run 7z extraction: {err}"))
             })?;
             if status.success() {
                 return Ok(());
             }
-            return Err(OcrError::PluginInvalid(
+            return Err(OcrError::plugin_invalid(
                 "7z extraction exited with failure after manifest audit".to_owned(),
             ));
         }
@@ -604,7 +604,7 @@ pub(crate) fn verify_and_extract_7z_archive(
     ) && status.success()
     {
         let manifest_text = String::from_utf8(stdout).map_err(|_| {
-            OcrError::PluginInvalid("tar manifest contains non-UTF-8 entry paths".to_owned())
+            OcrError::plugin_invalid("tar manifest contains non-UTF-8 entry paths".to_owned())
         })?;
         audit_tar_verbose_manifest(&manifest_text, max_entries, max_total_bytes)?;
 
@@ -627,12 +627,12 @@ pub(crate) fn verify_and_extract_7z_archive(
         {
             return Ok(());
         }
-        return Err(OcrError::PluginInvalid(
+        return Err(OcrError::plugin_invalid(
             "tar extraction exited with failure after manifest audit".to_owned(),
         ));
     }
 
-    Err(OcrError::PluginInvalid(
+    Err(OcrError::plugin_invalid(
         "failed to verify and extract .7z archive: ensure 7-Zip or libarchive tar is available"
             .to_owned(),
     ))

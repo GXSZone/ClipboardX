@@ -66,12 +66,12 @@ impl SyncOplogRepo<'_> {
     ) -> Result<bool, StorageError> {
         let sync_uuid = event.sync_uuid.trim();
         if sync_uuid.is_empty() {
-            return Err(StorageError::Database(
+            return Err(StorageError::database(
                 "remote sync event missing sync_uuid".to_owned(),
             ));
         }
         let remote_ts = HlcTimestamp::parse_sortable(&event.hlc_clock).ok_or_else(|| {
-            StorageError::Database(format!(
+            StorageError::database(format!(
                 "remote sync event has malformed HLC timestamp {:?}",
                 event.hlc_clock
             ))
@@ -88,7 +88,7 @@ impl SyncOplogRepo<'_> {
         }
 
         let clip = event.clip.as_ref().ok_or_else(|| {
-            StorageError::Database(format!(
+            StorageError::database(format!(
                 "non-tombstone sync event {sync_uuid} missing clip envelope"
             ))
         })?;
@@ -98,7 +98,7 @@ impl SyncOplogRepo<'_> {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| {
-                    StorageError::Database(format!("apply_remote_sync_event tx: {err}"))
+                    StorageError::database(format!("apply_remote_sync_event tx: {err}"))
                 })?;
 
             let by_uuid = find_local_item_by_uuid_tx(&tx, sync_uuid)?;
@@ -149,7 +149,7 @@ impl SyncOplogRepo<'_> {
                         params![placeholder_hash, conflict.id],
                     )
                     .map_err(|err| {
-                        StorageError::Database(format!(
+                        StorageError::database(format!(
                             "relabel superseded conflict content_hash: {err}"
                         ))
                     })?;
@@ -240,7 +240,7 @@ impl SyncOplogRepo<'_> {
                         ],
                     )
                     .map_err(|err| {
-                        StorageError::Database(format!("update remote content row: {err}"))
+                        StorageError::database(format!("update remote content row: {err}"))
                     })?;
                     replace_item_formats_tx(&tx, existing.id, &materialized.formats)?;
                 } else {
@@ -285,7 +285,7 @@ impl SyncOplogRepo<'_> {
                         ],
                     )
                     .map_err(|err| {
-                        StorageError::Database(format!("update remote metadata row: {err}"))
+                        StorageError::database(format!("update remote metadata row: {err}"))
                     })?;
                     merge_missing_item_formats_tx(&tx, existing.id, &materialized.formats)?;
                 }
@@ -312,7 +312,7 @@ impl SyncOplogRepo<'_> {
                 }
 
                 tx.commit().map_err(|err| {
-                    StorageError::Database(format!("commit remote update tx: {err}"))
+                    StorageError::database(format!("commit remote update tx: {err}"))
                 })?;
                 let committed = collect_materialized_blob_hashes(&materialized);
                 (true, stale_blobs, committed)
@@ -362,14 +362,14 @@ impl SyncOplogRepo<'_> {
                         canonical_remote_hlc,
                     ],
                 )
-                .map_err(|err| StorageError::Database(format!("insert remote clip row: {err}")))?;
+                .map_err(|err| StorageError::database(format!("insert remote clip row: {err}")))?;
 
                 let item_id = tx.last_insert_rowid();
                 replace_item_formats_tx(&tx, item_id, &materialized.formats)?;
                 replace_item_tags_silent_tx(&tx, item_id, &clip.tags, now_ms)?;
 
                 tx.commit().map_err(|err| {
-                    StorageError::Database(format!("commit remote insert tx: {err}"))
+                    StorageError::database(format!("commit remote insert tx: {err}"))
                 })?;
                 let committed = collect_materialized_blob_hashes(&materialized);
                 (true, BTreeSet::new(), committed)
@@ -398,7 +398,7 @@ impl SyncOplogRepo<'_> {
             let mut conn = self.lock_conn()?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|err| StorageError::Database(format!("remote tombstone tx: {err}")))?;
+                .map_err(|err| StorageError::database(format!("remote tombstone tx: {err}")))?;
 
             let Some(existing) = find_local_item_by_uuid_tx(&tx, sync_uuid)? else {
                 let guard_hash = format!("tombstone:{sync_uuid}");
@@ -417,10 +417,10 @@ impl SyncOplogRepo<'_> {
                     params![guard_hash, now_ms, sync_uuid, remote_hlc],
                 )
                 .map_err(|err| {
-                    StorageError::Database(format!("insert remote tombstone guard: {err}"))
+                    StorageError::database(format!("insert remote tombstone guard: {err}"))
                 })?;
                 tx.commit().map_err(|err| {
-                    StorageError::Database(format!("commit remote tombstone guard: {err}"))
+                    StorageError::database(format!("commit remote tombstone guard: {err}"))
                 })?;
                 return Ok(false);
             };
@@ -432,10 +432,10 @@ impl SyncOplogRepo<'_> {
                         params![remote_hlc, existing.id],
                     )
                     .map_err(|err| {
-                        StorageError::Database(format!("advance tombstone hlc: {err}"))
+                        StorageError::database(format!("advance tombstone hlc: {err}"))
                     })?;
                     tx.commit().map_err(|err| {
-                        StorageError::Database(format!("commit tombstone hlc advance: {err}"))
+                        StorageError::database(format!("commit tombstone hlc advance: {err}"))
                     })?;
                 }
                 return Ok(false);
@@ -448,7 +448,7 @@ impl SyncOplogRepo<'_> {
             let blobs = tombstone_item_silent_tx(&tx, existing.id, sync_uuid, remote_hlc, now_ms)?;
             shift_pin_neighbors(&tx, existing.pin_order, None)?;
             tx.commit()
-                .map_err(|err| StorageError::Database(format!("commit remote tombstone: {err}")))?;
+                .map_err(|err| StorageError::database(format!("commit remote tombstone: {err}")))?;
             (true, blobs)
         };
 
@@ -469,7 +469,7 @@ impl SyncOplogRepo<'_> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StorageError::Database(format!("remote group op tx: {err}")))?;
+            .map_err(|err| StorageError::database(format!("remote group op tx: {err}")))?;
 
         let changed = match group_op {
             SyncGroupOp::Create { name } => {
@@ -482,7 +482,7 @@ impl SyncOplogRepo<'_> {
                         "INSERT OR IGNORE INTO groups (name, created_at) VALUES (?1, ?2)",
                         params![clean, now_ms],
                     )
-                    .map_err(|err| StorageError::Database(format!("remote group create: {err}")))?
+                    .map_err(|err| StorageError::database(format!("remote group create: {err}")))?
                         > 0
                 }
             }
@@ -505,7 +505,7 @@ impl SyncOplogRepo<'_> {
                             )
                             .optional()
                             .map_err(|err| {
-                                StorageError::Database(format!(
+                                StorageError::database(format!(
                                     "remote group rename lookup from: {err}"
                                 ))
                             })?;
@@ -517,7 +517,7 @@ impl SyncOplogRepo<'_> {
                             )
                             .optional()
                             .map_err(|err| {
-                                StorageError::Database(format!(
+                                StorageError::database(format!(
                                     "remote group rename lookup to: {err}"
                                 ))
                             })?;
@@ -536,13 +536,13 @@ impl SyncOplogRepo<'_> {
                                     params![dst, src],
                                 )
                                 .map_err(|err| {
-                                    StorageError::Database(format!(
+                                    StorageError::database(format!(
                                         "remote group merge items: {err}"
                                     ))
                                 })?;
                                 tx.execute("DELETE FROM groups WHERE id = ?1", params![src])
                                     .map_err(|err| {
-                                        StorageError::Database(format!(
+                                        StorageError::database(format!(
                                             "remote group delete merged old name: {err}"
                                         ))
                                     })?;
@@ -554,7 +554,7 @@ impl SyncOplogRepo<'_> {
                                     params![clean_to, src],
                                 )
                                 .map_err(|err| {
-                                    StorageError::Database(format!(
+                                    StorageError::database(format!(
                                         "remote group rename update: {err}"
                                     ))
                                 })?;
@@ -566,7 +566,7 @@ impl SyncOplogRepo<'_> {
                                     params![clean_to, now_ms],
                                 )
                                 .map_err(|err| {
-                                    StorageError::Database(format!(
+                                    StorageError::database(format!(
                                         "remote group rename ensure target: {err}"
                                     ))
                                 })? > 0
@@ -577,13 +577,13 @@ impl SyncOplogRepo<'_> {
                                     params![src],
                                 )
                                 .map_err(|err| {
-                                    StorageError::Database(format!(
+                                    StorageError::database(format!(
                                         "remote group rename ungroup stale source: {err}"
                                     ))
                                 })?;
                                 tx.execute("DELETE FROM groups WHERE id = ?1", params![src])
                                     .map_err(|err| {
-                                        StorageError::Database(format!(
+                                        StorageError::database(format!(
                                             "remote group delete stale source: {err}"
                                         ))
                                     })?;
@@ -608,7 +608,7 @@ impl SyncOplogRepo<'_> {
                         )
                         .optional()
                         .map_err(|err| {
-                            StorageError::Database(format!("remote group delete lookup: {err}"))
+                            StorageError::database(format!("remote group delete lookup: {err}"))
                         })?;
                     if let Some(gid) = target_id {
                         tx.execute(
@@ -616,13 +616,13 @@ impl SyncOplogRepo<'_> {
                             params![gid],
                         )
                         .map_err(|err| {
-                            StorageError::Database(format!(
+                            StorageError::database(format!(
                                 "remote group delete ungroup items: {err}"
                             ))
                         })?;
                         tx.execute("DELETE FROM groups WHERE id = ?1", params![gid])
                             .map_err(|err| {
-                                StorageError::Database(format!("remote group delete row: {err}"))
+                                StorageError::database(format!("remote group delete row: {err}"))
                             })?;
                         true
                     } else {
@@ -633,7 +633,7 @@ impl SyncOplogRepo<'_> {
         };
 
         tx.commit()
-            .map_err(|err| StorageError::Database(format!("commit remote group op tx: {err}")))?;
+            .map_err(|err| StorageError::database(format!("commit remote group op tx: {err}")))?;
         Ok(changed)
     }
 
@@ -695,7 +695,7 @@ impl SyncOplogRepo<'_> {
                     .find(|f| f.format_name == CANONICAL_MIME_IMAGE_PNG)
                     .and_then(|f| f.blob_hash.clone().map(|h| (h, f.byte_size)))
                     .ok_or_else(|| {
-                        StorageError::BlobIo(
+                        StorageError::blob_io(
                             "remote image sync event missing canonical image/png blob_hash"
                                 .to_owned(),
                         )
@@ -743,7 +743,7 @@ fn find_local_item_by_uuid_tx(
         map_local_match_row,
     )
     .optional()
-    .map_err(|err| StorageError::Database(format!("lookup local item by sync_uuid: {err}")))
+    .map_err(|err| StorageError::database(format!("lookup local item by sync_uuid: {err}")))
 }
 
 fn find_local_item_by_hash_tx(
@@ -758,7 +758,7 @@ fn find_local_item_by_hash_tx(
         map_local_match_row,
     )
     .optional()
-    .map_err(|err| StorageError::Database(format!("lookup local item by content_hash: {err}")))
+    .map_err(|err| StorageError::database(format!("lookup local item by content_hash: {err}")))
 }
 
 fn map_local_match_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LocalMatchRow> {
@@ -790,7 +790,7 @@ fn resolve_or_create_group_tx(
         "INSERT OR IGNORE INTO groups (name, created_at) VALUES (?1, ?2)",
         params![trimmed, now_ms],
     )
-    .map_err(|err| StorageError::Database(format!("create remote group {trimmed}: {err}")))?;
+    .map_err(|err| StorageError::database(format!("create remote group {trimmed}: {err}")))?;
 
     let gid: i64 = tx
         .query_row(
@@ -798,7 +798,7 @@ fn resolve_or_create_group_tx(
             params![trimmed],
             |r| r.get(0),
         )
-        .map_err(|err| StorageError::Database(format!("lookup remote group {trimmed}: {err}")))?;
+        .map_err(|err| StorageError::database(format!("lookup remote group {trimmed}: {err}")))?;
     Ok(Some(gid))
 }
 
@@ -809,7 +809,7 @@ fn replace_item_tags_silent_tx(
     now_ms: i64,
 ) -> Result<(), StorageError> {
     tx.execute("DELETE FROM item_tags WHERE item_id = ?1", params![item_id])
-        .map_err(|err| StorageError::Database(format!("clear item_tags silent: {err}")))?;
+        .map_err(|err| StorageError::database(format!("clear item_tags silent: {err}")))?;
 
     let mut seen_lower = BTreeSet::new();
     for raw in tags {
@@ -821,7 +821,7 @@ fn replace_item_tags_silent_tx(
                 "INSERT OR IGNORE INTO item_tags (item_id, tag_id) VALUES (?1, ?2)",
                 params![item_id, tag_id],
             )
-            .map_err(|err| StorageError::Database(format!("insert item_tag silent: {err}")))?;
+            .map_err(|err| StorageError::database(format!("insert item_tag silent: {err}")))?;
         }
     }
     Ok(())
@@ -844,7 +844,7 @@ fn tombstone_item_silent_tx(
             |r| r.get(0),
         )
         .optional()
-        .map_err(|err| StorageError::Database(format!("silent tombstone read refs: {err}")))?
+        .map_err(|err| StorageError::database(format!("silent tombstone read refs: {err}")))?
         .flatten();
 
     if let Some(t) = thumb_ref {
@@ -855,12 +855,12 @@ fn tombstone_item_silent_tx(
     }
 
     tx.execute("DELETE FROM item_tags WHERE item_id = ?1", params![item_id])
-        .map_err(|err| StorageError::Database(format!("silent tombstone clear tags: {err}")))?;
+        .map_err(|err| StorageError::database(format!("silent tombstone clear tags: {err}")))?;
     tx.execute(
         "DELETE FROM item_formats WHERE item_id = ?1",
         params![item_id],
     )
-    .map_err(|err| StorageError::Database(format!("silent tombstone clear formats: {err}")))?;
+    .map_err(|err| StorageError::database(format!("silent tombstone clear formats: {err}")))?;
 
     tx.execute(
         "UPDATE clip_items
@@ -883,7 +883,7 @@ fn tombstone_item_silent_tx(
          WHERE id = ?4",
         params![sync_uuid, now_ms, hlc, item_id],
     )
-    .map_err(|err| StorageError::Database(format!("silent tombstone update row: {err}")))?;
+    .map_err(|err| StorageError::database(format!("silent tombstone update row: {err}")))?;
 
     Ok(blobs.into_iter().collect())
 }

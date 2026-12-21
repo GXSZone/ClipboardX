@@ -576,7 +576,7 @@ pub(crate) fn read_snapshot() -> Result<Option<ClipboardPayload>, PlatformError>
             ..
         } => Ok(Some(payload)),
         NativeClipboardProbe::Ready { .. } | NativeClipboardProbe::ConfidentialBlocked => Ok(None),
-        NativeClipboardProbe::Busy(err) => Err(PlatformError::Clipboard(err)),
+        NativeClipboardProbe::Busy(err) => Err(PlatformError::clipboard(err)),
     }
 }
 
@@ -599,7 +599,7 @@ pub(crate) fn read_batch_snapshot() -> Result<Option<ClipboardWriteBatch>, Platf
             Ok(Some(batch))
         }
         NativeClipboardProbe::Ready { .. } | NativeClipboardProbe::ConfidentialBlocked => Ok(None),
-        NativeClipboardProbe::Busy(err) => Err(PlatformError::Clipboard(err)),
+        NativeClipboardProbe::Busy(err) => Err(PlatformError::clipboard(err)),
     }
 }
 
@@ -623,7 +623,7 @@ fn selection_owner_sender() -> Result<&'static Mutex<mpsc::Sender<OwnerCommand>>
             Some(Mutex::new(tx))
         })
         .as_ref()
-        .ok_or_else(|| PlatformError::Clipboard("spawn X11 selection owner failed".to_owned()))
+        .ok_or_else(|| PlatformError::clipboard("spawn X11 selection owner failed".to_owned()))
 }
 
 /// Acquires a valid X11 server timestamp by performing a zero-length `PropModeAppend` property
@@ -1054,14 +1054,14 @@ fn write_x11_claim_transaction(
     let sender_lock = selection_owner_sender()?;
     let tx = sender_lock
         .lock()
-        .map_err(|_| PlatformError::Clipboard("X11 owner channel poisoned".to_owned()))?
+        .map_err(|_| PlatformError::clipboard("X11 owner channel poisoned".to_owned()))?
         .clone();
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     tx.send(OwnerCommand::Claim(map, reply_tx))
-        .map_err(|err| PlatformError::Clipboard(format!("send X11 claim failed: {err}")))?;
+        .map_err(|err| PlatformError::clipboard(format!("send X11 claim failed: {err}")))?;
     reply_rx
         .recv_timeout(Duration::from_secs(2))
-        .map_err(|err| PlatformError::Clipboard(format!("X11 claim timeout: {err}")))?
+        .map_err(|err| PlatformError::clipboard(format!("X11 claim timeout: {err}")))?
         .map_err(PlatformError::Clipboard)
 }
 
@@ -1082,14 +1082,14 @@ pub(crate) fn clear_clipboard() -> Result<(), PlatformError> {
     let sender_lock = selection_owner_sender()?;
     let tx = sender_lock
         .lock()
-        .map_err(|_| PlatformError::Clipboard("X11 owner channel poisoned".to_owned()))?
+        .map_err(|_| PlatformError::clipboard("X11 owner channel poisoned".to_owned()))?
         .clone();
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     tx.send(OwnerCommand::Clear(reply_tx))
-        .map_err(|err| PlatformError::Clipboard(format!("send X11 clear failed: {err}")))?;
+        .map_err(|err| PlatformError::clipboard(format!("send X11 clear failed: {err}")))?;
     reply_rx
         .recv_timeout(Duration::from_secs(2))
-        .map_err(|err| PlatformError::Clipboard(format!("X11 clear timeout: {err}")))?
+        .map_err(|err| PlatformError::clipboard(format!("X11 clear timeout: {err}")))?
         .map_err(PlatformError::Clipboard)
 }
 
@@ -1124,7 +1124,7 @@ pub(crate) fn start_native_watcher(
     on_event: ClipboardEventHandler,
 ) -> Result<Box<dyn ClipboardWatchSubscription>, PlatformError> {
     if detect_watch_mode() == ClipboardWatchMode::Unavailable {
-        return Err(PlatformError::Unsupported(
+        return Err(PlatformError::unsupported(
             "X11 DISPLAY is unavailable for clipboard watching".to_owned(),
         ));
     }
@@ -1240,7 +1240,7 @@ pub(crate) fn start_native_watcher(
             }
         })
         .map_err(|err| {
-            PlatformError::Clipboard(format!("spawn X11 clipboard watcher failed: {err}"))
+            PlatformError::clipboard(format!("spawn X11 clipboard watcher failed: {err}"))
         })?;
 
     Ok(Box::new(X11WatcherSubscription {

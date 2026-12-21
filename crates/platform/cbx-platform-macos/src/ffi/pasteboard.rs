@@ -573,7 +573,7 @@ pub(crate) fn clear_general_pasteboard() -> Result<(), PlatformError> {
         unsafe {
             let pb = msg_ptr0(cls(c"NSPasteboard"), sel(c"generalPasteboard"));
             if pb.is_null() {
-                return Err(PlatformError::Clipboard(
+                return Err(PlatformError::clipboard(
                     "NSPasteboard.generalPasteboard unavailable".to_owned(),
                 ));
             }
@@ -582,7 +582,7 @@ pub(crate) fn clear_general_pasteboard() -> Result<(), PlatformError> {
         Ok(())
     })
     .unwrap_or_else(|| {
-        Err(PlatformError::Clipboard(
+        Err(PlatformError::clipboard(
             "main-queue pasteboard clear handoff aborted".to_owned(),
         ))
     })
@@ -662,19 +662,19 @@ unsafe fn populate_confidential_markers_on_target(
         // onto the target `NSPasteboardItem`.
         unsafe {
             let ns_data = slice_to_nsdata(marker.payload).ok_or_else(|| {
-                PlatformError::Clipboard(format!(
+                PlatformError::clipboard(format!(
                     "encode NSData for macOS privacy UTI `{}` failed",
                     marker.format_name
                 ))
             })?;
             let ns_uti = rust_to_nsstring(marker.format_name).ok_or_else(|| {
-                PlatformError::Clipboard(format!(
+                PlatformError::clipboard(format!(
                     "encode macOS privacy UTI `{}` failed",
                     marker.format_name
                 ))
             })?;
             if !msg_bool2_ptr_ptr(target, set_data, ns_data, ns_uti) {
-                return Err(PlatformError::Clipboard(format!(
+                return Err(PlatformError::clipboard(format!(
                     "NSPasteboard setData:forType: `{}` failed",
                     marker.format_name
                 )));
@@ -760,7 +760,7 @@ fn write_pasteboard_transaction(
         unsafe {
             let pb = msg_ptr0(cls(c"NSPasteboard"), sel(c"generalPasteboard"));
             if pb.is_null() {
-                return Err(PlatformError::Clipboard(
+                return Err(PlatformError::clipboard(
                     "NSPasteboard.generalPasteboard unavailable".to_owned(),
                 ));
             }
@@ -778,7 +778,7 @@ fn write_pasteboard_transaction(
                 let init_sel = sel(c"init");
                 let autorelease_sel = sel(c"autorelease");
                 let file_url_uti = rust_to_nsstring("public.file-url").ok_or_else(|| {
-                    PlatformError::Clipboard("encode file-url UTI failed".to_owned())
+                    PlatformError::clipboard("encode file-url UTI failed".to_owned())
                 })?;
                 let mut first_item: *mut c_void = std::ptr::null_mut();
 
@@ -810,7 +810,7 @@ fn write_pasteboard_transaction(
                 }
 
                 if first_item.is_null() || msg_usize0(arr, sel(c"count")) == 0 {
-                    return Err(PlatformError::Clipboard(
+                    return Err(PlatformError::clipboard(
                         "NSPasteboard writeObjects: no valid file URLs to write".to_owned(),
                     ));
                 }
@@ -820,7 +820,7 @@ fn write_pasteboard_transaction(
                 }
                 prepare_pasteboard_for_write(pb, write_plan.prepare_options);
                 if !msg_bool1_ptr(pb, sel(c"writeObjects:"), arr) {
-                    return Err(PlatformError::Clipboard(
+                    return Err(PlatformError::clipboard(
                         "NSPasteboard writeObjects: file items failed".to_owned(),
                     ));
                 }
@@ -830,7 +830,7 @@ fn write_pasteboard_transaction(
             let item_alloc = msg_ptr0(cls(c"NSPasteboardItem"), sel(c"alloc"));
             let item = msg_ptr0(msg_ptr0(item_alloc, sel(c"init")), sel(c"autorelease"));
             if item.is_null() {
-                return Err(PlatformError::Clipboard(
+                return Err(PlatformError::clipboard(
                     "allocate NSPasteboardItem failed".to_owned(),
                 ));
             }
@@ -838,12 +838,12 @@ fn write_pasteboard_transaction(
             match &prepared {
                 PreparedWritePrimary::Text(plain) => {
                     let ns_str = rust_to_nsstring(plain).ok_or_else(|| {
-                        PlatformError::Clipboard("encode UTF-8 text failed".to_owned())
+                        PlatformError::clipboard("encode UTF-8 text failed".to_owned())
                     })?;
                     let uti = rust_to_nsstring("public.utf8-plain-text")
-                        .ok_or_else(|| PlatformError::Clipboard("encode UTI failed".to_owned()))?;
+                        .ok_or_else(|| PlatformError::clipboard("encode UTI failed".to_owned()))?;
                     if !msg_bool2_ptr_ptr(item, set_str, ns_str, uti) {
-                        return Err(PlatformError::Clipboard(
+                        return Err(PlatformError::clipboard(
                             "NSPasteboardItem setString:forType: failed".to_owned(),
                         ));
                     }
@@ -883,13 +883,13 @@ fn write_pasteboard_transaction(
                     first_staged_path,
                 } => {
                     let ns_png = slice_to_nsdata(png_bytes).ok_or_else(|| {
-                        PlatformError::Clipboard("encode NSData failed".to_owned())
+                        PlatformError::clipboard("encode NSData failed".to_owned())
                     })?;
                     let uti = rust_to_nsstring("public.png").ok_or_else(|| {
-                        PlatformError::Clipboard("encode PNG UTI failed".to_owned())
+                        PlatformError::clipboard("encode PNG UTI failed".to_owned())
                     })?;
                     if !msg_bool2_ptr_ptr(item, set_data, ns_png, uti) {
-                        return Err(PlatformError::Clipboard(
+                        return Err(PlatformError::clipboard(
                             "NSPasteboardItem setData:forType: public.png failed".to_owned(),
                         ));
                     }
@@ -922,7 +922,7 @@ fn write_pasteboard_transaction(
             let arr = msg_ptr1_ptr(cls(c"NSArray"), sel(c"arrayWithObject:"), item.cast_const());
             prepare_pasteboard_for_write(pb, write_plan.prepare_options);
             if arr.is_null() || !msg_bool1_ptr(pb, sel(c"writeObjects:"), arr) {
-                return Err(PlatformError::Clipboard(
+                return Err(PlatformError::clipboard(
                     "NSPasteboard writeObjects: single item failed".to_owned(),
                 ));
             }
@@ -930,7 +930,7 @@ fn write_pasteboard_transaction(
         Ok(())
     })
     .unwrap_or_else(|| {
-        Err(PlatformError::Clipboard(
+        Err(PlatformError::clipboard(
             "main-queue pasteboard write handoff aborted".to_owned(),
         ))
     })

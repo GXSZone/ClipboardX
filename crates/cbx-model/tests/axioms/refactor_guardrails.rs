@@ -11,34 +11,10 @@ use crate::{collect_rs_files, strip_production_code, workspace_root};
 // A1: error.rs must not grow new bare `String` payload variants
 // ---------------------------------------------------------------------------
 
-/// Variants in `cbx-model/src/error.rs` whose payload is a bare `String`. Registered baseline
-/// (23 at the baseline freeze); the error-contract hardening replaces them with named variants and this list
-/// shrinks. New `String` payload variants are rejected.
-const ERROR_STRING_PAYLOAD_ALLOWLIST: &[&str] = &[
-    "Config",
-    "Validation",
-    "Keyring",
-    "Database",
-    "Crypto",
-    "BlobIo",
-    "VaultKeyMismatch",
-    "NotFound",
-    "Conflict",
-    "Clipboard",
-    "AckUncertain",
-    "Hotkey",
-    "Tray",
-    "Window",
-    "InputSimulation",
-    "Unsupported",
-    "Unavailable",
-    "Inference",
-    "PluginInvalid",
-    "InvalidFormat",
-    "Io",
-    "Network",
-    "Install",
-];
+/// Variants in `cbx-model/src/error.rs` whose payload is a bare `String`. The error contract now
+/// carries structured [`ErrorDetail`] payloads everywhere, so the allowlist is empty; any new bare
+/// `String` payload variant is rejected.
+const ERROR_STRING_PAYLOAD_ALLOWLIST: &[&str] = &[];
 
 /// Extracts the names of enum variants that carry a single bare `String` payload from
 /// comment/string-stripped production Rust source.

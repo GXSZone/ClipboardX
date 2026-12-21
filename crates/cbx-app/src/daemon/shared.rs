@@ -98,7 +98,7 @@ pub(crate) const fn should_poll_wakeup_fallback(has_native_wakeup_listener: bool
 pub(crate) fn ensure_runtime_dirs(paths: &AppPaths) -> Result<(), ClipboardXError> {
     if let Some(cfg_parent) = paths.config_path.parent() {
         std::fs::create_dir_all(cfg_parent).map_err(|err| {
-            ClipboardXError::Storage(cbx_model::StorageError::BlobIo(err.to_string()))
+            ClipboardXError::Storage(cbx_model::StorageError::blob_io(err.to_string()))
         })?;
     }
     for dir in [
@@ -109,7 +109,7 @@ pub(crate) fn ensure_runtime_dirs(paths: &AppPaths) -> Result<(), ClipboardXErro
         &paths.updates_dir,
     ] {
         std::fs::create_dir_all(dir).map_err(|err| {
-            ClipboardXError::Storage(cbx_model::StorageError::BlobIo(err.to_string()))
+            ClipboardXError::Storage(cbx_model::StorageError::blob_io(err.to_string()))
         })?;
     }
     Ok(())

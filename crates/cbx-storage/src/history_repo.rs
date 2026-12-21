@@ -38,14 +38,14 @@ fn ensure_plaintext_or_new_sqlite_file(db_path: &Path) -> Result<(), StorageErro
         return Ok(());
     }
     let mut file = std::fs::File::open(db_path).map_err(|err| {
-        StorageError::Database(format!("open history.db header check failed: {err}"))
+        StorageError::database(format!("open history.db header check failed: {err}"))
     })?;
     let mut header = [0u8; 16];
     let n = file
         .read(&mut header)
-        .map_err(|err| StorageError::Database(format!("read history.db header failed: {err}")))?;
+        .map_err(|err| StorageError::database(format!("read history.db header failed: {err}")))?;
     if n < 16 || &header != SQLITE3_PLAINTEXT_HEADER {
-        return Err(StorageError::Database(
+        return Err(StorageError::database(
             "history.db is not a valid plaintext SQLite 3 database".to_owned(),
         ));
     }
@@ -184,17 +184,17 @@ impl HistoryStore {
     pub fn open(db_path: &Path, blobs: Arc<dyn BlobStorePort>) -> Result<Self, StorageError> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).map_err(|err| {
-                StorageError::Database(format!("create db directory failed: {err}"))
+                StorageError::database(format!("create db directory failed: {err}"))
             })?;
         }
 
         ensure_plaintext_or_new_sqlite_file(db_path)?;
 
         let conn = Connection::open(db_path)
-            .map_err(|err| StorageError::Database(format!("open sqlite failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("open sqlite failed: {err}")))?;
         conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
             .map_err(|err| {
-                StorageError::Database(format!("set history.db busy_timeout failed: {err}"))
+                StorageError::database(format!("set history.db busy_timeout failed: {err}"))
             })?;
 
         let pragma_sql = format!(
@@ -203,7 +203,7 @@ impl HistoryStore {
             crate::SQLITE_JOURNAL_SIZE_LIMIT_BYTES
         );
         conn.execute_batch(&pragma_sql).map_err(|err| {
-            StorageError::Database(format!(
+            StorageError::database(format!(
                 "configure plaintext history.db pragmas failed: {err}"
             ))
         })?;
@@ -211,7 +211,7 @@ impl HistoryStore {
         let _: i64 = conn
             .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
             .map_err(|err| {
-                StorageError::Database(format!("verify plaintext history.db header failed: {err}"))
+                StorageError::database(format!("verify plaintext history.db header failed: {err}"))
             })?;
 
         migrate_history_db(&conn, blobs.as_ref())?;
@@ -262,7 +262,7 @@ impl HistoryStore {
         let conn = self.lock_conn()?;
         conn.query_row("PRAGMA data_version", [], |row| row.get(0))
             .map_err(|err| {
-                StorageError::Database(format!("query PRAGMA data_version failed: {err}"))
+                StorageError::database(format!("query PRAGMA data_version failed: {err}"))
             })
     }
 
@@ -279,7 +279,7 @@ impl HistoryStore {
     pub fn pragma_temp_store(&self) -> Result<i64, StorageError> {
         let conn = self.lock_conn()?;
         conn.query_row("PRAGMA temp_store;", [], |r| r.get(0))
-            .map_err(|err| StorageError::Database(format!("query temp_store failed: {err}")))
+            .map_err(|err| StorageError::database(format!("query temp_store failed: {err}")))
     }
 
     /// Checkpoints committed WAL frames into `history.db` and truncates the WAL journal file
@@ -293,7 +293,7 @@ impl HistoryStore {
     pub(crate) fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
         self.conn
             .lock()
-            .map_err(|_| StorageError::Database("history db mutex poisoned".to_owned()))
+            .map_err(|_| StorageError::database("history db mutex poisoned".to_owned()))
     }
 }
 
@@ -312,7 +312,7 @@ impl ClipRepo<'_> {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| {
-                StorageError::Database(format!("touch_if_content_hash_exists tx failed: {err}"))
+                StorageError::database(format!("touch_if_content_hash_exists tx failed: {err}"))
             })?;
         let existing: Option<(i64, String, Option<i64>)> = tx
             .query_row(
@@ -324,7 +324,7 @@ impl ClipRepo<'_> {
             )
             .optional()
             .map_err(|err| {
-                StorageError::Database(format!("touch_if_content_hash_exists lookup: {err}"))
+                StorageError::database(format!("touch_if_content_hash_exists lookup: {err}"))
             })?;
 
         let Some((id, existing_uuid, pin_order)) = existing else {
@@ -352,7 +352,7 @@ impl ClipRepo<'_> {
                     )
                     .optional()
                     .map_err(|err| {
-                        StorageError::Database(format!(
+                        StorageError::database(format!(
                             "touch_if_content_hash_exists max unpinned: {err}"
                         ))
                     })?;
@@ -370,7 +370,7 @@ impl ClipRepo<'_> {
                 params![bumped_at, sync_uuid, hlc, id],
             )
             .map_err(|err| {
-                StorageError::Database(format!("touch_if_content_hash_exists bump: {err}"))
+                StorageError::database(format!("touch_if_content_hash_exists bump: {err}"))
             })?;
         } else {
             tx.execute(
@@ -382,7 +382,7 @@ impl ClipRepo<'_> {
                 params![sync_uuid, hlc, id],
             )
             .map_err(|err| {
-                StorageError::Database(format!("touch_if_content_hash_exists bump: {err}"))
+                StorageError::database(format!("touch_if_content_hash_exists bump: {err}"))
             })?;
         }
 
@@ -408,11 +408,11 @@ impl ClipRepo<'_> {
         let summary = tx
             .query_row(&summary_sql, params![id], map_summary_row)
             .map_err(|err| {
-                StorageError::Database(format!("touch_if_content_hash_exists summary: {err}"))
+                StorageError::database(format!("touch_if_content_hash_exists summary: {err}"))
             })?;
 
         tx.commit().map_err(|err| {
-            StorageError::Database(format!("touch_if_content_hash_exists commit: {err}"))
+            StorageError::database(format!("touch_if_content_hash_exists commit: {err}"))
         })?;
         Ok(Some(summary))
     }
@@ -440,7 +440,7 @@ impl ClipRepo<'_> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StorageError::Database(format!("record_paste_usage tx: {err}")))?;
+            .map_err(|err| StorageError::database(format!("record_paste_usage tx: {err}")))?;
         let row: Option<(String, Option<i64>)> = tx
             .query_row(
                 "SELECT paste_apps_json, pin_order
@@ -450,10 +450,10 @@ impl ClipRepo<'_> {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
-            .map_err(|err| StorageError::Database(format!("record_paste_usage lookup: {err}")))?;
+            .map_err(|err| StorageError::database(format!("record_paste_usage lookup: {err}")))?;
 
         let Some((existing_json, pin_order)) = row else {
-            return Err(StorageError::NotFound(id.to_string()));
+            return Err(StorageError::not_found(id.to_string()));
         };
 
         let next_apps_json = update_paste_apps_json(&existing_json, target_app_name);
@@ -471,7 +471,7 @@ impl ClipRepo<'_> {
                 )
                 .optional()
                 .map_err(|err| {
-                    StorageError::Database(format!("record_paste_usage max unpinned: {err}"))
+                    StorageError::database(format!("record_paste_usage max unpinned: {err}"))
                 })?;
             let promoted_at =
                 max_other_unpinned.map_or(now_ms, |max_ts| now_ms.max(max_ts.saturating_add(1)));
@@ -484,7 +484,7 @@ impl ClipRepo<'_> {
                  WHERE id = ?4 AND lifecycle_state = 'active'",
                 params![now_ms, next_apps_json, promoted_at, id.0],
             )
-            .map_err(|err| StorageError::Database(format!("record_paste_usage promote: {err}")))?;
+            .map_err(|err| StorageError::database(format!("record_paste_usage promote: {err}")))?;
         } else {
             tx.execute(
                 "UPDATE clip_items
@@ -494,10 +494,10 @@ impl ClipRepo<'_> {
                  WHERE id = ?3 AND lifecycle_state = 'active'",
                 params![now_ms, next_apps_json, id.0],
             )
-            .map_err(|err| StorageError::Database(format!("record_paste_usage update: {err}")))?;
+            .map_err(|err| StorageError::database(format!("record_paste_usage update: {err}")))?;
         }
         tx.commit()
-            .map_err(|err| StorageError::Database(format!("record_paste_usage commit: {err}")))?;
+            .map_err(|err| StorageError::database(format!("record_paste_usage commit: {err}")))?;
         Ok(should_promote)
     }
 
@@ -508,7 +508,7 @@ impl ClipRepo<'_> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StorageError::Database(format!("update_alias tx failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("update_alias tx failed: {err}")))?;
 
         let sync_uuid: Option<String> = tx
             .query_row(
@@ -519,17 +519,17 @@ impl ClipRepo<'_> {
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|err| StorageError::Database(format!("update_alias lookup: {err}")))?;
+            .map_err(|err| StorageError::database(format!("update_alias lookup: {err}")))?;
 
         let Some(sync_uuid) = sync_uuid else {
-            return Err(StorageError::NotFound(id.to_string()));
+            return Err(StorageError::not_found(id.to_string()));
         };
 
         tx.execute(
             "UPDATE clip_items SET alias = ?1, hlc_clock = ?2 WHERE id = ?3",
             params![alias, hlc, id.0],
         )
-        .map_err(|err| StorageError::Database(format!("update_alias failed: {err}")))?;
+        .map_err(|err| StorageError::database(format!("update_alias failed: {err}")))?;
 
         let payload = json!({ "field": "alias" }).to_string();
         append_sync_oplog_tx(
@@ -541,7 +541,7 @@ impl ClipRepo<'_> {
             now_ms,
         )?;
         tx.commit()
-            .map_err(|err| StorageError::Database(format!("update_alias commit: {err}")))?;
+            .map_err(|err| StorageError::database(format!("update_alias commit: {err}")))?;
         Ok(())
     }
 
@@ -560,7 +560,7 @@ impl ClipRepo<'_> {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| {
-                    StorageError::Database(format!("update_text_record tx failed: {err}"))
+                    StorageError::database(format!("update_text_record tx failed: {err}"))
                 })?;
             let existing_meta: Option<(String, Option<i64>)> = tx
                 .query_row(
@@ -572,11 +572,11 @@ impl ClipRepo<'_> {
                 )
                 .optional()
                 .map_err(|err| {
-                    StorageError::Database(format!("load old metadata failed: {err}"))
+                    StorageError::database(format!("load old metadata failed: {err}"))
                 })?;
 
             let Some((src_uuid, old_pin_order)) = existing_meta else {
-                return Err(StorageError::NotFound(id.to_string()));
+                return Err(StorageError::not_found(id.to_string()));
             };
 
             let mut stale = BTreeSet::new();
@@ -593,7 +593,7 @@ impl ClipRepo<'_> {
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
-                .map_err(|err| StorageError::Database(format!("check dup hash failed: {err}")))?;
+                .map_err(|err| StorageError::database(format!("check dup hash failed: {err}")))?;
 
             if let Some((dup_id, dup_uuid_raw, dup_lifecycle)) = duplicate {
                 let dup_uuid = if dup_uuid_raw.is_empty() {
@@ -638,7 +638,7 @@ impl ClipRepo<'_> {
                         ],
                     )
                     .map_err(|err| {
-                        StorageError::Database(format!("resurrect dup item failed: {err}"))
+                        StorageError::database(format!("resurrect dup item failed: {err}"))
                     })?;
                     replace_item_formats_tx(&tx, dup_id, &effective_formats)?;
                 } else {
@@ -654,7 +654,7 @@ impl ClipRepo<'_> {
                         params![dup_uuid, rec.timestamp_ms, hlc_dup, dup_id],
                     )
                     .map_err(|err| {
-                        StorageError::Database(format!("bump dup item failed: {err}"))
+                        StorageError::database(format!("bump dup item failed: {err}"))
                     })?;
                     merge_missing_item_formats_tx(&tx, dup_id, &effective_formats)?;
                 }
@@ -675,7 +675,7 @@ impl ClipRepo<'_> {
                 }
                 shift_pin_neighbors(&tx, old_pin_order, None)?;
                 tx.commit().map_err(|err| {
-                    StorageError::Database(format!("update_text_record commit failed: {err}"))
+                    StorageError::database(format!("update_text_record commit failed: {err}"))
                 })?;
                 (stale, Some(dup_id))
             } else {
@@ -711,7 +711,7 @@ impl ClipRepo<'_> {
                     ],
                 )
                 .map_err(|err| {
-                    StorageError::Database(format!("update_text_record failed: {err}"))
+                    StorageError::database(format!("update_text_record failed: {err}"))
                 })?;
 
                 replace_item_formats_tx(&tx, id.0, &effective_formats)?;
@@ -725,7 +725,7 @@ impl ClipRepo<'_> {
                     rec.timestamp_ms,
                 )?;
                 tx.commit().map_err(|err| {
-                    StorageError::Database(format!("update_text_record commit failed: {err}"))
+                    StorageError::database(format!("update_text_record commit failed: {err}"))
                 })?;
                 (stale, None)
             }
@@ -746,7 +746,7 @@ impl ClipRepo<'_> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StorageError::Database(format!("update_ocr_text tx failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("update_ocr_text tx failed: {err}")))?;
 
         let sync_uuid: Option<String> = tx
             .query_row(
@@ -757,17 +757,17 @@ impl ClipRepo<'_> {
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|err| StorageError::Database(format!("update_ocr_text lookup: {err}")))?;
+            .map_err(|err| StorageError::database(format!("update_ocr_text lookup: {err}")))?;
 
         let Some(sync_uuid) = sync_uuid else {
-            return Err(StorageError::NotFound(id.to_string()));
+            return Err(StorageError::not_found(id.to_string()));
         };
 
         tx.execute(
             "UPDATE clip_items SET ocr_text = ?1, hlc_clock = ?2 WHERE id = ?3",
             params![ocr_text.trim(), hlc, id.0],
         )
-        .map_err(|err| StorageError::Database(format!("update_ocr_text failed: {err}")))?;
+        .map_err(|err| StorageError::database(format!("update_ocr_text failed: {err}")))?;
 
         let payload = json!({ "field": "ocr_text" }).to_string();
         append_sync_oplog_tx(
@@ -779,7 +779,7 @@ impl ClipRepo<'_> {
             now_ms,
         )?;
         tx.commit()
-            .map_err(|err| StorageError::Database(format!("update_ocr_text commit: {err}")))?;
+            .map_err(|err| StorageError::database(format!("update_ocr_text commit: {err}")))?;
         Ok(())
     }
 
@@ -806,7 +806,7 @@ impl ClipRepo<'_> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StorageError::Database(format!("import tx failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("import tx failed: {err}")))?;
 
         let existing: Option<(i64, String, String, String, String, Option<i64>)> = tx
             .query_row(
@@ -826,7 +826,7 @@ impl ClipRepo<'_> {
                 },
             )
             .optional()
-            .map_err(|err| StorageError::Database(format!("import lookup failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("import lookup failed: {err}")))?;
 
         if let Some((id, cur_uuid, lifecycle_raw, cur_alias, cur_ocr, cur_pin_order)) = existing {
             let sync_uuid = if cur_uuid.is_empty() {
@@ -888,7 +888,7 @@ impl ClipRepo<'_> {
                     ],
                 )
                 .map_err(|err| {
-                    StorageError::Database(format!("import resurrect tombstone failed: {err}"))
+                    StorageError::database(format!("import resurrect tombstone failed: {err}"))
                 })?;
 
                 replace_item_formats_tx(&tx, id, &effective_formats)?;
@@ -903,7 +903,7 @@ impl ClipRepo<'_> {
                     rec.timestamp_ms,
                 )?;
                 tx.commit()
-                    .map_err(|err| StorageError::Database(format!("import commit: {err}")))?;
+                    .map_err(|err| StorageError::database(format!("import commit: {err}")))?;
                 return Ok((ClipItemId(id), true));
             }
 
@@ -949,7 +949,7 @@ impl ClipRepo<'_> {
                         id
                     ],
                 )
-                .map_err(|err| StorageError::Database(format!("import merge failed: {err}")))?;
+                .map_err(|err| StorageError::database(format!("import merge failed: {err}")))?;
                 let payload = json!({ "field": "import_merge" }).to_string();
                 append_sync_oplog_tx(
                     &tx,
@@ -961,7 +961,7 @@ impl ClipRepo<'_> {
                 )?;
             }
             tx.commit()
-                .map_err(|err| StorageError::Database(format!("import merge commit: {err}")))?;
+                .map_err(|err| StorageError::database(format!("import merge commit: {err}")))?;
             return Ok((ClipItemId(id), was_pending));
         }
 
@@ -1007,7 +1007,7 @@ impl ClipRepo<'_> {
                 hlc,
             ],
         )
-        .map_err(|err| StorageError::Database(format!("import insert failed: {err}")))?;
+        .map_err(|err| StorageError::database(format!("import insert failed: {err}")))?;
 
         let id = tx.last_insert_rowid();
         replace_item_formats_tx(&tx, id, &effective_formats)?;
@@ -1022,7 +1022,7 @@ impl ClipRepo<'_> {
             rec.timestamp_ms,
         )?;
         tx.commit()
-            .map_err(|err| StorageError::Database(format!("import insert commit: {err}")))?;
+            .map_err(|err| StorageError::database(format!("import insert commit: {err}")))?;
 
         Ok((ClipItemId(id), true))
     }
@@ -1076,7 +1076,7 @@ pub(crate) fn tombstone_item_tx(
             |r| r.get(0),
         )
         .optional()
-        .map_err(|err| StorageError::Database(format!("tombstone read refs failed: {err}")))?
+        .map_err(|err| StorageError::database(format!("tombstone read refs failed: {err}")))?
         .flatten();
 
     if let Some(t) = thumb_ref {
@@ -1087,12 +1087,12 @@ pub(crate) fn tombstone_item_tx(
     }
 
     tx.execute("DELETE FROM item_tags WHERE item_id = ?1", params![item_id])
-        .map_err(|err| StorageError::Database(format!("tombstone clear item_tags: {err}")))?;
+        .map_err(|err| StorageError::database(format!("tombstone clear item_tags: {err}")))?;
     tx.execute(
         "DELETE FROM item_formats WHERE item_id = ?1",
         params![item_id],
     )
-    .map_err(|err| StorageError::Database(format!("tombstone clear item_formats: {err}")))?;
+    .map_err(|err| StorageError::database(format!("tombstone clear item_formats: {err}")))?;
 
     tx.execute(
         "UPDATE clip_items
@@ -1115,7 +1115,7 @@ pub(crate) fn tombstone_item_tx(
          WHERE id = ?4",
         params![sync_uuid, now_ms, hlc, item_id],
     )
-    .map_err(|err| StorageError::Database(format!("tombstone update clip_items: {err}")))?;
+    .map_err(|err| StorageError::database(format!("tombstone update clip_items: {err}")))?;
 
     let payload = json!({ "deleted_at": now_ms }).to_string();
     append_sync_oplog_tx(tx, sync_uuid, SyncOpKind::Tombstone, hlc, &payload, now_ms)?;
@@ -1141,7 +1141,7 @@ fn attach_import_tags_tx(
                 "INSERT OR IGNORE INTO item_tags(item_id, tag_id) VALUES (?1, ?2)",
                 params![item_id, tag_id],
             )
-            .map_err(|err| StorageError::Database(format!("attach import tag failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("attach import tag failed: {err}")))?;
         if changed > 0 {
             added = true;
         }

@@ -92,7 +92,7 @@ fn import_rejects_oversized_manifest_and_payload_zip_bombs()
     assert!(matches!(
         manifest_err,
         Err(ClipboardXError::Archive(ArchiveError::InvalidFormat(ref msg)))
-            if msg.contains("exceeds maximum allowed size")
+            if msg.message().contains("exceeds maximum allowed size")
     ));
 
     // 2. Oversized plaintext payload.json rejected via configurable payload limit.
@@ -129,7 +129,7 @@ fn import_rejects_oversized_manifest_and_payload_zip_bombs()
     assert!(matches!(
         plain_err,
         Err(ClipboardXError::Archive(ArchiveError::InvalidFormat(ref msg)))
-            if msg.contains("exceeds maximum allowed size")
+            if msg.message().contains("exceeds maximum allowed size")
     ));
 
     // 3. Oversized encrypted payload.enc rejected before AEAD decryption.
@@ -165,7 +165,7 @@ fn import_rejects_oversized_manifest_and_payload_zip_bombs()
     assert!(matches!(
         enc_err,
         Err(ClipboardXError::Archive(ArchiveError::InvalidFormat(ref msg)))
-            if msg.contains("exceeds maximum allowed size")
+            if msg.message().contains("exceeds maximum allowed size")
     ));
 
     let _ = fs::remove_dir_all(dir);

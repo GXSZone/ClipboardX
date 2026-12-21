@@ -50,7 +50,7 @@ impl OcrProvider for UnavailableNativeOcrProvider {
     }
 
     fn recognize_png(&self, _: &[u8], _: Option<&str>) -> Result<OcrOutput, OcrError> {
-        Err(OcrError::Unavailable(
+        Err(OcrError::unavailable(
             "no built-in OS OCR on this platform; install an OCR plugin in Settings".to_owned(),
         ))
     }

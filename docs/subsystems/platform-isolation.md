@@ -10,6 +10,7 @@
 1. **领域模型层（`crates/cbx-model`）**
    - `#![forbid(unsafe_code)]`，零内部依赖。
    - 唯一定义 `ClipRowMeta` / `ColdClipDetail`、`ClipboardSensitivity` / `ClipboardWriteBatch`、`VaultRowMeta` / `VaultSecretDetail`、`FilterTab`、`SmartSubtype`、`SettingsTab`、`ShortcutAction`、`SoundCue`、`ThemeTokens`、`ThemeSignature`、`AppConfig`、`PlatformCapabilities`、`CapabilityState`、`HoverPopupSurfaceStrategy`、`SecretStorePolicy`、`SelfUpdateStrategy`、`CocoaMultiDisplaySpace`、进程级 `global_window_roles()`、`wayland_window_app_id()`、`TrayMenuAction` 与领域错误。
+   - 领域错误（`crates/cbx-model/src/error.rs`）：所有带诊断信息的错误变体统一携带 `ErrorDetail`（稳定 `ErrorCode` 分类 + 人类可读消息，`Display` 仅输出消息以保持日志/UI 文案兼容），并提供 `StorageError::database/not_found/...`、`PlatformError::clipboard/window/...`、`OcrError::inference/...`、`ArchiveError::io/...`、`UpdaterError::network/install`、`ClipboardXError::config/validation` 等构造辅助函数与 `code()` 分类访问器；禁止再新增裸 `String` 载荷变体（由 `tests/axioms/refactor_guardrails.rs` 的 A1 公理强制）。
    - `tests/architecture_axioms.rs` 作为全仓编译与测试期架构护栏。
 2. **跨端共性契约与共享算法层（`crates/platform/cbx-platform-shared`）**
    - `#![forbid(unsafe_code)]`，仅依赖 `cbx-model`，统一承载 8 大正交能力契约与 100% 跨端无 OS API 共享算法：

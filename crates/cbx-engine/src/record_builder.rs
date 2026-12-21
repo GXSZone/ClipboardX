@@ -388,7 +388,7 @@ pub(crate) fn build_clip_record(
             }
             let joined = paths.join("\n");
             let serialized = serde_json::to_string(&paths)
-                .map_err(|err| ClipboardXError::Validation(err.to_string()))?;
+                .map_err(|err| ClipboardXError::validation(err.to_string()))?;
             let hash = sha256_hex(serialized.as_bytes());
             let first_name = Path::new(&paths[0])
                 .file_name()

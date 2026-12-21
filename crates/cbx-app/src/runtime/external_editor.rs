@@ -776,7 +776,7 @@ mod tests {
                 &ui_wakeup,
                 |_modified| {
                     Err(cbx_model::ClipboardXError::Storage(
-                        cbx_model::StorageError::Database(
+                        cbx_model::StorageError::database(
                             "simulated derived_text write failure".to_owned(),
                         ),
                     ))

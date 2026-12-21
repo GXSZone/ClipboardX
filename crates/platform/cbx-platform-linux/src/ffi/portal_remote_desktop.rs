@@ -193,18 +193,18 @@ mod linux_imp {
     ) -> Result<CachedRemoteDesktopEis, PlatformError> {
         let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
         if !has_wayland {
-            return Err(PlatformError::Unsupported(
+            return Err(PlatformError::unsupported(
                 "WAYLAND_DISPLAY is not active in the current session".to_owned(),
             ));
         }
         if !has_live_dbus_session_bus() {
-            return Err(PlatformError::Unsupported(
+            return Err(PlatformError::unsupported(
                 "D-Bus session bus is unavailable".to_owned(),
             ));
         }
 
         let conn = Connection::session().map_err(|err| {
-            PlatformError::Unsupported(format!("D-Bus session unavailable: {err}"))
+            PlatformError::unsupported(format!("D-Bus session unavailable: {err}"))
         })?;
         let _ = register_portal_app_id_best_effort(&conn);
         let rd_proxy = Proxy::new(
@@ -213,15 +213,15 @@ mod linux_imp {
             PORTAL_OBJECT_PATH,
             PORTAL_REMOTE_DESKTOP_IFACE,
         )
-        .map_err(|err| PlatformError::Unsupported(format!("RemoteDesktop proxy failed: {err}")))?;
+        .map_err(|err| PlatformError::unsupported(format!("RemoteDesktop proxy failed: {err}")))?;
 
         let version: u32 = rd_proxy.get_property("version").map_err(|err| {
-            PlatformError::Unsupported(format!(
+            PlatformError::unsupported(format!(
                 "XDG Desktop Portal RemoteDesktop unavailable on this compositor: {err}"
             ))
         })?;
         if version < 2 {
-            return Err(PlatformError::Unsupported(format!(
+            return Err(PlatformError::unsupported(format!(
                 "XDG Desktop Portal RemoteDesktop v{version} lacks ConnectToEIS support (requires v2+)"
             )));
         }
@@ -229,7 +229,7 @@ mod linux_imp {
         let stop_never = AtomicBool::new(false);
         let mut sig_iter =
             subscribe_portal_signals(&conn, PORTAL_REQUEST_IFACE).map_err(|err| {
-                PlatformError::InputSimulation(format!(
+                PlatformError::input_simulation(format!(
                     "subscribe Portal Request signals failed: {err}"
                 ))
             })?;
@@ -243,7 +243,7 @@ mod linux_imp {
         let create_req_path = rd_proxy
             .call::<_, _, OwnedObjectPath>("CreateSession", &(create_opts,))
             .map_err(|err| {
-                PlatformError::Unsupported(format!("RemoteDesktop CreateSession failed: {err}"))
+                PlatformError::unsupported(format!("RemoteDesktop CreateSession failed: {err}"))
             })?;
         let session_path = match wait_for_portal_response(
             &conn,
@@ -253,21 +253,21 @@ mod linux_imp {
             CREATE_SESSION_TIMEOUT,
         ) {
             Ok((0, results)) => extract_session_handle(&results).ok_or_else(|| {
-                PlatformError::InputSimulation(
+                PlatformError::input_simulation(
                     "RemoteDesktop CreateSession returned empty session_handle".to_owned(),
                 )
             })?,
             Ok((code, _)) => {
-                return Err(PlatformError::InputSimulation(format!(
+                return Err(PlatformError::input_simulation(format!(
                     "RemoteDesktop CreateSession rejected (code {code})"
                 )));
             }
-            Err(err) => return Err(PlatformError::InputSimulation(err)),
+            Err(err) => return Err(PlatformError::input_simulation(err)),
         };
 
         let Ok(session_obj) = zbus::zvariant::ObjectPath::try_from(session_path.as_str()) else {
             close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-            return Err(PlatformError::InputSimulation(
+            return Err(PlatformError::input_simulation(
                 "invalid RemoteDesktop session object path".to_owned(),
             ));
         };
@@ -299,7 +299,7 @@ mod linux_imp {
             Ok(p) => p,
             Err(err) => {
                 close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-                return Err(PlatformError::InputSimulation(format!(
+                return Err(PlatformError::input_simulation(format!(
                     "RemoteDesktop SelectDevices failed: {err}"
                 )));
             }
@@ -312,10 +312,10 @@ mod linux_imp {
             CREATE_SESSION_TIMEOUT,
         ) {
             Ok((0, _)) => Ok(()),
-            Ok((code, _)) => Err(PlatformError::InputSimulation(format!(
+            Ok((code, _)) => Err(PlatformError::input_simulation(format!(
                 "RemoteDesktop SelectDevices rejected (code {code})"
             ))),
-            Err(reason) => Err(PlatformError::InputSimulation(reason)),
+            Err(reason) => Err(PlatformError::input_simulation(reason)),
         } {
             close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
             if saved_token.is_some() {
@@ -337,7 +337,7 @@ mod linux_imp {
             Ok(p) => p,
             Err(err) => {
                 close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-                return Err(PlatformError::InputSimulation(format!(
+                return Err(PlatformError::input_simulation(format!(
                     "RemoteDesktop Start failed: {err}"
                 )));
             }
@@ -353,7 +353,7 @@ mod linux_imp {
             Ok((0, results)) => results,
             Ok((1, _)) => {
                 close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-                return Err(PlatformError::InputSimulation(
+                return Err(PlatformError::input_simulation(
                     "Wayland RemoteDesktop input permission was denied or cancelled".to_owned(),
                 ));
             }
@@ -365,13 +365,13 @@ mod linux_imp {
                     }
                     return establish_remote_desktop_eis(false);
                 }
-                return Err(PlatformError::InputSimulation(format!(
+                return Err(PlatformError::input_simulation(format!(
                     "RemoteDesktop Start rejected (code {code})"
                 )));
             }
             Err(reason) => {
                 close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-                return Err(PlatformError::InputSimulation(reason));
+                return Err(PlatformError::input_simulation(reason));
             }
         };
         drop(sig_iter);
@@ -379,7 +379,7 @@ mod linux_imp {
         let granted_devices = extract_u32_result(&start_results, "devices").unwrap_or(0);
         if (granted_devices & REMOTE_DESKTOP_DEVICE_KEYBOARD) == 0 {
             close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-            return Err(PlatformError::InputSimulation(
+            return Err(PlatformError::input_simulation(
                 "Wayland RemoteDesktop session did not grant keyboard emulation permission"
                     .to_owned(),
             ));
@@ -399,7 +399,7 @@ mod linux_imp {
             Ok(fd) => fd,
             Err(err) => {
                 close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-                return Err(PlatformError::Unsupported(format!(
+                return Err(PlatformError::unsupported(format!(
                     "RemoteDesktop ConnectToEIS failed: {err}"
                 )));
             }
@@ -414,7 +414,7 @@ mod linux_imp {
             Ok(session) => session,
             Err(err) => {
                 close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-                return Err(PlatformError::InputSimulation(format!(
+                return Err(PlatformError::input_simulation(format!(
                     "EIS keyboard session handshake failed: {err}"
                 )));
             }
@@ -429,7 +429,7 @@ mod linux_imp {
 
     pub(crate) fn send_wayland_portal_eis_steps(steps: &[EisKeyStep]) -> Result<(), PlatformError> {
         let mut guard = CACHED_REMOTE_DESKTOP_EIS.lock().map_err(|_| {
-            PlatformError::InputSimulation("Wayland EIS session mutex poisoned".to_owned())
+            PlatformError::input_simulation("Wayland EIS session mutex poisoned".to_owned())
         })?;
 
         if let Some(active) = guard.as_mut() {
@@ -446,7 +446,7 @@ mod linux_imp {
 
         let mut fresh = establish_remote_desktop_eis(true)?;
         fresh.eis.send_key_steps(steps).map_err(|err| {
-            PlatformError::InputSimulation(format!("Wayland EIS key injection failed: {err}"))
+            PlatformError::input_simulation(format!("Wayland EIS key injection failed: {err}"))
         })?;
         *guard = Some(fresh);
         Ok(())
@@ -458,7 +458,7 @@ mod linux_imp {
         shortcut: PasteShortcut,
     ) -> Result<(), PlatformError> {
         let mut guard = CACHED_REMOTE_DESKTOP_EIS.lock().map_err(|_| {
-            PlatformError::InputSimulation("Wayland EIS session mutex poisoned".to_owned())
+            PlatformError::input_simulation("Wayland EIS session mutex poisoned".to_owned())
         })?;
 
         if let Some(active) = guard.as_mut() {
@@ -475,7 +475,7 @@ mod linux_imp {
         let mut fresh = establish_remote_desktop_eis(true)?;
         let steps = eis_paste_steps_with_v_keycode(shortcut, fresh.eis.resolved_v_keycode());
         fresh.eis.send_key_steps(&steps).map_err(|err| {
-            PlatformError::InputSimulation(format!("Wayland EIS key injection failed: {err}"))
+            PlatformError::input_simulation(format!("Wayland EIS key injection failed: {err}"))
         })?;
         *guard = Some(fresh);
         Ok(())

@@ -103,9 +103,9 @@ impl ConfigStore {
             return Ok(None);
         }
         let raw = fs::read_to_string(&self.path)
-            .map_err(|err| ClipboardXError::Config(format!("read config failed: {err}")))?;
+            .map_err(|err| ClipboardXError::config(format!("read config failed: {err}")))?;
         let mut parsed = toml::from_str::<AppConfig>(&raw)
-            .map_err(|err| ClipboardXError::Config(format!("parse config failed: {err}")))?;
+            .map_err(|err| ClipboardXError::config(format!("parse config failed: {err}")))?;
         apply_os_hotkey_defaults_for_missing_keys(&mut parsed, &raw, os);
         migrate_legacy_ui_font_scale(&mut parsed, &raw);
         Ok(Some(parsed))
@@ -122,7 +122,7 @@ impl ConfigStore {
             defaults
         } else {
             let raw = fs::read_to_string(&self.path)
-                .map_err(|err| ClipboardXError::Config(format!("read config failed: {err}")))?;
+                .map_err(|err| ClipboardXError::config(format!("read config failed: {err}")))?;
             match toml::from_str::<AppConfig>(&raw) {
                 Ok(mut parsed) => {
                     apply_os_hotkey_defaults_for_missing_keys(&mut parsed, &raw, os);
@@ -132,7 +132,7 @@ impl ConfigStore {
                 Err(err) => {
                     let backup_path = corrupt_backup_path(&self.path);
                     fs::rename(&self.path, &backup_path).map_err(|backup_err| {
-                        ClipboardXError::Config(format!(
+                        ClipboardXError::config(format!(
                             "config.toml parse failed ({err}); failed to back up corrupt file to {}: {backup_err}",
                             backup_path.display()
                         ))
@@ -166,7 +166,7 @@ impl ConfigStore {
             return Ok(WindowGeometryState::default());
         }
         let raw = fs::read_to_string(&self.window_state_path)
-            .map_err(|err| ClipboardXError::Config(format!("read window-state failed: {err}")))?;
+            .map_err(|err| ClipboardXError::config(format!("read window-state failed: {err}")))?;
         match toml::from_str::<WindowGeometryState>(&raw) {
             Ok(mut state) => {
                 state.normalize_legacy_fields();
@@ -175,7 +175,7 @@ impl ConfigStore {
             Err(err) => {
                 let backup_path = corrupt_backup_path(&self.window_state_path);
                 fs::rename(&self.window_state_path, &backup_path).map_err(|backup_err| {
-                    ClipboardXError::Config(format!(
+                    ClipboardXError::config(format!(
                         "window-state.toml parse failed ({err}); failed to back up corrupt file to {}: {backup_err}",
                         backup_path.display()
                     ))
@@ -205,18 +205,18 @@ impl ConfigStore {
     /// Atomically persists only `window-state.toml`, never rewriting `config.toml`.
     pub fn save_window_state(&self, state: &WindowGeometryState) -> Result<(), ClipboardXError> {
         let encoded = toml::to_string_pretty(state).map_err(|err| {
-            ClipboardXError::Config(format!("serialize window-state failed: {err}"))
+            ClipboardXError::config(format!("serialize window-state failed: {err}"))
         })?;
         write_bytes_atomic(&self.window_state_path, encoded.as_bytes()).map_err(|err| {
-            ClipboardXError::Config(format!("persist window-state.toml failed: {err}"))
+            ClipboardXError::config(format!("persist window-state.toml failed: {err}"))
         })
     }
 
     fn save_config_file(&self, config: &AppConfig) -> Result<(), ClipboardXError> {
         let encoded = toml::to_string_pretty(config)
-            .map_err(|err| ClipboardXError::Config(format!("serialize config failed: {err}")))?;
+            .map_err(|err| ClipboardXError::config(format!("serialize config failed: {err}")))?;
         write_bytes_atomic(&self.path, encoded.as_bytes())
-            .map_err(|err| ClipboardXError::Config(format!("persist config.toml failed: {err}")))
+            .map_err(|err| ClipboardXError::config(format!("persist config.toml failed: {err}")))
     }
 }
 

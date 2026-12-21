@@ -547,7 +547,7 @@ pub trait DesktopBackend: Send + Sync {
     fn set_native_win_v_takeover(&self, enabled: bool) -> Result<(), PlatformError> {
         match self.win_v_takeover() {
             Some(ext) => ext.set_win_v_takeover(enabled),
-            None => Err(PlatformError::Unsupported(
+            None => Err(PlatformError::unsupported(
                 "native Explorer Win+V takeover is only available on Windows".to_owned(),
             )),
         }
@@ -877,7 +877,7 @@ pub fn resolve_autostart_executable_path(
         OsKind::MacOs => {
             let exe_text = current_exe.to_string_lossy();
             if exe_text.contains("/AppTranslocation/") {
-                return Err(PlatformError::Unsupported(
+                return Err(PlatformError::unsupported(
                     "ClipboardX is running under macOS App Translocation; please move ClipboardX.app into /Applications before enabling launch at startup".to_owned(),
                 ));
             }
@@ -960,10 +960,10 @@ pub fn format_freedesktop_desktop_exec_arg(exec_path: &Path) -> Option<String> {
 /// OS launch-at-startup registration entry.
 pub fn validate_autostart_executable_path(resolved_path: &Path) -> Result<&str, PlatformError> {
     let raw = resolved_path.to_str().ok_or_else(|| {
-        PlatformError::Unsupported("autostart executable path is not valid UTF-8".to_owned())
+        PlatformError::unsupported("autostart executable path is not valid UTF-8".to_owned())
     })?;
     if raw.is_empty() || raw.chars().any(char::is_control) {
-        return Err(PlatformError::Unsupported(
+        return Err(PlatformError::unsupported(
             "autostart executable path is empty or contains control characters".to_owned(),
         ));
     }
@@ -996,7 +996,7 @@ pub fn format_autostart_app_path(os: OsKind, resolved_path: &Path) -> String {
 /// Shared launch-at-startup synchronization logic parameterized by [`OsKind`].
 pub fn sync_launch_at_startup_for_os(os: OsKind, enabled: bool) -> Result<(), PlatformError> {
     let current_exe = std::env::current_exe().map_err(|err| {
-        PlatformError::Unsupported(format!("resolve executable path failed: {err}"))
+        PlatformError::unsupported(format!("resolve executable path failed: {err}"))
     })?;
     let appimage_env = std::env::var("APPIMAGE").ok();
 
@@ -1018,15 +1018,15 @@ pub fn sync_launch_at_startup_for_os(os: OsKind, enabled: bool) -> Result<(), Pl
         .set_app_path(&exe_str)
         .set_args(&["--minimized"])
         .build()
-        .map_err(|err| PlatformError::Unsupported(format!("build auto-launch failed: {err}")))?;
+        .map_err(|err| PlatformError::unsupported(format!("build auto-launch failed: {err}")))?;
 
     if enabled {
         launcher.enable().map_err(|err| {
-            PlatformError::Unsupported(format!("enable launch at startup failed: {err}"))
+            PlatformError::unsupported(format!("enable launch at startup failed: {err}"))
         })?;
     } else if launcher.is_enabled().unwrap_or(false) {
         launcher.disable().map_err(|err| {
-            PlatformError::Unsupported(format!("disable launch at startup failed: {err}"))
+            PlatformError::unsupported(format!("disable launch at startup failed: {err}"))
         })?;
     }
     Ok(())

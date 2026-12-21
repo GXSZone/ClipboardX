@@ -42,7 +42,7 @@ fn decode_tray_template() -> Result<image::RgbaImage, PlatformError> {
     image::load_from_memory(BRAND_TRAY_TEMPLATE_PNG)
         .map(image::DynamicImage::into_rgba8)
         .map_err(|err| {
-            PlatformError::Tray(format!("decode macOS tray template icon failed: {err}"))
+            PlatformError::tray(format!("decode macOS tray template icon failed: {err}"))
         })
 }
 
@@ -56,7 +56,7 @@ impl<'a> TraySlotGuard<'a> {
         if slot.ensure_single_dispatcher() {
             Ok(Self { slot, active: true })
         } else {
-            Err(PlatformError::Tray(
+            Err(PlatformError::tray(
                 "system tray controller is already active".to_owned(),
             ))
         }
@@ -188,7 +188,7 @@ impl DesktopBackend for MacosDesktopBackend {
         let template = decode_tray_template()?;
         let (width, height) = template.dimensions();
         let icon = Icon::from_rgba(template.into_raw(), width, height)
-            .map_err(|err| PlatformError::Tray(format!("build tray icon pixels failed: {err}")))?;
+            .map_err(|err| PlatformError::tray(format!("build tray icon pixels failed: {err}")))?;
 
         let item_show =
             MenuItem::with_id(MENU_ID_SHOW_OR_HIDE, &initial_labels.show_hide, true, None);
@@ -221,7 +221,7 @@ impl DesktopBackend for MacosDesktopBackend {
             &item_quit,
         ])
         .map_err(|err| {
-            PlatformError::Tray(format!("build native macOS tray menu failed: {err}"))
+            PlatformError::tray(format!("build native macOS tray menu failed: {err}"))
         })?;
 
         let tray = TrayIconBuilder::new()
@@ -232,7 +232,7 @@ impl DesktopBackend for MacosDesktopBackend {
             .with_menu_on_left_click(false)
             .with_menu_on_right_click(true)
             .build()
-            .map_err(|err| PlatformError::Tray(format!("create tray icon failed: {err}")))?;
+            .map_err(|err| PlatformError::tray(format!("create tray icon failed: {err}")))?;
 
         slot_guard.disarm();
         Ok(Box::new(MacosTrayController {
@@ -253,7 +253,7 @@ impl DesktopBackend for MacosDesktopBackend {
     ) -> Result<Box<dyn TrayController>, PlatformError> {
         let _slot_guard = TraySlotGuard::acquire(&TRAY_DISPATCH_SLOT)?;
         decode_tray_template()?;
-        Err(PlatformError::Unsupported(
+        Err(PlatformError::unsupported(
             "macOS desktop tray requires macOS".to_owned(),
         ))
     }
@@ -383,7 +383,7 @@ mod tests {
         let icon_bytes = include_bytes!("../../../../assets/brand/app_icon_macos_1024.png");
         let rgba = image::load_from_memory(icon_bytes)
             .map_err(|err| {
-                PlatformError::Tray(format!("failed to decode macOS app icon PNG: {err}"))
+                PlatformError::tray(format!("failed to decode macOS app icon PNG: {err}"))
             })?
             .to_rgba8();
         let (width, height) = rgba.dimensions();

@@ -73,7 +73,7 @@ impl ClipboardBackend for LinuxX11ClipboardBackend {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "Linux X11 clipboard backend is unavailable on non-Linux targets".to_owned(),
             ))
         }
@@ -86,7 +86,7 @@ impl ClipboardBackend for LinuxX11ClipboardBackend {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "Linux X11 clipboard backend is unavailable on non-Linux targets".to_owned(),
             ))
         }
@@ -106,7 +106,7 @@ impl ClipboardBackend for LinuxX11ClipboardBackend {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (payload, suppressor);
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "Linux X11 clipboard backend is unavailable on non-Linux targets".to_owned(),
             ))
         }
@@ -126,7 +126,7 @@ impl ClipboardBackend for LinuxX11ClipboardBackend {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (batch, suppressor);
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "Linux X11 clipboard backend is unavailable on non-Linux targets".to_owned(),
             ))
         }
@@ -140,7 +140,7 @@ impl ClipboardBackend for LinuxX11ClipboardBackend {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = suppressor;
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "Linux X11 clipboard backend is unavailable on non-Linux targets".to_owned(),
             ))
         }
@@ -166,7 +166,7 @@ impl ClipboardBackend for LinuxX11ClipboardBackend {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (gate, suppressor, foreground_probe, on_event);
-            Err(PlatformError::Unsupported(
+            Err(PlatformError::unsupported(
                 "Linux X11 clipboard watcher is unavailable on non-Linux targets".to_owned(),
             ))
         }

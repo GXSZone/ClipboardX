@@ -27,7 +27,7 @@ impl SecretStore for MemorySecretStore {
         let mut guard = self
             .trusted_dek
             .lock()
-            .map_err(|_| StorageError::Keyring("memory secret mutex poisoned".to_owned()))?;
+            .map_err(|_| StorageError::keyring("memory secret mutex poisoned".to_owned()))?;
         *guard = Some(dek.to_vec());
         Ok(())
     }
@@ -36,7 +36,7 @@ impl SecretStore for MemorySecretStore {
         let guard = self
             .trusted_dek
             .lock()
-            .map_err(|_| StorageError::Keyring("memory secret mutex poisoned".to_owned()))?;
+            .map_err(|_| StorageError::keyring("memory secret mutex poisoned".to_owned()))?;
         Ok(guard.clone().map(Zeroizing::new))
     }
 
@@ -44,7 +44,7 @@ impl SecretStore for MemorySecretStore {
         let mut guard = self
             .trusted_dek
             .lock()
-            .map_err(|_| StorageError::Keyring("memory secret mutex poisoned".to_owned()))?;
+            .map_err(|_| StorageError::keyring("memory secret mutex poisoned".to_owned()))?;
         *guard = None;
         Ok(())
     }

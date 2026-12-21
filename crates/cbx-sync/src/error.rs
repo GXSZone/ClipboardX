@@ -70,20 +70,20 @@ impl From<SyncError> for ClipboardXError {
     fn from(err: SyncError) -> Self {
         match err {
             SyncError::Storage(s) => Self::Storage(s),
-            SyncError::Crypto(msg) => Self::Storage(StorageError::Crypto(msg)),
-            SyncError::AuthenticationFailed(msg) => Self::Storage(StorageError::Crypto(msg)),
-            SyncError::InvalidPassphrase(msg) => Self::Storage(StorageError::Crypto(msg)),
-            SyncError::Transport(msg) => Self::Storage(StorageError::BlobIo(msg)),
-            SyncError::Unauthorized(msg) => Self::Config(format!("WebDAV unauthorized: {msg}")),
+            SyncError::Crypto(msg) => Self::Storage(StorageError::crypto(msg)),
+            SyncError::AuthenticationFailed(msg) => Self::Storage(StorageError::crypto(msg)),
+            SyncError::InvalidPassphrase(msg) => Self::Storage(StorageError::crypto(msg)),
+            SyncError::Transport(msg) => Self::Storage(StorageError::blob_io(msg)),
+            SyncError::Unauthorized(msg) => Self::config(format!("WebDAV unauthorized: {msg}")),
             SyncError::RateLimited {
                 retry_after_secs,
                 message,
-            } => Self::Storage(StorageError::BlobIo(format!(
+            } => Self::Storage(StorageError::blob_io(format!(
                 "WebDAV rate limited (retry after {retry_after_secs}s): {message}"
             ))),
-            SyncError::QrEncode(msg) => Self::Validation(msg),
-            SyncError::LanDrop(msg) => Self::Validation(msg),
-            SyncError::InvalidConfig(msg) => Self::Config(msg),
+            SyncError::QrEncode(msg) => Self::validation(msg),
+            SyncError::LanDrop(msg) => Self::validation(msg),
+            SyncError::InvalidConfig(msg) => Self::config(msg),
         }
     }
 }

@@ -147,7 +147,7 @@ impl WorkerIpcClient {
                                 let reply = if ok {
                                     Ok(())
                                 } else {
-                                    Err(PlatformError::Clipboard(error.unwrap_or_else(|| {
+                                    Err(PlatformError::clipboard(error.unwrap_or_else(|| {
                                         "daemon clipboard operation failed".to_owned()
                                     })))
                                 };
@@ -265,7 +265,7 @@ impl WorkerIpcClient {
         match self.send_msg_outcome(msg) {
             FrameSendOutcome::Delivered => Ok(()),
             FrameSendOutcome::Failed(err) => Err(err),
-            FrameSendOutcome::TimedOut => Err(PlatformError::AckUncertain(
+            FrameSendOutcome::TimedOut => Err(PlatformError::ack_uncertain(
                 "timed out writing worker IPC frame; the queued frame may still be delivered"
                     .to_owned(),
             )),
@@ -279,7 +279,7 @@ impl WorkerIpcClient {
         let frame = match encode_ipc_frame(msg) {
             Ok(frame) => frame,
             Err(err) => {
-                return FrameSendOutcome::Failed(PlatformError::Clipboard(format!(
+                return FrameSendOutcome::Failed(PlatformError::clipboard(format!(
                     "encode IPC frame failed: {err}"
                 )));
             }
@@ -290,22 +290,22 @@ impl WorkerIpcClient {
             done: done_tx,
         }) {
             return FrameSendOutcome::Failed(match err {
-                mpsc::TrySendError::Full(_) => PlatformError::Clipboard(
+                mpsc::TrySendError::Full(_) => PlatformError::clipboard(
                     "worker IPC write queue full (daemon not reading)".to_owned(),
                 ),
                 mpsc::TrySendError::Disconnected(_) => {
-                    PlatformError::Clipboard("worker IPC writer disconnected".to_owned())
+                    PlatformError::clipboard("worker IPC writer disconnected".to_owned())
                 }
             });
         }
         match done_rx.recv_timeout(WRITE_FRAME_TIMEOUT) {
             Ok(Ok(())) => FrameSendOutcome::Delivered,
-            Ok(Err(err)) => FrameSendOutcome::Failed(PlatformError::Clipboard(format!(
+            Ok(Err(err)) => FrameSendOutcome::Failed(PlatformError::clipboard(format!(
                 "write worker IPC failed: {err}"
             ))),
             Err(mpsc::RecvTimeoutError::Timeout) => FrameSendOutcome::TimedOut,
             Err(mpsc::RecvTimeoutError::Disconnected) => FrameSendOutcome::Failed(
-                PlatformError::Clipboard("worker IPC writer disconnected".to_owned()),
+                PlatformError::clipboard("worker IPC writer disconnected".to_owned()),
             ),
         }
     }
@@ -317,10 +317,10 @@ impl WorkerIpcClient {
         let (tx, rx) = mpsc::sync_channel::<PendingReply>(1);
         {
             let mut state = self.pending.lock().map_err(|_| {
-                PlatformError::Clipboard("worker IPC pending lock poisoned".to_owned())
+                PlatformError::clipboard("worker IPC pending lock poisoned".to_owned())
             })?;
             if state.disconnected {
-                return Err(PlatformError::Clipboard(
+                return Err(PlatformError::clipboard(
                     "parent daemon IPC channel disconnected".to_owned(),
                 ));
             }
@@ -342,14 +342,14 @@ impl WorkerIpcClient {
                 // paste queue) do not retry a command that can still execute twice.
                 return match rx.recv_timeout(RPC_ACK_TIMEOUT) {
                     Ok(PendingReply::Ack(res)) => res,
-                    Ok(PendingReply::VaultDek(_)) => Err(PlatformError::AckUncertain(
+                    Ok(PendingReply::VaultDek(_)) => Err(PlatformError::ack_uncertain(
                         "unexpected IPC reply type after delayed write".to_owned(),
                     )),
                     Err(_) => {
                         if let Ok(mut state) = self.pending.lock() {
                             state.waiters.remove(&req_id);
                         }
-                        Err(PlatformError::AckUncertain(
+                        Err(PlatformError::ack_uncertain(
                             "write timed out and no daemon acknowledgement arrived; the command may still execute"
                                 .to_owned(),
                         ))
@@ -359,14 +359,14 @@ impl WorkerIpcClient {
         }
         match rx.recv_timeout(RPC_ACK_TIMEOUT) {
             Ok(PendingReply::Ack(res)) => res,
-            Ok(PendingReply::VaultDek(_)) => Err(PlatformError::Clipboard(
+            Ok(PendingReply::VaultDek(_)) => Err(PlatformError::clipboard(
                 "unexpected IPC reply type".to_owned(),
             )),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Ok(mut state) = self.pending.lock() {
                     state.waiters.remove(&req_id);
                 }
-                Err(PlatformError::AckUncertain(
+                Err(PlatformError::ack_uncertain(
                     "timed out waiting for daemon clipboard acknowledgement".to_owned(),
                 ))
             }
@@ -374,7 +374,7 @@ impl WorkerIpcClient {
                 if let Ok(mut state) = self.pending.lock() {
                     state.waiters.remove(&req_id);
                 }
-                Err(PlatformError::AckUncertain(
+                Err(PlatformError::ack_uncertain(
                     "daemon IPC disconnected while waiting for acknowledgement".to_owned(),
                 ))
             }

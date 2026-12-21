@@ -48,17 +48,17 @@ fn stage_dual_binary_tarball_with_limit(
     max_single_bytes: u64,
 ) -> Result<(PathBuf, PathBuf, PathBuf), UpdaterError> {
     if !is_gzip_archive(artifact_path)? {
-        return Err(UpdaterError::Install(
+        return Err(UpdaterError::install(
             "expected a .tar.gz release archive for dual-binary update".to_owned(),
         ));
     }
 
-    fs::create_dir_all(staging_dir).map_err(|err| UpdaterError::Install(err.to_string()))?;
+    fs::create_dir_all(staging_dir).map_err(|err| UpdaterError::install(err.to_string()))?;
     let (pid, seq) = next_temp_id();
     let staging_root =
         staging_dir.join(format!("staged-dual-{}-{pid}-{seq}", sanitize_tag(version)));
     let _ = fs::remove_dir_all(&staging_root);
-    fs::create_dir_all(&staging_root).map_err(|err| UpdaterError::Install(err.to_string()))?;
+    fs::create_dir_all(&staging_root).map_err(|err| UpdaterError::install(err.to_string()))?;
 
     let primary_dest = staging_root.join(primary_name);
     let daemon_dest = staging_root.join(daemon_name);
@@ -88,11 +88,11 @@ fn stage_dual_binary_tarball_with_limit(
 
 /// Returns `true` when `path` starts with the standard gzip two-byte header (`0x1f 0x8b`).
 pub(crate) fn is_gzip_archive(path: &Path) -> Result<bool, UpdaterError> {
-    let mut file = File::open(path).map_err(|err| UpdaterError::Install(err.to_string()))?;
+    let mut file = File::open(path).map_err(|err| UpdaterError::install(err.to_string()))?;
     let mut magic = [0u8; 2];
     let n = file
         .read(&mut magic)
-        .map_err(|err| UpdaterError::Install(err.to_string()))?;
+        .map_err(|err| UpdaterError::install(err.to_string()))?;
     Ok(n == 2 && magic == [0x1f, 0x8b])
 }
 
@@ -104,7 +104,7 @@ fn extract_dual_binaries_from_tar_gz(
     daemon_dest: &Path,
     max_single_bytes: u64,
 ) -> Result<(), UpdaterError> {
-    let file = File::open(archive_path).map_err(|err| UpdaterError::Install(err.to_string()))?;
+    let file = File::open(archive_path).map_err(|err| UpdaterError::install(err.to_string()))?;
     let mut reader = GzDecoder::new(file);
 
     let mut found_primary = false;
@@ -123,7 +123,7 @@ fn extract_dual_binaries_from_tar_gz(
         }
         entries_seen = entries_seen.saturating_add(1);
         if entries_seen > MAX_TAR_ENTRIES {
-            return Err(UpdaterError::Install(
+            return Err(UpdaterError::install(
                 "release tarball exceeds maximum permitted entry count".to_owned(),
             ));
         }
@@ -134,7 +134,7 @@ fn extract_dual_binaries_from_tar_gz(
         let padded_size = round_up_tar_block(size)?;
         total_extracted = total_extracted.saturating_add(size);
         if total_extracted > MAX_TOTAL_EXTRACTED_BYTES {
-            return Err(UpdaterError::Install(
+            return Err(UpdaterError::install(
                 "release tarball exceeds total extraction budget".to_owned(),
             ));
         }
@@ -145,7 +145,7 @@ fn extract_dual_binaries_from_tar_gz(
                 let bytes = read_bounded_metadata(&mut reader, size, padded_size)?;
                 let raw_name = trim_nul_bytes(&bytes);
                 let name = std::str::from_utf8(raw_name).map_err(|_| {
-                    UpdaterError::Install("invalid UTF-8 filename in release tarball".to_owned())
+                    UpdaterError::install("invalid UTF-8 filename in release tarball".to_owned())
                 })?;
                 pending_long_name = Some(name.to_owned());
                 continue;
@@ -162,7 +162,7 @@ fn extract_dual_binaries_from_tar_gz(
             }
             // Explicit security reject for symlinks, hardlinks, FIFOs, and device nodes.
             b'1' | b'2' | b'3' | b'4' | b'6' => {
-                return Err(UpdaterError::Install(
+                return Err(UpdaterError::install(
                     "release tarball contains forbidden link or device entry".to_owned(),
                 ));
             }
@@ -176,7 +176,7 @@ fn extract_dual_binaries_from_tar_gz(
             // Regular file (`0` or NUL).
             0 | b'0' => {}
             other => {
-                return Err(UpdaterError::Install(format!(
+                return Err(UpdaterError::install(format!(
                     "release tarball contains unsupported entry type 0x{other:02x}"
                 )));
             }
@@ -187,7 +187,7 @@ fn extract_dual_binaries_from_tar_gz(
 
         let dest_slot = if leaf_name == primary_name {
             if found_primary {
-                return Err(UpdaterError::Install(format!(
+                return Err(UpdaterError::install(format!(
                     "duplicate `{primary_name}` entry in release tarball"
                 )));
             }
@@ -195,7 +195,7 @@ fn extract_dual_binaries_from_tar_gz(
             Some(primary_dest)
         } else if leaf_name == daemon_name {
             if found_daemon {
-                return Err(UpdaterError::Install(format!(
+                return Err(UpdaterError::install(format!(
                     "duplicate `{daemon_name}` entry in release tarball"
                 )));
             }
@@ -207,12 +207,12 @@ fn extract_dual_binaries_from_tar_gz(
 
         if let Some(dest) = dest_slot {
             if size == 0 {
-                return Err(UpdaterError::Install(format!(
+                return Err(UpdaterError::install(format!(
                     "release tarball entry `{leaf_name}` is empty"
                 )));
             }
             if size > max_single_bytes {
-                return Err(UpdaterError::Install(format!(
+                return Err(UpdaterError::install(format!(
                     "release tarball entry `{leaf_name}` exceeds maximum permitted size"
                 )));
             }
@@ -227,7 +227,7 @@ fn extract_dual_binaries_from_tar_gz(
     }
 
     if !found_primary || !found_daemon {
-        return Err(UpdaterError::Install(format!(
+        return Err(UpdaterError::install(format!(
             "release tarball is missing required dual binaries (`{primary_name}` and `{daemon_name}`)"
         )));
     }
@@ -241,13 +241,13 @@ fn read_tar_header_block<R: Read>(
     let mut filled = 0usize;
     while filled < TAR_BLOCK_SIZE {
         let n = reader.read(&mut buf[filled..]).map_err(|err| {
-            UpdaterError::Install(format!("failed to read release tarball: {err}"))
+            UpdaterError::install(format!("failed to read release tarball: {err}"))
         })?;
         if n == 0 {
             if filled == 0 {
                 return Ok(false);
             }
-            return Err(UpdaterError::Install(
+            return Err(UpdaterError::install(
                 "truncated tar header in release archive".to_owned(),
             ));
         }
@@ -268,7 +268,7 @@ fn verify_tar_header_checksum(header: &[u8; TAR_BLOCK_SIZE]) -> Result<(), Updat
         unsigned_sum = unsigned_sum.saturating_add(contribution);
     }
     if unsigned_sum != expected {
-        return Err(UpdaterError::Install(
+        return Err(UpdaterError::install(
             "invalid tar header checksum in release archive".to_owned(),
         ));
     }
@@ -282,13 +282,13 @@ fn parse_tar_octal(field: &[u8]) -> Result<u64, UpdaterError> {
         .take_while(|&b| b != 0)
         .collect::<Vec<u8>>();
     let s = std::str::from_utf8(&trimmed)
-        .map_err(|_| UpdaterError::Install("non-UTF-8 numeric field in tar header".to_owned()))?
+        .map_err(|_| UpdaterError::install("non-UTF-8 numeric field in tar header".to_owned()))?
         .trim();
     if s.is_empty() {
         return Ok(0);
     }
     u64::from_str_radix(s, 8)
-        .map_err(|_| UpdaterError::Install(format!("invalid octal field `{s}` in tar header")))
+        .map_err(|_| UpdaterError::install(format!("invalid octal field `{s}` in tar header")))
 }
 
 fn round_up_tar_block(size: u64) -> Result<u64, UpdaterError> {
@@ -297,7 +297,7 @@ fn round_up_tar_block(size: u64) -> Result<u64, UpdaterError> {
         Ok(size)
     } else {
         size.checked_add((TAR_BLOCK_SIZE as u64) - rem)
-            .ok_or_else(|| UpdaterError::Install("tar entry size overflow".to_owned()))
+            .ok_or_else(|| UpdaterError::install("tar entry size overflow".to_owned()))
     }
 }
 
@@ -307,14 +307,14 @@ fn read_bounded_metadata<R: Read>(
     padded_size: u64,
 ) -> Result<Vec<u8>, UpdaterError> {
     if size > MAX_TAR_METADATA_BYTES as u64 {
-        return Err(UpdaterError::Install(
+        return Err(UpdaterError::install(
             "tar metadata header exceeds maximum permitted size".to_owned(),
         ));
     }
     let mut out = vec![0u8; size as usize];
     reader
         .read_exact(&mut out)
-        .map_err(|err| UpdaterError::Install(format!("truncated tar metadata: {err}")))?;
+        .map_err(|err| UpdaterError::install(format!("truncated tar metadata: {err}")))?;
     let pad = padded_size.saturating_sub(size);
     if pad > 0 {
         discard_exact(reader, pad)?;
@@ -347,10 +347,10 @@ fn resolve_tar_entry_path(
     }
     let name_bytes = trim_nul_bytes(&header[0..100]);
     let name = std::str::from_utf8(name_bytes)
-        .map_err(|_| UpdaterError::Install("invalid UTF-8 tar entry name".to_owned()))?;
+        .map_err(|_| UpdaterError::install("invalid UTF-8 tar entry name".to_owned()))?;
     let prefix_bytes = trim_nul_bytes(&header[345..500]);
     let prefix = std::str::from_utf8(prefix_bytes)
-        .map_err(|_| UpdaterError::Install("invalid UTF-8 tar entry prefix".to_owned()))?;
+        .map_err(|_| UpdaterError::install("invalid UTF-8 tar entry prefix".to_owned()))?;
     if prefix.is_empty() {
         Ok(name.to_owned())
     } else {
@@ -360,7 +360,7 @@ fn resolve_tar_entry_path(
 
 fn validate_safe_tar_path(raw: &str) -> Result<String, UpdaterError> {
     if raw.is_empty() || raw.contains('\0') || raw.contains('\\') || raw.starts_with('/') {
-        return Err(UpdaterError::Install(format!(
+        return Err(UpdaterError::install(format!(
             "unsafe path `{raw}` in release tarball"
         )));
     }
@@ -370,43 +370,43 @@ fn validate_safe_tar_path(raw: &str) -> Result<String, UpdaterError> {
             Component::CurDir => {}
             Component::Normal(seg) => {
                 let s = seg.to_str().ok_or_else(|| {
-                    UpdaterError::Install("non-UTF-8 path component in release tarball".to_owned())
+                    UpdaterError::install("non-UTF-8 path component in release tarball".to_owned())
                 })?;
                 last_normal = Some(s.to_owned());
             }
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(UpdaterError::Install(format!(
+                return Err(UpdaterError::install(format!(
                     "path traversal component detected in release tarball entry `{raw}`"
                 )));
             }
         }
     }
     last_normal.ok_or_else(|| {
-        UpdaterError::Install(format!("empty normalized path `{raw}` in release tarball"))
+        UpdaterError::install(format!("empty normalized path `{raw}` in release tarball"))
     })
 }
 
 fn copy_exact_to_file<R: Read>(reader: &mut R, dest: &Path, size: u64) -> Result<(), UpdaterError> {
-    let mut out = File::create(dest).map_err(|err| UpdaterError::Install(err.to_string()))?;
+    let mut out = File::create(dest).map_err(|err| UpdaterError::install(err.to_string()))?;
     let mut remaining = size;
     let mut buf = [0u8; 32 * 1024];
     while remaining > 0 {
         let want = (remaining as usize).min(buf.len());
         let n = reader
             .read(&mut buf[..want])
-            .map_err(|err| UpdaterError::Install(format!("failed to decompress tarball: {err}")))?;
+            .map_err(|err| UpdaterError::install(format!("failed to decompress tarball: {err}")))?;
         if n == 0 {
             let _ = fs::remove_file(dest);
-            return Err(UpdaterError::Install(
+            return Err(UpdaterError::install(
                 "unexpected EOF while extracting release tarball".to_owned(),
             ));
         }
         out.write_all(&buf[..n])
-            .map_err(|err| UpdaterError::Install(err.to_string()))?;
+            .map_err(|err| UpdaterError::install(err.to_string()))?;
         remaining -= n as u64;
     }
     out.sync_all()
-        .map_err(|err| UpdaterError::Install(err.to_string()))?;
+        .map_err(|err| UpdaterError::install(err.to_string()))?;
     Ok(())
 }
 
@@ -415,10 +415,10 @@ fn discard_exact<R: Read>(reader: &mut R, mut remaining: u64) -> Result<(), Upda
     while remaining > 0 {
         let want = (remaining as usize).min(buf.len());
         let n = reader.read(&mut buf[..want]).map_err(|err| {
-            UpdaterError::Install(format!("failed to read release tarball: {err}"))
+            UpdaterError::install(format!("failed to read release tarball: {err}"))
         })?;
         if n == 0 {
-            return Err(UpdaterError::Install(
+            return Err(UpdaterError::install(
                 "unexpected EOF while skipping release tarball padding".to_owned(),
             ));
         }
@@ -487,15 +487,15 @@ fn snapshot_live_binary_to_backup(live: &Path, backup: &Path) -> io::Result<()> 
 
 fn validate_staged_binary_file(path: &Path, role: &str) -> Result<(), UpdaterError> {
     let meta = fs::metadata(path).map_err(|err| {
-        UpdaterError::Install(format!("staged {role} binary inaccessible: {err}"))
+        UpdaterError::install(format!("staged {role} binary inaccessible: {err}"))
     })?;
     if meta.len() == 0 {
-        return Err(UpdaterError::Install(format!(
+        return Err(UpdaterError::install(format!(
             "staged {role} binary is empty"
         )));
     }
     if has_msi_ole2_magic(path) {
-        return Err(UpdaterError::Install(format!(
+        return Err(UpdaterError::install(format!(
             "refusing to overwrite {role} executable with an MSI package"
         )));
     }
@@ -528,13 +528,13 @@ fn apply_atomic_dual_binary_replacement_with_ops(
     // Snapshot both live binaries to `.old` backups non-destructively so both normal launch paths
     // remain continuously present on disk even if the process is terminated mid-update.
     snapshot_backup(paths.target_primary, paths.primary_backup).map_err(|err| {
-        UpdaterError::Install(format!(
+        UpdaterError::install(format!(
             "cannot snapshot current primary executable backup (check folder write permissions): {err}"
         ))
     })?;
     if let Err(err) = snapshot_backup(paths.target_daemon, paths.daemon_backup) {
         let _ = cleanup_backup(paths.primary_backup);
-        return Err(UpdaterError::Install(format!(
+        return Err(UpdaterError::install(format!(
             "cannot snapshot current daemon executable backup (live executables unchanged): {err}"
         )));
     }
@@ -548,7 +548,7 @@ fn apply_atomic_dual_binary_replacement_with_ops(
     {
         let _ = cleanup_backup(paths.primary_backup);
         let _ = cleanup_backup(paths.daemon_backup);
-        return Err(UpdaterError::Install(format!(
+        return Err(UpdaterError::install(format!(
             "failed to install updated daemon binary (live executables unchanged): {err}"
         )));
     }
@@ -564,10 +564,10 @@ fn apply_atomic_dual_binary_replacement_with_ops(
         let rb_daemon = restore_backup(paths.daemon_backup, paths.target_daemon);
         let _ = cleanup_backup(paths.primary_backup);
         return match rb_daemon {
-            Ok(()) => Err(UpdaterError::Install(format!(
+            Ok(()) => Err(UpdaterError::install(format!(
                 "failed to install updated primary binary (restored previous daemon executable; primary unchanged): {err}"
             ))),
-            Err(rb_err) => Err(UpdaterError::Install(format!(
+            Err(rb_err) => Err(UpdaterError::install(format!(
                 "failed to install updated primary binary ({err}); daemon rollback from {} also failed ({rb_err})",
                 paths.daemon_backup.display()
             ))),

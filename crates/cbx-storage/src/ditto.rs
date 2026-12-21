@@ -96,7 +96,7 @@ where
     E: From<StorageError>,
 {
     if !path.is_file() {
-        return Err(StorageError::NotFound(format!(
+        return Err(StorageError::not_found(format!(
             "Ditto database file not found: {}",
             path.display()
         ))
@@ -107,13 +107,13 @@ where
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|err| StorageError::Database(format!("open Ditto database failed: {err}")))?;
+    .map_err(|err| StorageError::database(format!("open Ditto database failed: {err}")))?;
     let _ = conn.busy_timeout(Duration::from_secs(3));
 
     let main_cols = table_columns(&conn, "Main")?;
     let data_cols = table_columns(&conn, "Data")?;
     if !main_cols.contains("lid") || !data_cols.contains("lparentid") {
-        return Err(StorageError::Database(
+        return Err(StorageError::database(
             "selected file is not a valid Ditto SQLite database (missing Main/Data tables)"
                 .to_owned(),
         )
@@ -144,7 +144,7 @@ where
     {
         let mut stmt = conn
             .prepare(&main_sql)
-            .map_err(|err| StorageError::Database(format!("query Ditto Main failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("query Ditto Main failed: {err}")))?;
         let rows = stmt
             .query_map([], |row| {
                 Ok(RawDittoMainRow {
@@ -161,10 +161,10 @@ where
                     sticky_group_order: row_f64(row, 10, 0.0),
                 })
             })
-            .map_err(|err| StorageError::Database(format!("read Ditto Main rows failed: {err}")))?;
+            .map_err(|err| StorageError::database(format!("read Ditto Main rows failed: {err}")))?;
 
         for row in rows {
-            let r = row.map_err(|err| StorageError::Database(err.to_string()))?;
+            let r = row.map_err(|err| StorageError::database(err.to_string()))?;
             if r.is_group {
                 let name = r.text.trim();
                 if !name.is_empty() {
@@ -184,7 +184,7 @@ where
     // 2. Stream `Data` payloads per `lID` one clip at a time to keep peak memory bounded.
     let mut data_stmt = conn
         .prepare("SELECT strClipBoardFormat, ooData FROM Data WHERE lParentID = ?1")
-        .map_err(|err| StorageError::Database(format!("query Ditto Data failed: {err}")))?;
+        .map_err(|err| StorageError::database(format!("query Ditto Data failed: {err}")))?;
 
     let mut skipped_unsupported = 0usize;
     for r in clip_rows {
@@ -195,11 +195,11 @@ where
                     Ok((row_string(row, 0), row_blob(row, 1)))
                 })
                 .map_err(|err| {
-                    StorageError::Database(format!("read Ditto Data rows failed: {err}"))
+                    StorageError::database(format!("read Ditto Data rows failed: {err}"))
                 })?;
             for row in rows {
                 let (fmt_name, bytes) =
-                    row.map_err(|err| StorageError::Database(err.to_string()))?;
+                    row.map_err(|err| StorageError::database(err.to_string()))?;
                 if !bytes.is_empty() {
                     formats.push((fmt_name, bytes));
                 }
@@ -316,13 +316,13 @@ fn row_blob(row: &Row<'_>, idx: usize) -> Vec<u8> {
 fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, StorageError> {
     let mut stmt = conn
         .prepare(&format!("PRAGMA table_info({table})"))
-        .map_err(|err| StorageError::Database(format!("inspect Ditto table {table}: {err}")))?;
+        .map_err(|err| StorageError::database(format!("inspect Ditto table {table}: {err}")))?;
     let rows = stmt
         .query_map([], |row| row.get::<_, String>(1))
-        .map_err(|err| StorageError::Database(format!("read Ditto schema {table}: {err}")))?;
+        .map_err(|err| StorageError::database(format!("read Ditto schema {table}: {err}")))?;
     let mut cols = HashSet::new();
     for r in rows {
-        let name = r.map_err(|err| StorageError::Database(err.to_string()))?;
+        let name = r.map_err(|err| StorageError::database(err.to_string()))?;
         cols.insert(name.to_ascii_lowercase());
     }
     Ok(cols)

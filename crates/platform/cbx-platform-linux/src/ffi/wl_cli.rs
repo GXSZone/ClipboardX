@@ -156,7 +156,7 @@ mod linux_imp {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|err| PlatformError::Clipboard(format!("spawn wl-copy failed: {err}")))?;
+            .map_err(|err| PlatformError::clipboard(format!("spawn wl-copy failed: {err}")))?;
 
         if let Some(mut stdin) = child.stdin.take()
             && let Err(err) = stdin.write_all(payload_bytes)
@@ -165,7 +165,7 @@ mod linux_imp {
             // Reap the killed failed child inline rather than consuming a slot in the detached live
             // selection reaper (which would risk evicting an active `wl-copy` serving clipboard data).
             kill_and_reap_child_now(&mut child);
-            return Err(PlatformError::Clipboard(format!(
+            return Err(PlatformError::clipboard(format!(
                 "write to wl-copy stdin failed: {err}"
             )));
         }
@@ -177,7 +177,7 @@ mod linux_imp {
                     if status.success() {
                         return Ok(());
                     }
-                    return Err(PlatformError::Clipboard(format!(
+                    return Err(PlatformError::clipboard(format!(
                         "wl-copy exited with status {status}"
                     )));
                 }
@@ -198,7 +198,7 @@ mod linux_imp {
                 }
                 Err(err) => {
                     kill_and_reap_child_now(&mut child);
-                    return Err(PlatformError::Clipboard(format!(
+                    return Err(PlatformError::clipboard(format!(
                         "wait wl-copy failed: {err}"
                     )));
                 }
