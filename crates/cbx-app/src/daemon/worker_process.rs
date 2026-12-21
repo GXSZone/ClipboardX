@@ -31,22 +31,39 @@ pub(crate) struct ActiveUiWorker {
     pub(crate) initial_settings_tab: Option<SettingsTab>,
 }
 
+/// Bounded transient retry budget when the worker's IPC write queue is momentarily full.
+const WORKER_QUEUE_FULL_RETRY_BUDGET: usize = 40;
+
+/// Enqueues one encoded frame for the UI worker. Returns `false` only when the worker pipe is
+/// genuinely disconnected; a transiently full queue is retried briefly and never causes the
+/// caller to retire a healthy worker.
+fn enqueue_worker_frame(stdin_tx: &SyncSender<Vec<u8>>, worker_id: u64, bytes: Vec<u8>) -> bool {
+    let mut pending = bytes;
+    for attempt in 0..=WORKER_QUEUE_FULL_RETRY_BUDGET {
+        match stdin_tx.try_send(pending) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Full(frame)) => {
+                pending = frame;
+                if attempt < WORKER_QUEUE_FULL_RETRY_BUDGET {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+        }
+    }
+    tracing::warn!(
+        worker_id,
+        "UI worker IPC write queue stayed full after bounded retry; dropping frame but keeping worker"
+    );
+    true
+}
+
 impl ActiveUiWorker {
     pub(crate) fn send(&mut self, msg: &DaemonToWorkerMsg) -> bool {
         let Ok(frame) = encode_ipc_frame(msg) else {
             return false;
         };
-        match self.stdin_tx.try_send(frame.as_bytes().to_vec()) {
-            Ok(()) => true,
-            Err(mpsc::TrySendError::Full(_)) => {
-                tracing::warn!(
-                    worker_id = self.id,
-                    "UI worker IPC write queue full; dropping frame"
-                );
-                false
-            }
-            Err(mpsc::TrySendError::Disconnected(_)) => false,
-        }
+        enqueue_worker_frame(&self.stdin_tx, self.id, frame.as_bytes().to_vec())
     }
 
     pub(crate) fn send_ack<E: std::fmt::Display>(&mut self, req_id: u64, res: Result<(), E>) {
@@ -220,4 +237,39 @@ pub(crate) fn shutdown_worker_gracefully(worker: &mut ActiveUiWorker) {
     }
     let _ = worker.child.kill();
     let _ = worker.child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counterexample_transient_full_worker_queue_keeps_worker_alive_and_delivers() {
+        // Capacity 1; a transient burst fills it, then the reader drains shortly after.
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        assert!(enqueue_worker_frame(&tx, 7, b"first".to_vec()));
+        let reader = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(8));
+            let first = rx.recv_timeout(Duration::from_millis(200));
+            let second = rx.recv_timeout(Duration::from_millis(200));
+            (first, second)
+        });
+        // Queue is momentarily full; bounded retry must succeed once the reader drains it,
+        // returning true (worker healthy) instead of false (which used to retire the worker).
+        let ok = enqueue_worker_frame(&tx, 7, b"second".to_vec());
+        let (first, second) = reader.join().unwrap_or((
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            Err(mpsc::RecvTimeoutError::Disconnected),
+        ));
+        assert!(
+            ok,
+            "full-then-drained queue must not be treated as a dead worker"
+        );
+        assert_eq!(first.ok().as_deref(), Some(&b"first"[..]));
+        assert_eq!(second.ok().as_deref(), Some(&b"second"[..]));
+        // Disconnected channel is still reported as a hard failure.
+        let (tx2, rx2) = mpsc::sync_channel::<Vec<u8>>(1);
+        drop(rx2);
+        assert!(!enqueue_worker_frame(&tx2, 8, b"lost".to_vec()));
+    }
 }
