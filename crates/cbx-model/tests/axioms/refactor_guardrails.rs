@@ -159,3 +159,81 @@ impl StorageError {
     let with_test = format!("{sample}\n#[cfg(test)]\nmod tests {{ enum T {{ Leak(String) }} }}");
     assert!(!string_payload_variants(&strip_production_code(&with_test)).contains("Leak"));
 }
+
+// ---------------------------------------------------------------------------
+// A2: facade crates must not add new glob re-exports in their lib.rs
+// ---------------------------------------------------------------------------
+
+/// Registered glob re-export baseline per crate root (`lib.rs`). These counts may only shrink as
+/// modules move to explicit export lists or namespaced re-exports.
+const GLOB_REEXPORT_BASELINE: &[(&str, usize)] = &[
+    ("crates/cbx-model/src/lib.rs", 20),
+    ("crates/cbx-shell-fsm/src/lib.rs", 9),
+    ("crates/platform/cbx-platform-shared/src/lib.rs", 11),
+];
+
+/// Returns the module paths of `pub use <path>::*;` glob re-exports found in comment/string-stripped
+/// source. Accepts `pub use`, multi-segment paths, and `self::` prefixes.
+pub(crate) fn glob_reexport_paths(stripped_code: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for line in stripped_code.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("pub use ") else {
+            continue;
+        };
+        let Some(target) = rest.strip_suffix("::*;") else {
+            continue;
+        };
+        let target = target.trim();
+        if !target.is_empty() {
+            paths.push(target.to_string());
+        }
+    }
+    paths
+}
+
+#[test]
+fn facade_lib_roots_forbid_new_glob_reexports() {
+    let root = workspace_root();
+    for (rel, baseline) in GLOB_REEXPORT_BASELINE {
+        let raw = fs::read_to_string(root.join(rel)).unwrap_or_default();
+        let stripped = strip_production_code(&raw);
+        let globs = glob_reexport_paths(&stripped);
+        assert!(
+            globs.len() <= *baseline,
+            "{rel} added glob re-exports: {} > baseline {} (globs: {globs:?}); use an explicit export list or a namespaced `pub use <module>;` instead",
+            globs.len(),
+            baseline
+        );
+    }
+}
+
+#[test]
+fn counterexample_glob_reexport_detector_flags_globs_and_allows_explicit_exports() {
+    let sample = r#"
+pub use alpha::*;
+pub use beta::gamma::*;
+pub use self::delta::*;
+pub use epsilon::{One, Two};
+pub use zeta;
+// pub use commented::*;
+const DOC: &str = "pub use fake::*";
+fn helper() { let _ = 1; }
+"#;
+    let stripped = strip_production_code(sample);
+    let globs = glob_reexport_paths(&stripped);
+    assert_eq!(
+        globs,
+        vec![
+            "alpha".to_string(),
+            "beta::gamma".to_string(),
+            "self::delta".to_string()
+        ]
+    );
+    // Explicit lists and plain module re-exports are not globs.
+    assert!(!globs.iter().any(|p| p.contains("epsilon") || p == "zeta"));
+    // A newly added glob exceeds a one-entry baseline.
+    let mut regressed = stripped;
+    regressed.push_str("\npub use omega::*;\n");
+    assert!(glob_reexport_paths(&regressed).len() > 1);
+}
