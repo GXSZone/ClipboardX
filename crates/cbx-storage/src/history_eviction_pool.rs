@@ -329,7 +329,7 @@ impl RetentionRepo<'_> {
             self.gc_blob_if_unreferenced(&hash)?;
         }
         if tombstoned_any {
-            let _ = self.0.reclaim_disk_space();
+            crate::fault_log::reclaim(self.0.reclaim_disk_space(), "prune_retention");
         }
         Ok(PruneRetentionOutcome {
             removed_active_ids,
@@ -560,7 +560,7 @@ impl RetentionRepo<'_> {
             self.gc_blob_if_unreferenced(&hash)?;
         }
         if purged_count > 0 {
-            let _ = self.0.reclaim_disk_space();
+            crate::fault_log::reclaim(self.0.reclaim_disk_space(), "purge_expired_otp");
         }
         Ok(purged_count)
     }

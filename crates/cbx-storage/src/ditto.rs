@@ -108,7 +108,9 @@ where
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|err| StorageError::database(format!("open Ditto database failed: {err}")))?;
-    let _ = conn.busy_timeout(Duration::from_secs(3));
+    if let Err(err) = conn.busy_timeout(Duration::from_secs(3)) {
+        tracing::warn!(error = %err, "ditto import connection busy_timeout not applied");
+    }
 
     let main_cols = table_columns(&conn, "Main")?;
     let data_cols = table_columns(&conn, "Data")?;

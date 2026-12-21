@@ -12,6 +12,7 @@ pub mod aead_envelope;
 pub mod compress;
 pub mod crypto;
 pub mod ditto;
+mod fault_log;
 pub mod fs_atomic;
 pub mod history_eviction_pool;
 pub mod history_formats;

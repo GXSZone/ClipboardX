@@ -419,7 +419,10 @@ impl VaultStore {
     /// expiring timed-out sessions first and never renewing the idle timer.
     pub fn shrink_memory(&self) {
         self.gate.with_maintenance_connection(|conn| {
-            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            crate::fault_log::sql(
+                conn.execute_batch("PRAGMA shrink_memory;"),
+                "vault shrink_memory",
+            );
         });
     }
 
@@ -427,7 +430,10 @@ impl VaultStore {
     /// without blocking readers, expiring timed-out sessions first and never renewing the idle timer.
     pub fn checkpoint_wal_passive(&self) {
         self.gate.with_maintenance_connection(|conn| {
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            crate::fault_log::sql(
+                conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);"),
+                "vault wal_checkpoint(PASSIVE)",
+            );
         });
     }
 
@@ -483,7 +489,7 @@ impl VaultStore {
                 &self.envelope_path,
             ] {
                 if path.exists() {
-                    let _ = fs::remove_file(path);
+                    crate::fault_log::remove_file(path, "vault init rollback cleanup");
                 }
             }
             return Err(err);
@@ -494,7 +500,7 @@ impl VaultStore {
             let shm_path = PathBuf::from(format!("{}-shm", self.db_path.display()));
             for path in [&self.db_path, &wal_path, &shm_path, &self.envelope_path] {
                 if path.exists() {
-                    let _ = fs::remove_file(path);
+                    crate::fault_log::remove_file(path, "vault init rollback cleanup");
                 }
             }
             return Err(err);

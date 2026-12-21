@@ -286,7 +286,7 @@ impl HistoryStore {
     /// to zero bytes during synchronous OS shutdown/termination flush hooks.
     pub fn checkpoint_wal_truncate(&self) {
         if let Ok(conn) = self.lock_conn() {
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            crate::fault_log::wal_checkpoint_truncate(&conn);
         }
     }
 

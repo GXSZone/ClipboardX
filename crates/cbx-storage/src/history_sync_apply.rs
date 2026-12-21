@@ -77,7 +77,7 @@ impl SyncOplogRepo<'_> {
             ))
         })?;
         let canonical_remote_hlc = remote_ts.encode_sortable();
-        let _ = self.0.hlc_clock().observe_remote(remote_ts, now_ms);
+        self.0.hlc_clock().observe_remote(remote_ts, now_ms);
 
         if let Some(ref group_op) = event.group_op {
             return self.apply_remote_group_op(group_op, &canonical_remote_hlc, now_ms);

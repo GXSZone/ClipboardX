@@ -101,17 +101,17 @@ fn write_bytes_atomic_impl(
         Ok(())
     })();
     if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
+        crate::fault_log::remove_file(&tmp_path, "atomic write cleanup");
         return Err(err);
     }
 
     if if_absent && target.exists() {
-        let _ = fs::remove_file(&tmp_path);
+        crate::fault_log::remove_file(&tmp_path, "atomic write cleanup");
         return Ok(());
     }
 
     if let Err(err) = rename_replacing_with_retry(&tmp_path, target) {
-        let _ = fs::remove_file(&tmp_path);
+        crate::fault_log::remove_file(&tmp_path, "atomic write cleanup");
         if if_absent && target.exists() {
             return Ok(());
         }

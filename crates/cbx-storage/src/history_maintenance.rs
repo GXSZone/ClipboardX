@@ -60,7 +60,10 @@ impl HistoryStore {
     /// Asks SQLite to release non-essential page cache memory during idle standby.
     pub fn shrink_memory(&self) {
         if let Ok(conn) = self.lock_conn() {
-            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            crate::fault_log::sql(
+                conn.execute_batch("PRAGMA shrink_memory;"),
+                "history shrink_memory",
+            );
         }
     }
 
@@ -68,7 +71,10 @@ impl HistoryStore {
     /// Intended for graceful shutdown / exit persistence.
     pub fn checkpoint_wal_passive(&self) {
         if let Ok(conn) = self.lock_conn() {
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+            crate::fault_log::sql(
+                conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);"),
+                "history wal_checkpoint(PASSIVE)",
+            );
         }
     }
 
@@ -750,7 +756,7 @@ impl RetentionRepo<'_> {
 
         self.gc_blobs_if_unreferenced(orphaned)?;
         if deleted > 0 {
-            let _ = self.0.reclaim_disk_space();
+            crate::fault_log::reclaim(self.0.reclaim_disk_space(), "clear_unpinned");
         }
         Ok(deleted)
     }
@@ -808,7 +814,7 @@ impl RetentionRepo<'_> {
 
         let deleted = candidates.len();
         self.gc_blobs_if_unreferenced(orphaned)?;
-        let _ = self.0.reclaim_disk_space();
+        crate::fault_log::reclaim(self.0.reclaim_disk_space(), "purge_otp");
         Ok(deleted)
     }
 }

@@ -274,17 +274,10 @@ fn print_discard_baseline_for_core_crates() {
 /// Registered per-file production-region discard baseline `(relative path, let _ = count, .ok(); count)`.
 /// A file may only keep or lower its registered counts; a new file with discards or a raised count fails.
 const DISCARD_BASELINE: &[(&str, usize, usize)] = &[
-    ("crates/cbx-storage/src/crypto.rs", 2, 1),
-    ("crates/cbx-storage/src/ditto.rs", 1, 0),
-    ("crates/cbx-storage/src/fs_atomic.rs", 3, 0),
-    ("crates/cbx-storage/src/history_eviction_pool.rs", 2, 0),
+    ("crates/cbx-storage/src/crypto.rs", 0, 1),
     ("crates/cbx-storage/src/history_formats.rs", 2, 0),
-    ("crates/cbx-storage/src/history_maintenance.rs", 4, 0),
-    ("crates/cbx-storage/src/history_repo.rs", 2, 0),
-    ("crates/cbx-storage/src/history_sync_apply.rs", 1, 1),
-    ("crates/cbx-storage/src/keyring.rs", 5, 0),
-    ("crates/cbx-storage/src/migrations.rs", 3, 0),
-    ("crates/cbx-storage/src/vault.rs", 4, 0),
+    ("crates/cbx-storage/src/history_repo.rs", 1, 0),
+    ("crates/cbx-storage/src/history_sync_apply.rs", 0, 1),
     ("crates/cbx-sync/src/cache.rs", 3, 0),
     ("crates/cbx-sync/src/lan_drop/http.rs", 19, 0),
     ("crates/cbx-sync/src/lan_drop/mod.rs", 8, 0),

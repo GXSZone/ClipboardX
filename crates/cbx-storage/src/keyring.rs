@@ -627,7 +627,7 @@ mod file_migration {
 
         let tmp_path = stage_master_key_temp_file(parent, key)?;
         let linked = fs::hard_link(&tmp_path, target_path);
-        let _ = fs::remove_file(&tmp_path);
+        crate::fault_log::remove_file(&tmp_path, "master key temp cleanup");
         match linked {
             Ok(()) => Ok(Zeroizing::new(key.to_vec())),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
@@ -654,7 +654,10 @@ mod file_migration {
                         })();
                         drop(file);
                         if let Err(err) = write_res {
-                            let _ = fs::remove_file(target_path);
+                            crate::fault_log::remove_file(
+                                target_path,
+                                "master key rollback cleanup",
+                            );
                             return Err(StorageError::keyring(format!(
                                 "write local master key file failed: {err}"
                             )));
@@ -704,13 +707,13 @@ mod file_migration {
         })();
         drop(file);
         if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp_path);
+            crate::fault_log::remove_file(&tmp_path, "master key temp cleanup");
             return Err(StorageError::keyring(format!(
                 "write temporary master key file failed: {err}"
             )));
         }
         if let Err(err) = enforce_owner_only_permissions(&tmp_path) {
-            let _ = fs::remove_file(&tmp_path);
+            crate::fault_log::remove_file(&tmp_path, "master key temp cleanup");
             return Err(err);
         }
         Ok(tmp_path)
@@ -749,7 +752,7 @@ mod file_migration {
 
         let tmp_path = stage_master_key_temp_file(parent, key)?;
         if let Err(err) = fs::rename(&tmp_path, target_path) {
-            let _ = fs::remove_file(&tmp_path);
+            crate::fault_log::remove_file(&tmp_path, "master key commit cleanup");
             return Err(StorageError::keyring(format!(
                 "commit local master key file failed: {err}"
             )));

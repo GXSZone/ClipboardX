@@ -557,9 +557,11 @@ fn migrate_history_v3(conn: &Connection) -> Result<(), StorageError> {
     })();
 
     if let Err(err) = backfill_res {
-        let _ = conn.execute_batch(
+        if let Err(rollback_err) = conn.execute_batch(
             "ROLLBACK TO SAVEPOINT cbx_migrate_v3_backfill; RELEASE SAVEPOINT cbx_migrate_v3_backfill;",
-        );
+        ) {
+            tracing::warn!(error = %rollback_err, "migrate_v3 backfill rollback failed");
+        }
         return Err(err);
     }
 
@@ -952,8 +954,12 @@ fn migrate_history_v4(conn: &Connection, blobs: &dyn BlobStorePort) -> Result<()
     })();
 
     if let Err(err) = rebuild_res {
-        let _ = conn.execute_batch("ROLLBACK;");
-        let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+        if let Err(rollback_err) = conn.execute_batch("ROLLBACK;") {
+            tracing::warn!(error = %rollback_err, "v4 rebuild rollback failed");
+        }
+        if let Err(fk_err) = conn.execute_batch("PRAGMA foreign_keys = ON;") {
+            tracing::warn!(error = %fk_err, "re-enable foreign_keys after v4 rollback failed");
+        }
         return Err(err);
     }
 
