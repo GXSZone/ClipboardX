@@ -1,6 +1,6 @@
 //! Best-effort failure logging helpers for non-fatal cleanup and maintenance operations.
 //!
-//! These helpers replace silent `let _ =` / `.ok();` discards on cleanup paths so that a
+//! These helpers replace silent discarded results on cleanup paths so that a
 //! failure to remove a temporary file, roll back a failed initialization, or run a SQLite
 //! maintenance pragma is still observable in logs without changing the caller's control flow.
 
