@@ -406,3 +406,44 @@ fn previewable_image_file_probe_sniffs_content_and_enforces_budgets() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn counterexample_mime_matching_never_slices_non_ascii_advertised_formats() {
+    // A hostile or quirky clipboard owner can advertise arbitrary non-ASCII "MIME" strings.
+    // Byte index 5 must never be used as a &str boundary: these must return false, not panic.
+    for hostile in [
+        "中文",
+        "ééé",
+        "téxt/中文",
+        "中文/plain",
+        "t\u{00e9}xt/plain;charset=utf-16",
+    ] {
+        assert!(!mime_matches_target(hostile, "text/plain;charset=utf-8"));
+        assert!(!mime_matches_target(hostile, "text/plain"));
+        assert!(!mime_matches_target("text/plain;charset=utf-8", hostile));
+        // Both sides non-ASCII with empty parameters reach the text/ prefix probe; byte-index
+        // slicing at index 5 inside a multi-byte character used to panic here.
+        assert!(mime_matches_target(hostile, hostile));
+    }
+    let advertised: Vec<String> = ["中文", "ééé", "téxt/plain", "text/plain;charset=utf-8"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        select_advertised_mime(&advertised, &["text/plain;charset=utf-8", "text/plain"]),
+        Some("text/plain;charset=utf-8")
+    );
+    // ASCII prefix behaviour is unchanged: wide charsets still fail unparameterized text targets.
+    assert!(mime_matches_target(
+        "text/plain;charset=utf-8",
+        "text/plain"
+    ));
+    assert!(!mime_matches_target(
+        "text/plain;charset=utf-16le",
+        "text/plain"
+    ));
+    assert!(!mime_matches_target(
+        "text/plain;charset=utf-16le",
+        "text/plain;charset=utf-8"
+    ));
+}

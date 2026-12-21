@@ -978,10 +978,14 @@ pub fn mime_matches_target(advertised: &str, expected_mime: &str) -> bool {
         return false;
     }
     if exp_params.is_empty() {
-        if adv_base.len() >= 5
-            && adv_base[..5].eq_ignore_ascii_case("text/")
-            && has_utf8_incompatible_wide_charset(&adv_params)
-        {
+        // Compare the MIME type prefix on bytes: an advertised base part comes from arbitrary
+        // clipboard-owner strings and may be non-ASCII, so slicing `&str` at byte index 5 would
+        // panic when that index lands inside a multi-byte UTF-8 character.
+        let is_text_base = adv_base
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"text/"));
+        if is_text_base && has_utf8_incompatible_wide_charset(&adv_params) {
             return false;
         }
         return true;
