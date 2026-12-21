@@ -657,3 +657,40 @@ action = { kind = "paste_shortcut", ctrl_shift_v = true }
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn own_focus_paste_rule_resolution_uses_pre_panel_fallback_app() {
+    use cbx_model::{AppPasteFormatMode, AppPasteRule};
+
+    let rule = AppPasteRule::new("notepad");
+    let mut rule = rule;
+    rule.format_mode = AppPasteFormatMode::ForcePlainText;
+    let rules = vec![rule];
+
+    // Panel/worker currently owns foreground: query_active_window_info reports ClipboardX itself.
+    let mut own_state =
+        SharedMockState::new(PlatformCapabilities::windows_desktop(), [true, true, true]);
+    if let Some(mut_ref) = Arc::get_mut(&mut own_state) {
+        mut_ref.foreground_app = Some("clipboardx".to_owned());
+        mut_ref.own_focus_checks = Mutex::new(VecDeque::from([true]));
+    }
+    let own_bundle = make_bundle(Arc::clone(&own_state));
+    assert_eq!(
+        own_bundle.resolve_foreground_app_paste_format(&rules, Some("notepad")),
+        AppPasteFormatMode::ForcePlainText,
+        "pre-panel target must drive the per-app rule while ClipboardX owns the foreground"
+    );
+
+    // External foreground (panel not focused): live query wins.
+    let mut ext_state =
+        SharedMockState::new(PlatformCapabilities::windows_desktop(), [true, true, true]);
+    if let Some(mut_ref) = Arc::get_mut(&mut ext_state) {
+        mut_ref.foreground_app = Some("notepad".to_owned());
+        mut_ref.own_focus_checks = Mutex::new(VecDeque::from([false]));
+    }
+    let ext_bundle = make_bundle(Arc::clone(&ext_state));
+    assert_eq!(
+        ext_bundle.resolve_foreground_app_paste_format(&rules, Some("other-app")),
+        AppPasteFormatMode::ForcePlainText
+    );
+}

@@ -409,6 +409,11 @@ impl PlatformBundle {
 
     /// Resolves the highest-priority enabled user [`AppPasteFormatMode`] for the current foreground app
     /// (or a fallback `last_app_name` captured before opening the panel).
+    ///
+    /// When ClipboardX itself (or its companion UI worker) owns the foreground — e.g. while the
+    /// panel is active during an Enter paste — the live foreground query reports ClipboardX, not
+    /// the external target application. In that case the pre-panel `fallback_app_name` is
+    /// authoritative so per-app rules still match the real target.
     pub fn resolve_foreground_app_paste_format(
         &self,
         user_rules: &[AppPasteRule],
@@ -416,6 +421,13 @@ impl PlatformBundle {
     ) -> AppPasteFormatMode {
         if user_rules.is_empty() {
             return AppPasteFormatMode::FollowDefault;
+        }
+        if self.window_focus.is_own_process_foreground() {
+            return cbx_platform_shared::resolve_user_app_paste_format(
+                user_rules,
+                fallback_app_name,
+                None,
+            );
         }
         let info = self.window_focus.query_active_window_info();
         let name = info.app_name.as_deref().or(fallback_app_name);
