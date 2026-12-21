@@ -643,4 +643,103 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn counterexample_item_edited_into_otp_via_upsert_path_is_retracted_with_tombstone()
+    -> TestResult {
+        let dir = TempDirGuard::new("otp_upsert_retract")?;
+        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+        let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+
+        let plain_rec = |text: &str, meta: &str, ts: i64| NewClipRecord {
+            content_hash: sha256_hex(text.as_bytes()),
+            kind: ClipKind::Text,
+            subtype: SmartSubtype::Plain,
+            detected_lang: None,
+            preview_text: text.to_owned(),
+            search_text: text.to_owned(),
+            pinyin_index: String::new(),
+            thumb_ref: None,
+            meta_json: meta.to_owned(),
+            source_app_name: None,
+            source_app_id: None,
+            byte_size: text.len() as u64,
+            timestamp_ms: ts,
+            formats: vec![NewFormatRecord::canonical_inline(
+                CANONICAL_MIME_TEXT_PLAIN,
+                text.as_bytes().to_vec(),
+            )],
+        };
+
+        // Path A: a previously synced item is edited in place into an OTP (update_text_record
+        // emits Upsert), which must still retract the old remote copy.
+        let id_a = store
+            .clips()
+            .upsert_item(&plain_rec("482910-secret-code", "{}", 1_000))?;
+        let (events, wm1) = store.sync_oplog().export_sync_events_since(0, 100)?;
+        assert!(events.iter().any(|e| e.clip.is_some()));
+        assert!(wm1 > 0);
+        store
+            .sync_oplog()
+            .set_sync_watermark("sync_local_pushed_seq", wm1)?;
+
+        let _ = store.clips().update_text_record(
+            id_a,
+            &plain_rec(
+                "482910-secret-code",
+                &json!({ "is_otp": true, "otp_code": "482910" }).to_string(),
+                2_000,
+            ),
+        )?;
+        let (events, _) = store.sync_oplog().export_sync_events_since(wm1, 100)?;
+        assert!(
+            events
+                .iter()
+                .any(|e| e.op_kind == SyncOpKind::Tombstone && e.clip.is_none()),
+            "in-place edit into OTP must emit a retracting tombstone, got {events:?}"
+        );
+
+        // Path B: a synced item is re-copied (Upsert) and then only Metadata rows follow before
+        // OTP derivation; retraction must not depend on latest_op/saw_upsert of the current window.
+        let id_b = store
+            .clips()
+            .upsert_item(&plain_rec("111222-third-party-code", "{}", 3_000))?;
+        let (_, wm2) = store.sync_oplog().export_sync_events_since(wm1, 100)?;
+        assert!(wm2 > wm1);
+        store
+            .sync_oplog()
+            .set_sync_watermark("sync_local_pushed_seq", wm2)?;
+        store
+            .clips()
+            .set_derived_text(id_b, Some("111222"), 3_200)?;
+        let _ = store.clips().update_text_record(
+            id_b,
+            &plain_rec(
+                "111222-third-party-code",
+                &json!({ "is_otp": true, "otp_code": "111222" }).to_string(),
+                3_300,
+            ),
+        )?;
+        let (events, wm3) = store.sync_oplog().export_sync_events_since(wm2, 100)?;
+        assert!(
+            events
+                .iter()
+                .any(|e| e.op_kind == SyncOpKind::Tombstone && e.clip.is_none()),
+            "previously synced item later carrying Metadata/OTP must be retracted, got {events:?}"
+        );
+
+        // Newly captured OTP (never exported) must remain local-only with no tombstone.
+        let _ = store.clips().upsert_item(&plain_rec(
+            "999000-fresh-otp",
+            &json!({ "is_otp": true, "otp_code": "999000" }).to_string(),
+            4_000,
+        ))?;
+        let (events, _) = store.sync_oplog().export_sync_events_since(wm3, 100)?;
+        assert!(
+            events
+                .iter()
+                .all(|e| e.op_kind != SyncOpKind::Tombstone && e.clip.is_none()),
+            "newly captured OTP must stay local without any event, got {events:?}"
+        );
+        Ok(())
+    }
 }

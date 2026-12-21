@@ -613,49 +613,81 @@ impl ClipRepo<'_> {
         let needs_rust_post_filter = !unicode_tokens_lower.is_empty()
             || !filters.unicode_tag_groups.is_empty()
             || filters.unicode_app_lower.is_some();
-        let limit_sql = if needs_rust_post_filter {
-            // Unicode case folding is applied in Rust after the SQL prefilter; an SQL LIMIT
-            // here would truncate the candidate window before matching rows outside it.
-            String::new()
-        } else {
+        if !needs_rust_post_filter {
             filters.bind_vals.push(rusqlite::types::Value::Integer(
                 i64::try_from(spec.limit).unwrap_or(i64::MAX),
             ));
-            format!("LIMIT ?{}", filters.bind_vals.len())
-        };
+            let limit_sql = format!("LIMIT ?{}", filters.bind_vals.len());
+            let sql = format!(
+                "SELECT {SUMMARY_SELECT_COLUMNS}, {CANDIDATE_EXTRA_COLUMNS}
+                 FROM clip_items c
+                 {where_sql}
+                 {ACTIVE_ORDER_BY}
+                 {limit_sql}"
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|err| StorageError::Database(format!("prepare query failed: {err}")))?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params_from_iter(filters.bind_vals.iter()),
+                    map_search_candidate_row,
+                )
+                .map_err(|err| StorageError::Database(format!("execute query failed: {err}")))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+            }
+            return Ok(out);
+        }
 
-        let sql = format!(
-            "SELECT {SUMMARY_SELECT_COLUMNS}, {CANDIDATE_EXTRA_COLUMNS}
-             FROM clip_items c
-             {where_sql}
-             {ACTIVE_ORDER_BY}
-             {limit_sql}"
-        );
-
-        let mut stmt = conn
-            .prepare(&sql)
-            .map_err(|err| StorageError::Database(format!("prepare query failed: {err}")))?;
-        let rows = stmt
-            .query_map(
-                rusqlite::params_from_iter(filters.bind_vals.iter()),
-                map_search_candidate_row,
-            )
-            .map_err(|err| StorageError::Database(format!("execute query failed: {err}")))?;
-
-        let mut out = Vec::new();
-        for row in rows {
-            let cand = row.map_err(|err| StorageError::Database(err.to_string()))?;
-            if filters.matches_unicode_post_filters(&cand)
-                && (unicode_tokens_lower.is_empty()
-                    || candidate_matches_unicode_tokens(&cand, &unicode_tokens_lower))
-            {
-                out.push(cand);
-                if out.len() >= spec.limit {
-                    break;
+        // Unicode case folding happens in Rust after the SQL prefilter. Run the query with a
+        // bounded, doubling overfetch window (never an unbounded table materialization) until
+        // either `spec.limit` post-filter matches are found or the candidate cap is reached. The
+        // original active ordering is preserved exactly by the SQL ORDER BY.
+        const POST_FILTER_MIN_WINDOW: usize = 512;
+        const POST_FILTER_MAX_WINDOW: usize = 32_768;
+        let mut window = spec
+            .limit
+            .clamp(POST_FILTER_MIN_WINDOW, POST_FILTER_MAX_WINDOW);
+        loop {
+            let sql = format!(
+                "SELECT {SUMMARY_SELECT_COLUMNS}, {CANDIDATE_EXTRA_COLUMNS}
+                 FROM clip_items c
+                 {where_sql}
+                 {ACTIVE_ORDER_BY}
+                 LIMIT {window}"
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|err| StorageError::Database(format!("prepare query failed: {err}")))?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params_from_iter(filters.bind_vals.iter()),
+                    map_search_candidate_row,
+                )
+                .map_err(|err| StorageError::Database(format!("execute query failed: {err}")))?;
+            let mut out = Vec::new();
+            let mut scanned = 0usize;
+            for row in rows {
+                let cand = row.map_err(|err| StorageError::Database(err.to_string()))?;
+                scanned += 1;
+                if filters.matches_unicode_post_filters(&cand)
+                    && (unicode_tokens_lower.is_empty()
+                        || candidate_matches_unicode_tokens(&cand, &unicode_tokens_lower))
+                {
+                    out.push(cand);
+                    if out.len() >= spec.limit {
+                        break;
+                    }
                 }
             }
+            // Enough matches found, or the SQL side ran out of rows, or the bounded cap is hit.
+            if out.len() >= spec.limit || scanned < window || window >= POST_FILTER_MAX_WINDOW {
+                return Ok(out);
+            }
+            window = window.saturating_mul(2).min(POST_FILTER_MAX_WINDOW);
         }
-        Ok(out)
     }
 
     /// Loads total active history item count for the filter strip counter.

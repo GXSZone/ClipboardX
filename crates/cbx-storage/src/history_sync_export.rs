@@ -8,7 +8,7 @@ use cbx_model::{
     CANONICAL_MIME_IMAGE_PNG, ClipKind, ClipLifecycleState, FormatTier, SmartSubtype, StorageError,
     SyncOpKind,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use serde_json::Value;
 
@@ -214,6 +214,48 @@ impl SyncOplogRepo<'_> {
             return Ok((Vec::new(), max_seq));
         }
 
+        // An item is "previously synced" only when an Upsert row for its `sync_uuid` was already
+        // covered by the local push watermark in an earlier successful sync run. Later oplog rows
+        // may carry only Metadata edits or an Upsert followed by OTP derivation, so we cannot rely
+        // on the current window's `saw_upsert`/`latest_op`; newly captured OTP items (Upsert after
+        // the watermark) must stay local-only.
+        //
+        // Read the watermark through the already-locked `conn` (get_sync_watermark would try to
+        // re-lock the same non-reentrant connection mutex).
+        let prior_pushed_seq: i64 = conn
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = 'sync_local_pushed_seq'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|err| StorageError::Database(format!("read local push watermark: {err}")))?
+            .and_then(|raw| raw.trim().parse::<i64>().ok())
+            .unwrap_or(0);
+        let mut previously_synced_uuids: BTreeMap<String, bool> = BTreeMap::new();
+        if prior_pushed_seq > 0 {
+            let mut exists_stmt = conn
+                .prepare(
+                    "SELECT 1 FROM sync_oplog
+                     WHERE sync_uuid = ?1 AND op_kind = 'upsert' AND seq <= ?2
+                     LIMIT 1",
+                )
+                .map_err(|err| {
+                    StorageError::Database(format!("prepare prior upsert probe: {err}"))
+                })?;
+            for entry in by_uuid.values() {
+                let exists = exists_stmt
+                    .exists(params![entry.sync_uuid, prior_pushed_seq])
+                    .map_err(|err| {
+                        StorageError::Database(format!(
+                            "probe prior upsert for {}: {err}",
+                            entry.sync_uuid
+                        ))
+                    })?;
+                previously_synced_uuids.insert(entry.sync_uuid.clone(), exists);
+            }
+        }
+
         let mut ordered_entries: Vec<CoalescedOplogEntry> = by_uuid.into_values().collect();
         ordered_entries.sort_by(|a, b| {
             a.max_hlc
@@ -277,13 +319,18 @@ impl SyncOplogRepo<'_> {
                     ) =>
                 {
                     // If a previously synced active clip was edited into an OTP code, emit a
-                    // tombstone so peers retract the older non-OTP copy; newly captured OTP items,
-                    // PendingEviction entries, and local-only Files remain silently local.
+                    // tombstone so peers retract the older non-OTP copy. Newly captured OTP items
+                    // (their Upsert is at or after the push watermark) remain silently local.
+                    // Retraction depends on prior export, not on `latest_op`/`saw_upsert`:
+                    // in-place edits and re-copies emit Upsert and may be followed by Metadata.
+                    let previously_synced = previously_synced_uuids
+                        .get(&entry.sync_uuid)
+                        .copied()
+                        .unwrap_or(false);
                     if matches!(item.lifecycle, ClipLifecycleState::Active)
                         && !matches!(item.kind, ClipKind::Files)
                         && item_is_otp_for_sync(&item.meta_json, item.derived_text.as_deref())
-                        && entry.latest_op == SyncOpKind::Metadata
-                        && !entry.saw_upsert
+                        && previously_synced
                     {
                         let effective_hlc = if item.hlc_clock > entry.max_hlc {
                             item.hlc_clock

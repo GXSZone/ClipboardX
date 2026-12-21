@@ -712,6 +712,9 @@ fn execute_push_stage(
 
     let (mut local_manifest, remote_local_existed) = if ctx.using_cached_session
         && let Some(cached) = cached_local_manifest(cache, local_node_id)
+        && ctx
+            .transport
+            .exists(&format!("nodes/{local_node_id}.cxs"))?
     {
         (cached, true)
     } else {
