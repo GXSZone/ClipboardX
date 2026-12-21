@@ -29,7 +29,8 @@
   - [sync_worker.rs](../../crates/cbx-app/src/runtime/sync_worker.rs) 在 `sync_in_flight_depth > 0` 时阻塞等待而不再自旋；
   - daemon 的 `HistoryMutated` 仅当 engine revision 实际变化时才记录本地变更，auto-sync pull 后同步更新 `last_seen_revision`；
   - 配置重载仅在 `active_ocr_plugin` 变化时释放或刷新 OCR 暖进程；
-  - [ConfigPersister](../../crates/cbx-app/src/runtime/config_persister.rs) 的 `pending_startup` 仅在保存成功后清除，失败时保留重试并支持单调世代刷新与内联落盘兜底。
+  - [ConfigPersister](../../crates/cbx-app/src/runtime/config_persister.rs) 的 `pending_startup` 仅在配置落盘且 OS 开机自启同步均成功后清除；任一步失败时保留待办并在下次 flush 重试，错误经 `flush` 返回给调用方；支持单调世代刷新与内联落盘兜底。
+  - [HostClient::sync_config_reloaded](../../crates/cbx-app/src/runtime/host_client.rs) 返回 `ConfigSyncError::{PersistFailed, AckUncertain}`：写盘失败时 [update_config](../../crates/cbx-app/src/runtime/mod.rs) 回滚内存到旧快照；写盘已成功但 daemon `ReloadConfig` ACK 超时/断连时保留与磁盘一致的新快照并弹出提示，不再单方面回滚内存造成 UI/磁盘/daemon 三方不一致。
 
 ---
 

@@ -33,7 +33,7 @@
 ## 4. UI 原语、无障碍与主题同步
 
 - [window_root.rs](../../crates/cbx-ui-primitives/src/window_root.rs) 与 [controls.rs](../../crates/cbx-ui-primitives/src/controls.rs) 选区复制在捕获阶段处理快捷键、保留首尾空白，并通过统一复制通道触发自写抑制与提示音。
-- [bento.rs](../../crates/cbx-ui-primitives/src/bento.rs) 的开关控件提供 `Role::Switch`、ARIA 状态与描述与 tab stop；`Enter`/`Space` 键盘触发和可访问性 Click 动作尚未接线（残余项，见 `review/audit-2026-12-21/REPORT.md`），禁用状态不可聚焦。
+- [bento.rs](../../crates/cbx-ui-primitives/src/bento.rs) 的开关控件提供 `Role::Switch`、ARIA 状态与描述与 tab stop；键盘聚焦后 `Enter`/`Space`（无修饰键）与可访问性 `Click` 动作和鼠标点击共用同一激活回调，禁用状态不可聚焦且不触发回调（由 `headless_switch_tests` 守护）。
 - [theme.rs](../../crates/cbx-ui-primitives/src/theme.rs) 主题同步在修改组件主题后刷新 Base 语义 token 与窗口，避免主题切换后出现局部残留色。
 
 ---
