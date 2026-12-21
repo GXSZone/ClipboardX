@@ -775,3 +775,54 @@ fn r01_marker_cleanup_failure_is_observable_and_does_not_break_commit() -> TestR
     assert_eq!(blobs.blob_file_len(&staged), 0);
     Ok(())
 }
+
+#[test]
+fn r04_lifecycle_lock_acquisition_times_out_when_held_by_another_thread() -> TestResult {
+    use std::sync::Arc as StdArc;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let dir = TempDirGuard::new("lease_timeout")?;
+    let blobs: StdArc<BlobStore> = StdArc::new(BlobStore::new(dir.path().join("blobs"))?);
+    let holder = StdArc::clone(&blobs);
+    let (locked_tx, locked_rx) = mpsc::channel::<bool>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let handle = std::thread::spawn(move || {
+        let lease = holder.lock_blob_lifecycle().ok();
+        let _ = locked_tx.send(lease.is_some());
+        let _ = release_rx.recv();
+        drop(lease);
+    });
+    match locked_rx.recv() {
+        Ok(true) => {}
+        _ => return Err("holder did not acquire the lifecycle lease".into()),
+    }
+    let started = Instant::now();
+    let res = blobs.lock_blob_lifecycle_with_timeout(Duration::from_millis(120));
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(res, Err(StorageError::BlobIo(_))),
+        "contended acquisition must time out as BlobIo"
+    );
+    if let Err(StorageError::BlobIo(detail)) = &res {
+        assert!(
+            detail.message().contains("timed out"),
+            "unexpected timeout detail: {}",
+            detail.message()
+        );
+    }
+    assert!(
+        elapsed >= Duration::from_millis(100),
+        "must actually wait for the timeout, waited {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "bounded wait must not hang, waited {elapsed:?}"
+    );
+    let _ = release_tx.send(());
+    let _ = handle.join();
+    // After the holder releases, acquisition succeeds again on this thread.
+    let again = blobs.lock_blob_lifecycle_with_timeout(Duration::from_millis(500))?;
+    drop(again);
+    Ok(())
+}

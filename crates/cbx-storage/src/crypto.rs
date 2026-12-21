@@ -25,6 +25,8 @@ const IMAGE_SLIM_MIN_BYTES: usize = 256 * 1024;
 /// Maximum age of a pending-commit marker before garbage collection may reclaim the blob. Covers
 /// a slow ingest/commit while bounding marker leaks from a crashed staging writer.
 const PENDING_BLOB_MARKER_GRACE: std::time::Duration = std::time::Duration::from_secs(600);
+/// Maximum wait for the cross-process CAS lifecycle lock before surfacing a timeout error.
+const BLOB_LIFECYCLE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const MAX_DECODE_IMAGE_EDGE: u32 = 16_384;
 const MAX_DECODE_IMAGE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -320,7 +322,21 @@ impl BlobStore {
     /// `apply_remote_sync_event` stages inline images) share the outer lease instead of
     /// deadlocking on the non-reentrant OS file lock. Other threads and processes always
     /// contend on the OS lock, which is released when the outermost lease on the thread drops.
+    ///
+    /// Acquisition is bounded by [`BLOB_LIFECYCLE_LOCK_TIMEOUT`]: a holder that never releases
+    /// (crashed peer or wedged thread) surfaces a timeout `StorageError::BlobIo` instead of
+    /// hanging the caller forever.
     pub fn lock_blob_lifecycle(&self) -> Result<BlobLifecycleLease, StorageError> {
+        self.lock_blob_lifecycle_with_timeout(BLOB_LIFECYCLE_LOCK_TIMEOUT)
+    }
+
+    /// Acquires the CAS lifecycle lease with an explicit bounded wait. Nested same-thread
+    /// acquisitions return immediately without touching the OS lock; other callers poll
+    /// `try_lock` with a short backoff until `timeout` elapses.
+    pub fn lock_blob_lifecycle_with_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<BlobLifecycleLease, StorageError> {
         let key = self.root_dir.clone();
         let already_held = LIFECYCLE_LOCK_DEPTH.with(|depth| {
             let mut map = depth.borrow_mut();
@@ -352,10 +368,31 @@ impl BlobStore {
                 )));
             }
         };
-        if let Err(err) = file.lock() {
-            return Err(StorageError::blob_io(format!(
-                "acquire blob lifecycle lock failed: {err}"
-            )));
+        let deadline = std::time::Instant::now() + timeout;
+        let mut backoff = std::time::Duration::from_millis(1);
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        tracing::warn!(
+                            timeout_ms = timeout.as_millis() as u64,
+                            "blob lifecycle lock acquisition timed out; another writer or GC holds .gc.lock"
+                        );
+                        return Err(StorageError::blob_io(format!(
+                            "acquire blob lifecycle lock timed out after {} ms: another writer or GC holds .gc.lock",
+                            timeout.as_millis()
+                        )));
+                    }
+                    std::thread::sleep(backoff.min(std::time::Duration::from_millis(10)));
+                    backoff = backoff.saturating_mul(2);
+                }
+                Err(std::fs::TryLockError::Error(err)) => {
+                    return Err(StorageError::blob_io(format!(
+                        "acquire blob lifecycle lock failed: {err}"
+                    )));
+                }
+            }
         }
         LIFECYCLE_LOCK_DEPTH.with(|depth| {
             depth.borrow_mut().insert(key.clone(), 1);
