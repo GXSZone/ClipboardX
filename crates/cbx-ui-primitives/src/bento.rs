@@ -247,6 +247,10 @@ pub fn bento_subcard(
         .gap(px(spx(ui_scale, gap)))
 }
 
+/// Shared activation callback used by mouse, keyboard, and accessibility paths of
+/// [`bento_switch_card`].
+type SwitchActivateCallback = std::rc::Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
 /// Bento toggle preference card (`r=10`, `bg_subcard`, `p=[10, 11, 10, 12]`, `30x17` green/slate switch).
 #[expect(
     clippy::too_many_arguments,
@@ -269,8 +273,7 @@ pub fn bento_switch_card(
     let sublabel_text = sublabel.to_owned();
     // Share one callback across mouse clicks, Enter/Space key activation and the accessibility
     // `Click` action so assistive technology and keyboard users drive the same toggle path.
-    let on_activate: std::rc::Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)> =
-        std::rc::Rc::new(on_click);
+    let on_activate: SwitchActivateCallback = std::rc::Rc::new(on_click);
     let on_click_for_mouse = std::rc::Rc::clone(&on_activate);
     let on_click_for_key = std::rc::Rc::clone(&on_activate);
     let on_click_for_a11y = std::rc::Rc::clone(&on_activate);
