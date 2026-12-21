@@ -429,3 +429,147 @@ fn counterexample_discard_ratchet_flags_new_and_raised_counts_and_allows_reducti
     let prod = strip_production_code(sample);
     assert_eq!(count_discarded_results(&prod), (2, 1));
 }
+
+// ---------------------------------------------------------------------------
+// A4: production file size ratchet (>=1300-line files may only shrink)
+// ---------------------------------------------------------------------------
+
+/// Registered line counts for production files at or above 1300 lines. Each entry may only
+/// shrink as files are split by responsibility; the hard 1500-line axiom remains in hygiene.rs.
+const FILE_SIZE_RATCHET_BASELINE: &[(&str, usize)] = &[
+    ("crates/cbx-app/src/runtime/mod.rs", 1500),
+    ("crates/cbx-updater/src/installer.rs", 1497),
+    ("crates/cbx-sync/src/engine.rs", 1495),
+    ("crates/cbx-app/src/shell/effect_executor.rs", 1491),
+    ("crates/platform/cbx-platform-macos/src/window.rs", 1474),
+    ("crates/cbx-app/src/history/chrome.rs", 1469),
+    ("crates/platform/cbx-platform-win/src/input.rs", 1467),
+    ("crates/cbx-app/src/shell/mod.rs", 1465),
+    ("crates/cbx-app/src/history/list_view.rs", 1458),
+    ("crates/platform/cbx-platform-win/src/ffi/ole.rs", 1453),
+    ("crates/cbx-app/src/shell/workspace_view.rs", 1451),
+    ("crates/cbx-ocr/src/installer.rs", 1445),
+    ("crates/cbx-app/src/runtime/services.rs", 1441),
+    ("crates/platform/cbx-platform-win/src/ffi/kbd_hook.rs", 1439),
+    ("crates/cbx-storage/src/history_repo.rs", 1437),
+    ("crates/cbx-app/src/shell/capsule_morph.rs", 1433),
+    (
+        "crates/platform/cbx-platform-shared/src/clipboard/html_codec.rs",
+        1428,
+    ),
+    (
+        "crates/platform/cbx-platform-linux/src/ffi/wayland_data_control.rs",
+        1427,
+    ),
+    ("crates/platform/cbx-platform-linux/src/ffi/x11.rs", 1425),
+    ("crates/cbx-app/src/host/background_workers.rs", 1411),
+    ("crates/cbx-engine/src/hot_index.rs", 1404),
+    ("crates/cbx-model/src/shortcuts.rs", 1403),
+    ("crates/cbx-storage/src/history_queries.rs", 1403),
+    ("crates/cbx-storage/src/history_merge.rs", 1400),
+    ("crates/cbx-app/src/settings/mod.rs", 1398),
+    (
+        "crates/platform/cbx-platform-linux/src/ffi/gnome_extension.rs",
+        1395,
+    ),
+    ("crates/cbx-shell-fsm/src/policy.rs", 1393),
+    ("crates/platform/cbx-platform-linux/src/ffi/eis.rs", 1386),
+    ("crates/platform/cbx-platform-win/src/desktop.rs", 1381),
+    ("crates/cbx-app/src/settings/storage.rs", 1378),
+    ("crates/cbx-app/src/history/batch_actions.rs", 1374),
+    ("crates/cbx-engine/src/search.rs", 1372),
+    (
+        "crates/platform/cbx-platform-linux/src/ffi/x11_clipboard.rs",
+        1367,
+    ),
+    ("crates/platform/cbx-platform-macos/src/focus.rs", 1357),
+    ("crates/cbx-app/src/history/mod.rs", 1346),
+    (
+        "crates/platform/cbx-platform-linux/src/wayland/clipboard.rs",
+        1342,
+    ),
+    ("crates/cbx-model/src/capabilities.rs", 1330),
+    ("crates/platform/cbx-platform-win/src/clipboard.rs", 1328),
+    ("crates/cbx-storage/src/history_eviction_pool.rs", 1321),
+    ("crates/cbx-app/src/history/actions.rs", 1312),
+    ("crates/cbx-engine/src/storage_migration.rs", 1309),
+    ("crates/cbx-ui-primitives/src/bento.rs", 1306),
+    ("crates/cbx-shell-fsm/src/popup_geometry.rs", 1304),
+];
+
+/// Returns size-ratchet violations for a list of `(relative path, line count)` production files.
+pub(crate) fn file_size_ratchet_violations(
+    files: &[(String, usize)],
+    baseline: &[(&str, usize)],
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (rel, lines) in files {
+        if *lines >= 1300 {
+            match baseline.iter().find(|(b_rel, _)| b_rel == rel) {
+                Some((_, cap)) => {
+                    if lines > cap {
+                        violations.push(format!("{rel} grew to {lines} lines (ratchet cap {cap})"));
+                    }
+                }
+                None => violations.push(format!("{rel} is a new file at {lines} lines (>= 1300 ceiling); split it by responsibility")),
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn production_file_size_ratchet_blocks_growth_of_large_files() {
+    let root = workspace_root();
+    let mut files = Vec::new();
+    collect_rs_files(&root.join("crates"), &mut files);
+    let mut prod = Vec::new();
+    for file in files {
+        let rel = file
+            .strip_prefix(&root)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if !rel.starts_with("crates/") || rel.starts_with("crates/cbx-model/tests/") {
+            continue;
+        }
+        if rel.contains("/tests/")
+            || rel.ends_with("_tests.rs")
+            || rel.ends_with("tests.rs")
+            || rel.ends_with("test_hooks.rs")
+        {
+            continue;
+        }
+        let lines = fs::read_to_string(&file)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        prod.push((rel, lines));
+    }
+    let violations = file_size_ratchet_violations(&prod, FILE_SIZE_RATCHET_BASELINE);
+    assert!(
+        violations.is_empty(),
+        "production file size ratchet violated (large files may only shrink):\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn counterexample_file_size_ratchet_flags_growth_and_new_large_files_only() {
+    let baseline: &[(&str, usize)] = &[("crates/a/src/big.rs", 1400)];
+    let ok = vec![
+        ("crates/a/src/big.rs".to_string(), 1400),
+        ("crates/a/src/small.rs".to_string(), 1299),
+    ];
+    assert!(file_size_ratchet_violations(&ok, baseline).is_empty());
+    let shrunk = vec![("crates/a/src/big.rs".to_string(), 1200)];
+    assert!(file_size_ratchet_violations(&shrunk, baseline).is_empty());
+    let grown = vec![("crates/a/src/big.rs".to_string(), 1401)];
+    let v = file_size_ratchet_violations(&grown, baseline);
+    assert_eq!(v.len(), 1);
+    assert!(v[0].contains("grew to 1401"));
+    let new_large = vec![("crates/a/src/new_big.rs".to_string(), 1300)];
+    let v = file_size_ratchet_violations(&new_large, baseline);
+    assert_eq!(v.len(), 1);
+    assert!(v[0].contains("new file at 1300 lines"));
+}
