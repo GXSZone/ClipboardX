@@ -3,9 +3,10 @@
 //! bitmaps (`blob_ref`, or the local image file a file clip points at), with explicit GPU sprite
 //! atlas eviction.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cbx_model::{ClipItem, ClipItemId, ClipKind, ClipSummary};
 use cbx_platform_shared::{
@@ -344,53 +345,81 @@ fn probe_encoded_image_header(bytes: &[u8]) -> Option<(EncodedImageFormat, u32, 
     dimensions_within_decode_budget(width, height).then_some((format, width, height))
 }
 
+/// UI-thread image cache component owned by [`AppRuntime`]: two byte-bounded LRU tiers plus the
+/// pending GPU sprite-atlas eviction queue and the coalesced post-render allocator trim flag.
+pub(crate) struct ImageCacheState {
+    pub(crate) image_cache: RefCell<BoundedImageLruCache>,
+    pub(crate) full_image_cache: RefCell<BoundedImageLruCache>,
+    pub(crate) evicted_gpu_images: RefCell<Vec<CachedGpuImage>>,
+    pub(crate) deferred_allocator_trim_needed: AtomicBool,
+}
+
+impl ImageCacheState {
+    pub(crate) fn new() -> Self {
+        Self {
+            image_cache: RefCell::new(BoundedImageLruCache::new(
+                MAX_SHARED_IMAGE_CACHE,
+                MAX_SHARED_IMAGE_BYTES,
+            )),
+            full_image_cache: RefCell::new(BoundedImageLruCache::new(
+                MAX_FULL_IMAGE_CACHE,
+                MAX_FULL_IMAGE_BYTES,
+            )),
+            evicted_gpu_images: RefCell::new(Vec::new()),
+            deferred_allocator_trim_needed: AtomicBool::new(false),
+        }
+    }
+}
+
 impl AppRuntime {
     /// Returns an already warmed image thumbnail from the shared UI-thread LRU cache.
     pub fn cached_image_thumb(&self, id: ClipItemId) -> Option<CachedImageThumb> {
-        self.image_cache.borrow_mut().get(id)
+        self.images.image_cache.borrow_mut().get(id)
     }
 
     /// Returns an already loaded full-resolution preview image from the dedicated preview LRU.
     pub fn cached_image_full(&self, id: ClipItemId) -> Option<CachedImageThumb> {
-        self.full_image_cache.borrow_mut().get(id)
+        self.images.full_image_cache.borrow_mut().get(id)
     }
 
     fn insert_image_cache(&self, id: ClipItemId, entry: CachedImageThumb) {
-        let evicted = self.image_cache.borrow_mut().insert(id, entry);
+        let evicted = self.images.image_cache.borrow_mut().insert(id, entry);
         if !evicted.is_empty() {
-            self.evicted_gpu_images.borrow_mut().extend(evicted);
+            self.images.evicted_gpu_images.borrow_mut().extend(evicted);
         }
     }
 
     fn insert_full_image_cache(&self, id: ClipItemId, entry: CachedImageThumb) {
-        let evicted = self.full_image_cache.borrow_mut().insert(id, entry);
+        let evicted = self.images.full_image_cache.borrow_mut().insert(id, entry);
         if !evicted.is_empty() {
-            self.evicted_gpu_images.borrow_mut().extend(evicted);
+            self.images.evicted_gpu_images.borrow_mut().extend(evicted);
         }
     }
 
     /// Takes any [`CachedGpuImage`] handles evicted by the byte-bounded LRU so the UI thread can
     /// drop their GPU textures explicitly via `cx.drop_image`.
     pub fn take_evicted_gpu_images(&self) -> Vec<CachedGpuImage> {
-        let mut pending = self.evicted_gpu_images.borrow_mut();
+        let mut pending = self.images.evicted_gpu_images.borrow_mut();
         std::mem::take(&mut *pending)
     }
 
     /// Enqueues a detached [`CachedGpuImage`] (such as a replaced Data URI or switched preview
     /// bitmap) for explicit GPU sprite atlas eviction on the next UI render frame.
     pub fn enqueue_evicted_gpu_image(&self, image: CachedGpuImage) {
-        self.evicted_gpu_images.borrow_mut().push(image);
+        self.images.evicted_gpu_images.borrow_mut().push(image);
     }
 
     /// Requests a coalesced post-render allocator trim once GPUI finishes background PNG decoding.
     pub(crate) fn mark_deferred_allocator_trim(&self) {
-        self.deferred_allocator_trim_needed
+        self.images
+            .deferred_allocator_trim_needed
             .store(true, Ordering::Release);
     }
 
     /// Consumes a pending post-render allocator trim request.
     pub(crate) fn take_deferred_allocator_trim(&self) -> bool {
-        self.deferred_allocator_trim_needed
+        self.images
+            .deferred_allocator_trim_needed
             .swap(false, Ordering::AcqRel)
     }
 
@@ -511,15 +540,15 @@ impl AppRuntime {
     /// Evicts all cached full-resolution preview handles (e.g. when hiding the panel or entering
     /// standby) so large decoded bitmaps never stay resident in RAM/VRAM.
     pub fn drain_full_image_cache(&self) -> Vec<CachedGpuImage> {
-        self.full_image_cache.borrow_mut().drain()
+        self.images.full_image_cache.borrow_mut().drain()
     }
 
     /// Evicts all cached thumbnail and full-preview handles (plus any pending evicted handles)
     /// during idle standby and shrinks backing storage.
     pub fn drain_image_cache(&self) -> Vec<CachedGpuImage> {
-        let mut drained = self.image_cache.borrow_mut().drain();
-        drained.extend(self.full_image_cache.borrow_mut().drain());
-        let mut pending = self.evicted_gpu_images.borrow_mut();
+        let mut drained = self.images.image_cache.borrow_mut().drain();
+        drained.extend(self.images.full_image_cache.borrow_mut().drain());
+        let mut pending = self.images.evicted_gpu_images.borrow_mut();
         drained.append(&mut pending);
         pending.shrink_to_fit();
         drained

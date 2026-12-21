@@ -14,7 +14,6 @@ mod sync_worker;
 mod update_worker;
 mod worker_supervisor;
 
-use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -47,10 +46,7 @@ use cbx_updater::{StagedUpdate, prune_stale_updates_dir};
 pub(crate) use crate::daemon::shared::{dir_size, ensure_runtime_dirs};
 pub use crate::daemon::shared::{request_relaunch_on_exit, take_relaunch_request_on_exit};
 use crate::daemon::worker_bridge::{WorkerIpcClient, WorkerPushEvent};
-use crate::image_registry::{
-    BoundedImageLruCache, CachedGpuImage, MAX_FULL_IMAGE_BYTES, MAX_FULL_IMAGE_CACHE,
-    MAX_SHARED_IMAGE_BYTES, MAX_SHARED_IMAGE_CACHE,
-};
+use crate::image_registry::ImageCacheState;
 
 use self::config_persister::{
     ConfigPersister, PENDING_TOAST_TTL, push_toast_to_slot, take_fresh_toast_from_slot,
@@ -252,10 +248,7 @@ pub struct AppRuntime {
     tray: Mutex<Option<Box<dyn TrayController>>>,
     pub last_foreground: Mutex<Option<ForegroundWindowToken>>,
     pub last_foreground_app: Mutex<Option<String>>,
-    pub(crate) image_cache: RefCell<BoundedImageLruCache>,
-    pub(crate) full_image_cache: RefCell<BoundedImageLruCache>,
-    pub(crate) evicted_gpu_images: RefCell<Vec<CachedGpuImage>>,
-    pub(crate) deferred_allocator_trim_needed: AtomicBool,
+    pub(crate) images: ImageCacheState,
     _watcher: Mutex<Option<Box<dyn ClipboardWatchSubscription>>>,
     _wakeup_guard: Option<Box<dyn Send>>,
     _shutdown_hook_guard: ShutdownHookGuard,
@@ -721,16 +714,7 @@ impl AppRuntime {
             tray: Mutex::new(None),
             last_foreground: Mutex::new(None),
             last_foreground_app: Mutex::new(None),
-            image_cache: RefCell::new(BoundedImageLruCache::new(
-                MAX_SHARED_IMAGE_CACHE,
-                MAX_SHARED_IMAGE_BYTES,
-            )),
-            full_image_cache: RefCell::new(BoundedImageLruCache::new(
-                MAX_FULL_IMAGE_CACHE,
-                MAX_FULL_IMAGE_BYTES,
-            )),
-            evicted_gpu_images: RefCell::new(Vec::new()),
-            deferred_allocator_trim_needed: AtomicBool::new(false),
+            images: ImageCacheState::new(),
             _watcher: Mutex::new(watcher),
             _wakeup_guard: wakeup_guard,
             _shutdown_hook_guard: shutdown_hook_guard,
