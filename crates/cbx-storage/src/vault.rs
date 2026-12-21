@@ -471,7 +471,23 @@ impl VaultStore {
         rand::rng().fill_bytes(&mut *dek);
 
         let dek_copy = Zeroizing::new(*dek);
-        self.open_with_dek(dek)?;
+        if let Err(err) = self.open_with_dek(dek) {
+            // First-time initialization failed midway (disk full, migration failure, ...):
+            // remove any vault.db/WAL/SHM created by this call so a retry is not rejected as
+            // "existing vault.db requires its original key".
+            self.lock();
+            for path in [
+                &self.db_path,
+                &PathBuf::from(format!("{}-wal", self.db_path.display())),
+                &PathBuf::from(format!("{}-shm", self.db_path.display())),
+                &self.envelope_path,
+            ] {
+                if path.exists() {
+                    let _ = fs::remove_file(path);
+                }
+            }
+            return Err(err);
+        }
         if let Err(err) = write_passphrase_envelope(&self.envelope_path, passphrase, &dek_copy) {
             self.lock();
             let wal_path = PathBuf::from(format!("{}-wal", self.db_path.display()));
