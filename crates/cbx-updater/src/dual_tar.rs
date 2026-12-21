@@ -10,8 +10,8 @@ use flate2::read::GzDecoder;
 
 use crate::installer::{
     MAX_EXTRACTED_BINARY_BYTES, backup_path_for, copy_then_atomic_rename,
-    ensure_executable_permissions, existing_unix_mode, has_msi_ole2_magic, next_temp_id,
-    sanitize_tag,
+    copy_then_atomic_rename_preserving_source, ensure_executable_permissions, existing_unix_mode,
+    has_msi_ole2_magic, next_temp_id, sanitize_tag,
 };
 
 const TAR_BLOCK_SIZE: usize = 512;
@@ -480,7 +480,9 @@ fn snapshot_live_binary_to_backup(live: &Path, backup: &Path) -> io::Result<()> 
     if fs::hard_link(live, backup).is_ok() {
         return Ok(());
     }
-    copy_then_atomic_rename(live, backup, existing_unix_mode(live))
+    // Snapshot semantics: copy the live executable without unlinking it, so a later failed
+    // second snapshot or replacement cannot leave both live and backup paths missing.
+    copy_then_atomic_rename_preserving_source(live, backup, existing_unix_mode(live))
 }
 
 fn validate_staged_binary_file(path: &Path, role: &str) -> Result<(), UpdaterError> {

@@ -420,7 +420,8 @@ fn snapshot_live_binary_to_backup(live: &Path, backup: &Path) -> std::io::Result
     ));
     let _ = fs::remove_file(&tmp);
     if fs::hard_link(live, &tmp).is_err() {
-        copy_then_atomic_rename(live, &tmp, existing_unix_mode(live))?;
+        // Snapshot semantics: never unlink the live executable when the copy fallback runs.
+        copy_then_atomic_rename_inner(live, &tmp, existing_unix_mode(live), false)?;
     }
     let _ = fs::remove_file(backup);
     fs::rename(&tmp, backup)
@@ -759,11 +760,35 @@ pub(crate) fn copy_then_atomic_rename(
     target_binary: &Path,
     original_mode: Option<u32>,
 ) -> std::io::Result<()> {
+    copy_then_atomic_rename_inner(staged_binary, target_binary, original_mode, true)
+}
+
+/// Copies `source` over `target_binary` via a sibling temp file + atomic rename while leaving
+/// `source` in place. Used for non-destructive snapshots of the live executable when hard links
+/// are unsupported.
+pub(crate) fn copy_then_atomic_rename_preserving_source(
+    source: &Path,
+    target_binary: &Path,
+    original_mode: Option<u32>,
+) -> std::io::Result<()> {
+    copy_then_atomic_rename_inner(source, target_binary, original_mode, false)
+}
+
+/// Copies `source` over `target_binary` via a sibling temp file + atomic rename. When
+/// `remove_source` is `true` the source is treated as a disposable staged binary and unlinked
+/// after a successful rename; snapshot callers that copy the live executable must pass `false`
+/// so a hard-link-unsupported filesystem (exFAT/FAT32/network shares) never loses the live path.
+fn copy_then_atomic_rename_inner(
+    source: &Path,
+    target_binary: &Path,
+    original_mode: Option<u32>,
+    remove_source: bool,
+) -> std::io::Result<()> {
     let temp_target = unique_temp_target_path(target_binary);
     let _ = fs::remove_file(&temp_target);
 
     let copy_res = (|| -> std::io::Result<()> {
-        let mut src = File::open(staged_binary)?;
+        let mut src = File::open(source)?;
         let mut dst = File::create(&temp_target)?;
         std::io::copy(&mut src, &mut dst)?;
         dst.sync_all()?;
@@ -785,7 +810,9 @@ pub(crate) fn copy_then_atomic_rename(
         return Err(err);
     }
 
-    let _ = fs::remove_file(staged_binary);
+    if remove_source {
+        let _ = fs::remove_file(source);
+    }
     Ok(())
 }
 
@@ -1485,5 +1512,34 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn counterexample_snapshot_copy_fallback_preserves_live_executable() {
+        let dir = make_installer_test_dir("snapshot-preserve");
+        let live = dir.join("clipboardx");
+        let backup = dir.join("clipboardx.old");
+        assert!(fs::write(&live, b"live-binary-bytes").is_ok());
+
+        // Directly exercise the copy fallback used when hard_link is unsupported.
+        let res = copy_then_atomic_rename_preserving_source(&live, &backup, None);
+        assert!(res.is_ok(), "snapshot copy fallback failed: {res:?}");
+        assert!(
+            live.exists(),
+            "live executable must survive snapshot copy fallback"
+        );
+        assert_eq!(fs::read(&live).unwrap_or_default(), b"live-binary-bytes");
+        assert_eq!(fs::read(&backup).unwrap_or_default(), b"live-binary-bytes");
+
+        // Stage-install semantics still consume the staged source after a successful rename.
+        let staged = dir.join("clipboardx.staged");
+        let target = dir.join("clipboardx.new");
+        assert!(fs::write(&staged, b"staged-binary").is_ok());
+        assert!(copy_then_atomic_rename(&staged, &target, None).is_ok());
+        assert_eq!(fs::read(&target).unwrap_or_default(), b"staged-binary");
+        assert!(
+            !staged.exists(),
+            "staged source is removed after successful install copy"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
