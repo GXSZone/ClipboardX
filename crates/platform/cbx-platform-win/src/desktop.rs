@@ -312,14 +312,54 @@ mod win_impl {
         }
     }
 
-    pub(super) fn try_acquire_single_instance() -> Option<Box<dyn Send>> {
+    /// Process-lifetime single-instance guard holding BOTH the per-user named mutex and the
+    /// cross-platform file lock. Holding both ensures a second launch is rejected regardless of
+    /// which primitive a peer instance (or an older build) uses.
+    pub(super) struct CombinedSingleInstanceGuard {
+        _mutex: WinNamedMutexGuard,
+        _file: FileSingleInstanceLock,
+    }
+
+    pub(super) fn try_acquire_single_instance_checked()
+    -> Result<Option<Box<dyn Send>>, cbx_platform_shared::SingleInstanceLockError> {
         let name = current_user_mutex_name();
         match try_acquire_named_mutex(&name) {
-            NamedMutexOutcome::Acquired(guard) => Some(Box::new(guard)),
-            NamedMutexOutcome::AlreadyRunning => None,
+            NamedMutexOutcome::Acquired(mutex_guard) => {
+                match FileSingleInstanceLock::acquire_for_os(OsKind::Windows) {
+                    Ok(Some(file_lock)) => Ok(Some(Box::new(CombinedSingleInstanceGuard {
+                        _mutex: mutex_guard,
+                        _file: file_lock,
+                    }) as Box<dyn Send>)),
+                    Ok(None) => Ok(None),
+                    Err(err) => {
+                        // Drop the named mutex (via guard) before surfacing the I/O failure.
+                        drop(mutex_guard);
+                        Err(err)
+                    }
+                }
+            }
+            NamedMutexOutcome::AlreadyRunning => Ok(None),
             NamedMutexOutcome::Failed => {
-                FileSingleInstanceLock::try_acquire_for_os(OsKind::Windows)
-                    .map(|lock| Box::new(lock) as Box<dyn Send>)
+                // Named mutex creation failed (e.g. restricted object namespace); fall back to the
+                // file lock and surface any I/O error instead of pretending another instance runs.
+                match FileSingleInstanceLock::acquire_for_os(OsKind::Windows) {
+                    Ok(Some(file_lock)) => Ok(Some(Box::new(file_lock) as Box<dyn Send>)),
+                    Ok(None) => Ok(None),
+                    Err(err) => Err(err),
+                }
+            }
+        }
+    }
+
+    pub(super) fn try_acquire_single_instance() -> Option<Box<dyn Send>> {
+        match try_acquire_single_instance_checked() {
+            Ok(guard) => guard,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "single-instance lock failed with I/O error; treating as unavailable"
+                );
+                None
             }
         }
     }
@@ -976,6 +1016,12 @@ mod win_impl {
 impl DesktopBackend for WinDesktopBackend {
     fn try_acquire_single_instance(&self) -> Option<Box<dyn Send>> {
         win_impl::try_acquire_single_instance()
+    }
+
+    fn try_acquire_single_instance_checked(
+        &self,
+    ) -> Result<Option<Box<dyn Send>>, cbx_platform_shared::SingleInstanceLockError> {
+        win_impl::try_acquire_single_instance_checked()
     }
 
     fn sync_launch_at_startup(&self, enabled: bool) -> Result<(), PlatformError> {

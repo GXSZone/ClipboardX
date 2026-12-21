@@ -345,7 +345,7 @@ fn counterexample_autofill_key_tap_waits_for_modifiers_release_and_rechecks_secu
         *q = VecDeque::from([true, true, false]);
     }
     let bundle = bundle_from(Arc::clone(&state));
-    assert_eq!(bundle.simulate_key_tap(SimulatedKey::Tab), Ok(()));
+    assert_eq!(bundle.simulate_key_tap(SimulatedKey::Tab, None), Ok(()));
     assert!(state.modifier_polls.load(Ordering::Acquire) >= 3);
     let events = state.events.lock().map(|g| g.clone()).unwrap_or_default();
     let last_poll = events.iter().rposition(|e| e == "poll_modifiers");
@@ -366,7 +366,7 @@ fn counterexample_autofill_key_tap_waits_for_modifiers_release_and_rechecks_secu
     }
     let sec_bundle = bundle_from(Arc::clone(&sec_state));
     assert_eq!(
-        sec_bundle.simulate_key_tap(SimulatedKey::Enter),
+        sec_bundle.simulate_key_tap(SimulatedKey::Enter, None),
         Err(PlatformError::SecureInputBlocked)
     );
     assert!(
@@ -402,7 +402,7 @@ fn counterexample_autofill_target_restore_waits_for_own_focus_release_and_applie
         .extra_modifier_wait_ms;
     assert!(expected_extra >= 40);
     let started = Instant::now();
-    assert_eq!(rdp_bundle.simulate_paste_for_foreground(), Ok(()));
+    assert_eq!(rdp_bundle.simulate_paste_for_foreground(None), Ok(()));
     assert!(
         started.elapsed() >= Duration::from_millis(expected_extra.saturating_sub(10)),
         "autofill paste skipped QuirkEngine extra_modifier_wait_ms ({expected_extra}ms)"
@@ -471,14 +471,14 @@ fn property_autofill_paste_and_key_tap_enforce_identical_permission_and_security
                 *q = VecDeque::from([true; 32]);
             }
             let bundle = bundle_from(Arc::clone(&state));
-            assert_eq!(bundle.simulate_key_tap(key), expected);
+            assert_eq!(bundle.simulate_key_tap(key, None), expected);
 
             let paste_state = MockState::new(caps.clone());
             if secure_input && let Ok(mut q) = paste_state.secure_input_checks.lock() {
                 *q = VecDeque::from([true; 32]);
             }
             let paste_bundle = bundle_from(Arc::clone(&paste_state));
-            assert_eq!(paste_bundle.simulate_paste_for_foreground(), expected);
+            assert_eq!(paste_bundle.simulate_paste_for_foreground(None), expected);
         }
     }
 }
@@ -510,7 +510,7 @@ fn counterexample_autofill_target_restore_honors_focus_bounce_and_blocks_own_foc
     }
     let paste_bundle = bundle_from(Arc::clone(&paste_state));
     assert!(matches!(
-        paste_bundle.simulate_paste_for_foreground(),
+        paste_bundle.simulate_paste_for_foreground(None),
         Err(PlatformError::Window(_))
     ));
     assert!(
@@ -527,7 +527,7 @@ fn counterexample_autofill_target_restore_honors_focus_bounce_and_blocks_own_foc
     }
     let key_bundle = bundle_from(Arc::clone(&key_state));
     assert!(matches!(
-        key_bundle.simulate_key_tap(SimulatedKey::Tab),
+        key_bundle.simulate_key_tap(SimulatedKey::Tab, None),
         Err(PlatformError::Window(_))
     ));
     assert!(
@@ -536,5 +536,116 @@ fn counterexample_autofill_target_restore_honors_focus_bounce_and_blocks_own_foc
             .lock()
             .map(|g| g.is_empty())
             .unwrap_or(false)
+    );
+}
+
+#[test]
+fn counterexample_autofill_paste_and_key_tap_abort_if_target_changes_during_modifier_wait() {
+    use cbx_model::VaultSecretDetail;
+    use cbx_platform::execute_secret_autofill;
+
+    // RDP-style app yields an extra modifier wait. After focus verification and restore, the
+    // target switches away before injection: `foreground_checks` consumed by restore/verify and
+    // the final pre-injection recheck returns false.
+    let mut rdp_state = MockState::new(PlatformCapabilities::windows_desktop());
+    if let Some(m) = Arc::get_mut(&mut rdp_state) {
+        m.foreground_app = Some("mstsc.exe".to_owned());
+    }
+    // The direct call re-verifies the target after the extra modifier wait: false aborts.
+    if let Ok(mut q) = rdp_state.foreground_checks.lock() {
+        *q = VecDeque::from([false]);
+    }
+    let bundle = bundle_from(Arc::clone(&rdp_state));
+    let err = bundle.simulate_paste_for_foreground(Some(ForegroundWindowToken(77)));
+    assert!(
+        matches!(err, Err(PlatformError::Window(_))),
+        "paste must abort when target is no longer foreground after modifier wait, got {err:?}"
+    );
+    assert!(
+        rdp_state
+            .pastes
+            .lock()
+            .map(|g| g.is_empty())
+            .unwrap_or(false),
+        "no paste chord may be injected into the wrong window"
+    );
+
+    // Same for a synthetic key tap (Tab/Enter) with a known target.
+    let tap_state = MockState::new(PlatformCapabilities::windows_desktop());
+    if let Ok(mut q) = tap_state.foreground_checks.lock() {
+        *q = VecDeque::from([false]);
+    }
+    let tap_bundle = bundle_from(Arc::clone(&tap_state));
+    let err = tap_bundle.simulate_key_tap(SimulatedKey::Tab, Some(ForegroundWindowToken(78)));
+    assert!(
+        matches!(err, Err(PlatformError::Window(_))),
+        "key tap must abort when target lost foreground, got {err:?}"
+    );
+    assert!(
+        tap_state
+            .key_taps
+            .lock()
+            .map(|g| g.is_empty())
+            .unwrap_or(false),
+        "no key tap may be injected into the wrong window"
+    );
+
+    // Control: when target stays foreground the same calls succeed and inject exactly once.
+    let ok_state = MockState::new(PlatformCapabilities::windows_desktop());
+    if let Ok(mut q) = ok_state.foreground_checks.lock() {
+        *q = VecDeque::from([true; 8]);
+    }
+    let ok_bundle = bundle_from(Arc::clone(&ok_state));
+    assert_eq!(
+        ok_bundle.simulate_paste_for_foreground(Some(ForegroundWindowToken(79))),
+        Ok(())
+    );
+    assert_eq!(
+        ok_bundle.simulate_key_tap(SimulatedKey::Tab, Some(ForegroundWindowToken(79))),
+        Ok(())
+    );
+
+    // Full autofill orchestration: when target switches during the 85ms sleep before Tab, the
+    // guard must abort before injecting the password paste.
+    let mut full_state = MockState::new(PlatformCapabilities::windows_desktop());
+    if let Some(m) = Arc::get_mut(&mut full_state) {
+        m.foreground_app = Some("mstsc.exe".to_owned());
+    }
+    // Checks consumed: restore_and_verify (2 true), username paste recheck (1 true), after 35ms
+    // verify_target_still_focused (1 true), then target lost before Tab recheck (false).
+    if let Ok(mut q) = full_state.foreground_checks.lock() {
+        *q = VecDeque::from([true, true, true, true, false]);
+    }
+    let full_bundle = bundle_from(Arc::clone(&full_state));
+    let secret = VaultSecretDetail {
+        id: cbx_model::VaultEntryId(1),
+        title: "Example".to_owned(),
+        username: "user@example.com".to_owned(),
+        password: "s3cr3t-password".to_owned(),
+        login_url: String::new(),
+        category: cbx_model::VaultCategory::Common,
+        totp_secret: String::new(),
+        note: String::new(),
+        auto_submit: false,
+    };
+    let res = execute_secret_autofill(
+        &full_bundle,
+        &full_bundle.suppressor,
+        Some(ForegroundWindowToken(80)),
+        &secret,
+        cbx_platform::AutofillAction::FullSequence,
+        true,
+    );
+    assert!(
+        res.is_err(),
+        "full autofill must abort when target changes before Tab/password paste"
+    );
+    assert!(
+        full_state
+            .pastes
+            .lock()
+            .map(|g| g.len() <= 1)
+            .unwrap_or(false),
+        "password must never be pasted after target switch"
     );
 }

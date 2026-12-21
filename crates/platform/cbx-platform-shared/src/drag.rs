@@ -161,8 +161,71 @@ pub fn encode_drop_files(paths: &[PathBuf]) -> Vec<u8> {
     bytes
 }
 
+/// Returns the current effective user id on Linux via `/proc/self` (owned by the process's
+/// effective uid). Returns `None` on platforms without `/proc`.
+#[cfg(target_os = "linux")]
+fn current_effective_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").ok().map(|meta| meta.uid())
+}
+
+/// Returns a private per-user directory for temporary drag-out PNG files. On Linux this prefers
+/// `$XDG_RUNTIME_DIR` (already mode 0700 per user) and otherwise falls back to a uid-suffixed
+/// directory under the system temp dir; on other Unix platforms the per-user `$TMPDIR` is used.
 pub fn temp_drag_dir() -> PathBuf {
-    std::env::temp_dir().join("clipboardx-drag")
+    #[cfg(target_os = "linux")]
+    {
+        let uid_suffix = current_effective_uid()
+            .map(|uid| format!("-{uid}"))
+            .unwrap_or_default();
+        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
+            && !runtime.is_empty()
+        {
+            return PathBuf::from(runtime).join(format!("clipboardx-drag{uid_suffix}"));
+        }
+        return std::env::temp_dir().join(format!("clipboardx-drag{uid_suffix}"));
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        std::env::temp_dir().join("clipboardx-drag")
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("clipboardx-drag")
+    }
+}
+
+/// Ensures `dir` exists as a real directory (never a symlink) with mode 0700 owned by the
+/// current user. Returns the directory metadata after verification.
+#[cfg(unix)]
+fn ensure_private_drag_dir(dir: &Path) -> io::Result<std::fs::Metadata> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    std::fs::create_dir_all(dir)?;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "drag temp path exists but is not a real directory (symlink or file rejected)",
+        ));
+    }
+    if meta.mode() & 0o777 != 0o700 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        let refreshed = std::fs::symlink_metadata(dir)?;
+        if refreshed.mode() & 0o777 != 0o700 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "drag temp directory could not be restricted to mode 0700",
+            ));
+        }
+        return Ok(refreshed);
+    }
+    Ok(meta)
+}
+
+#[cfg(not(unix))]
+fn ensure_private_drag_dir(dir: &Path) -> io::Result<std::fs::Metadata> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::symlink_metadata(dir)
 }
 
 fn sanitize_drag_stem(raw_stem: &str) -> String {
@@ -185,12 +248,7 @@ pub fn write_temp_drag_png_in(
 ) -> io::Result<PathBuf> {
     static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    std::fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    }
+    let dir_meta = ensure_private_drag_dir(dir)?;
     let stem = sanitize_drag_stem(file_stem);
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -207,7 +265,28 @@ pub fn write_temp_drag_png_in(
         options.mode(0o600);
     }
     let mut file = options.open(&path)?;
-    std::io::Write::write_all(&mut file, png_bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // The freshly created file is owned by our effective uid; the directory must have the
+        // same owner or it was pre-planted by another user.
+        let file_uid = file.metadata()?.uid();
+        if dir_meta.uid() != file_uid {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "drag temp directory is not owned by the current user",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = &dir_meta;
+    if let Err(err) = std::io::Write::write_all(&mut file, png_bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(err);
+    }
     Ok(path)
 }
 
@@ -559,5 +638,59 @@ mod tests {
             (DRAG_BADGE_BITMAP_DIM / 2 * DRAG_BADGE_BITMAP_DIM + DRAG_BADGE_BITMAP_DIM / 2) * 4;
         assert!(bgra[center_off + 3] >= 240);
         assert_eq!(bgra[center_off], rgba[center_off + 2]);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn counterexample_drag_temp_dir_is_private_owned_and_rejects_symlink() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root =
+            std::env::temp_dir().join(format!("cbx-drag-hardening-{}-{nanos}", std::process::id()));
+        assert!(std::fs::create_dir_all(&root).is_ok());
+        let dir = root.join("private");
+        // Pre-create a world-readable directory; write must tighten it to 0700.
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        assert!(std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).is_ok());
+        let png = b"\x89PNG\r\n\x1a\npayload";
+        let path = write_temp_drag_png_in(&dir, png, "clip-1");
+        let path = match path {
+            Ok(p) => p,
+            Err(err) => panic!("writing into a valid private dir must succeed: {err}"),
+        };
+        let dir_meta = std::fs::symlink_metadata(&dir).ok();
+        assert_eq!(
+            dir_meta.as_ref().map(|m| m.mode() & 0o777),
+            Some(0o700),
+            "drag temp directory must be tightened to 0700"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&path)
+                .ok()
+                .map(|m| m.mode() & 0o777),
+            Some(0o600),
+            "drag temp PNG must be created with mode 0600"
+        );
+        assert_eq!(std::fs::read(&path).ok().as_deref(), Some(&png[..]));
+
+        // A symlink at the drag directory path must be rejected, never followed for writes.
+        let victim = root.join("victim-dir");
+        assert!(std::fs::create_dir_all(&victim).is_ok());
+        let link = root.join("link-dir");
+        let linked = std::os::unix::fs::symlink(&victim, &link);
+        assert!(linked.is_ok());
+        let res = write_temp_drag_png_in(&link, png, "clip-2");
+        assert!(
+            res.is_err(),
+            "symlinked drag temp directory must be rejected instead of followed"
+        );
+        assert_eq!(
+            std::fs::read_dir(&victim).map(|d| d.count()).unwrap_or(99),
+            0,
+            "nothing may be written through a symlinked drag directory"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

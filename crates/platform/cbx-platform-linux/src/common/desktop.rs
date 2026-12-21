@@ -503,7 +503,16 @@ mod unix_wakeup {
 impl DesktopBackend for LinuxDesktopBackend {
     fn try_acquire_single_instance(&self) -> Option<Box<dyn Send>> {
         FileSingleInstanceLock::try_acquire_for_os(OsKind::Linux)
+            .ok()
+            .flatten()
             .map(|lock| Box::new(lock) as Box<dyn Send>)
+    }
+
+    fn try_acquire_single_instance_checked(
+        &self,
+    ) -> Result<Option<Box<dyn Send>>, cbx_platform_shared::SingleInstanceLockError> {
+        FileSingleInstanceLock::acquire_for_os(OsKind::Linux)
+            .map(|lock| lock.map(|guard| Box::new(guard) as Box<dyn Send>))
     }
 
     fn send_wakeup_fast(&self, data_dir: &Path, signal: SingleInstanceWakeup) -> bool {

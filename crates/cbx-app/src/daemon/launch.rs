@@ -288,6 +288,9 @@ pub(crate) enum SingleInstanceAttempt {
     Acquired(Box<dyn Send>),
     SignaledExisting,
     SignalFailed(String),
+    /// The single-instance lock could not be created/opened due to an OS I/O failure; this is
+    /// NOT "another instance is running" and must abort startup without sending a wakeup.
+    LockFailed,
 }
 
 pub(crate) fn acquire_or_wake(
@@ -295,8 +298,16 @@ pub(crate) fn acquire_or_wake(
     toggle_requested: bool,
     paste_slot: Option<u8>,
 ) -> SingleInstanceAttempt {
-    if let Some(guard) = platform.desktop.try_acquire_single_instance() {
-        return SingleInstanceAttempt::Acquired(guard);
+    match platform.desktop.try_acquire_single_instance_checked() {
+        Ok(Some(guard)) => return SingleInstanceAttempt::Acquired(guard),
+        Ok(None) => {}
+        Err(err) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "ClipboardX failed to acquire single-instance lock: {err}"
+            );
+            return SingleInstanceAttempt::LockFailed;
+        }
     }
     let paths = match AppPaths::resolve_default() {
         Ok(paths) => paths,

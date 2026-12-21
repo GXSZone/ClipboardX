@@ -267,3 +267,59 @@ fn counterexample_native_processor_returns_retryable_failure_when_busy_and_captu
     });
     assert_eq!(paused_outcome, ClipboardCaptureOutcome::SkippedByPolicy);
 }
+
+#[test]
+fn counterexample_processor_tracked_entry_seq_settles_actually_read_sequence_not_stale_observed() {
+    // Sequence advances between the caller's pre-read observation and the processor entry.
+    let backend = Arc::new(StubClipboardBackend::new(21));
+    let gate = CaptureGate::from_config(&AppConfig::default());
+    let suppressor = SelfWriteSuppressor::new();
+    let foreground: ForegroundWindowProbe = Arc::new(ActiveWindowInfo::default);
+    let processor =
+        NativeChangeProcessor::new(backend, gate, suppressor, foreground, Box::new(|_| {}));
+
+    // Caller observed 20 (stale); processor actually reads 21.
+    let observed = Some(20u64);
+    let (outcome, read_seq) =
+        processor.process_change_tracked(0, |_, _, _| NativeClipboardProbe::Ready {
+            formats: vec!["CF_UNICODETEXT".to_owned()],
+            native_formats: Vec::new(),
+            os_confidential: false,
+            outcome: ClipboardReadOutcome::Captured(
+                ClipboardPayload::Text {
+                    plain: "newer-than-observed".to_owned(),
+                },
+                payload_hash(&ClipboardPayload::Text {
+                    plain: "newer-than-observed".to_owned(),
+                }),
+            ),
+        });
+    assert_eq!(outcome, ClipboardCaptureOutcome::Captured);
+    assert_eq!(read_seq, Some(21));
+    assert!(read_seq != observed);
+
+    let mut tracker = ClipboardSequenceTracker::new(Some(19), 3);
+    // Settling only on the stale `observed` would leave 21 unsettled and let the watchdog
+    // re-dispatch an already-captured sequence.
+    tracker.record_outcome(observed, read_seq, outcome);
+    assert_eq!(tracker.settled_seq(), observed);
+    assert!(
+        tracker.should_process(Some(21)),
+        "stale observed settlement leaves the actually-read sequence unsettled"
+    );
+
+    // Settling on the tracked sequence consumed closes the gap and prevents re-dispatch.
+    let mut fixed = ClipboardSequenceTracker::new(Some(19), 3);
+    fixed.record_outcome(read_seq, read_seq, outcome);
+    assert_eq!(fixed.settled_seq(), Some(21));
+    assert!(
+        !fixed.should_process(Some(21)),
+        "watchdog must not re-dispatch a sequence already consumed"
+    );
+
+    // An observed None with a newer latest must not settle latest on success either.
+    let mut none_observed = ClipboardSequenceTracker::new(Some(30), 3);
+    none_observed.record_outcome(None, Some(31), ClipboardCaptureOutcome::Captured);
+    assert_eq!(none_observed.settled_seq(), Some(30));
+    assert!(none_observed.should_process(Some(31)));
+}

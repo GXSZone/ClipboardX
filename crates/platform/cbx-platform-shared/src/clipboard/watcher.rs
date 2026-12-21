@@ -79,11 +79,13 @@ impl ClipboardSequenceTracker {
         let observed = observed_seq.filter(|&s| s != 0);
         let latest = latest_seq.filter(|&s| s != 0);
         let effective = latest.or(observed);
-        let settled_on_success = observed.or(latest);
 
         match outcome {
             ClipboardCaptureOutcome::Captured | ClipboardCaptureOutcome::SkippedByPolicy => {
-                if let Some(seq) = settled_on_success {
+                // Settle only on the sequence that was actually read. A newer `latest` was not
+                // consumed and must remain unsettled for the next watchdog cycle; when
+                // `observed` is None nothing was read, so never settle on `latest`.
+                if let Some(seq) = observed {
                     self.settled_seq = Some(seq);
                 }
                 self.retrying_seq = None;
@@ -164,16 +166,27 @@ impl NativeChangeProcessor {
     ///
     /// `pre_coalesced_ms` specifies how many milliseconds the native watcher loop already waited
     /// to coalesce rapid consecutive clipboard updates (e.g. Excel / WPS multi-step writes).
-    pub fn process_change<P>(
+    pub fn process_change<P>(&self, pre_coalesced_ms: u64, probe_fn: P) -> ClipboardCaptureOutcome
+    where
+        P: FnMut(bool, Option<&str>, Option<&str>) -> NativeClipboardProbe,
+    {
+        self.process_change_tracked(pre_coalesced_ms, probe_fn).0
+    }
+
+    /// Like [`Self::process_change`], but also returns the exact OS clipboard sequence number
+    /// (`entry_seq`) that was read during this attempt. Callers maintaining a
+    /// [`ClipboardSequenceTracker`] must settle on this value rather than on a sequence observed
+    /// before the call, which may already be stale and cause the watchdog to re-dispatch.
+    pub fn process_change_tracked<P>(
         &self,
         pre_coalesced_ms: u64,
         mut probe_fn: P,
-    ) -> ClipboardCaptureOutcome
+    ) -> (ClipboardCaptureOutcome, Option<u64>)
     where
         P: FnMut(bool, Option<&str>, Option<&str>) -> NativeClipboardProbe,
     {
         if self.gate.is_paused() {
-            return ClipboardCaptureOutcome::SkippedByPolicy;
+            return (ClipboardCaptureOutcome::SkippedByPolicy, None);
         }
 
         let entry_seq = self.backend.sequence_number();
@@ -182,7 +195,7 @@ impl NativeChangeProcessor {
                 seq = ?entry_seq,
                 "clipboard change ignored by self-write sequence suppressor"
             );
-            return ClipboardCaptureOutcome::SkippedByPolicy;
+            return (ClipboardCaptureOutcome::SkippedByPolicy, entry_seq);
         }
 
         if self.gate.take_ignore_next_once() {
@@ -194,7 +207,7 @@ impl NativeChangeProcessor {
                 seq = ?entry_seq,
                 "clipboard change ignored by one-shot ignore gate"
             );
-            return ClipboardCaptureOutcome::SkippedByPolicy;
+            return (ClipboardCaptureOutcome::SkippedByPolicy, entry_seq);
         }
 
         let win_info = (self.foreground_probe)();
@@ -211,7 +224,7 @@ impl NativeChangeProcessor {
             thread::sleep(Duration::from_millis(remaining_backoff_ms));
             let after_seq = self.backend.sequence_number();
             if self.suppressor.should_ignore_sequence(after_seq) {
-                return ClipboardCaptureOutcome::SkippedByPolicy;
+                return (ClipboardCaptureOutcome::SkippedByPolicy, entry_seq);
             }
             if is_clipboard_sequence_superseded(entry_seq, after_seq) {
                 tracing::debug!(
@@ -219,7 +232,7 @@ impl NativeChangeProcessor {
                     after_seq = ?after_seq,
                     "clipboard sequence superseded during app backoff"
                 );
-                return ClipboardCaptureOutcome::RetryableFailure;
+                return (ClipboardCaptureOutcome::RetryableFailure, entry_seq);
             }
         }
 
@@ -326,11 +339,14 @@ impl NativeChangeProcessor {
         let (payload, hash, native_formats) = match captured {
             Ok(Some(item)) => item,
             Ok(None) => {
-                return if superseded_mid_backoff {
-                    ClipboardCaptureOutcome::RetryableFailure
-                } else {
-                    ClipboardCaptureOutcome::SkippedByPolicy
-                };
+                return (
+                    if superseded_mid_backoff {
+                        ClipboardCaptureOutcome::RetryableFailure
+                    } else {
+                        ClipboardCaptureOutcome::SkippedByPolicy
+                    },
+                    entry_seq,
+                );
             }
             Err(reason) => {
                 tracing::warn!(
@@ -339,7 +355,7 @@ impl NativeChangeProcessor {
                     reason = %reason,
                     "clipboard capture retries exhausted"
                 );
-                return ClipboardCaptureOutcome::RetryableFailure;
+                return (ClipboardCaptureOutcome::RetryableFailure, entry_seq);
             }
         };
 
@@ -348,7 +364,7 @@ impl NativeChangeProcessor {
                 .suppressor
                 .should_ignore_sequence(self.backend.sequence_number())
         {
-            return ClipboardCaptureOutcome::SkippedByPolicy;
+            return (ClipboardCaptureOutcome::SkippedByPolicy, entry_seq);
         }
         let secondary_fp = secondary_payload_fingerprint(&payload);
         let ignored = match secondary_fp.as_deref() {
@@ -360,7 +376,7 @@ impl NativeChangeProcessor {
                 seq = ?entry_seq,
                 "clipboard change ignored by self-write fingerprint suppressor"
             );
-            return ClipboardCaptureOutcome::SkippedByPolicy;
+            return (ClipboardCaptureOutcome::SkippedByPolicy, entry_seq);
         }
 
         let now_ms = SystemTime::now()
@@ -389,6 +405,6 @@ impl NativeChangeProcessor {
             source_window_title: safe_window_title,
             captured_at_ms: now_ms,
         });
-        ClipboardCaptureOutcome::Captured
+        (ClipboardCaptureOutcome::Captured, entry_seq)
     }
 }

@@ -53,8 +53,18 @@ pub trait AutofillTargetDriver {
         target: ForegroundWindowToken,
     ) -> Result<(), PlatformError>;
     fn is_foreground_window(&self, target: ForegroundWindowToken) -> bool;
-    fn simulate_paste_for_foreground(&self) -> Result<(), PlatformError>;
-    fn simulate_key_tap(&self, key: SimulatedKey) -> Result<(), PlatformError>;
+    /// Simulates the paste chord and re-verifies `target` (when provided) after any modifier
+    /// release wait, so a focus change during the wait cannot redirect credentials.
+    fn simulate_paste_for_foreground(
+        &self,
+        target: Option<ForegroundWindowToken>,
+    ) -> Result<(), PlatformError>;
+    /// Simulates a single key tap and re-verifies `target` (when provided) after modifier waits.
+    fn simulate_key_tap(
+        &self,
+        key: SimulatedKey,
+        target: Option<ForegroundWindowToken>,
+    ) -> Result<(), PlatformError>;
 }
 
 /// RAII guard that snapshots the full OS clipboard before credential autofill, silences
@@ -99,6 +109,33 @@ impl<'a> ClipboardRestoreGuard<'a> {
     }
 }
 
+/// Clears the clipboard after an autofill sequence, retrying a bounded number of times. Any
+/// failure is logged (without secret material) so a persistent OS clipboard failure is visible
+/// instead of silently leaving credentials behind.
+fn clear_clipboard_bounded(driver: &dyn AutofillTargetDriver) {
+    const MAX_CLEAR_ATTEMPTS: u8 = 3;
+    for attempt in 1..=MAX_CLEAR_ATTEMPTS {
+        match driver.clear_clipboard() {
+            Ok(()) => return,
+            Err(err) if attempt < MAX_CLEAR_ATTEMPTS => {
+                tracing::warn!(
+                    attempt,
+                    error = %err,
+                    "clipboard clear after autofill failed; retrying"
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    attempt,
+                    error = %err,
+                    "clipboard clear after autofill failed after all retries; manual clear may be required"
+                );
+            }
+        }
+    }
+}
+
 impl Drop for ClipboardRestoreGuard<'_> {
     fn drop(&mut self) {
         if !self.restore_enabled && !self.wrote_sensitive_secret {
@@ -115,15 +152,15 @@ impl Drop for ClipboardRestoreGuard<'_> {
                             "failed to restore previous clipboard after autofill; clearing clipboard to prevent secret retention"
                         );
                         self.suppressor.suppress_all_for(Duration::from_millis(900));
-                        let _ = self.driver.clear_clipboard();
+                        clear_clipboard_bounded(self.driver);
                     }
                 }
                 None => {
-                    let _ = self.driver.clear_clipboard();
+                    clear_clipboard_bounded(self.driver);
                 }
             }
         } else if self.wrote_sensitive_secret {
-            let _ = self.driver.clear_clipboard();
+            clear_clipboard_bounded(self.driver);
         }
     }
 }
@@ -195,36 +232,36 @@ pub fn execute_secret_autofill(
             driver.write_confidential_text(&secret.username)?;
             thread::sleep(Duration::from_millis(35));
             verify_target_still_focused(driver, foreground, can_verify)?;
-            driver.simulate_paste_for_foreground()?;
+            driver.simulate_paste_for_foreground(foreground)?;
         }
         AutofillAction::PasswordOnly => {
             suppressor.suppress_all_for(Duration::from_millis(1200));
             driver.write_confidential_text(&secret.password)?;
             thread::sleep(Duration::from_millis(35));
             verify_target_still_focused(driver, foreground, can_verify)?;
-            driver.simulate_paste_for_foreground()?;
+            driver.simulate_paste_for_foreground(foreground)?;
         }
         AutofillAction::FullSequence => {
             driver.write_confidential_text(&secret.username)?;
             thread::sleep(Duration::from_millis(35));
             verify_target_still_focused(driver, foreground, can_verify)?;
-            driver.simulate_paste_for_foreground()?;
+            driver.simulate_paste_for_foreground(foreground)?;
 
             thread::sleep(Duration::from_millis(85));
             verify_target_still_focused(driver, foreground, can_verify)?;
-            driver.simulate_key_tap(SimulatedKey::Tab)?;
+            driver.simulate_key_tap(SimulatedKey::Tab, foreground)?;
             thread::sleep(Duration::from_millis(65));
 
             suppressor.suppress_all_for(Duration::from_millis(1200));
             driver.write_confidential_text(&secret.password)?;
             thread::sleep(Duration::from_millis(35));
             verify_target_still_focused(driver, foreground, can_verify)?;
-            driver.simulate_paste_for_foreground()?;
+            driver.simulate_paste_for_foreground(foreground)?;
 
             if secret.auto_submit {
                 thread::sleep(Duration::from_millis(80));
                 verify_target_still_focused(driver, foreground, can_verify)?;
-                driver.simulate_key_tap(SimulatedKey::Enter)?;
+                driver.simulate_key_tap(SimulatedKey::Enter, foreground)?;
             }
         }
     }
@@ -268,6 +305,7 @@ mod tests {
         foreground_checks: Mutex<VecDeque<bool>>,
         default_foreground_match: bool,
         fail_write_matching: Option<String>,
+        fail_clear_attempts: Mutex<u8>,
     }
 
     impl FakeDriver {
@@ -279,7 +317,15 @@ mod tests {
                 foreground_checks: Mutex::new(VecDeque::new()),
                 default_foreground_match: true,
                 fail_write_matching: None,
+                fail_clear_attempts: Mutex::new(0),
             }
+        }
+
+        fn with_failing_clear_attempts(self, attempts: u8) -> Self {
+            if let Ok(mut guard) = self.fail_clear_attempts.lock() {
+                *guard = attempts;
+            }
+            self
         }
 
         fn with_caps(mut self, caps: PlatformCapabilities) -> Self {
@@ -357,6 +403,17 @@ mod tests {
         }
 
         fn clear_clipboard(&self) -> Result<(), PlatformError> {
+            if let Ok(mut ops) = self.ops.lock() {
+                ops.push("clear_attempt".to_owned());
+            }
+            if let Ok(mut remaining) = self.fail_clear_attempts.lock()
+                && *remaining > 0
+            {
+                *remaining -= 1;
+                return Err(PlatformError::Clipboard(
+                    "simulated clipboard clear failure".to_owned(),
+                ));
+            }
             if let Ok(mut g) = self.clipboard.lock() {
                 *g = None;
             }
@@ -389,14 +446,21 @@ mod tests {
                 .unwrap_or(self.default_foreground_match)
         }
 
-        fn simulate_paste_for_foreground(&self) -> Result<(), PlatformError> {
+        fn simulate_paste_for_foreground(
+            &self,
+            _target: Option<ForegroundWindowToken>,
+        ) -> Result<(), PlatformError> {
             if let Ok(mut ops) = self.ops.lock() {
                 ops.push("paste".to_owned());
             }
             Ok(())
         }
 
-        fn simulate_key_tap(&self, key: SimulatedKey) -> Result<(), PlatformError> {
+        fn simulate_key_tap(
+            &self,
+            key: SimulatedKey,
+            _target: Option<ForegroundWindowToken>,
+        ) -> Result<(), PlatformError> {
             if let Ok(mut ops) = self.ops.lock() {
                 ops.push(format!("key:{key:?}"));
             }
@@ -744,11 +808,18 @@ mod tests {
             true
         }
 
-        fn simulate_paste_for_foreground(&self) -> Result<(), PlatformError> {
+        fn simulate_paste_for_foreground(
+            &self,
+            _target: Option<ForegroundWindowToken>,
+        ) -> Result<(), PlatformError> {
             Ok(())
         }
 
-        fn simulate_key_tap(&self, _key: SimulatedKey) -> Result<(), PlatformError> {
+        fn simulate_key_tap(
+            &self,
+            _key: SimulatedKey,
+            _target: Option<ForegroundWindowToken>,
+        ) -> Result<(), PlatformError> {
             Ok(())
         }
     }
@@ -789,5 +860,61 @@ mod tests {
         );
         let ops = driver.ops.lock().map(|g| g.clone()).unwrap_or_default();
         assert!(!ops.iter().any(|op| op == "write_standard"));
+    }
+    #[test]
+    fn counterexample_autofill_drop_retries_clipboard_clear_and_never_leaves_secret_unattempted() {
+        // Transient failure: first two clears fail, third succeeds; Drop must retry and clear.
+        let driver = FakeDriver::new(Some(ClipboardPayload::Text {
+            plain: "prior".to_owned(),
+        }))
+        .with_failing_clear_attempts(2);
+        let suppressor = SelfWriteSuppressor::new();
+        let res = execute_account_autofill(
+            &driver,
+            &suppressor,
+            Some(ForegroundWindowToken(5)),
+            &sample_entry(false),
+            AutofillAction::PasswordOnly,
+            false,
+        );
+        assert!(res.is_ok());
+        let ops = driver.ops.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(
+            ops.iter()
+                .filter(|op| op.as_str() == "clear_attempt")
+                .count(),
+            3,
+            "clear must be retried after transient failures: {ops:?}"
+        );
+        assert_eq!(
+            driver.read_clipboard_snapshot().ok().flatten(),
+            None,
+            "secret must be cleared once a retry succeeds"
+        );
+
+        // Persistent failure: all attempts fail, but the guard still retries the bounded budget
+        // and logs warnings instead of silently giving up after a single attempt.
+        let stubborn = FakeDriver::new(Some(ClipboardPayload::Text {
+            plain: "prior".to_owned(),
+        }))
+        .with_failing_clear_attempts(250);
+        let suppressor2 = SelfWriteSuppressor::new();
+        let res2 = execute_account_autofill(
+            &stubborn,
+            &suppressor2,
+            Some(ForegroundWindowToken(6)),
+            &sample_entry(false),
+            AutofillAction::PasswordOnly,
+            false,
+        );
+        assert!(res2.is_ok());
+        let ops2 = stubborn.ops.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(
+            ops2.iter()
+                .filter(|op| op.as_str() == "clear_attempt")
+                .count(),
+            3,
+            "persistent clear failure must consume the bounded retry budget: {ops2:?}"
+        );
     }
 }

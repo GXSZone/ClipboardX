@@ -17,7 +17,7 @@ struct SwitchHarness {
 }
 
 impl Render for SwitchHarness {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<'_, Self>) -> impl IntoElement {
         let palette = ThemePalette::from_theme_id(ThemeId::ZedOneDark);
         let clicks = Rc::clone(&self.clicks);
         div().size_full().child(bento_switch_card(

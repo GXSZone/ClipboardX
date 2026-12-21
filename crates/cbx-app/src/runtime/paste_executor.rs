@@ -37,6 +37,32 @@ pub(super) struct VaultAutofillRequest {
     pub(super) ui_wakeup: UiWakeupSlot,
 }
 
+/// How a deferred auto-paste request should be injected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AutoPasteRoute {
+    /// A captured foreground token is available: verify it before injecting.
+    Targeted(ForegroundWindowToken),
+    /// The platform supports synthetic input but cannot capture foreground tokens (e.g. a pure
+    /// Wayland session with RemoteDesktop/EIS or the GNOME companion bridge). Inject directly into
+    /// the compositor's active focus instead of silently skipping.
+    TokenlessDirect,
+    /// No target and no tokenless injection support: stay clipboard-only.
+    SkipNoTarget,
+}
+
+pub(crate) const fn resolve_auto_paste_route(
+    caps: &cbx_model::PlatformCapabilities,
+    token: Option<ForegroundWindowToken>,
+) -> AutoPasteRoute {
+    match token {
+        Some(target) => AutoPasteRoute::Targeted(target),
+        None if caps.auto_paste && !caps.foreground_window_capture => {
+            AutoPasteRoute::TokenlessDirect
+        }
+        None => AutoPasteRoute::SkipNoTarget,
+    }
+}
+
 impl PasteExecutor {
     /// Enqueues a Stage-2 foreground focus verification and native paste shortcut emission.
     pub(super) fn enqueue_verify_and_paste(
@@ -48,30 +74,56 @@ impl PasteExecutor {
         ui_tx: Sender<UiEvent>,
         ui_wakeup: UiWakeupSlot,
     ) {
-        let Some(target) = token else {
-            tracing::debug!(
-                action = label,
-                "skipping simulated paste: no prior foreground window"
-            );
-            return;
-        };
-        if let Err(err) = self.enqueue(move || {
-            if let Err(err) = platform.verify_and_paste(target) {
-                tracing::warn!(
-                    action = label,
-                    error = %err,
-                    "auto-paste verify/inject failed; degrading to clipboard-only copy"
-                );
-                if let Some(msg) = toast_message_for_platform_error(&err) {
-                    push_toast_to_slot(&toast_slot, &ui_tx, &ui_wakeup, msg);
+        let caps = platform.capabilities();
+        match resolve_auto_paste_route(&caps, token) {
+            AutoPasteRoute::Targeted(target) => {
+                if let Err(err) = self.enqueue(move || {
+                    if let Err(err) = platform.verify_and_paste(target) {
+                        tracing::warn!(
+                            action = label,
+                            error = %err,
+                            "auto-paste verify/inject failed; degrading to clipboard-only copy"
+                        );
+                        if let Some(msg) = toast_message_for_platform_error(&err) {
+                            push_toast_to_slot(&toast_slot, &ui_tx, &ui_wakeup, msg);
+                        }
+                    }
+                }) {
+                    tracing::warn!(
+                        action = label,
+                        error = %err,
+                        "failed to enqueue auto-paste task; degrading to clipboard-only copy"
+                    );
                 }
             }
-        }) {
-            tracing::warn!(
-                action = label,
-                error = %err,
-                "failed to enqueue auto-paste task; degrading to clipboard-only copy"
-            );
+            AutoPasteRoute::TokenlessDirect => {
+                if let Err(err) = self.enqueue(move || {
+                    if let Err(err) = platform
+                        .simulate_paste_with_shortcut(cbx_platform::PasteShortcut::PrimaryV)
+                    {
+                        tracing::warn!(
+                            action = label,
+                            error = %err,
+                            "tokenless auto-paste direct injection failed; clipboard remains updated"
+                        );
+                        if let Some(msg) = toast_message_for_platform_error(&err) {
+                            push_toast_to_slot(&toast_slot, &ui_tx, &ui_wakeup, msg);
+                        }
+                    }
+                }) {
+                    tracing::warn!(
+                        action = label,
+                        error = %err,
+                        "failed to enqueue tokenless auto-paste task; degrading to clipboard-only copy"
+                    );
+                }
+            }
+            AutoPasteRoute::SkipNoTarget => {
+                tracing::debug!(
+                    action = label,
+                    "skipping simulated paste: no prior foreground window"
+                );
+            }
         }
     }
 
@@ -671,5 +723,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn counterexample_gnome_bridge_reports_no_foreground_capture_and_tokenless_route_pastes_directly()
+     {
+        use cbx_model::{ClipboardWatchMode, DesktopCompanionBridgeStatus};
+        // Model the real Linux classifier output: bridge Active + RemoteDesktop/EIS available.
+        let bridged =
+            PlatformCapabilities::linux_wayland(true, ClipboardWatchMode::WaylandGnomeShellBridge)
+                .with_wayland_portal_auto_paste(true)
+                .with_companion_bridge_status(DesktopCompanionBridgeStatus::Active);
+        assert!(
+            !bridged.foreground_window_capture,
+            "GNOME companion bridge must not claim foreground token capture"
+        );
+        assert!(
+            bridged.auto_paste,
+            "RemoteDesktop/EIS enables synthetic input"
+        );
+        assert_eq!(
+            resolve_auto_paste_route(&bridged, None),
+            AutoPasteRoute::TokenlessDirect,
+            "tokenless GNOME/EIS auto-paste must inject directly instead of silently skipping"
+        );
+        assert_eq!(
+            resolve_auto_paste_route(&bridged, Some(ForegroundWindowToken(42))),
+            AutoPasteRoute::Targeted(ForegroundWindowToken(42))
+        );
+        // Pure Wayland without auto_paste remains clipboard-only when no token exists.
+        let restricted = PlatformCapabilities::linux_wayland(
+            false,
+            ClipboardWatchMode::WaylandDataControlEventStream,
+        );
+        assert!(!restricted.auto_paste);
+        assert_eq!(
+            resolve_auto_paste_route(&restricted, None),
+            AutoPasteRoute::SkipNoTarget
+        );
     }
 }

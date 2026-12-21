@@ -283,7 +283,9 @@ impl PlatformBundle {
         if caps.session.is_wayland() {
             caps.confidential_marker_probe = caps.clipboard_watch_mode.is_available();
             if caps.clipboard_watch_mode == ClipboardWatchMode::WaylandGnomeShellBridge {
-                caps.foreground_window_capture = true;
+                // The companion bridge reports active-window metadata but cannot capture opaque
+                // foreground tokens or restore/verify focus. Do not claim foreground_window_capture:
+                // token-dependent paste paths would then skip silently or misreport capability.
                 caps.companion_bridge_status = DesktopCompanionBridgeStatus::Active;
             }
         }
@@ -542,13 +544,20 @@ impl PlatformBundle {
         &self,
         shortcut: PasteShortcut,
     ) -> Result<(), PlatformError> {
-        self.simulate_paste_with_plan(QuirkPlan {
-            paste_shortcut: Some(shortcut),
-            ..QuirkPlan::default()
-        })
+        self.simulate_paste_with_plan(
+            QuirkPlan {
+                paste_shortcut: Some(shortcut),
+                ..QuirkPlan::default()
+            },
+            None,
+        )
     }
 
-    fn simulate_paste_with_plan(&self, plan: QuirkPlan) -> Result<(), PlatformError> {
+    fn simulate_paste_with_plan(
+        &self,
+        plan: QuirkPlan,
+        target: Option<ForegroundWindowToken>,
+    ) -> Result<(), PlatformError> {
         let caps = self.capabilities();
         if !caps.accessibility_granted {
             return Err(PlatformError::AccessibilityPermissionDenied);
@@ -582,6 +591,11 @@ impl PlatformBundle {
             return Err(PlatformError::Window(
                 "ClipboardX panel regained foreground focus; aborting paste".to_owned(),
             ));
+        }
+        // Re-verify the intended autofill target after the modifier-release wait and before
+        // injecting any keystroke; a focus change during the wait must abort, not misdirect.
+        if let Some(target) = target {
+            self.verify_target_immediately_before_injection(&caps, target)?;
         }
 
         if self.system.is_secure_event_input_enabled() {
@@ -777,6 +791,27 @@ impl PlatformBundle {
     }
 }
 
+impl PlatformBundle {
+    /// Re-verifies that `target` still holds foreground focus and is not elevated immediately
+    /// before an autofill keystroke injection, using a zero-wait timing profile.
+    fn verify_target_immediately_before_injection(
+        &self,
+        caps: &PlatformCapabilities,
+        target: ForegroundWindowToken,
+    ) -> Result<(), PlatformError> {
+        verify_foreground_active(
+            self.window_focus.as_ref(),
+            caps,
+            target,
+            FocusVerifyTiming {
+                max_wait: Duration::ZERO,
+                poll_interval: Duration::ZERO,
+                settle_delay: Duration::ZERO,
+            },
+        )
+    }
+}
+
 impl AutofillTargetDriver for PlatformBundle {
     fn capabilities(&self) -> PlatformCapabilities {
         self.capabilities()
@@ -840,13 +875,22 @@ impl AutofillTargetDriver for PlatformBundle {
         self.window_focus.is_foreground_window(target)
     }
 
-    fn simulate_paste_for_foreground(&self) -> Result<(), PlatformError> {
+    fn simulate_paste_for_foreground(
+        &self,
+        target: Option<ForegroundWindowToken>,
+    ) -> Result<(), PlatformError> {
         let caps = self.capabilities();
         let plan = self.evaluate_quirks_for_foreground(caps.os_kind());
-        self.simulate_paste_with_plan(plan)
+        // Inside, after the modifier-release wait and immediately before injection, the bundle
+        // re-verifies `target` (when provided) so focus changes during the wait cannot misdirect.
+        self.simulate_paste_with_plan(plan, target)
     }
 
-    fn simulate_key_tap(&self, key: SimulatedKey) -> Result<(), PlatformError> {
+    fn simulate_key_tap(
+        &self,
+        key: SimulatedKey,
+        target: Option<ForegroundWindowToken>,
+    ) -> Result<(), PlatformError> {
         let caps = self.capabilities();
         if !caps.accessibility_granted {
             return Err(PlatformError::AccessibilityPermissionDenied);
@@ -870,6 +914,9 @@ impl AutofillTargetDriver for PlatformBundle {
             return Err(PlatformError::Window(
                 "ClipboardX panel regained foreground focus; aborting key tap".to_owned(),
             ));
+        }
+        if let Some(target) = target {
+            self.verify_target_immediately_before_injection(&caps, target)?;
         }
         if self.system.is_secure_event_input_enabled() {
             return Err(PlatformError::SecureInputBlocked);

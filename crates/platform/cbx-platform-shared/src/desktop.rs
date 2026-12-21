@@ -445,6 +445,18 @@ pub trait DesktopBackend: Send + Sync {
     /// process lifetime, or `None` if another ClipboardX instance is already running.
     fn try_acquire_single_instance(&self) -> Option<Box<dyn Send>>;
 
+    /// Fallible variant of [`Self::try_acquire_single_instance`] that distinguishes "another
+    /// instance is running" (`Ok(None)`) from a real lock I/O failure (`Err`). Callers must not
+    /// treat an I/O failure as an existing instance and forward a wakeup to nobody.
+    fn try_acquire_single_instance_checked(
+        &self,
+    ) -> Result<Option<Box<dyn Send>>, SingleInstanceLockError> {
+        match self.try_acquire_single_instance() {
+            Some(guard) => Ok(Some(guard)),
+            None => Err(SingleInstanceLockError::AlreadyRunning),
+        }
+    }
+
     /// Delivers a sub-millisecond secondary-instance wakeup directly to a running instance over
     /// an OS-native local socket when supported; returns `false` so callers fall back to file signals.
     fn send_wakeup_fast(&self, _data_dir: &Path, _signal: SingleInstanceWakeup) -> bool {
@@ -607,6 +619,28 @@ where
     }
 }
 
+/// Failure to claim the per-user single-instance lock. Distinguishes a genuine lock held by
+/// another running instance from an I/O failure that must be surfaced instead of treated as
+/// "already running".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SingleInstanceLockError {
+    /// Another ClipboardX instance already holds the lock.
+    AlreadyRunning,
+    /// The lock path could not be created, opened, or locked due to an OS error.
+    Io(String),
+}
+
+impl std::fmt::Display for SingleInstanceLockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AlreadyRunning => f.write_str("another ClipboardX instance is already running"),
+            Self::Io(msg) => write!(f, "single-instance lock I/O failure: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SingleInstanceLockError {}
+
 /// Kernel-enforced single-instance lock backed by `std::fs::File::try_lock`.
 #[derive(Debug)]
 pub struct FileSingleInstanceLock {
@@ -636,23 +670,39 @@ impl FileSingleInstanceLock {
         )
     }
 
-    pub fn try_acquire_at(path: &Path) -> Option<Self> {
+    /// Attempts to acquire the single-instance lock file without blocking.
+    ///
+    /// Returns `Ok(Some(lock))` when acquired, `Ok(None)` when another instance already holds
+    /// the lock (`WouldBlock`), and `Err(io_error)` for any real I/O failure (permission denied,
+    /// read-only filesystem, invalid path) so callers never mistake an I/O error for a running
+    /// instance and silently forward a wakeup to nobody.
+    pub fn try_acquire_at(path: &Path) -> io::Result<Option<Self>> {
         if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent)?;
         }
         let file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
-            .open(path)
-            .ok()?;
-        file.try_lock().ok()?;
-        Some(Self { file: Some(file) })
+            .open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { file: Some(file) })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(err)) => Err(err),
+        }
     }
 
-    pub fn try_acquire_for_os(os: OsKind) -> Option<Self> {
+    pub fn try_acquire_for_os(os: OsKind) -> io::Result<Option<Self>> {
         Self::try_acquire_at(&Self::default_lock_path_for_os(os))
+    }
+
+    /// Typed variant of [`Self::try_acquire_for_os`] for [`DesktopBackend`] implementations.
+    pub fn acquire_for_os(os: OsKind) -> Result<Option<Self>, SingleInstanceLockError> {
+        match Self::try_acquire_for_os(os) {
+            Ok(lock) => Ok(lock),
+            Err(err) => Err(SingleInstanceLockError::Io(err.to_string())),
+        }
     }
 
     pub fn release(&mut self) {

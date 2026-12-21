@@ -52,20 +52,22 @@ const MACOS_CAPTURE_ATTEMPTS: u8 = 5;
 fn capture_pasteboard_change(
     tracker: &mut ClipboardSequenceTracker,
     observed: Option<u64>,
-    capture: impl FnOnce() -> ClipboardCaptureOutcome,
+    capture: impl FnOnce() -> (ClipboardCaptureOutcome, Option<u64>),
     latest: impl FnOnce() -> Option<u64>,
 ) {
     if !tracker.should_process(observed) {
         return;
     }
-    let outcome = capture();
-    // A newer count observed after capture may correspond to a write we have not read yet.
+    let (outcome, consumed) = capture();
+    // Settle only on the count actually consumed inside the capture. On a retryable failure, a
+    // newer count observed afterwards remains unsettled for the next cycle instead of being
+    // settled prematurely (which would cause the watchdog to skip that write).
     let latest = if outcome == ClipboardCaptureOutcome::RetryableFailure {
-        latest()
+        latest().or(consumed)
     } else {
-        observed
+        consumed
     };
-    tracker.record_outcome(observed, latest, outcome);
+    tracker.record_outcome(consumed, latest, outcome);
 }
 
 /// Returns `true` when `types` contains both `com.microsoft.Link-Source` and
@@ -396,7 +398,7 @@ impl ClipboardBackend for MacosClipboardBackend {
                                 &mut tracker,
                                 observed,
                                 || {
-                                    processor.process_change(
+                                    processor.process_change_tracked(
                                         MACOS_COALESCE_MS,
                                         |check_conf, app_name, app_id| {
                                             probe_macos_pasteboard(
@@ -442,17 +444,37 @@ mod tests {
         use ClipboardCaptureOutcome::{Captured, RetryableFailure, SkippedByPolicy};
         let mut tracker = ClipboardSequenceTracker::new(Some(10), MACOS_CAPTURE_ATTEMPTS);
         for _ in 1..MACOS_CAPTURE_ATTEMPTS {
-            capture_pasteboard_change(&mut tracker, Some(11), || RetryableFailure, || Some(11));
+            capture_pasteboard_change(
+                &mut tracker,
+                Some(11),
+                || (RetryableFailure, Some(11)),
+                || Some(11),
+            );
             assert!(tracker.should_process(Some(11)));
         }
-        capture_pasteboard_change(&mut tracker, Some(11), || RetryableFailure, || Some(11));
+        capture_pasteboard_change(
+            &mut tracker,
+            Some(11),
+            || (RetryableFailure, Some(11)),
+            || Some(11),
+        );
         assert!(!tracker.should_process(Some(11)));
-        capture_pasteboard_change(&mut tracker, Some(12), || RetryableFailure, || Some(13));
+        capture_pasteboard_change(
+            &mut tracker,
+            Some(12),
+            || (RetryableFailure, Some(12)),
+            || Some(13),
+        );
         assert!(tracker.should_process(Some(13)));
-        capture_pasteboard_change(&mut tracker, Some(13), || SkippedByPolicy, || Some(14));
+        capture_pasteboard_change(
+            &mut tracker,
+            Some(13),
+            || (SkippedByPolicy, Some(13)),
+            || Some(14),
+        );
         assert!(!tracker.should_process(Some(13)));
         assert!(tracker.should_process(Some(14)));
-        capture_pasteboard_change(&mut tracker, Some(14), || Captured, || Some(15));
+        capture_pasteboard_change(&mut tracker, Some(14), || (Captured, Some(14)), || Some(15));
         assert!(!tracker.should_process(Some(14)));
         assert!(tracker.should_process(Some(15)));
     }

@@ -15,11 +15,11 @@ fn single_instance_lock_and_wakeup_roundtrip() -> io::Result<()> {
         std::process::id()
     ));
     let lock_path = FileSingleInstanceLock::lock_path_for(&dir, "../alice_01!");
-    let first = FileSingleInstanceLock::try_acquire_at(&lock_path);
+    let first = FileSingleInstanceLock::try_acquire_at(&lock_path)?;
     assert!(first.is_some());
-    assert!(FileSingleInstanceLock::try_acquire_at(&lock_path).is_none());
+    assert!(FileSingleInstanceLock::try_acquire_at(&lock_path)?.is_none());
     drop(first);
-    assert!(FileSingleInstanceLock::try_acquire_at(&lock_path).is_some());
+    assert!(FileSingleInstanceLock::try_acquire_at(&lock_path)?.is_some());
 
     send_single_instance_wakeup(&dir, SingleInstanceWakeup::Toggle)?;
     assert_eq!(
@@ -571,4 +571,37 @@ fn property_single_instance_lock_path_is_deterministic_and_scoped_across_os_envs
             .join("ClipboardX")
             .join(SINGLE_INSTANCE_LOCK_FILE_NAME)
     );
+}
+
+#[test]
+fn counterexample_single_instance_lock_surfaces_io_error_instead_of_reporting_busy()
+-> io::Result<()> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("cbx-si-lock-io-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+    // A directory at the lock path makes opening the lock file fail with an OS I/O error rather
+    // than "would block"; the API must surface Err, never Ok(None) (busy).
+    let blocked_path = dir.join("clipboardx-instance-user.lock");
+    fs::create_dir(&blocked_path)?;
+    let err = FileSingleInstanceLock::try_acquire_at(&blocked_path)
+        .expect_err("opening a directory as the lock file must surface an I/O error");
+    assert!(
+        matches!(
+            err.kind(),
+            io::ErrorKind::IsADirectory | io::ErrorKind::Other | io::ErrorKind::PermissionDenied
+        ),
+        "unexpected error kind: {:?}",
+        err.kind()
+    );
+
+    // Missing parent directories are created automatically for a valid lock path.
+    let nested = dir.join("nested").join("deeper").join("lock.file");
+    let acquired = FileSingleInstanceLock::try_acquire_at(&nested)?
+        .expect("valid nested lock path must be acquired");
+    drop(acquired);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
 }

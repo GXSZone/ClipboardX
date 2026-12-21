@@ -578,10 +578,11 @@ impl PlatformCapabilities {
             accessibility_granted: true,
             auto_paste: false,
             auto_paste_requires_portal: false,
-            foreground_window_capture: matches!(
-                clipboard_watch_mode,
-                ClipboardWatchMode::WaylandGnomeShellBridge
-            ),
+            // The GNOME Shell companion bridge can observe the active window metadata, but its
+            // focus backend cannot capture opaque window tokens or restore/verify foreground
+            // focus. Keep the capability flag honest so token-dependent paste paths do not
+            // silently skip or misreport support.
+            foreground_window_capture: false,
             confidential_marker_probe: clipboard_watch_mode.is_available(),
             global_hotkey_supported: false,
             supports_quick_paste_hotkeys: false,
@@ -651,9 +652,8 @@ impl PlatformCapabilities {
         status: DesktopCompanionBridgeStatus,
     ) -> Self {
         self.companion_bridge_status = status;
-        if status.is_active() {
-            self.foreground_window_capture = true;
-        }
+        // Active bridge status only reflects D-Bus reachability; foreground token capture
+        // remains unavailable on this backend regardless of bridge status.
         self
     }
 
@@ -1302,7 +1302,10 @@ mod tests {
             PlatformCapabilities::linux_wayland(true, ClipboardWatchMode::WaylandGnomeShellBridge)
                 .with_companion_bridge_status(DesktopCompanionBridgeStatus::Active);
         assert_eq!(bridged.clipboard_watch_state(), CapabilityState::Supported);
-        assert!(bridged.foreground_window_capture);
+        assert!(
+            !bridged.foreground_window_capture,
+            "GNOME companion bridge cannot capture foreground tokens; flag must stay honest"
+        );
         assert!(bridged.confidential_marker_probe);
         assert!(bridged.shows_companion_bridge_card());
 

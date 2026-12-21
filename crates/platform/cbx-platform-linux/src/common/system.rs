@@ -1203,7 +1203,9 @@ mod tests {
             ClipboardWatchMode::WaylandGnomeShellBridge
         );
         assert_eq!(active.clipboard_watch_state(), CapabilityState::Supported);
-        assert!(active.foreground_window_capture);
+        // Companion bridge observes active-window metadata but cannot capture opaque tokens or
+        // restore foreground focus; the capability must not claim foreground_window_capture.
+        assert!(!active.foreground_window_capture);
         assert!(active.portal_clipboard);
         assert_eq!(
             active.companion_bridge_status,

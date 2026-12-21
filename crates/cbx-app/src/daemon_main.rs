@@ -102,6 +102,7 @@ fn main() -> ExitCode {
     let instance_guard = match launch::acquire_or_wake(&platform, toggle_requested, paste_slot) {
         launch::SingleInstanceAttempt::Acquired(guard) => guard,
         launch::SingleInstanceAttempt::SignaledExisting => return ExitCode::SUCCESS,
+        launch::SingleInstanceAttempt::LockFailed => return ExitCode::FAILURE,
         launch::SingleInstanceAttempt::SignalFailed(err) => {
             let _ = writeln!(
                 std::io::stderr(),

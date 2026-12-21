@@ -867,8 +867,7 @@ mod win_native {
                         if worker_stop.load(Ordering::Acquire) {
                             break;
                         }
-                        let observed_seq = sequence_number();
-                        let outcome = processor.process_change(
+                        let (outcome, read_seq) = processor.process_change_tracked(
                             WIN32_COALESCE_DELAY_MS,
                             |check_conf, app_name, app_id| {
                                 probe_transaction_with_optional_hwnd(
@@ -880,7 +879,9 @@ mod win_native {
                                 )
                             },
                         );
-                        seq_tracker.record_outcome(observed_seq, sequence_number(), outcome);
+                        // Settle on the exact sequence the processor actually read; any newer value
+                        // observed around the call was not consumed and stays unsettled.
+                        seq_tracker.record_outcome(read_seq, read_seq, outcome);
                     } else if msg.message == WM_TIMER && msg.wParam.0 == WIN32_SEQ_WATCHDOG_TIMER_ID
                     {
                         let observed_seq = sequence_number();
@@ -890,8 +891,9 @@ mod win_native {
                                 settled_seq = ?seq_tracker.settled_seq(),
                                 "Win32 sequence watchdog detected unsettled clipboard sequence"
                             );
-                            let outcome =
-                                processor.process_change(0, |check_conf, app_name, app_id| {
+                            let (outcome, read_seq) = processor.process_change_tracked(
+                                0,
+                                |check_conf, app_name, app_id| {
                                     probe_transaction_with_optional_hwnd(
                                         Some(hwnd),
                                         check_conf,
@@ -899,8 +901,9 @@ mod win_native {
                                         app_name,
                                         app_id,
                                     )
-                                });
-                            seq_tracker.record_outcome(observed_seq, sequence_number(), outcome);
+                                },
+                            );
+                            seq_tracker.record_outcome(read_seq, read_seq, outcome);
                         }
                     } else {
                         // SAFETY: Standard Win32 message translation and dispatch for `msg_win`.
