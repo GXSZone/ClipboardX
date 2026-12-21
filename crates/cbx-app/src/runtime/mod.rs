@@ -2,6 +2,7 @@
 //! wait-free [`RenderSnapshot`] read handle, OS capability bundle, global hotkeys, system tray,
 //! OCR plugins, background self-updater, and dual-layer GPU image LRU caches.
 
+mod components;
 pub mod config_persister;
 pub(crate) mod external_editor;
 pub(crate) mod host_client;
@@ -15,7 +16,7 @@ mod update_worker;
 mod worker_supervisor;
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -24,8 +25,8 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use cbx_engine::{
-    AppPaths, ConfigStore, CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP, DataDirSource,
-    EngineCommand, EngineWakeup, RenderSnapshot, SnapshotReadHandle,
+    AppPaths, ConfigStore, CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP, EngineCommand,
+    EngineWakeup, RenderSnapshot, SnapshotReadHandle,
 };
 use cbx_model::{
     AppConfig, ClipItemId, ClipboardXError, ForegroundWindowToken, HotkeyEventKind,
@@ -48,6 +49,7 @@ pub use crate::daemon::shared::{request_relaunch_on_exit, take_relaunch_request_
 use crate::daemon::worker_bridge::{WorkerIpcClient, WorkerPushEvent};
 use crate::image_registry::ImageCacheState;
 
+use self::components::RuntimePaths;
 use self::config_persister::{
     ConfigPersister, PENDING_TOAST_TTL, push_toast_to_slot, take_fresh_toast_from_slot,
 };
@@ -209,14 +211,7 @@ impl Drop for ModalDialogGuard {
 /// Shared application runtime coordinating [`CoreEngineActor`], wait-free [`RenderSnapshot`]
 /// reads, cross-platform [`PlatformBundle`] services, and UI-thread GPU image caches.
 pub struct AppRuntime {
-    pub(super) data_dir: PathBuf,
-    pub(super) bootstrap_dir: PathBuf,
-    pub(super) data_dir_source: DataDirSource,
-    history_db_path: PathBuf,
-    vault_db_path: PathBuf,
-    blobs_dir: PathBuf,
-    thumbs_dir: PathBuf,
-    updates_dir: PathBuf,
+    pub(crate) paths: RuntimePaths,
     config_persister: ConfigPersister,
     pub config: Arc<ArcSwap<AppConfig>>,
     pub(super) config_write_lock: Arc<Mutex<()>>,
@@ -344,7 +339,7 @@ impl AppRuntime {
 
     /// Initializes a deterministic, fully encrypted isolated runtime for headless GPUI UI tests.
     #[cfg(test)]
-    pub fn new_for_headless_ui_test(root: PathBuf) -> Result<Rc<Self>, ClipboardXError> {
+    pub fn new_for_headless_ui_test(root: std::path::PathBuf) -> Result<Rc<Self>, ClipboardXError> {
         Self::new_for_headless_ui_test_with_paths(AppPaths::from_root(root))
     }
 
@@ -596,7 +591,6 @@ impl AppRuntime {
         let last_webdav_sync_status = Arc::new(Mutex::new(cbx_sync::load_webdav_sync_status(
             &paths.data_dir,
         )));
-        let updates_dir = paths.updates_dir.clone();
         let confidential_scrubber = ConfidentialClipboardScrubber::new();
 
         let wakeup_guard = if start_background_workers {
@@ -674,16 +668,9 @@ impl AppRuntime {
             }),
         };
 
-        let thumbs_dir = paths.data_dir.join("thumbs");
+        let runtime_paths = RuntimePaths::from_app_paths(&paths);
         let runtime = Rc::new(Self {
-            data_dir: paths.data_dir,
-            bootstrap_dir: paths.bootstrap_dir,
-            data_dir_source: paths.source,
-            history_db_path: paths.history_db_path,
-            vault_db_path: paths.vault_db_path,
-            blobs_dir: paths.blobs_dir,
-            thumbs_dir,
-            updates_dir,
+            paths: runtime_paths,
             config_persister,
             config: shared_config,
             config_write_lock: Arc::new(Mutex::new(())),
@@ -1071,7 +1058,7 @@ impl AppRuntime {
         }
         self.capture_gate.update_from_config(&snapshot);
         self.platform
-            .sync_user_app_paste_rules(&self.data_dir, &snapshot.portable.app_paste_rules);
+            .sync_user_app_paste_rules(&self.paths.data_dir, &snapshot.portable.app_paste_rules);
         let _ = self.engine.update_config(snapshot.clone());
         self.notify_ui(UiEvent::ConfigUpdated);
 

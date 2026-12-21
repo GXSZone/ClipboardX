@@ -576,7 +576,7 @@ mod tests {
             platform: Arc::clone(&rt.platform),
             engine: rt.engine.clone(),
             config: Arc::clone(&rt.config),
-            data_dir: rt.data_dir.clone(),
+            data_dir: rt.paths.data_dir.clone(),
             sync_credentials: rt.sync_credentials.clone(),
             sync_in_flight_depth: Arc::clone(&rt.sync_in_flight_depth),
             last_sync_status: Arc::clone(&rt.last_webdav_sync_status),

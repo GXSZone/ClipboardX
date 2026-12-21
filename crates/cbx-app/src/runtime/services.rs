@@ -147,7 +147,7 @@ fn sqlite_bundle_bytes(db_path: &Path) -> u64 {
 impl AppRuntime {
     /// Default directory under user data directory for `.cbx` offline backup dialogs.
     pub fn backup_dir(&self) -> PathBuf {
-        let dir = self.data_dir.join("backups");
+        let dir = self.paths.data_dir.join("backups");
         let _ = std::fs::create_dir_all(&dir);
         dir
     }
@@ -155,10 +155,10 @@ impl AppRuntime {
     /// Computes real local disk usage across databases (including active WAL/SHM sidecars),
     /// CAS blobs, and thumbnails.
     pub fn storage_breakdown(&self) -> StorageBreakdown {
-        let db_bytes = sqlite_bundle_bytes(&self.history_db_path)
-            .saturating_add(sqlite_bundle_bytes(&self.vault_db_path));
-        let all_blobs = dir_size(&self.blobs_dir);
-        let legacy_thumbs = dir_size(&self.thumbs_dir);
+        let db_bytes = sqlite_bundle_bytes(&self.paths.history_db_path)
+            .saturating_add(sqlite_bundle_bytes(&self.paths.vault_db_path));
+        let all_blobs = dir_size(&self.paths.blobs_dir);
+        let legacy_thumbs = dir_size(&self.paths.thumbs_dir);
         let cas_thumbs = self.engine.cas_thumb_bytes();
         let thumbs_bytes = legacy_thumbs.saturating_add(cas_thumbs.min(all_blobs));
         let blobs_bytes = all_blobs.saturating_sub(cas_thumbs);
@@ -178,33 +178,33 @@ impl AppRuntime {
     }
 
     pub fn data_dir(&self) -> &Path {
-        &self.data_dir
+        &self.paths.data_dir
     }
 
     pub fn updates_dir(&self) -> &Path {
-        &self.updates_dir
+        &self.paths.updates_dir
     }
 
     pub fn bootstrap_dir(&self) -> &Path {
-        &self.bootstrap_dir
+        &self.paths.bootstrap_dir
     }
 
     pub fn data_dir_source(&self) -> DataDirSource {
-        self.data_dir_source
+        self.paths.data_dir_source
     }
 
     /// Reconstructs an [`AppPaths`] snapshot reflecting the active runtime paths and provenance.
     pub fn app_paths_snapshot(&self) -> AppPaths {
         AppPaths::from_root_with_meta(
-            self.data_dir.clone(),
-            self.bootstrap_dir.clone(),
-            self.data_dir_source,
+            self.paths.data_dir.clone(),
+            self.paths.bootstrap_dir.clone(),
+            self.paths.data_dir_source,
         )
     }
 
     /// Directory holding rolling daily and crash diagnostic logs under the active data root.
     pub fn logs_dir(&self) -> PathBuf {
-        self.data_dir.join("logs")
+        self.paths.data_dir.join("logs")
     }
 
     /// Builds a privacy-redacted Markdown JSON diagnostic report including live hotkey issues.
@@ -243,7 +243,7 @@ impl AppRuntime {
         &self,
         plan: &PlannedStorageSwitch,
     ) -> Result<(), ClipboardXError> {
-        stage_pending_storage_switch(&self.bootstrap_dir, plan)?;
+        stage_pending_storage_switch(&self.paths.bootstrap_dir, plan)?;
         if let Err(err) = self.host.request_relaunch() {
             let msg = err.to_string();
             tracing::warn!(error = %msg, "storage switch relaunch request was not confirmed");
@@ -399,10 +399,10 @@ impl AppRuntime {
 
     /// Consumes any one-shot startup migration outcome and enqueues a localized UI Toast.
     pub fn emit_startup_migration_toast_if_any(&self) {
-        if self.data_dir_source.is_externally_locked() {
+        if self.paths.data_dir_source.is_externally_locked() {
             return;
         }
-        let Some(notice) = take_last_migration_notice(&self.bootstrap_dir) else {
+        let Some(notice) = take_last_migration_notice(&self.paths.bootstrap_dir) else {
             return;
         };
         let path_str = notice.target_dir.display().to_string();
@@ -743,7 +743,7 @@ impl AppRuntime {
     /// credentials or disabling sync).
     pub fn invalidate_webdav_sync_caches(&self) {
         self.engine.invalidate_sync_session_cache();
-        cbx_sync::clear_persisted_sync_cache(&self.data_dir);
+        cbx_sync::clear_persisted_sync_cache(&self.paths.data_dir);
         let _ = self.sync_credentials.update_cached_derived_key(None);
         self.notify_sync_config_changed();
     }
@@ -751,7 +751,7 @@ impl AppRuntime {
     /// Loads the latest persisted cross-process WebDAV sync status summary from `data_dir` and
     /// refreshes the in-memory UI snapshot cache.
     pub fn load_last_webdav_sync_status(&self) -> Option<cbx_sync::WebDavSyncStatusRecord> {
-        let loaded = cbx_sync::load_webdav_sync_status(&self.data_dir);
+        let loaded = cbx_sync::load_webdav_sync_status(&self.paths.data_dir);
         if let Ok(mut slot) = self.last_webdav_sync_status.lock() {
             *slot = loaded.clone();
         }
@@ -792,7 +792,7 @@ impl AppRuntime {
             .ok()
             .and_then(|g| g.clone());
         let outcome = cbx_sync::persist_webdav_sync_outcome(
-            &self.data_dir,
+            &self.paths.data_dir,
             prev.as_ref(),
             now_ms,
             cbx_sync::WebDavSyncTrigger::Manual,
@@ -840,14 +840,14 @@ impl AppRuntime {
         self.notify_ui(UiEvent::UpdateStateChanged);
 
         let engine = self.engine.clone();
-        let data_dir = self.data_dir.clone();
+        let data_dir = self.paths.data_dir.clone();
         let creds_store = self.sync_credentials.clone();
         let last_status_slot = Arc::clone(&self.last_webdav_sync_status);
         let auto_sync_worker = self.auto_sync_worker.clone();
         let sink = self.event_sink();
 
         let last_status_on_err = Arc::clone(&self.last_webdav_sync_status);
-        let data_dir_on_err = self.data_dir.clone();
+        let data_dir_on_err = self.paths.data_dir.clone();
         let sink_on_err = self.event_sink();
 
         if let Err(err) = std::thread::Builder::new()
@@ -1024,7 +1024,7 @@ impl AppRuntime {
         if let Ok(mut s) = self.update_status.lock() {
             *s = UpdateStatus::Idle;
         }
-        cbx_updater::clear_staged_update_protection(&self.updates_dir);
+        cbx_updater::clear_staged_update_protection(&self.paths.updates_dir);
         self.update_banner_dismissed.store(true, Ordering::Release);
         self.notify_ui(UiEvent::UpdateStateChanged);
     }
@@ -1073,7 +1073,7 @@ impl AppRuntime {
                 candidate = %info.version,
                 "refusing to download stale or older update release"
             );
-            super::save_or_clear_pending_update(&self.data_dir, None);
+            super::save_or_clear_pending_update(&self.paths.data_dir, None);
             if let Ok(mut s) = self.update_status.lock() {
                 *s = UpdateStatus::UpToDate;
             }
@@ -1098,7 +1098,7 @@ impl AppRuntime {
 
         spawn_update_download(
             info,
-            self.updates_dir.clone(),
+            self.paths.updates_dir.clone(),
             Arc::clone(&self.update_status),
             self.ui_tx.clone(),
             Arc::clone(&self.ui_wakeup),
@@ -1111,8 +1111,8 @@ impl AppRuntime {
             _ => return Ok(UpdateApplyOutcome::NoStagedUpdateReady),
         };
         if !cbx_updater::is_newer_semver(env!("CARGO_PKG_VERSION"), &version) {
-            super::save_or_clear_pending_update(&self.data_dir, None);
-            cbx_updater::clear_staged_update_protection(&self.updates_dir);
+            super::save_or_clear_pending_update(&self.paths.data_dir, None);
+            cbx_updater::clear_staged_update_protection(&self.paths.updates_dir);
             if let Ok(mut s) = self.update_status.lock() {
                 *s = UpdateStatus::UpToDate;
             }
@@ -1124,12 +1124,12 @@ impl AppRuntime {
         let staged = staged.with_locale(locale);
         match cbx_updater::apply_staged_update(
             staged,
-            &self.data_dir,
+            &self.paths.data_dir,
             self.platform.system.as_ref(),
         ) {
             Ok(outcome) => {
-                super::save_or_clear_pending_update(&self.data_dir, None);
-                cbx_updater::clear_staged_update_protection(&self.updates_dir);
+                super::save_or_clear_pending_update(&self.paths.data_dir, None);
+                cbx_updater::clear_staged_update_protection(&self.paths.updates_dir);
                 if matches!(
                     outcome,
                     UpdateApplyOutcome::SwappedPendingExitRelaunch { .. }
@@ -1318,7 +1318,7 @@ impl AppRuntime {
         self.sync_tray_labels();
         self.capture_gate.update_from_config(previous);
         self.platform
-            .sync_user_app_paste_rules(&self.data_dir, &previous.portable.app_paste_rules);
+            .sync_user_app_paste_rules(&self.paths.data_dir, &previous.portable.app_paste_rules);
         let _ = self.engine.update_config(previous.clone());
         if snapshot.local.active_ocr_plugin != previous.local.active_ocr_plugin {
             self.ocr_worker.release_warm_worker();

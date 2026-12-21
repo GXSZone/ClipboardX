@@ -1125,7 +1125,7 @@ fn counterexample_transient_full_blob_failure_does_not_poison_full_image_cache(
         "640x480 PNG should generate a distinct thumbnail blob"
     );
 
-    let blobs_dir = runtime.data_dir.join("blobs");
+    let blobs_dir = runtime.paths.data_dir.join("blobs");
     let primary_blob_path = blobs_dir
         .join(&primary_hash[..2])
         .join(format!("{primary_hash}.blob"));

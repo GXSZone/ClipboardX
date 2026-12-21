@@ -241,7 +241,7 @@ impl AppRuntime {
                     &mut batch,
                     cfg.portable.dual_channel_image_paste,
                     effective_plain,
-                    &self.data_dir.join("paste_staging"),
+                    &self.paths.data_dir.join("paste_staging"),
                 );
                 write(&batch).map_err(ClipboardXError::from)
             })

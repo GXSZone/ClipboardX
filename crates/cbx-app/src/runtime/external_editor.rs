@@ -397,7 +397,7 @@ impl AppRuntime {
         let session_guard = ModalDialogGuard::acquire(Arc::clone(&self.external_editor_depth));
         let deps = ExternalEditorSessionDeps {
             engine: self.engine.clone(),
-            data_dir: self.data_dir.clone(),
+            data_dir: self.paths.data_dir.clone(),
             system: Arc::clone(&self.platform.system),
             configured_cmd: self.snapshot_config().local.external_editor_command.clone(),
             id,
@@ -817,7 +817,7 @@ mod tests {
         assert!(rt.has_active_external_editor());
         let deps = ExternalEditorSessionDeps {
             engine: rt.engine.clone(),
-            data_dir: rt.data_dir.clone(),
+            data_dir: rt.paths.data_dir.clone(),
             system: Arc::clone(&rt.platform.system),
             configured_cmd: String::new(),
             id: ClipItemId(1),

@@ -323,7 +323,7 @@ impl AppRuntime {
             &mut batch,
             cfg.portable.dual_channel_image_paste,
             effective_plain,
-            &self.data_dir.join("paste_staging"),
+            &self.paths.data_dir.join("paste_staging"),
         );
         self.write_clipboard_batch_checked(&batch)?;
 
@@ -463,7 +463,7 @@ impl AppRuntime {
             &self.platform,
             self.host.paste_executor(),
             &cfg,
-            &self.data_dir.join("paste_staging"),
+            &self.paths.data_dir.join("paste_staging"),
             slot,
             target_override,
             || self.notify_ui(UiEvent::HistoryUpdated),
