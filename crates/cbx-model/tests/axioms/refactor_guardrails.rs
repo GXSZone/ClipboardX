@@ -140,13 +140,17 @@ impl StorageError {
 // A2: facade crates must not add new glob re-exports in their lib.rs
 // ---------------------------------------------------------------------------
 
-/// Registered glob re-export baseline per crate root (`lib.rs`). These counts may only shrink as
-/// modules move to explicit export lists or namespaced re-exports.
+/// Registered glob re-export baseline per crate root (`lib.rs`). All three facade roots now use
+/// explicit export lists, so the baseline is zero and any new glob is rejected.
 const GLOB_REEXPORT_BASELINE: &[(&str, usize)] = &[
-    ("crates/cbx-model/src/lib.rs", 20),
-    ("crates/cbx-shell-fsm/src/lib.rs", 9),
-    ("crates/platform/cbx-platform-shared/src/lib.rs", 11),
+    ("crates/cbx-model/src/lib.rs", 0),
+    ("crates/cbx-shell-fsm/src/lib.rs", 0),
+    ("crates/platform/cbx-platform-shared/src/lib.rs", 0),
 ];
+
+/// Facade crates whose production sources must not use glob re-exports anywhere (module-level
+/// `pub use ...::*;` included). Explicit export lists keep every public name reviewable.
+const GLOB_FREE_CRATES: &[&str] = &["cbx-model", "cbx-shell-fsm", "platform/cbx-platform-shared"];
 
 /// Returns the module paths of `pub use <path>::*;` glob re-exports found in comment/string-stripped
 /// source. Accepts `pub use`, multi-segment paths, and `self::` prefixes.
@@ -182,6 +186,39 @@ fn facade_lib_roots_forbid_new_glob_reexports() {
             baseline
         );
     }
+}
+#[test]
+fn facade_crates_forbid_glob_reexports_in_any_production_module() {
+    let root = workspace_root();
+    let mut violations = Vec::new();
+    for krate in GLOB_FREE_CRATES {
+        let mut files = Vec::new();
+        collect_rs_files(&root.join("crates").join(krate).join("src"), &mut files);
+        for file in files {
+            let rel = file
+                .strip_prefix(&root)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel.contains("/tests/")
+                || rel.ends_with("_tests.rs")
+                || rel.ends_with("tests.rs")
+                || rel.ends_with("test_hooks.rs")
+            {
+                continue;
+            }
+            let raw = fs::read_to_string(&file).unwrap_or_default();
+            let stripped = strip_production_code(&raw);
+            for glob in glob_reexport_paths(&stripped) {
+                violations.push(format!("{rel}: pub use {glob}::*;"));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "facade crates must use explicit re-export lists instead of globs:\n{}",
+        violations.join("\n")
+    );
 }
 
 #[test]

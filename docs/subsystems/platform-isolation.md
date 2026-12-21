@@ -8,7 +8,7 @@
 ## 1. 三层同异分离与唯一事实来源
 
 1. **领域模型层（`crates/cbx-model`）**
-   - `#![forbid(unsafe_code)]`，零内部依赖。
+   - `#![forbid(unsafe_code)]`，零内部依赖。门面 `lib.rs` 只使用显式导出清单（禁止 `pub use <module>::*;` 通配重导出，模块级同样禁止）；`cbx-shell-fsm` 与 `cbx-platform-shared` 门面遵循同一规则，由 `tests/axioms/refactor_guardrails.rs` 的 A2 公理强制（基线 0）。
    - 唯一定义 `ClipRowMeta` / `ColdClipDetail`、`ClipboardSensitivity` / `ClipboardWriteBatch`、`VaultRowMeta` / `VaultSecretDetail`、`FilterTab`、`SmartSubtype`、`SettingsTab`、`ShortcutAction`、`SoundCue`、`ThemeTokens`、`ThemeSignature`、`AppConfig`、`PlatformCapabilities`、`CapabilityState`、`HoverPopupSurfaceStrategy`、`SecretStorePolicy`、`SelfUpdateStrategy`、`CocoaMultiDisplaySpace`、进程级 `global_window_roles()`、`wayland_window_app_id()`、`TrayMenuAction` 与领域错误。
    - 领域错误（`crates/cbx-model/src/error.rs`）：所有带诊断信息的错误变体统一携带 `ErrorDetail`（稳定 `ErrorCode` 分类 + 人类可读消息，`Display` 仅输出消息以保持日志/UI 文案兼容），并提供 `StorageError::database/not_found/...`、`PlatformError::clipboard/window/...`、`OcrError::inference/...`、`ArchiveError::io/...`、`UpdaterError::network/install`、`ClipboardXError::config/validation` 等构造辅助函数与 `code()` 分类访问器；禁止再新增裸 `String` 载荷变体（由 `tests/axioms/refactor_guardrails.rs` 的 A1 公理强制）。
    - `tests/architecture_axioms.rs` 作为全仓编译与测试期架构护栏。

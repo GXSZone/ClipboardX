@@ -4,7 +4,14 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-pub use crate::popup_geometry::*;
+pub use crate::popup_geometry::{
+    PopupPositionInput, ResolvedPopupPlacement, TargetMonitorInput, clamp_height_to_work_area,
+    clamp_remembered_origin_to_online_monitors, compute_drawer_expand_origin,
+    compute_initial_popup_logical_rect, compute_initial_tray_menu_logical_rect,
+    compute_initial_tray_menu_logical_rect_scaled, compute_logical_hover_popup_rect,
+    compute_popup_visual_origin, compute_slim_collapse_target, estimate_display_scale_factor,
+    resolve_popup_physical_placement, resolve_popup_target_work_area, tray_menu_scaled_size,
+};
 use cbx_model::work_span_bounds;
 
 /// Logical width of the vertical idle mini-capsule docked along left or right screen edges.
