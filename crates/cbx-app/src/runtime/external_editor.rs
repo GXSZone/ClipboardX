@@ -401,9 +401,9 @@ impl AppRuntime {
             system: Arc::clone(&self.platform.system),
             configured_cmd: self.snapshot_config().local.external_editor_command.clone(),
             id,
-            toast_slot: Arc::clone(&self.pending_toast),
-            ui_tx: self.ui_tx.clone(),
-            ui_wakeup: Arc::clone(&self.ui_wakeup),
+            toast_slot: Arc::clone(&self.ui.pending_toast),
+            ui_tx: self.ui.ui_tx.clone(),
+            ui_wakeup: Arc::clone(&self.ui.ui_wakeup),
             _session_guard: session_guard,
         };
         let _ = spawn_external_editor_session_with(deps, |task| {
@@ -672,9 +672,9 @@ mod tests {
             system: Arc::clone(&rt.platform.system),
             configured_cmd: stub_cmd,
             id: item_id,
-            toast_slot: Arc::clone(&rt.pending_toast),
-            ui_tx: rt.ui_tx.clone(),
-            ui_wakeup: Arc::clone(&rt.ui_wakeup),
+            toast_slot: Arc::clone(&rt.ui.pending_toast),
+            ui_tx: rt.ui.ui_tx.clone(),
+            ui_wakeup: Arc::clone(&rt.ui.ui_wakeup),
             _session_guard: session_guard,
         });
         assert!(!rt.has_active_external_editor());
@@ -821,9 +821,9 @@ mod tests {
             system: Arc::clone(&rt.platform.system),
             configured_cmd: String::new(),
             id: ClipItemId(1),
-            toast_slot: Arc::clone(&rt.pending_toast),
+            toast_slot: Arc::clone(&rt.ui.pending_toast),
             ui_tx,
-            ui_wakeup: Arc::clone(&rt.ui_wakeup),
+            ui_wakeup: Arc::clone(&rt.ui.ui_wakeup),
             _session_guard: session_guard,
         };
 

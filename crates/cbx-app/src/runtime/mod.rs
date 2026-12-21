@@ -19,7 +19,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -49,7 +49,7 @@ pub use crate::daemon::shared::{request_relaunch_on_exit, take_relaunch_request_
 use crate::daemon::worker_bridge::{WorkerIpcClient, WorkerPushEvent};
 use crate::image_registry::ImageCacheState;
 
-use self::components::RuntimePaths;
+use self::components::{RuntimePaths, RuntimeUiBridge};
 use self::config_persister::{
     ConfigPersister, PENDING_TOAST_TTL, push_toast_to_slot, take_fresh_toast_from_slot,
 };
@@ -247,11 +247,7 @@ pub struct AppRuntime {
     _watcher: Mutex<Option<Box<dyn ClipboardWatchSubscription>>>,
     _wakeup_guard: Option<Box<dyn Send>>,
     _shutdown_hook_guard: ShutdownHookGuard,
-    ui_rx: Mutex<Receiver<UiEvent>>,
-    pub(super) ui_tx: Sender<UiEvent>,
-    pub(super) ui_wakeup: UiWakeupSlot,
-    pub(super) pending_toast: PendingToastSlot,
-    pub(super) pending_auto_paste: Mutex<Option<(Option<ForegroundWindowToken>, &'static str)>>,
+    pub(crate) ui: RuntimeUiBridge,
     pub(super) paste_queue: Arc<Mutex<SequentialPasteQueue>>,
     pub(crate) host: Arc<dyn HostClient>,
     pub(super) worker_ready_sent: AtomicBool,
@@ -705,11 +701,13 @@ impl AppRuntime {
             _watcher: Mutex::new(watcher),
             _wakeup_guard: wakeup_guard,
             _shutdown_hook_guard: shutdown_hook_guard,
-            ui_rx: Mutex::new(ui_rx),
-            ui_tx,
-            ui_wakeup,
-            pending_toast,
-            pending_auto_paste: Mutex::new(None),
+            ui: RuntimeUiBridge {
+                ui_rx: Mutex::new(ui_rx),
+                ui_tx,
+                ui_wakeup,
+                pending_toast,
+                pending_auto_paste: Mutex::new(None),
+            },
             paste_queue,
             host,
             worker_ready_sent: AtomicBool::new(false),
@@ -731,9 +729,9 @@ impl AppRuntime {
     }
     fn build_hotkey_issue_callback(&self) -> HotkeyRegistrationIssueCallback {
         let sink = Arc::clone(&self.last_hotkey_issue);
-        let toast_slot = Arc::clone(&self.pending_toast);
-        let ui_tx = self.ui_tx.clone();
-        let wakeup = Arc::clone(&self.ui_wakeup);
+        let toast_slot = Arc::clone(&self.ui.pending_toast);
+        let ui_tx = self.ui.ui_tx.clone();
+        let wakeup = Arc::clone(&self.ui.ui_wakeup);
         Arc::new(move |issue| {
             tracing::warn!(
                 slot = ?issue.slot,
@@ -783,7 +781,7 @@ impl AppRuntime {
             required_slot,
             self.build_hotkey_issue_callback(),
         )?;
-        let wakeup = Arc::clone(&self.ui_wakeup);
+        let wakeup = Arc::clone(&self.ui.ui_wakeup);
         let _ = sub.set_wakeup_callback(Arc::new(move || {
             trigger_ui_wakeup(&wakeup);
         }));
@@ -805,9 +803,9 @@ impl AppRuntime {
             }
             let input = Arc::clone(&self.platform.input);
             let issue_cb = self.build_hotkey_issue_callback();
-            let ui_tx = self.ui_tx.clone();
-            let wakeup = Arc::clone(&self.ui_wakeup);
-            let wakeup_on_event = Arc::clone(&self.ui_wakeup);
+            let ui_tx = self.ui.ui_tx.clone();
+            let wakeup = Arc::clone(&self.ui.ui_wakeup);
+            let wakeup_on_event = Arc::clone(&self.ui.ui_wakeup);
             let proxy = WorkerOwnedHotkeySubscription::spawn(
                 move || input.register_global_hotkeys(&slots, None, issue_cb),
                 move || {
@@ -934,28 +932,28 @@ impl AppRuntime {
     /// Enqueues a transient user-facing Toast notification and wakes the UI loop immediately.
     pub fn push_toast(&self, message: impl Into<String>) {
         push_toast_to_slot(
-            &self.pending_toast,
-            &self.ui_tx,
-            &self.ui_wakeup,
+            &self.ui.pending_toast,
+            &self.ui.ui_tx,
+            &self.ui.ui_wakeup,
             message.into(),
         );
     }
 
     /// Takes the latest queued Toast message if it has not expired past [`PENDING_TOAST_TTL`].
     pub fn take_pending_toast(&self) -> Option<String> {
-        take_fresh_toast_from_slot(&self.pending_toast, Instant::now(), PENDING_TOAST_TTL)
+        take_fresh_toast_from_slot(&self.ui.pending_toast, Instant::now(), PENDING_TOAST_TTL)
     }
 
     /// Installs a thread-safe wakeup callback invoked whenever background threads enqueue a `UiEvent`.
     pub fn set_ui_wakeup(&self, cb: Arc<dyn Fn() + Send + Sync>) {
-        if let Ok(mut slot) = self.ui_wakeup.lock() {
+        if let Ok(mut slot) = self.ui.ui_wakeup.lock() {
             *slot = Some(cb);
         }
     }
 
     pub fn notify_ui(&self, ev: UiEvent) {
-        let _ = self.ui_tx.send(ev);
-        trigger_ui_wakeup(&self.ui_wakeup);
+        let _ = self.ui.ui_tx.send(ev);
+        trigger_ui_wakeup(&self.ui.ui_wakeup);
     }
 
     /// Asks the single-writer engine actor to shrink non-essential hot-index and SQLite heap
@@ -970,7 +968,7 @@ impl AppRuntime {
 
     pub fn drain_ui_events(&self) -> Vec<UiEvent> {
         let mut events = Vec::new();
-        if let Ok(rx) = self.ui_rx.lock() {
+        if let Ok(rx) = self.ui.ui_rx.lock() {
             while let Ok(ev) = rx.try_recv() {
                 events.push(ev);
             }

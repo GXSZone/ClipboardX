@@ -3,8 +3,13 @@
 //! narrow ports can expose just the capabilities a view needs.
 
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, Sender};
 
 use cbx_engine::DataDirSource;
+use cbx_model::ForegroundWindowToken;
+
+use super::{PendingToastSlot, UiEvent, UiWakeupSlot};
 
 /// Filesystem layout owned by a running [`crate::runtime::AppRuntime`]: active data root,
 /// bootstrap root, provenance, database/CAS locations and staging directories.
@@ -34,4 +39,14 @@ impl RuntimePaths {
             updates_dir: paths.updates_dir.clone(),
         }
     }
+}
+
+/// UI event bridge owned by [`crate::runtime::AppRuntime`]: the bounded UI event channel, the
+/// pending toast slot, the wakeup callback slot and the deferred auto-paste request.
+pub(crate) struct RuntimeUiBridge {
+    pub(crate) ui_rx: Mutex<Receiver<UiEvent>>,
+    pub(crate) ui_tx: Sender<UiEvent>,
+    pub(crate) ui_wakeup: UiWakeupSlot,
+    pub(crate) pending_toast: PendingToastSlot,
+    pub(crate) pending_auto_paste: Mutex<Option<(Option<ForegroundWindowToken>, &'static str)>>,
 }

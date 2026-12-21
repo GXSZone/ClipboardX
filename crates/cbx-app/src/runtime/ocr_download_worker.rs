@@ -173,7 +173,7 @@ mod tests {
                 config_persister: rt.config_persister.clone(),
                 host: Arc::clone(&rt.host),
                 ui_tx,
-                ui_wakeup: Arc::clone(&rt.ui_wakeup),
+                ui_wakeup: Arc::clone(&rt.ui.ui_wakeup),
             },
             |_task| {
                 Err(std::io::Error::new(

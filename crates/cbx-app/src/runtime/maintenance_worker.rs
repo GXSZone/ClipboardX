@@ -474,7 +474,7 @@ mod tests {
             has_native_wakeup_listener: true,
             writes_since_prune: Arc::new(AtomicUsize::new(0)),
             ui_tx,
-            ui_wakeup: Arc::clone(&rt.ui_wakeup),
+            ui_wakeup: Arc::clone(&rt.ui.ui_wakeup),
             self_notify: ActorWeakSender::default(),
         };
 
@@ -539,7 +539,7 @@ mod tests {
             has_native_wakeup_listener: true,
             writes_since_prune: Arc::new(AtomicUsize::new(0)),
             ui_tx,
-            ui_wakeup: Arc::clone(&rt.ui_wakeup),
+            ui_wakeup: Arc::clone(&rt.ui.ui_wakeup),
             self_notify: ActorWeakSender::default(),
         };
 
@@ -601,7 +601,7 @@ mod tests {
             has_native_wakeup_listener: true,
             writes_since_prune: Arc::new(AtomicUsize::new(0)),
             ui_tx,
-            ui_wakeup: Arc::clone(&rt.ui_wakeup),
+            ui_wakeup: Arc::clone(&rt.ui.ui_wakeup),
             self_notify: ActorWeakSender::default(),
         };
 

@@ -219,6 +219,7 @@ impl AppRuntime {
     /// serial [`PasteExecutor`] after the UI thread has hidden the panel and restored focus.
     pub fn dispatch_pending_auto_paste(&self) {
         let pending = self
+            .ui
             .pending_auto_paste
             .lock()
             .ok()
@@ -231,7 +232,8 @@ impl AppRuntime {
     /// Returns `true` when Stage-2 synthetic auto-paste is currently queued.
     #[cfg(test)]
     pub(crate) fn test_has_pending_auto_paste(&self) -> bool {
-        self.pending_auto_paste
+        self.ui
+            .pending_auto_paste
             .lock()
             .ok()
             .is_some_and(|guard| guard.is_some())
@@ -412,7 +414,7 @@ impl AppRuntime {
             AutoPasteDispatch::SkipCopyOnly | AutoPasteDispatch::DegradeSilentUnsupported => {}
             AutoPasteDispatch::EnqueueVerifyAndPaste => {
                 let token = self.current_foreground_target();
-                if let Ok(mut guard) = self.pending_auto_paste.lock() {
+                if let Ok(mut guard) = self.ui.pending_auto_paste.lock() {
                     *guard = Some((token, label));
                 }
             }
@@ -423,7 +425,7 @@ impl AppRuntime {
                     .request_accessibility_permission_prompt()
                 {
                     let token = self.current_foreground_target();
-                    if let Ok(mut guard) = self.pending_auto_paste.lock() {
+                    if let Ok(mut guard) = self.ui.pending_auto_paste.lock() {
                         *guard = Some((token, label));
                     }
                 } else {

@@ -680,7 +680,7 @@ const UI_HOST_COUPLING_BASELINE: &[(&str, usize)] = &[
 ];
 
 /// Registered `AppRuntime` struct field count; must never grow.
-const APP_RUNTIME_FIELD_CAP: usize = 45;
+const APP_RUNTIME_FIELD_CAP: usize = 41;
 
 /// Returns violations for UI-layer `Rc<AppRuntime>` counts against the registered baseline.
 pub(crate) fn host_coupling_violations(

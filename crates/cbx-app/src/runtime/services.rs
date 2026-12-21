@@ -428,9 +428,9 @@ impl AppRuntime {
     /// Returns a cloneable `Send + Sync` sink for background worker threads to emit toasts and UI events.
     pub fn event_sink(&self) -> RuntimeEventSink {
         RuntimeEventSink {
-            pending_toast: Arc::clone(&self.pending_toast),
-            ui_tx: Arc::new(Mutex::new(self.ui_tx.clone())),
-            ui_wakeup: Arc::clone(&self.ui_wakeup),
+            pending_toast: Arc::clone(&self.ui.pending_toast),
+            ui_tx: Arc::new(Mutex::new(self.ui.ui_tx.clone())),
+            ui_wakeup: Arc::clone(&self.ui.ui_wakeup),
         }
     }
 
@@ -656,8 +656,8 @@ impl AppRuntime {
             engine: self.engine.clone(),
             config_persister: self.config_persister.clone(),
             host: Arc::clone(&self.host),
-            ui_tx: self.ui_tx.clone(),
-            ui_wakeup: Arc::clone(&self.ui_wakeup),
+            ui_tx: self.ui.ui_tx.clone(),
+            ui_wakeup: Arc::clone(&self.ui.ui_wakeup),
         });
     }
 
@@ -1042,8 +1042,8 @@ impl AppRuntime {
         spawn_manual_update_check(
             self.snapshot_config().local.update_channel,
             Arc::clone(&self.update_status),
-            self.ui_tx.clone(),
-            Arc::clone(&self.ui_wakeup),
+            self.ui.ui_tx.clone(),
+            Arc::clone(&self.ui.ui_wakeup),
         );
     }
 
@@ -1100,8 +1100,8 @@ impl AppRuntime {
             info,
             self.paths.updates_dir.clone(),
             Arc::clone(&self.update_status),
-            self.ui_tx.clone(),
-            Arc::clone(&self.ui_wakeup),
+            self.ui.ui_tx.clone(),
+            Arc::clone(&self.ui.ui_wakeup),
         );
     }
 

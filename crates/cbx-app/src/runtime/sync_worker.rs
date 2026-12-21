@@ -581,7 +581,7 @@ mod tests {
             sync_in_flight_depth: Arc::clone(&rt.sync_in_flight_depth),
             last_sync_status: Arc::clone(&rt.last_webdav_sync_status),
             ui_tx,
-            ui_wakeup: Arc::clone(&rt.ui_wakeup),
+            ui_wakeup: Arc::clone(&rt.ui.ui_wakeup),
         };
 
         let handle = AutoSyncWorkerHandle::new_unattached();
