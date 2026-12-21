@@ -105,23 +105,63 @@ where
         let _pool = AutoreleasePool::new();
         return Some(f());
     }
-    let mut jobs = main_thread_handoff_jobs()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    run_main_thread_handoff_bounded(timeout, f, |token| {
+        dispatch_main_async(token as *mut c_void, execute_main_thread_handoff_job);
+        super::daemon_host::wake_appkit_event_pump();
+    })
+}
+
+/// Core of [`run_on_main_thread_sync_bounded`] with the "post to the main queue" step injected so
+/// the job-table lock discipline is testable without a live AppKit run loop.
+///
+/// The job is published in the table under a short-lived lock that is released BEFORE the main
+/// thread can run the trampoline: the trampoline takes the same lock, so holding it while waiting
+/// would stall the main thread for the whole budget and make every handoff time out.
+fn run_main_thread_handoff_bounded<R, F>(
+    timeout: Duration,
+    f: F,
+    post_to_main: impl FnOnce(usize),
+) -> Option<R>
+where
+    R: Send + 'static,
+    F: FnOnce() -> R + Send + 'static,
+{
     let token = NEXT_MAIN_THREAD_HANDOFF_JOB_ID.fetch_add(1, Ordering::AcqRel);
     let result = super::objc_abi::run_main_queue_handoff_bounded(timeout, f, |job| {
+        let mut jobs = main_thread_handoff_jobs()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         jobs.insert(token, job);
-        dispatch_main_async(
-            token as *mut c_void,
-            execute_main_thread_handoff_job::<R, F>,
-        );
-        super::daemon_host::wake_appkit_event_pump();
+        drop(jobs);
+        post_to_main(token);
     });
-    jobs.remove(&token);
+    // When the main thread never ran the job, reclaim the table entry here. When it is running
+    // right now it removes the entry itself and this is a no-op.
+    if let Ok(mut jobs) = main_thread_handoff_jobs().lock() {
+        jobs.remove(&token);
+    }
     result
 }
 
-type MainThreadHandoffAny = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+/// Type-erased main-thread handoff job stored in the job table until the main queue runs it.
+trait MainThreadHandoffExecutable: Send + Sync {
+    fn execute_on_main_thread(&self);
+}
+
+impl<F, R> MainThreadHandoffExecutable for super::objc_abi::MainQueueHandoffJob<F, R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    fn execute_on_main_thread(&self) {
+        self.execute_on_main(|op| {
+            let _pool = AutoreleasePool::new();
+            op()
+        });
+    }
+}
+
+type MainThreadHandoffAny = std::sync::Arc<dyn MainThreadHandoffExecutable>;
 static MAIN_THREAD_HANDOFF_JOBS: std::sync::OnceLock<
     Mutex<std::collections::HashMap<usize, MainThreadHandoffAny>>,
 > = std::sync::OnceLock::new();
@@ -133,26 +173,16 @@ fn main_thread_handoff_jobs()
     MAIN_THREAD_HANDOFF_JOBS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
-unsafe extern "C" fn execute_main_thread_handoff_job<R, F>(raw_ctx: *mut c_void)
-where
-    R: Send + 'static,
-    F: FnOnce() -> R + Send + 'static,
-{
+unsafe extern "C" fn execute_main_thread_handoff_job(raw_ctx: *mut c_void) {
     let token = raw_ctx as usize;
     let job = main_thread_handoff_jobs()
         .lock()
         .ok()
-        .and_then(|mut jobs| jobs.remove(&token))
-        .and_then(|job| {
-            std::sync::Arc::downcast::<super::objc_abi::MainQueueHandoffJob<F, R>>(job).ok()
-        });
+        .and_then(|mut jobs| jobs.remove(&token));
     let Some(job) = job else {
         return;
     };
-    job.execute_on_main(|op| {
-        let _pool = AutoreleasePool::new();
-        op()
-    });
+    job.execute_on_main_thread();
 }
 
 pub(crate) const NS_NORMAL_WINDOW_LEVEL: isize = 0;
@@ -1221,3 +1251,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "appkit_handoff_tests.rs"]
+mod handoff_tests;

@@ -587,8 +587,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         // 1. Private capture directory is freshly created with 0o700 owner-only permissions.
-        let dir = super::cg_capture::create_private_capture_dir()
-            .expect("private capture dir must be created");
+        let created = super::cg_capture::create_private_capture_dir();
+        assert!(created.is_some(), "private capture dir must be created");
+        let dir = created.unwrap_or_else(std::env::temp_dir);
         let mode = std::fs::metadata(&dir)
             .map(|m| m.permissions().mode() & 0o777)
             .unwrap_or(0);
