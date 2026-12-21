@@ -915,9 +915,21 @@ impl RetentionRepo<'_> {
             }
         }
 
+        let _lifecycle_lease = self.0.blobs().lock_blob_lifecycle()?;
         let mut removed = 0usize;
         for (hash, path) in stale_disk_blobs {
-            if !live_refs.contains(&hash) && fs::remove_file(&path).is_ok() {
+            if live_refs.contains(&hash) {
+                // Committed reference exists; pending marker (if any) is no longer needed.
+                self.0
+                    .blobs()
+                    .mark_blobs_committed(std::slice::from_ref(&hash));
+                continue;
+            }
+            // Skip blobs that another process/thread staged but has not committed yet.
+            if self.0.blobs().is_blob_pending(&hash) {
+                continue;
+            }
+            if fs::remove_file(&path).is_ok() {
                 removed += 1;
             }
         }
@@ -946,6 +958,10 @@ impl HistoryStore {
         // Hold the connection lock across reference checks and blob removal so a concurrent
         // upsert on the same HistoryStore cannot re-reference a hash between check and unlink.
         let conn = self.lock_conn()?;
+        // Serialize against blob staging in other processes (UI worker vs thin daemon): writers
+        // publish a pending marker under this cross-process lease before writing the blob, so a
+        // blob that is on disk but not yet referenced by a committed row is never reclaimed.
+        let _lifecycle_lease = self.blobs().lock_blob_lifecycle()?;
         let mut stmt = conn
             .prepare_cached(GC_BLOB_REFERENCED_EXISTS_SQL)
             .map_err(|err| StorageError::Database(format!("gc ref prepare failed: {err}")))?;
@@ -954,7 +970,11 @@ impl HistoryStore {
             let referenced: bool = stmt
                 .query_row(params![hash.as_str()], |r| r.get(0))
                 .map_err(|err| StorageError::Database(format!("gc ref check failed: {err}")))?;
-            if !referenced {
+            if referenced {
+                // The staging writer committed its reference; clear its pending marker lazily.
+                self.blobs()
+                    .mark_blobs_committed(std::slice::from_ref(&hash));
+            } else if !self.blobs().is_blob_pending(&hash) {
                 dead.push(hash);
             }
         }

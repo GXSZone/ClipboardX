@@ -460,6 +460,21 @@ impl ClipRepo<'_> {
             (outcome, stale)
         };
 
+        // The database references are now committed: release any pending-commit markers created
+        // by this record's staged blobs so a concurrent GC may reclaim them once unreferenced.
+        let mut committed_blobs = Vec::new();
+        if let Some(hash) = rec.thumb_ref.as_deref() {
+            committed_blobs.push(hash.to_owned());
+        }
+        for fmt in &effective_formats {
+            if let Some(hash) = fmt.blob_hash.as_deref() {
+                committed_blobs.push(hash.to_owned());
+            }
+        }
+        if !committed_blobs.is_empty() {
+            self.blobs().mark_blobs_committed(&committed_blobs);
+        }
+
         for candidate in stale_blobs {
             self.gc_blob_if_unreferenced(&candidate)?;
         }

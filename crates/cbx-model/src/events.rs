@@ -93,6 +93,44 @@ pub trait BlobStorePort: Send + Sync {
     fn exists(&self, hash: &str) -> bool {
         self.blob_file_len(hash) > 0
     }
+    /// Acquires the cross-process CAS lifecycle lease serializing blob staging writes against
+    /// garbage collection. Backends that are not shared between processes may keep the no-op
+    /// default; real disk stores hold an OS advisory lock on `<blobs_root>/.gc.lock` until the
+    /// returned lease is dropped.
+    fn lock_blob_lifecycle(&self) -> Result<BlobLifecycleLease, StorageError> {
+        Ok(BlobLifecycleLease::noop())
+    }
+    /// Marks a freshly staged blob as pending commit so a concurrent garbage collector in another
+    /// process skips it until either [`Self::mark_blobs_committed`] clears the marker or the
+    /// safety window expires.
+    fn mark_blob_pending(&self, _hash: &str) -> Result<(), StorageError> {
+        Ok(())
+    }
+    /// Clears pending markers for blobs whose database references were just committed.
+    fn mark_blobs_committed(&self, _hashes: &[String]) {}
+    /// Returns `true` when `hash` has a fresh pending-commit marker created by a staging writer.
+    fn is_blob_pending(&self, _hash: &str) -> bool {
+        false
+    }
+}
+
+/// RAII lease for the cross-process CAS blob lifecycle lock held by a [`BlobStorePort`].
+pub struct BlobLifecycleLease {
+    _guard: Option<Box<dyn Send + Sync>>,
+}
+
+impl BlobLifecycleLease {
+    /// Creates a no-op lease for in-memory or test blob stores.
+    pub fn noop() -> Self {
+        Self { _guard: None }
+    }
+
+    /// Wraps an owned guard (such as a locked file handle) released on drop.
+    pub fn new(guard: Box<dyn Send + Sync>) -> Self {
+        Self {
+            _guard: Some(guard),
+        }
+    }
 }
 
 /// Result of SQLite incremental vacuum and `PRAGMA wal_checkpoint(TRUNCATE)`.

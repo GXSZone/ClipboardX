@@ -32,6 +32,18 @@ struct LocalMatchRow {
     meta_json: String,
 }
 
+fn collect_materialized_blob_hashes(materialized: &MaterializedRemoteClip) -> Vec<String> {
+    let mut hashes = Vec::new();
+    if let Some(hash) = materialized.thumb_ref.as_deref() {
+        hashes.push(hash.to_owned());
+    }
+    for fmt in &materialized.formats {
+        if let Some(hash) = fmt.blob_hash.as_deref() {
+            hashes.push(hash.to_owned());
+        }
+    }
+    hashes
+}
 struct MaterializedRemoteClip {
     thumb_ref: Option<String>,
     byte_size: u64,
@@ -81,7 +93,7 @@ impl SyncOplogRepo<'_> {
             ))
         })?;
 
-        let (applied, orphaned_blobs) = {
+        let (applied, orphaned_blobs, committed_blobs) = {
             let mut conn = self.lock_conn()?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -302,7 +314,8 @@ impl SyncOplogRepo<'_> {
                 tx.commit().map_err(|err| {
                     StorageError::Database(format!("commit remote update tx: {err}"))
                 })?;
-                (true, stale_blobs)
+                let committed = collect_materialized_blob_hashes(&materialized);
+                (true, stale_blobs, committed)
             } else {
                 let group_id = resolve_or_create_group_tx(&tx, clip.group_name.as_deref(), now_ms)?;
                 tx.execute(
@@ -358,9 +371,16 @@ impl SyncOplogRepo<'_> {
                 tx.commit().map_err(|err| {
                     StorageError::Database(format!("commit remote insert tx: {err}"))
                 })?;
-                (true, BTreeSet::new())
+                let committed = collect_materialized_blob_hashes(&materialized);
+                (true, BTreeSet::new(), committed)
             }
         };
+
+        // Database references are committed; clear pending-commit markers for the blobs this
+        // remote apply referenced so GC may reclaim them if they later become unreferenced.
+        if !committed_blobs.is_empty() {
+            self.blobs().mark_blobs_committed(&committed_blobs);
+        }
 
         for hash in orphaned_blobs {
             self.gc_blob_if_unreferenced(&hash)?;
@@ -617,6 +637,8 @@ impl SyncOplogRepo<'_> {
         Ok(changed)
     }
 
+    /// Collects blob hashes materialized for a remote clip so pending-commit markers can be
+    /// cleared once the SQLite transaction referencing them has committed.
     fn prepare_remote_clip_formats(
         &self,
         clip: &SyncClipEnvelope,

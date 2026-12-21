@@ -5,7 +5,7 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use cbx_model::{BlobStorePort, StorageError};
+use cbx_model::{BlobLifecycleLease, BlobStorePort, StorageError};
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
 use image::{ImageDecoder, ImageEncoder, ImageFormat, ImageReader};
@@ -20,6 +20,9 @@ const THUMB_MAX_EDGE: u32 = 256;
 const COMPRESS_MIN_BYTES: usize = 512;
 const COMPRESS_MIN_SAVINGS_BYTES: usize = 16;
 const IMAGE_SLIM_MIN_BYTES: usize = 256 * 1024;
+/// Maximum age of a pending-commit marker before garbage collection may reclaim the blob. Covers
+/// a slow ingest/commit while bounding marker leaks from a crashed staging writer.
+const PENDING_BLOB_MARKER_GRACE: std::time::Duration = std::time::Duration::from_secs(600);
 const MAX_DECODE_IMAGE_EDGE: u32 = 16_384;
 const MAX_DECODE_IMAGE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -269,9 +272,61 @@ impl BlobStore {
     ) -> Result<String, StorageError> {
         let hash = sha256_hex(plaintext_for_hash);
         let path = self.blob_path(&hash)?;
+        // Hold the cross-process CAS lifecycle lock across "publish pending marker + write blob"
+        // so a garbage collector in another process (UI worker vs thin daemon) either sees the
+        // marker and skips the hash, or runs before the blob exists. The marker bridges the gap
+        // until the caller commits its DB reference and clears it.
+        let _lease = self.lock_blob_lifecycle()?;
+        self.mark_blob_pending(&hash)?;
         write_bytes_atomic_if_absent(&path, on_disk_bytes)
             .map_err(|err| StorageError::BlobIo(format!("write blob failed: {err}")))?;
         Ok(hash)
+    }
+
+    fn pending_marker_path(&self, hash: &str) -> Result<PathBuf, StorageError> {
+        if hash.len() < 4 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(StorageError::BlobIo("malformed content hash".to_owned()));
+        }
+        Ok(self
+            .root_dir
+            .join(".pending")
+            .join(format!("{hash}.pending")))
+    }
+
+    /// Returns `true` when `hash` carries a pending-commit marker younger than
+    /// [`PENDING_BLOB_MARKER_GRACE`]. Stale markers (crashed writer) no longer protect the blob.
+    pub fn is_blob_pending(&self, hash: &str) -> bool {
+        let Ok(path) = self.pending_marker_path(hash) else {
+            return false;
+        };
+        let Ok(meta) = fs::metadata(&path) else {
+            return false;
+        };
+        let age = meta
+            .modified()
+            .ok()
+            .and_then(|mtime| std::time::SystemTime::now().duration_since(mtime).ok())
+            .unwrap_or(std::time::Duration::ZERO);
+        age < PENDING_BLOB_MARKER_GRACE
+    }
+
+    /// Acquires the cross-process advisory lock guarding CAS blob staging against garbage
+    /// collection. The lock file lives inside the blob root and is never treated as a blob.
+    pub fn lock_blob_lifecycle(&self) -> Result<BlobLifecycleLease, StorageError> {
+        let lock_path = self.root_dir.join(".gc.lock");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|err| {
+                StorageError::BlobIo(format!("open blob lifecycle lock failed: {err}"))
+            })?;
+        file.lock().map_err(|err| {
+            StorageError::BlobIo(format!("acquire blob lifecycle lock failed: {err}"))
+        })?;
+        Ok(BlobLifecycleLease::new(Box::new(file)))
     }
 
     /// Reads and SHA-256-verifies a plaintext or `CXPZ` keyless-compressed blob by hash.
@@ -424,6 +479,7 @@ impl BlobStore {
             fs::remove_file(&path)
                 .map_err(|err| StorageError::BlobIo(format!("remove blob failed: {err}")))?;
         }
+        self.mark_blobs_committed(&[hash.to_owned()]);
         Ok(())
     }
 
@@ -453,6 +509,46 @@ impl BlobStore {
 }
 
 impl BlobStorePort for BlobStore {
+    fn lock_blob_lifecycle(&self) -> Result<BlobLifecycleLease, StorageError> {
+        Self::lock_blob_lifecycle(self)
+    }
+
+    fn mark_blob_pending(&self, hash: &str) -> Result<(), StorageError> {
+        let path = self.pending_marker_path(hash)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                StorageError::BlobIo(format!("create pending blob dir failed: {err}"))
+            })?;
+        }
+        let now = std::time::SystemTime::now();
+        match fs::File::create(&path) {
+            Ok(_) => {}
+            Err(err) => {
+                return Err(StorageError::BlobIo(format!(
+                    "write pending blob marker failed: {err}"
+                )));
+            }
+        }
+        // Touch the mtime explicitly so a reused marker is refreshed on every staging attempt.
+        let _ = fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_modified(now));
+        Ok(())
+    }
+
+    fn mark_blobs_committed(&self, hashes: &[String]) {
+        for hash in hashes {
+            if let Ok(path) = self.pending_marker_path(hash) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    fn is_blob_pending(&self, hash: &str) -> bool {
+        Self::is_blob_pending(self, hash)
+    }
+
     fn put_bytes(&self, plaintext: &[u8]) -> Result<String, StorageError> {
         Self::put_bytes(self, plaintext)
     }

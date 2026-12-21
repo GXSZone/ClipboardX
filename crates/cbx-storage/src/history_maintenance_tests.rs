@@ -568,3 +568,46 @@ fn property_pin_and_paste_promote_queries_use_partial_indexes_without_hard_hint(
 
     Ok(())
 }
+
+#[test]
+fn counterexample_gc_skips_staged_blob_until_reference_is_committed() -> TestResult {
+    let dir = TempDirGuard::new("gc_pending_marker")?;
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+    let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+
+    // Process A stages a blob (as clip_ops does before ingest_record) and has not committed yet.
+    let staged = store.blobs().put_bytes(b"concurrently staged payload")?;
+    assert!(
+        store.blobs().is_blob_pending(&staged),
+        "staging must publish a pending-commit marker"
+    );
+
+    // Process B's GC sees the blob unreferenced in SQLite but must not unlink it while pending.
+    store.gc_blob_if_unreferenced(&staged)?;
+    assert_eq!(
+        store.blobs().get_bytes(&staged)?,
+        b"concurrently staged payload",
+        "pending staged blob must survive concurrent GC"
+    );
+
+    // Process A commits the row referencing the staged blob; the marker is cleared.
+    store.clips().upsert_item(&sample_rec(
+        "h_staged",
+        "staged",
+        1_000,
+        Some(staged.clone()),
+        "{}",
+    ))?;
+    assert!(
+        !store.blobs().is_blob_pending(&staged),
+        "committing the referencing row must clear the pending marker"
+    );
+
+    // Once the row is deleted and no longer referenced, GC reclaims the blob normally.
+    store.retention().clear_unprotected()?;
+    assert!(
+        store.blobs().get_bytes(&staged).is_err(),
+        "unreferenced committed blob must be reclaimed"
+    );
+    Ok(())
+}
