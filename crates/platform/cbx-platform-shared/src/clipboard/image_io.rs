@@ -253,11 +253,16 @@ pub fn payload_hash(payload: &ClipboardPayload) -> String {
         }
         ClipboardPayload::RichText { plain, html, rtf } => {
             hasher.update(b"rich:");
+            hasher.update((plain.len() as u64).to_le_bytes());
             hasher.update(plain.as_bytes());
+            hasher.update([u8::from(html.is_some())]);
             if let Some(h) = html {
+                hasher.update((h.len() as u64).to_le_bytes());
                 hasher.update(h.as_bytes());
             }
+            hasher.update([u8::from(rtf.is_some())]);
             if let Some(r) = rtf {
+                hasher.update((r.len() as u64).to_le_bytes());
                 hasher.update(r.as_bytes());
             }
         }
@@ -268,8 +273,8 @@ pub fn payload_hash(payload: &ClipboardPayload) -> String {
         ClipboardPayload::Files { paths } => {
             hasher.update(b"files:");
             for p in paths {
+                hasher.update((p.len() as u64).to_le_bytes());
                 hasher.update(p.as_bytes());
-                hasher.update(b"\n");
             }
         }
     }
@@ -306,7 +311,15 @@ pub fn should_promote_image_file_to_image(
         .flatten()
         .any(|s| {
             let lower = s.to_ascii_lowercase();
-            IM_APP_KEYWORDS.iter().any(|kw| lower.contains(kw))
+            IM_APP_KEYWORDS.iter().any(|kw| {
+                lower.match_indices(kw).any(|(i, _)| {
+                    let before = i == 0 || !lower.as_bytes()[i - 1].is_ascii_alphanumeric();
+                    let end = i + kw.len();
+                    let after =
+                        end == lower.len() || !lower.as_bytes()[end].is_ascii_alphanumeric();
+                    before && after
+                })
+            })
         });
     if matches_im_app {
         return true;

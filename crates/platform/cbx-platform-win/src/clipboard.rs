@@ -99,10 +99,26 @@ pub(crate) fn extract_windows_drive_root(path: &str) -> Option<[u16; 4]> {
     }
 }
 
+fn is_image_probe_candidate(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tif" | "tiff"
+            )
+        })
+}
+
 #[cfg(target_os = "windows")]
 fn should_probe_hdrop_path_existence(path: &str) -> bool {
     const DRIVE_FIXED: u32 = 3;
     const DRIVE_RAMDISK: u32 = 6;
+
+    if !is_image_probe_candidate(path) {
+        return false;
+    }
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -122,7 +138,7 @@ fn should_probe_hdrop_path_existence(path: &str) -> bool {
 
 #[cfg(not(target_os = "windows"))]
 fn should_probe_hdrop_path_existence(path: &str) -> bool {
-    !is_network_unc_path(path)
+    is_image_probe_candidate(path) && !is_network_unc_path(path)
 }
 
 /// Filters `CF_HDROP` paths outside the `OpenClipboard` lock so ephemeral screenshot temp files
@@ -130,6 +146,7 @@ fn should_probe_hdrop_path_existence(path: &str) -> bool {
 /// capture), while remote UNC shares and mapped network/removable drives skip synchronous
 /// `exists()` probes so unreachable hosts never stall the clipboard listener.
 pub fn filter_valid_hdrop_paths(paths: Vec<String>) -> Vec<String> {
+    let mut probe_budget: usize = 16;
     paths
         .into_iter()
         .filter(|raw| {
@@ -137,7 +154,14 @@ pub fn filter_valid_hdrop_paths(paths: Vec<String>) -> Vec<String> {
             if trimmed.is_empty() {
                 return false;
             }
-            !should_probe_hdrop_path_existence(trimmed) || Path::new(trimmed).exists()
+            if !should_probe_hdrop_path_existence(trimmed) {
+                return true;
+            }
+            if probe_budget == 0 {
+                return true;
+            }
+            probe_budget -= 1;
+            Path::new(trimmed).exists()
         })
         .collect()
 }
@@ -256,11 +280,16 @@ mod win_native {
             return Vec::new();
         }
         let mut paths = Vec::with_capacity(count as usize);
+        let mut total_units: usize = 0;
         for idx in 0..count {
             // SAFETY: Passing `None` queries the required character count (excluding NUL).
             let char_len = unsafe { DragQueryFileW(hdrop, idx, None) };
             if char_len == 0 || char_len > 32_768 {
                 continue;
+            }
+            total_units = total_units.saturating_add(char_len as usize);
+            if total_units > 1_048_576 {
+                break;
             }
             let mut wide = vec![0u16; (char_len as usize) + 1];
             // SAFETY: `wide` is sized to `char_len + 1` UTF-16 code units.
@@ -658,8 +687,12 @@ mod win_native {
 
         // SAFETY: `_guard` holds the emptied clipboard open on this thread for all canonical,
         // staged `CF_HDROP`, and same-OS custom registered format writes inside a single atomic
-        // clipboard transaction.
+        // clipboard transaction. Confidential privacy markers are written first so no failure in
+        // later payload/native-format writes can leave unmarked secret text on the clipboard.
         unsafe {
+            if sensitivity.is_confidential() {
+                write_confidential_markers_unlocked()?;
+            }
             match payload {
                 ClipboardPayload::Text { plain } => {
                     let utf16 = encode_utf16le_nul_bytes(plain);
@@ -715,10 +748,6 @@ mod win_native {
             if !native_formats.is_empty() {
                 write_registered_native_formats_unlocked(native_formats)?;
             }
-
-            if sensitivity.is_confidential() {
-                write_confidential_markers_unlocked()?;
-            }
         }
         Ok(())
     }
@@ -745,8 +774,9 @@ mod win_native {
     impl ClipboardWatchSubscription for WinNativeWatcherSubscription {
         fn stop(&mut self) {
             self.stop_flag.store(true, Ordering::Release);
-            if self.hwnd_raw != 0 {
-                let hwnd = HWND(self.hwnd_raw as *mut c_void);
+            let hwnd_raw = std::mem::take(&mut self.hwnd_raw);
+            if hwnd_raw != 0 {
+                let hwnd = HWND(hwnd_raw as *mut c_void);
                 // SAFETY: `PostMessageW` is thread-safe and wakes the listener thread's `GetMessageW`.
                 unsafe {
                     let _ = PostMessageW(Some(hwnd), WM_QUIT, WPARAM(0), LPARAM(0));
@@ -913,6 +943,25 @@ mod win_native {
                     "Win32 clipboard watcher initialization channel closed: {err}"
                 )))
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod clipboard_privacy_and_sequence_tests {
+        use super::*;
+
+        #[test]
+        fn counterexample_watcher_stop_clears_hwnd_and_is_idempotent() {
+            let mut subscription = WinNativeWatcherSubscription {
+                stop_flag: Arc::new(AtomicBool::new(false)),
+                hwnd_raw: 0x7FFF_0001,
+                worker: Mutex::new(None),
+            };
+            subscription.stop();
+            assert_eq!(subscription.hwnd_raw, 0);
+            assert!(subscription.stop_flag.load(Ordering::Acquire));
+            subscription.stop();
+            drop(subscription);
         }
     }
 }

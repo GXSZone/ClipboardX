@@ -59,6 +59,7 @@ __pycache__/
 *.py[cod]
 
 # Local AI planning & design scratchpads (NEVER commit)
+/review/
 /docs/superpowers/
 **/superpowers/
 /docs/subsystems/clipboard-benchmarks.md
@@ -66,3 +67,4 @@ __pycache__/
 
 # Official website (Astro, deployed to Cloudflare Pages; kept out of the app repo)
 /website/
+/.openidea/

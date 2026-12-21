@@ -4,6 +4,7 @@
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::ffi::cocoa_display::{
     CocoaMultiDisplaySpace, CocoaScreenMetrics, cocoa_rect_to_top_left, sanitize_backing_scale,
@@ -51,6 +52,13 @@ unsafe extern "C" {
         work: unsafe extern "C" fn(*mut c_void),
     );
     fn dispatch_sync_f(
+        queue: *const DispatchQueueOpaque,
+        context: *mut c_void,
+        work: unsafe extern "C" fn(*mut c_void),
+    );
+    fn dispatch_time(when: u64, delta: i64) -> u64;
+    fn dispatch_after_f(
+        when: u64,
         queue: *const DispatchQueueOpaque,
         context: *mut c_void,
         work: unsafe extern "C" fn(*mut c_void),
@@ -520,8 +528,30 @@ fn primary_display_height_pts() -> f64 {
     }
 }
 
-/// Snapshots `(primary_height_pts, CocoaMultiDisplaySpace)` across all active `NSScreen` displays.
+/// Snapshots `(primary_height_pts, CocoaMultiDisplaySpace)` across all active `NSScreen` displays
+/// on the AppKit main thread, with a short 250ms cache to avoid per-call NSScreen enumeration.
 pub(crate) fn snapshot_display_space() -> (f64, CocoaMultiDisplaySpace) {
+    static CACHE: Mutex<Option<(Instant, f64, CocoaMultiDisplaySpace)>> = Mutex::new(None);
+    if let Ok(guard) = CACHE.lock()
+        && let Some((at, primary_h, space)) = guard.as_ref()
+        && at.elapsed() < Duration::from_millis(250)
+    {
+        return (*primary_h, space.clone());
+    }
+    let fresh = if is_appkit_main_runloop_active() {
+        run_on_main_thread_sync(snapshot_display_space_on_main_thread)
+    } else {
+        // Headless tests and early startup have no pumping AppKit main runloop; dispatch_sync
+        // would deadlock behind the test harness waiting for this thread.
+        snapshot_display_space_on_main_thread()
+    };
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((Instant::now(), fresh.0, fresh.1.clone()));
+    }
+    fresh
+}
+
+fn snapshot_display_space_on_main_thread() -> (f64, CocoaMultiDisplaySpace) {
     let _pool = AutoreleasePool::new();
     let mut primary_h = primary_display_height_pts();
     let mut raw_screens = Vec::new();
@@ -1005,42 +1035,52 @@ pub(crate) unsafe fn build_nsimage_from_premultiplied_rgba(
     }
 }
 
-fn play_sound_cue_on_main_thread(cue: SoundCue) {
-    static COPY_NS_SOUND: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    static PASTE_NS_SOUND: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-
-    let _pool = AutoreleasePool::new();
-    let slot = match cue {
-        SoundCue::CopyCaptured => &COPY_NS_SOUND,
-        SoundCue::PasteDispatched => &PASTE_NS_SOUND,
-    };
-    let sound_addr = *slot.get_or_init(|| {
-        let wav = sound_cue_wav_bytes(cue);
-        // SAFETY: Allocates and retains a process-lifetime `NSSound*` on the main thread from
-        // valid in-memory RIFF/WAVE bytes wrapped in a temporary `NSData*`.
-        unsafe {
-            let Some(data) = slice_to_nsdata(wav) else {
-                return 0;
-            };
-            let raw = msg_ptr0(cls(c"NSSound"), sel(c"alloc"));
-            if raw.is_null() {
-                return 0;
-            }
-            let initialized = msg_ptr1_ptr(raw, sel(c"initWithData:"), data.cast_const());
-            initialized as usize
-        }
-    });
-    if sound_addr == 0 {
+unsafe extern "C" fn release_ns_sound_after_playback(context: *mut c_void) {
+    if context.is_null() {
         return;
     }
-    let sound = sound_addr as *mut c_void;
-    // SAFETY: `sound` is a retained `NSSound*` initialized once on the main thread; stopping any
-    // overlapping playback before `[sound play]` restarts the short cue cleanly.
+    // SAFETY: context is the +1 retained NSSound created by play_sound_cue_on_main_thread_owned.
     unsafe {
+        msg_void0(context, sel(c"release"));
+    }
+}
+
+fn play_sound_cue_on_main_thread(cue: SoundCue) {
+    let _pool = AutoreleasePool::new();
+    let wav = sound_cue_wav_bytes(cue);
+    // SAFETY: Creates an owned NSSound on the AppKit main thread from valid in-memory RIFF/WAVE
+    // bytes. It is retained until playback duration, then released on the main queue; failed init
+    // or play releases immediately and is retried on subsequent calls.
+    unsafe {
+        let Some(data) = slice_to_nsdata(wav) else {
+            return;
+        };
+        let raw = msg_ptr0(cls(c"NSSound"), sel(c"alloc"));
+        if raw.is_null() {
+            return;
+        }
+        let sound = msg_ptr1_ptr(raw, sel(c"initWithData:"), data.cast_const());
+        if sound.is_null() {
+            msg_void0(raw, sel(c"release"));
+            return;
+        }
         if msg_bool0(sound, sel(c"isPlaying")) {
             msg_void0(sound, sel(c"stop"));
         }
-        let _ = msg_bool0(sound, sel(c"play"));
+        if !msg_bool0(sound, sel(c"play")) {
+            msg_void0(sound, sel(c"release"));
+            return;
+        }
+        let duration = msg_f64_0(sound, sel(c"duration"));
+        let delay_secs = if duration.is_finite() {
+            duration.clamp(0.05, 10.0) + 0.25
+        } else {
+            0.5
+        };
+        let delay_ns = (delay_secs * 1_000_000_000.0) as i64;
+        let when = dispatch_time(0, delay_ns);
+        let queue = &raw const _dispatch_main_q;
+        dispatch_after_f(when, queue, sound, release_ns_sound_after_playback);
     }
 }
 

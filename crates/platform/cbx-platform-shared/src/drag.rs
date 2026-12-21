@@ -186,6 +186,11 @@ pub fn write_temp_drag_png_in(
     static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
 
     std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
     let stem = sanitize_drag_stem(file_stem);
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -194,7 +199,15 @@ pub fn write_temp_drag_png_in(
     let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let path = dir.join(format!("{stem}-{pid}-{ts_ms}-{seq}.png"));
-    std::fs::write(&path, png_bytes)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
+    std::io::Write::write_all(&mut file, png_bytes)?;
     Ok(path)
 }
 

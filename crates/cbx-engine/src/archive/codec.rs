@@ -241,6 +241,15 @@ pub(super) fn derive_archive_key(
     })
 }
 
+pub(super) fn derive_archive_key_legacy(
+    passphrase: &[u8],
+    salt: &[u8],
+) -> Result<AeadEnvelopeKey, ClipboardXError> {
+    AeadEnvelopeKey::derive_argon2id_legacy(passphrase, salt).map_err(|err| {
+        ArchiveError::InvalidFormat(format!("archive key derivation failed: {err}")).into()
+    })
+}
+
 pub(super) fn reconstruct_archived_formats(
     blobs: &dyn cbx_model::BlobStorePort,
     archived: &CbxArchivedClipItem,

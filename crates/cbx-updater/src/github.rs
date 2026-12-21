@@ -97,12 +97,14 @@ impl GitHubUpdateClient {
             return Err(UpdaterError::VerificationFailed);
         }
 
-        if let Some(manifest_sig) = manifest.manifest_signature_hex.as_deref() {
-            let manifest_msg = crate::manifest::canonical_manifest_signing_bytes(&manifest);
-            verify_ed25519_hex(&self.public_key_hex, &manifest_msg, manifest_sig)?;
-        } else if manifest.schema_version >= 2 {
+        let Some(manifest_sig) = manifest.manifest_signature_hex.as_deref() else {
+            // Schema v1 manifests without a detached top-level signature leave version, notes,
+            // published_at and asset URLs unauthenticated; reject them instead of trusting only
+            // the per-asset signature.
             return Err(UpdaterError::VerificationFailed);
-        }
+        };
+        let manifest_msg = crate::manifest::canonical_manifest_signing_bytes(&manifest);
+        verify_ed25519_hex(&self.public_key_hex, &manifest_msg, manifest_sig)?;
 
         if channel == UpdateChannel::Stable && manifest.channel == UpdateChannel::Beta {
             return Ok(None);

@@ -59,8 +59,31 @@ impl E2eeMasterKey {
                 "sync E2EE passphrase must be at least {MIN_AEAD_PASSPHRASE_BYTES} bytes"
             )));
         }
+        Self::derive_with_cost_unchecked(passphrase, repo_salt, m_cost_kib, t_cost)
+    }
+
+    /// Derives a key for an already-existing sync repository whose passphrase predates the
+    /// 8-byte policy; new repository bootstrap must keep using [`Self::derive`].
+    pub fn derive_legacy(
+        passphrase: &[u8],
+        repo_salt: &[u8; E2EE_REPO_SALT_LEN],
+    ) -> Result<Self, SyncError> {
+        Self::derive_with_cost_unchecked(
+            passphrase,
+            repo_salt,
+            DEFAULT_ARGON2_M_COST_KIB,
+            DEFAULT_ARGON2_T_COST,
+        )
+    }
+
+    fn derive_with_cost_unchecked(
+        passphrase: &[u8],
+        repo_salt: &[u8; E2EE_REPO_SALT_LEN],
+        m_cost_kib: u32,
+        t_cost: u32,
+    ) -> Result<Self, SyncError> {
         ARGON2_DERIVE_CALLS.fetch_add(1, Ordering::AcqRel);
-        let inner = AeadEnvelopeKey::derive_argon2id_hkdf_with_cost(
+        let inner = AeadEnvelopeKey::derive_argon2id_hkdf_with_cost_legacy(
             passphrase,
             repo_salt,
             HKDF_SYNC_AEAD_INFO,
@@ -144,6 +167,14 @@ mod tests {
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn legacy_sync_repo_keys_allow_old_short_passphrases_without_relaxing_new_repo_policy() {
+        let salt = [0x24u8; 16];
+        assert!(E2eeMasterKey::derive(b"old6ch", &salt).is_err());
+        assert!(E2eeMasterKey::derive_legacy(b"old6ch", &salt).is_ok());
+        assert!(E2eeMasterKey::derive_legacy(b"abc", &salt).is_err());
+    }
 
     #[test]
     fn counterexample_aad_path_swap_wrong_passphrase_and_short_passphrase_are_rejected()

@@ -646,7 +646,12 @@ pub fn filter_and_rank_candidate_refs_top_k(
 
     // Non-direct fuzzy fallback rows can only beat `prune_cutoff` if pinned or if their maximum
     // possible fuzzy + frecency + app boost reaches `prune_cutoff`.
-    let max_non_direct_total = max_fuzzy_upper.saturating_add(1_200);
+    // Frecency can reach 180*ln(u32::MAX+1) and app-context boost up to 55+180; the previous
+    // fixed +1200 bound undercounted high paste_count candidates and pruned valid Top-K hits.
+    let max_frecency_upper = ((f64::from(u32::MAX) + 1.0).ln() * 180.0).ceil() as i64;
+    let max_non_direct_total = max_fuzzy_upper
+        .saturating_add(max_frecency_upper)
+        .saturating_add(235);
     let can_ascii_subseq_prefilter = query_is_ascii
         && !parsed.free_text.contains('|')
         && !parsed.free_text.contains('!')

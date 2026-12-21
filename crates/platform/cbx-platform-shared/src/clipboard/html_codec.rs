@@ -59,14 +59,21 @@ fn decode_basic_html_entities(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while i < input.len() {
-        if input.as_bytes()[i] == b'&'
-            && let Some(rel_semi) = input[i..].find(';')
-        {
-            let entity = &input[i + 1..i + rel_semi];
-            if let Some(ch) = decode_html_entity(entity) {
-                out.push(ch);
-                i += rel_semi + 1;
-                continue;
+        if input.as_bytes()[i] == b'&' {
+            // Bound entity lookup to a short window: scanning the entire remainder for ';'
+            // on every '&' is O(n^2) for attribute values with millions of ampersands.
+            let rest = &input[i + 1..];
+            let mut window_len = rest.len().min(32);
+            while window_len > 0 && !rest.is_char_boundary(window_len) {
+                window_len -= 1;
+            }
+            if let Some(rel_semi) = rest[..window_len].find(';') {
+                let entity = &rest[..rel_semi];
+                if let Some(ch) = decode_html_entity(entity) {
+                    out.push(ch);
+                    i += rel_semi + 2;
+                    continue;
+                }
             }
         }
         let Some(ch) = input[i..].chars().next() else {
@@ -654,7 +661,8 @@ pub fn has_substantive_rtf(rtf: &str) -> bool {
                     just_opened_group = false;
                 } else {
                     just_opened_group = false;
-                    i += 1;
+                    let advance = rtf[i..].chars().next().map_or(1, char::len_utf8);
+                    i += advance;
                 }
             }
             _ => {

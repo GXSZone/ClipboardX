@@ -134,7 +134,11 @@ pub(crate) fn unpack_scm_rights_transactional(
             break;
         }
         match offset.checked_add(step) {
-            Some(next) if next >= control_bytes.len() => break,
+            Some(next) if next == control_bytes.len() => break,
+            Some(next) if next > control_bytes.len() => {
+                malformed = true;
+                break;
+            }
             Some(next) => offset = next,
             None => {
                 malformed = true;

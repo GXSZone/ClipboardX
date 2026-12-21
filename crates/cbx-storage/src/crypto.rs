@@ -20,6 +20,24 @@ const THUMB_MAX_EDGE: u32 = 256;
 const COMPRESS_MIN_BYTES: usize = 512;
 const COMPRESS_MIN_SAVINGS_BYTES: usize = 16;
 const IMAGE_SLIM_MIN_BYTES: usize = 256 * 1024;
+const MAX_DECODE_IMAGE_EDGE: u32 = 16_384;
+const MAX_DECODE_IMAGE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+
+fn bounded_decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_IMAGE_EDGE);
+    limits.max_image_height = Some(MAX_DECODE_IMAGE_EDGE);
+    limits.max_alloc = Some(MAX_DECODE_IMAGE_ALLOC_BYTES);
+    limits
+}
+
+fn decode_image_bounded(bytes: &[u8]) -> Option<image::DynamicImage> {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(bounded_decode_limits());
+    reader.decode().ok()
+}
 
 /// Result of preparing an image payload for bounded GPU texture upload.
 #[derive(Debug, Clone)]
@@ -82,11 +100,11 @@ pub fn decode_image_to_bgra_for_gpu(bytes: &[u8], max_edge: u32) -> Option<Bound
     if bytes.is_empty() || max_edge == 0 {
         return None;
     }
-    let mut decoder = ImageReader::new(Cursor::new(bytes))
+    let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
-        .ok()?
-        .into_decoder()
         .ok()?;
+    reader.limits(bounded_decode_limits());
+    let mut decoder = reader.into_decoder().ok()?;
     let orientation = decoder.orientation().ok();
     let mut decoded = image::DynamicImage::from_decoder(decoder).ok()?;
     if let Some(orient) = orientation {
@@ -130,7 +148,11 @@ pub fn downscale_image_for_gpu_budget(bytes: &[u8], max_edge: u32) -> Option<Bou
         return None;
     }
     let is_png = bytes.starts_with(b"\x89PNG\r\n\x1A\n");
-    if let Ok(reader) = ImageReader::new(Cursor::new(bytes)).with_guessed_format()
+    if let Ok(mut reader) = ImageReader::new(Cursor::new(bytes)).with_guessed_format()
+        && {
+            reader.limits(bounded_decode_limits());
+            true
+        }
         && let Ok((orig_w, orig_h)) = reader.into_dimensions()
         && orig_w > 0
         && orig_h > 0
@@ -146,7 +168,7 @@ pub fn downscale_image_for_gpu_budget(bytes: &[u8], max_edge: u32) -> Option<Bou
             });
         }
         let (target_w, target_h) = compute_downscaled_dimensions(orig_w, orig_h, max_edge);
-        let decoded = image::load_from_memory(bytes).ok()?;
+        let decoded = decode_image_bounded(bytes)?;
         let resized = if target_w < orig_w || target_h < orig_h {
             decoded.resize_exact(target_w, target_h, FilterType::Triangle)
         } else {
@@ -165,7 +187,7 @@ pub fn downscale_image_for_gpu_budget(bytes: &[u8], max_edge: u32) -> Option<Bou
         });
     }
 
-    let decoded = image::load_from_memory(bytes).ok()?;
+    let decoded = decode_image_bounded(bytes)?;
     let orig_w = decoded.width();
     let orig_h = decoded.height();
     let (target_w, target_h) = compute_downscaled_dimensions(orig_w, orig_h, max_edge);
@@ -363,8 +385,10 @@ impl BlobStore {
         if raw.starts_with(b"\x89PNG\r\n\x1A\n") {
             return Ok(raw);
         }
-        let decoded = image::load_from_memory(&raw).map_err(|err| {
-            StorageError::BlobIo(format!("decode slimmed image blob {hash} failed: {err}"))
+        let decoded = decode_image_bounded(&raw).ok_or_else(|| {
+            StorageError::BlobIo(format!(
+                "decode slimmed image blob {hash} failed or exceeded limits"
+            ))
         })?;
         let mut out = Cursor::new(Vec::new());
         decoded
@@ -377,8 +401,9 @@ impl BlobStore {
 
     /// Generates and stores a fast PNG thumbnail (max edge 256px) for image payloads.
     pub fn put_image_thumbnail(&self, png_bytes: &[u8]) -> Result<String, StorageError> {
-        let decoded = image::load_from_memory(png_bytes)
-            .map_err(|err| StorageError::BlobIo(format!("decode image for thumb failed: {err}")))?;
+        let decoded = decode_image_bounded(png_bytes).ok_or_else(|| {
+            StorageError::BlobIo("decode image for thumb failed or exceeded limits".to_owned())
+        })?;
         let (tw, th) =
             compute_downscaled_dimensions(decoded.width(), decoded.height(), THUMB_MAX_EDGE);
         let thumb = if tw < decoded.width() || th < decoded.height() {

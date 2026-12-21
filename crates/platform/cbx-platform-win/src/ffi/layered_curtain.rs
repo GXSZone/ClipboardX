@@ -297,6 +297,12 @@ pub(crate) fn begin_atomic_window_transition(
         };
 
         let old_obj = SelectObject(mem_dc, hbm.into());
+        if old_obj.is_invalid() || old_obj.0.is_null() || (old_obj.0 as isize) == -1 {
+            let _ = DeleteObject(hbm.into());
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return false;
+        }
         let blit_ok = BitBlt(
             mem_dc,
             0,

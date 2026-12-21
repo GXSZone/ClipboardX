@@ -71,9 +71,7 @@ pub(super) fn apply_daemon_config_reload(
         .sync_user_app_paste_rules(&ctx.paths.data_dir, &reloaded.portable.app_paste_rules);
     let _ = ctx.engine.update_config(reloaded.clone());
 
-    if reloaded.local.active_ocr_plugin != prev.local.active_ocr_plugin
-        || reloaded.local.active_ocr_plugin.is_some()
-    {
+    if reloaded.local.active_ocr_plugin != prev.local.active_ocr_plugin {
         ctx.ocr_worker.release_warm_worker();
         ctx.ocr_registry
             .refresh(reloaded.local.active_ocr_plugin.as_deref());
@@ -129,27 +127,18 @@ pub(super) fn apply_daemon_config_reload(
             let _ = worker.send(&DaemonToWorkerMsg::HotkeyIssue { message: None });
         }
         let req_event = parse_required_hotkey_slot(required_hotkey_slot);
-        match register_daemon_hotkeys(
-            ctx.platform,
-            &reloaded,
-            ctx.caps.portal_global_shortcuts,
-            req_event,
-            ctx.event_tx,
-        ) {
+        match register_daemon_hotkeys(ctx.platform, &reloaded, false, req_event, ctx.event_tx) {
             Ok(sub) => *ctx.hotkey_sub = Some(sub),
             Err(err) => {
-                if !ctx.caps.portal_global_shortcuts {
-                    *ctx.hotkey_sub =
-                        register_daemon_hotkeys(ctx.platform, &prev, false, None, ctx.event_tx)
-                            .ok();
-                    reloaded.portable.toggle_hotkey = prev.portable.toggle_hotkey.clone();
-                    reloaded.portable.compact_hotkey = prev.portable.compact_hotkey.clone();
-                    reloaded.portable.pause_hotkey = prev.portable.pause_hotkey.clone();
-                    reloaded.portable.queue_paste_hotkey = prev.portable.queue_paste_hotkey.clone();
-                    reloaded.portable.quick_paste_hotkey_prefix =
-                        prev.portable.quick_paste_hotkey_prefix;
-                    let _ = ctx.config_store.save(&reloaded);
-                }
+                *ctx.hotkey_sub =
+                    register_daemon_hotkeys(ctx.platform, &prev, false, None, ctx.event_tx).ok();
+                reloaded.portable.toggle_hotkey = prev.portable.toggle_hotkey.clone();
+                reloaded.portable.compact_hotkey = prev.portable.compact_hotkey.clone();
+                reloaded.portable.pause_hotkey = prev.portable.pause_hotkey.clone();
+                reloaded.portable.queue_paste_hotkey = prev.portable.queue_paste_hotkey.clone();
+                reloaded.portable.quick_paste_hotkey_prefix =
+                    prev.portable.quick_paste_hotkey_prefix;
+                let _ = ctx.config_store.save(&reloaded);
                 apply_err = Some(err);
             }
         }

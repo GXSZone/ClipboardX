@@ -1,5 +1,6 @@
 //! OCR plugin installation lifecycle, bounded ZIP extraction, and Ed25519 manifest updates.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -13,7 +14,7 @@ use cbx_model::{OcrError, OsKind};
 use ureq::{Agent, Error as UreqError};
 use zip::ZipArchive;
 
-use crate::archive_gate::verify_and_extract_7z_archive;
+use crate::archive_gate::{normalized_archive_relative_components, verify_and_extract_7z_archive};
 #[cfg(any(feature = "network", test))]
 use crate::catalog::resolve_rapidocr_download_sources;
 #[cfg(test)]
@@ -723,7 +724,7 @@ impl OcrPluginManager {
         record_installed_executable_sha256(&package_root, &manifest.executable)?;
 
         let target_dir = self.plugins_dir.join(RAPIDOCR_PLUGIN_ID);
-        replace_plugin_dir_atomically(&package_root, &target_dir, &next_temp_suffix())?;
+        replace_plugin_dir_atomically(&package_root, &target_dir, "previous")?;
 
         Ok(InstalledOcrPlugin {
             manifest,
@@ -809,6 +810,7 @@ impl OcrPluginManager {
             .map_err(|err| OcrError::PluginInvalid(format!("create staging dir failed: {err}")))?;
 
         let mut total_extracted = 0u64;
+        let mut seen_normalized_paths = HashSet::new();
         for i in 0..zip.len() {
             let entry = zip
                 .by_index(i)
@@ -818,11 +820,18 @@ impl OcrPluginManager {
                     "symbolic links are forbidden in plugin archives".to_owned(),
                 ));
             }
-            let Some(rel_path) = entry.enclosed_name() else {
-                return Err(OcrError::PluginInvalid(
-                    "forbidden path traversal in plugin archive".to_owned(),
-                ));
-            };
+            let components = normalized_archive_relative_components(entry.name())?;
+            let normalized_key = components.join("/").to_ascii_lowercase();
+            if !seen_normalized_paths.insert(normalized_key) {
+                return Err(OcrError::PluginInvalid(format!(
+                    "duplicate archive entry path in plugin package: {}",
+                    entry.name()
+                )));
+            }
+            let mut rel_path = PathBuf::new();
+            for component in &components {
+                rel_path.push(component);
+            }
             let dest = staging_dir.path().join(&rel_path);
             if entry.is_dir() {
                 fs::create_dir_all(&dest)
@@ -868,7 +877,7 @@ impl OcrPluginManager {
         let _ = staged_exe;
         record_installed_executable_sha256(staging_dir.path(), &manifest.executable)?;
 
-        replace_plugin_dir_atomically(staging_dir.path(), &target_dir, &next_temp_suffix())?;
+        replace_plugin_dir_atomically(staging_dir.path(), &target_dir, "previous")?;
         staging_dir.disarm();
 
         Ok(InstalledOcrPlugin {

@@ -48,6 +48,7 @@ pub(crate) fn current_tick_ms() -> u64 {
 const WATCHDOG_TIMER_ID: usize = 0xCB01;
 const WATCHDOG_TIMER_INTERVAL_MS: u32 = 15_000;
 const SILENT_UNHOOK_STALE_THRESHOLD_MS: u64 = 2_000;
+const SILENT_UNHOOK_INPUT_ACTIVITY_WINDOW_MS: u32 = 2_000;
 const SILENT_UNHOOK_REINSTALL_COOLDOWN_MS: u64 = 10_000;
 const WM_APP_REFRESH_HOOK_ORDER: u32 = 0x80CB;
 const HOOK_ORDER_REFRESH_COOLDOWN_MS: u64 = 2_500;
@@ -67,6 +68,14 @@ pub(crate) const fn should_reinstall_silently_unhooked(
     let since_last_reinstall = now_tick_ms.saturating_sub(last_reinstall_tick_ms);
     since_last_hook >= SILENT_UNHOOK_STALE_THRESHOLD_MS
         && since_last_reinstall >= SILENT_UNHOOK_REINSTALL_COOLDOWN_MS
+}
+
+/// Pure watchdog input-activity check based on `GetLastInputInfo.dwTime` (32-bit tick count).
+pub(crate) const fn is_keyboard_recently_active_from_last_input(
+    now_tick_ms: u64,
+    last_input_tick_ms: u32,
+) -> bool {
+    (now_tick_ms as u32).wrapping_sub(last_input_tick_ms) <= SILENT_UNHOOK_INPUT_ACTIVITY_WINDOW_MS
 }
 
 /// Cooldown gate bounding on-summon `WH_KEYBOARD_LL` LIFO chain-priority refreshes.
@@ -233,6 +242,12 @@ pub(crate) fn ensure_passive_wake_relay() {
                         wake();
                     }
                 }
+                let _ = PASSIVE_WAKE_EVENT_RAW.compare_exchange(
+                    raw_addr,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
             });
         if spawned.is_err() {
             PASSIVE_WAKE_EVENT_RAW.store(0, Ordering::Release);
@@ -606,7 +621,7 @@ fn refresh_hook_order_if_cooled_down() {
     });
 }
 
-fn is_any_keyboard_key_physically_down() -> bool {
+fn is_keyboard_recently_active(now_ms: u64) -> bool {
     let mut lii = LASTINPUTINFO {
         cbSize: size_of::<LASTINPUTINFO>() as u32,
         dwTime: 0,
@@ -615,23 +630,12 @@ fn is_any_keyboard_key_physically_down() -> bool {
     if !unsafe { GetLastInputInfo(&mut lii).as_bool() } {
         return false;
     }
-    [
-        VK_CONTROL.0,
-        VK_SHIFT.0,
-        VK_MENU.0,
-        VK_LWIN.0,
-        VK_RWIN.0,
-        VK_RETURN.0,
-        VK_TAB.0,
-        VK_V.0,
-    ]
-    .into_iter()
-    .any(|vk| is_vk_down(i32::from(vk)))
+    is_keyboard_recently_active_from_last_input(now_ms, lii.dwTime)
 }
 
 fn check_silent_unhook_watchdog() {
-    let keyboard_active = is_any_keyboard_key_physically_down();
     let now_ms = current_tick_ms();
+    let keyboard_active = is_keyboard_recently_active(now_ms);
     THREAD_HOOK_STATE.with(|cell| {
         let Ok(mut borrow) = cell.try_borrow_mut() else {
             return;
@@ -1446,6 +1450,16 @@ mod send_input_tests {
         ));
         assert!(should_reinstall_silently_unhooked(
             true, 50_000, 47_000, 30_000
+        ));
+    }
+
+    #[test]
+    fn counterexample_watchdog_uses_last_input_dwtime_with_wrap() {
+        assert!(is_keyboard_recently_active_from_last_input(50_000, 49_000));
+        assert!(!is_keyboard_recently_active_from_last_input(50_000, 47_000));
+        assert!(is_keyboard_recently_active_from_last_input(
+            0x1_0000_0100,
+            0xFFFF_FF00
         ));
     }
 

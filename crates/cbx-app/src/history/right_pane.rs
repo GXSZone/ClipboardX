@@ -2,7 +2,7 @@
 //! live TOTP evaluation, and reveal handlers for [`HistoryPanel`].
 
 use std::rc::Rc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_model::{
     AppConfig, ClipboardPayload, FilterTab, TotpSnapshot, VaultEntryId, VaultUnlockPolicy,
@@ -346,6 +346,7 @@ impl HistoryPanel {
                 };
                 if let Err(err) = res {
                     tracing::warn!(error = %err, "preview paste action failed");
+                    return;
                 }
                 (on_req_copy)(PanelRequest::AfterPaste);
             }),
@@ -841,43 +842,7 @@ impl HistoryPanel {
                 }
             }
             VaultAction::DeleteEntry(id) => {
-                if self.vault_ui.confirm_delete_id == Some(id) {
-                    self.vault_ui.confirm_delete_id = None;
-                    self.vault_delete_confirm_task = None;
-                    if let Err(err) = self.runtime.engine.delete_vault_entry(id) {
-                        tracing::warn!(error = %err, "delete vault entry failed");
-                        self.show_toast(
-                            crate::t!(
-                                "settings.about.diag_action_failed_toast",
-                                error = err.to_string()
-                            )
-                            .into_owned(),
-                            cx,
-                        );
-                        cx.notify();
-                        return;
-                    }
-                    if self
-                        .revealed_vault_secret
-                        .as_ref()
-                        .is_some_and(|(vid, _)| *vid == id)
-                    {
-                        self.revealed_vault_secret = None;
-                    }
-                    self.refresh_items(cx);
-                } else {
-                    self.vault_ui.confirm_delete_id = Some(id);
-                    cx.notify();
-                    self.vault_delete_confirm_task = Some(cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(Duration::from_secs(3)).await;
-                        let _ = this.update(cx, |panel, cx| {
-                            if panel.vault_ui.confirm_delete_id == Some(id) {
-                                panel.vault_ui.confirm_delete_id = None;
-                                cx.notify();
-                            }
-                        });
-                    }));
-                }
+                self.request_vault_delete(id, cx);
             }
             VaultAction::SaveEditor => self.save_vault_editor(window, cx),
             VaultAction::CancelEditor => {
@@ -954,8 +919,30 @@ impl HistoryPanel {
                 .as_ref()
                 .filter(|v| v.has_totp)
                 .and_then(|sel| {
-                    let secret = self.runtime.engine.load_vault_secret_passive(sel.id).ok()?;
-                    evaluate_totp_at(&secret.totp_secret, current_unix_seconds())
+                    let now = current_unix_seconds();
+                    let window = now / 30;
+                    let mut cache = self.vault_totp_cache.borrow_mut();
+                    let cached = cache
+                        .as_ref()
+                        .filter(|(id, w, _)| *id == sel.id && *w == window)
+                        .and_then(|(_, _, v)| v.clone());
+                    let snapshot = match cached {
+                        Some(snapshot) => Some(snapshot),
+                        None => {
+                            let next = self
+                                .runtime
+                                .engine
+                                .load_vault_secret_passive(sel.id)
+                                .ok()
+                                .and_then(|secret| evaluate_totp_at(&secret.totp_secret, now));
+                            *cache = Some((sel.id, window, next.clone()));
+                            next
+                        }
+                    };
+                    snapshot.map(|mut snapshot| {
+                        snapshot.remaining_secs = (30 - (now % 30)) as u8;
+                        snapshot
+                    })
                 })
         } else {
             None

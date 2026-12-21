@@ -711,7 +711,26 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
         assert_eq!(loaded_e2ee_pw.as_slice(), e2ee_master_pw.as_bytes());
     }
 
-    // 3. Click `[Test Connection]` -> verifies WebDAV Basic Auth + directory access asynchronously.
+    // 3. Enter an unsaved password and click `[Test Connection]` -> success persists it so
+    //    background sync cannot keep using the previous blank password (issue #70).
+    let webdav_test_pw = "WebDavAppSecret!Test84920";
+    vcx_a.update(|window, cx| {
+        settings_a.update(cx, |s, cx| {
+            s.test_set_sync_form_inputs(
+                (
+                    &dav.endpoint_url,
+                    "alice",
+                    "ClipboardX-E2EE-Test",
+                    webdav_test_pw,
+                    e2ee_master_pw,
+                ),
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+    });
+    vcx_a.run_until_parked();
     click_selector(&mut vcx_a, "sync-test-conn-btn");
     redraw(&mut vcx_a);
     let test_status = vcx_a.read(|cx| settings_a.read(cx).test_sync_status());
@@ -719,14 +738,49 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
         test_status.as_ref().is_some_and(|(_, is_err)| !*is_err),
         "expected WebDAV connection test to succeed, got {test_status:?}"
     );
+    let loaded_after_test = runtime_a.load_sync_credentials().ok().flatten();
+    assert!(
+        loaded_after_test
+            .as_ref()
+            .is_some_and(|(pw, e2ee)| pw.as_str() == webdav_test_pw
+                && e2ee.as_slice() == e2ee_master_pw.as_bytes()),
+        "successful connection test must persist the edited password for background sync"
+    );
 
-    // 4. Click `[Sync Now]` on Device A -> encrypts and pushes event batch; remote server holds ZERO plaintext.
+    // 4. Enter another unsaved password and click `[Sync Now]` on Device A -> encrypts and
+    //    pushes the event batch, then persists the credentials actually used for that sync.
+    let webdav_sync_pw = "WebDavAppSecret!Sync84920";
+    vcx_a.update(|window, cx| {
+        settings_a.update(cx, |s, cx| {
+            s.test_set_sync_form_inputs(
+                (
+                    &dav.endpoint_url,
+                    "alice",
+                    "ClipboardX-E2EE-Test",
+                    webdav_sync_pw,
+                    e2ee_master_pw,
+                ),
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+    });
+    vcx_a.run_until_parked();
     click_selector(&mut vcx_a, "sync-run-now-btn");
     redraw(&mut vcx_a);
     let sync_a_status = vcx_a.read(|cx| settings_a.read(cx).test_sync_status());
     assert!(
         sync_a_status.as_ref().is_some_and(|(_, is_err)| !*is_err),
         "expected E2EE WebDAV push sync on Device A to succeed, got {sync_a_status:?}"
+    );
+    let loaded_after_sync = runtime_a.load_sync_credentials().ok().flatten();
+    assert!(
+        loaded_after_sync
+            .as_ref()
+            .is_some_and(|(pw, e2ee)| pw.as_str() == webdav_sync_pw
+                && e2ee.as_slice() == e2ee_master_pw.as_bytes()),
+        "successful manual sync must persist the edited credentials for background sync"
     );
 
     let remote_files = dav.snapshot_files();

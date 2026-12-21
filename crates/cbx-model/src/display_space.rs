@@ -53,7 +53,12 @@ pub const fn phys_to_logical_x100(phys: i32, dpi: u32) -> i32 {
     };
     let non_neg = if phys < 0 { 0i64 } else { phys as i64 };
     let numer = non_neg * (BASE_DPI as i64) * 100 + safe_dpi / 2;
-    (numer / safe_dpi) as i32
+    let value = numer / safe_dpi;
+    if value > i32::MAX as i64 {
+        i32::MAX
+    } else {
+        value as i32
+    }
 }
 
 /// Converts a fixed-point logical length (`× 100`) back into physical pixels at `dpi`.
@@ -70,7 +75,12 @@ pub const fn logical_x100_to_phys(logical_x100: i32, dpi: u32) -> i32 {
         logical_x100 as i64
     };
     let numer = non_neg * safe_dpi + denom / 2;
-    (numer / denom) as i32
+    let value = numer / denom;
+    if value > i32::MAX as i64 {
+        i32::MAX
+    } else {
+        value as i32
+    }
 }
 
 /// Returns `true` when `(px, py)` falls inside the half-open screen rectangle `(l, t, r, b)`.

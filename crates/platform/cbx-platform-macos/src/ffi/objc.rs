@@ -748,20 +748,28 @@ pub(crate) unsafe fn nsstring_to_rust_lossless(ns_str: *mut c_void) -> Option<St
     if !unsafe { is_nsstring_instance(ns_str) } {
         return None;
     }
-    // SAFETY: `UTF8String` returns a NUL-terminated UTF-8 C string owned by the autorelease pool.
-    let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const c_char =
-        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-    // SAFETY: Verified `ns_str` is an `NSString` instance above.
-    let ptr = unsafe { f(ns_str, sel(c"UTF8String")) };
+    // Use NSData-backed UTF-8 bytes so embedded NUL code units are preserved instead of
+    // being truncated by CStr::from_ptr.
+    // SAFETY: Verified `ns_str` is an `NSString` instance; dataUsingEncoding returns autoreleased NSData.
+    let data =
+        unsafe { msg_ptr1_usize(ns_str, sel(c"dataUsingEncoding:"), NS_UTF8_STRING_ENCODING) };
+    // SAFETY: Class check guards malformed objects before querying NSData selectors.
+    if !unsafe { is_nsdata_instance(data) } {
+        return None;
+    }
+    // SAFETY: Verified `data` is a live `NSData` inside the caller's autorelease pool.
+    let len = unsafe { msg_usize0(data, sel(c"length")) };
+    if len == 0 {
+        return Some(String::new());
+    }
+    // SAFETY: `bytes` points to `len` readable bytes owned by `data` for the call scope.
+    let ptr = unsafe { msg_ptr0(data, sel(c"bytes")) };
     if ptr.is_null() {
         return None;
     }
-    // SAFETY: `ptr` is a valid NUL-terminated UTF-8 pointer returned by `NSString::UTF8String`.
-    Some(
-        unsafe { CStr::from_ptr(ptr) }
-            .to_string_lossy()
-            .into_owned(),
-    )
+    // SAFETY: Validated pointer/length pair from NSData.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+    Some(String::from_utf8_lossy(bytes).into_owned())
 }
 
 pub(crate) unsafe fn nsstring_to_rust_bounded(

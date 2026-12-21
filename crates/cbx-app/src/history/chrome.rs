@@ -920,6 +920,7 @@ impl HistoryPanel {
         slim_visual: bool,
         ui_scale: f32,
         palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
     ) -> Option<AnyElement> {
         let update_state = self.runtime.update_status();
         if self.runtime.is_update_banner_dismissed() {
@@ -960,6 +961,7 @@ impl HistoryPanel {
         let rt_apply = Rc::clone(&self.runtime);
         let on_req_banner = Rc::clone(&self.on_request);
         let on_req_cta = Rc::clone(&self.on_request);
+        let weak_update_toast = cx.weak_entity();
 
         Some(
             div()
@@ -1014,11 +1016,32 @@ impl HistoryPanel {
                                     let _ =
                                         rt_apply.open_external_release_page(&manual_release_url);
                                 } else if update_is_ready {
-                                    if matches!(
-                                        rt_apply.apply_staged_update_and_handoff(),
-                                        Ok(true)
-                                    ) {
-                                        cx.quit();
+                                    match rt_apply.apply_staged_update_and_handoff() {
+                                        Ok(true) => cx.quit(),
+                                        Ok(false) => {
+                                            let _ = weak_update_toast.update(cx, |this, cx| {
+                                                this.show_toast(
+                                                    crate::t!(
+                                                        "settings.about.diag_action_failed_toast",
+                                                        error = "staged update is not ready"
+                                                    )
+                                                    .to_string(),
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                        Err(err) => {
+                                            let _ = weak_update_toast.update(cx, |this, cx| {
+                                                this.show_toast(
+                                                    crate::t!(
+                                                        "settings.about.diag_action_failed_toast",
+                                                        error = err.to_string()
+                                                    )
+                                                    .to_string(),
+                                                    cx,
+                                                );
+                                            });
+                                        }
                                     }
                                 } else {
                                     (on_req_cta)(PanelRequest::OpenSettingsReleaseNotes);

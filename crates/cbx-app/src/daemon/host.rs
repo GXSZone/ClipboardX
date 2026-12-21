@@ -606,6 +606,7 @@ pub fn run_thin_daemon(
         shared_config.load().local.webdav_sync_cadence,
     );
     let mut running = true;
+    let mut last_seen_revision = engine.snapshot_handle().load().revision;
 
     while running {
         reap_retiring_workers(
@@ -731,8 +732,12 @@ pub fn run_thin_daemon(
                 DaemonEvent::HistoryMutated => {
                     let cfg_now = shared_config.load();
                     otp_sweep_armed = cfg_now.portable.auto_expire_otp_seconds > 0;
-                    auto_sync_scheduler
-                        .note_local_mutation(Instant::now(), cfg_now.local.webdav_sync_cadence);
+                    let cur_revision = engine.snapshot_handle().load().revision;
+                    if cur_revision != last_seen_revision {
+                        last_seen_revision = cur_revision;
+                        auto_sync_scheduler
+                            .note_local_mutation(Instant::now(), cfg_now.local.webdav_sync_cadence);
+                    }
                     if let Some(worker) = active_worker.as_mut()
                         && !worker.exiting
                     {
@@ -820,6 +825,7 @@ pub fn run_thin_daemon(
                     );
                     if pulled_events > 0 {
                         let _ = engine.reload_from_storage();
+                        last_seen_revision = engine.snapshot_handle().load().revision;
                         if let Some(worker) = active_worker.as_mut() {
                             let _ = worker.send(&DaemonToWorkerMsg::HistoryUpdated);
                         }

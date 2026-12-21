@@ -36,7 +36,8 @@ fn windows_privacy_rules_distinguish_presence_only_and_dword_zero_semantics() {
         WIN_FORMAT_CAN_INCLUDE_IN_HISTORY,
         Some(1)
     ));
-    assert!(!is_windows_confidential_format_value(
+    // Missing/unreadable DWORD payload must fail closed as confidential.
+    assert!(is_windows_confidential_format_value(
         WIN_FORMAT_CAN_INCLUDE_IN_HISTORY,
         None
     ));

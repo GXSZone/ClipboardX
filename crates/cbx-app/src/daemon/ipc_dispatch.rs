@@ -76,6 +76,10 @@ pub(super) fn dispatch_worker_message<F: FnOnce()>(
     is_current: bool,
     msg: WorkerToDaemonMsg,
 ) {
+    if !is_current {
+        // Retired worker generation: never execute state-mutating commands or send ACKs.
+        return;
+    }
     match msg {
         WorkerToDaemonMsg::Command { req_id, command } => {
             let outcome = execute_daemon_command(ctx, command);

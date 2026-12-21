@@ -269,14 +269,14 @@ fn trusted_dek_keyring_failure_keeps_vault_locked_without_clobbering_db() -> Tes
     assert!(!store.is_unlocked());
     assert!(!store.exists());
 
-    store.init_with_passphrase(b"1234", None)?;
+    store.init_with_passphrase(b"12345678", None)?;
     store.lock();
     assert!(matches!(
         store.unlock_trusted(&denied),
         Err(StorageError::Keyring(_))
     ));
     assert!(!store.is_unlocked());
-    store.unlock_with_passphrase(b"1234")?;
+    store.unlock_with_passphrase(b"12345678")?;
     assert!(store.is_unlocked());
     Ok(())
 }

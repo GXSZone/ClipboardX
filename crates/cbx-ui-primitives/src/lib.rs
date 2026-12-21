@@ -40,4 +40,6 @@ pub use theme::{
     ui_weight_bold_for,
 };
 pub use tooltip::{COMPACT_TOOLTIP_SHOW_DELAY, CompactTooltipView, build_compact_tooltip};
-pub use window_root::{BorderlessWindowRoot, init_borderless_window_root_keybindings};
+pub use window_root::{
+    BorderlessWindowRoot, init_borderless_window_root_keybindings, set_selection_copy_handler,
+};

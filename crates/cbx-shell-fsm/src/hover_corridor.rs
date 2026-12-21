@@ -396,6 +396,11 @@ impl ExternalContextHoverTracker {
             return Some(ExternalContextHoverAction::KeepMenuLocked { anchor_row });
         };
 
+        // While the pointer is actively traveling inside the safe diagonal aim corridor toward
+        // the hover preview card, defer the row switch; otherwise dismiss immediately.
+        if self.aim.should_defer_row_switch(cursor_pos, now) {
+            return Some(ExternalContextHoverAction::KeepMenuLocked { anchor_row });
+        }
         // Immediately dismiss the external context menu as soon as the pointer moves onto any
         // neighboring list row outside the menu itself (zero dwell delay).
         self.clear();

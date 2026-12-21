@@ -42,6 +42,9 @@ pub const UI_FONT_FAMILY_CANDIDATES: &[&str] = &[
     "Sarasa Gothic SC",
     "Microsoft YaHei UI",
     "Microsoft YaHei",
+    "微软雅黑 UI",
+    "微软雅黑",
+    "等线",
     "WenQuanYi Micro Hei",
     "WenQuanYi Zen Hei",
     "Droid Sans Fallback",
@@ -56,7 +59,7 @@ pub fn select_ui_font_family<S: AsRef<str>>(installed_families: &[S]) -> &'stati
     for &candidate in UI_FONT_FAMILY_CANDIDATES {
         if installed_families
             .iter()
-            .any(|name| name.as_ref().trim().eq_ignore_ascii_case(candidate))
+            .any(|name| name.as_ref().trim().to_lowercase() == candidate.to_lowercase())
         {
             return candidate;
         }
@@ -200,14 +203,25 @@ pub struct ThemeSignature {
     pub theme_id: ThemeId,
     pub custom_surface_hex: Option<String>,
     pub custom_accent_hex: Option<String>,
+    pub is_dark: bool,
 }
 
 impl ThemeSignature {
     pub fn from_config(config: &AppConfig, appearance: WindowAppearance) -> Self {
+        let theme_id = resolve_theme_id(config, appearance);
+        let is_dark = theme_id
+            .tokens()
+            .with_custom_colors(
+                theme_id.is_dark(),
+                config.portable.custom_surface_hex.as_deref(),
+                config.portable.custom_accent_hex.as_deref(),
+            )
+            .1;
         Self {
-            theme_id: resolve_theme_id(config, appearance),
+            theme_id,
             custom_surface_hex: config.portable.custom_surface_hex.clone(),
             custom_accent_hex: config.portable.custom_accent_hex.clone(),
+            is_dark,
         }
     }
 }
@@ -654,6 +668,26 @@ pub fn sync_component_theme(palette: &ThemePalette, window: Option<&mut Window>,
         a: if palette.is_dark { 0.42 } else { 0.28 },
         ..palette.accent_blue
     };
+    ComponentTheme::sync_base(cx);
+    cx.refresh_windows();
+}
+
+/// WCAG 2.1 contrast ratio between two GPUI colors (1.0..=21.0).
+pub fn wcag_contrast_ratio(a: Hsla, b: Hsla) -> f64 {
+    fn linear(v: f32) -> f64 {
+        let v = f64::from(v);
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    let a_rgba: Rgba = a.into();
+    let b_rgba: Rgba = b.into();
+    let lum = |c: Rgba| 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b);
+    let la = lum(a_rgba);
+    let lb = lum(b_rgba);
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
 /// Converts a 24-bit [`RgbColor`] plus alpha into a GPUI `Hsla` color.
@@ -678,10 +712,11 @@ pub fn extract_color_swatch_hsla(preview_text: &str, meta_json: &str) -> Option<
         return Some(c);
     }
     let idx = meta_json.find("\"color_hex\"")?;
-    let rest = &meta_json[idx + 11..];
-    let hash_idx = rest.find('#')?;
-    let hex_slice = rest.get(hash_idx..hash_idx + 7)?;
-    parse_hex_str_hsla(hex_slice)
+    let rest = meta_json[idx + "\"color_hex\"".len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    parse_hex_str_hsla(&rest[..end])
 }
 
 /// Picks crisp readable foreground text (dark or white) for a color swatch background.
@@ -689,7 +724,13 @@ pub fn contrasting_fg_for_hex(raw: &str) -> Hsla {
     let Some(trimmed) = raw.trim().strip_prefix('#') else {
         return hex_to_hsla(RgbColor::from_hex(0xFFFFFF), 1.0);
     };
-    let Ok(val) = u32::from_str_radix(&trimmed[..trimmed.len().min(6)], 16) else {
+    let Some(hex) = trimmed.get(..6) else {
+        return hex_to_hsla(RgbColor::from_hex(0xFFFFFF), 1.0);
+    };
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return hex_to_hsla(RgbColor::from_hex(0xFFFFFF), 1.0);
+    }
+    let Ok(val) = u32::from_str_radix(hex, 16) else {
         return hex_to_hsla(RgbColor::from_hex(0xFFFFFF), 1.0);
     };
     let color = RgbColor::from_hex(val);
@@ -917,5 +958,20 @@ mod tests {
                 assert_ne!(resolved_mono, "gpui-kit-font-that-is-not-installed");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod theme_sync_contrast_tests {
+    use super::*;
+
+    #[test]
+    fn counterexample_contrasting_fg_for_hex_non_ascii_does_not_panic() {
+        let result = std::panic::catch_unwind(|| contrasting_fg_for_hex("#中😀"));
+        assert!(
+            result.is_ok(),
+            "contrasting_fg_for_hex must not panic on non-ASCII input"
+        );
+        let _ = contrasting_fg_for_hex("#RGB");
     }
 }

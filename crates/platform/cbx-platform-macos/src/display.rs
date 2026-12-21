@@ -94,6 +94,15 @@ mod cg_capture {
         link(name = "CoreGraphics", kind = "framework")
     )]
     unsafe extern "C" {
+        fn CGPreflightScreenCaptureAccess() -> bool;
+    }
+
+    pub(super) fn supports_screen_color_picker() -> bool {
+        // SAFETY: CoreGraphics permission query is thread-safe and does not prompt the user.
+        unsafe { CGPreflightScreenCaptureAccess() }
+    }
+
+    unsafe extern "C" {
         fn CGWindowListCreateImage(
             screen_bounds: CgRect,
             list_option: u32,
@@ -191,6 +200,53 @@ mod cg_capture {
         }
     }
 
+    fn capture_via_screencapture(
+        capture_bounds: &CgRect,
+        center_x: i32,
+        center_y: i32,
+        clamped_radius: u32,
+    ) -> Option<ScreenPixelGrid> {
+        use std::process::Command;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "clipboardx-color-picker-{}-{nanos}.png",
+            std::process::id()
+        ));
+        let region = format!(
+            "{},{},{},{}",
+            capture_bounds.origin.x,
+            capture_bounds.origin.y,
+            capture_bounds.size.width,
+            capture_bounds.size.height
+        );
+        let status = Command::new("/usr/sbin/screencapture")
+            .args(["-x", "-R", &region, path.to_string_lossy().as_ref()])
+            .status()
+            .ok()?;
+        if !status.success() {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        let bytes = std::fs::read(&path).ok();
+        let _ = std::fs::remove_file(&path);
+        let rgba = image::load_from_memory(&bytes?).ok()?.to_rgba8();
+        let side = clamped_radius * 2 + 1;
+        if rgba.width() != side || rgba.height() != side {
+            return None;
+        }
+        decode_rgba32_grid_to_rgb(
+            center_x,
+            center_y,
+            clamped_radius,
+            rgba.as_raw(),
+            (side as usize).checked_mul(4)?,
+        )
+    }
+
     pub(super) fn sample_screen_pixel_grid(
         center_x: i32,
         center_y: i32,
@@ -219,14 +275,17 @@ mod cg_capture {
 
         // SAFETY: Captures an owned `CGImageRef` for the requested global display bounds;
         // `CgImageGuard` unconditionally calls `CGImageRelease` on all return paths.
-        let image = CgImageGuard::from_owned(unsafe {
+        let raw_image = unsafe {
             CGWindowListCreateImage(
                 capture_bounds,
                 K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY,
                 K_CG_NULL_WINDOW_ID,
                 K_CG_WINDOW_IMAGE_DEFAULT,
             )
-        })?;
+        };
+        let Some(image) = CgImageGuard::from_owned(raw_image) else {
+            return capture_via_screencapture(&capture_bounds, center_x, center_y, clamped_radius);
+        };
 
         // SAFETY: Queries pixel dimensions on a live `CGImageRef`.
         let (img_w, img_h) = unsafe {
@@ -236,7 +295,7 @@ mod cg_capture {
             )
         };
         if img_w == 0 || img_h == 0 {
-            return None;
+            return capture_via_screencapture(&capture_bounds, center_x, center_y, clamped_radius);
         }
 
         let side = (clamped_radius * 2 + 1) as usize;
@@ -326,7 +385,7 @@ impl DisplayBackend for MacosDisplayBackend {
     }
 
     fn supports_screen_color_picker(&self) -> bool {
-        true
+        cg_capture::supports_screen_color_picker()
     }
 
     fn sample_screen_pixel_grid(

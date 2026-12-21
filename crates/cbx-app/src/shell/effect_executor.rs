@@ -623,7 +623,7 @@ pub(super) fn handoff_and_exit_ephemeral_ui_worker(shell: &mut ShellController, 
         let is_dark = shell
             .active_window
             .as_ref()
-            .map(|(_, view)| view.read(cx).active_theme_sig.theme_id.is_dark())
+            .map(|(_, view)| view.read(cx).active_theme_sig.is_dark)
             .unwrap_or_else(|| matches!(cfg.portable.theme_mode, cbx_model::ThemeMode::AlwaysDark));
         let queue_snap = shell.runtime.paste_queue_snapshot();
         let queue_remaining = queue_snap.total.saturating_sub(queue_snap.cursor);

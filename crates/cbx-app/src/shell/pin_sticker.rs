@@ -639,15 +639,29 @@ impl PinStickerView {
             return;
         }
         let id = self.payload.item.summary.id;
-        if self.runtime.execute_paste(id, false, true).is_ok() {
-            self.set_copied_toast(t!("pin.copied").into_owned(), cx);
+        match self.runtime.execute_paste(id, false, true) {
+            Ok(()) => self.set_copied_toast(t!("pin.copied").into_owned(), cx),
+            Err(err) => {
+                tracing::warn!(error = %err, "pin sticker copy failed");
+                self.set_copied_toast(
+                    t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
+                    cx,
+                );
+            }
         }
     }
 
     pub(super) fn copy_plain_snippet(&mut self, text: String, cx: &mut Context<'_, Self>) {
         let payload = ClipboardPayload::Text { plain: text };
-        if self.runtime.write_clipboard_with_copy_cue(&payload).is_ok() {
-            self.set_copied_toast(t!("pin.copied").into_owned(), cx);
+        match self.runtime.write_clipboard_with_copy_cue(&payload) {
+            Ok(()) => self.set_copied_toast(t!("pin.copied").into_owned(), cx),
+            Err(err) => {
+                tracing::warn!(error = %err, "pin sticker snippet copy failed");
+                self.set_copied_toast(
+                    t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
+                    cx,
+                );
+            }
         }
     }
 

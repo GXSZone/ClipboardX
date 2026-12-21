@@ -221,6 +221,13 @@ pub fn load_storage_location_config(
             path.display()
         ))
     })?;
+    if parsed.version != POINTER_SCHEMA_VERSION {
+        return Err(ClipboardXError::Config(format!(
+            "unsupported storage pointer version {} in {} (expected {POINTER_SCHEMA_VERSION})",
+            parsed.version,
+            path.display()
+        )));
+    }
 
     if let Some(custom) = &parsed.custom_data_dir
         && custom.as_os_str().is_empty()

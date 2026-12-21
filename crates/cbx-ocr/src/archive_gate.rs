@@ -5,8 +5,12 @@
 //! (`CWE-59` / 7-Zip `CVE-2025-55188`) *before* any system extractor writes bytes to disk.
 
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use cbx_model::OcrError;
 
@@ -19,9 +23,24 @@ const SEVEN_ZIP_CANDIDATES: &[&str] = &[
     r"C:\Program Files (x86)\7-Zip\7z.exe",
 ];
 
-/// Validates a relative archive entry path, rejecting empty paths, absolute roots, Windows drive
-/// prefixes, control characters, and `..` parent-directory traversal segments.
-pub(crate) fn validate_archive_relative_path(raw: &str) -> Result<(), OcrError> {
+fn is_windows_reserved_archive_segment(segment: &str) -> bool {
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or(segment)
+        .to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+}
+
+/// Normalizes and validates a relative archive entry path into safe single path components.
+///
+/// Rejects empty paths, absolute roots, Windows drive prefixes, control characters, `.` / `..`
+/// traversal segments, segments with trailing spaces/dots (Win32-normalized aliases), Windows
+/// reserved device names, and invalid Windows filename characters.
+pub(crate) fn normalized_archive_relative_components(raw: &str) -> Result<Vec<String>, OcrError> {
     let trimmed = raw.trim_matches(|c| c == '\r' || c == '\n');
     if trimmed.is_empty()
         || trimmed.chars().any(char::is_control)
@@ -34,7 +53,7 @@ pub(crate) fn validate_archive_relative_path(raw: &str) -> Result<(), OcrError> 
         )));
     }
 
-    let mut has_normal_segment = false;
+    let mut components = Vec::new();
     for seg in trimmed.split(['/', '\\']) {
         if seg.is_empty() || seg == "." {
             continue;
@@ -44,15 +63,32 @@ pub(crate) fn validate_archive_relative_path(raw: &str) -> Result<(), OcrError> 
                 "forbidden path traversal in plugin archive: {trimmed}"
             )));
         }
-        has_normal_segment = true;
+        if seg.ends_with(' ')
+            || seg.ends_with('.')
+            || seg
+                .chars()
+                .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+            || is_windows_reserved_archive_segment(seg)
+        {
+            return Err(OcrError::PluginInvalid(format!(
+                "forbidden archive path segment in plugin package: {trimmed}"
+            )));
+        }
+        components.push(seg.to_owned());
     }
 
-    if !has_normal_segment {
+    if components.is_empty() {
         return Err(OcrError::PluginInvalid(
             "empty archive entry path in plugin package".to_owned(),
         ));
     }
-    Ok(())
+    Ok(components)
+}
+
+/// Validates a relative archive entry path, rejecting empty paths, absolute roots, Windows drive
+/// prefixes, control characters, traversal/alias segments, and reserved device names.
+pub(crate) fn validate_archive_relative_path(raw: &str) -> Result<(), OcrError> {
+    normalized_archive_relative_components(raw).map(|_| ())
 }
 
 #[derive(Default)]
@@ -157,7 +193,14 @@ pub(crate) fn audit_7z_slt_manifest(
 
         if let Some((key, val)) = line.split_once(" = ") {
             match key.trim() {
-                "Path" => current.path = Some(val.to_owned()),
+                "Path" => {
+                    if current.path.is_some() {
+                        return Err(OcrError::PluginInvalid(
+                            "duplicate Path field in 7z technical listing entry".to_owned(),
+                        ));
+                    }
+                    current.path = Some(val.to_owned());
+                }
                 "Size" => {
                     let trimmed = val.trim();
                     if !trimmed.is_empty() {
@@ -379,6 +422,78 @@ fn trim_ascii_bytes(mut slice: &[u8]) -> &[u8] {
     slice
 }
 
+const ARCHIVE_TOOL_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_ARCHIVE_LIST_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+
+fn run_archive_tool_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_stdout: usize,
+) -> Result<(ExitStatus, Vec<u8>), OcrError> {
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| OcrError::PluginInvalid(format!("spawn archive tool failed: {err}")))?;
+    let stdout = child.stdout.take();
+    let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
+    let _reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match out.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if buf.len().saturating_add(n) > max_stdout {
+                            let _ =
+                                tx.send(Err("archive tool stdout exceeded byte limit".to_owned()));
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err.to_string()));
+                        return;
+                    }
+                }
+            }
+        }
+        let _ = tx.send(Ok(buf));
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(OcrError::PluginInvalid(
+                        "archive tool timed out during listing/extraction".to_owned(),
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(OcrError::PluginInvalid(format!(
+                    "wait for archive tool failed: {err}"
+                )));
+            }
+        }
+    };
+    let stdout = match rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => return Err(OcrError::PluginInvalid(err)),
+        Err(_) => {
+            return Err(OcrError::PluginInvalid(
+                "archive tool stdout collector timed out".to_owned(),
+            ));
+        }
+    };
+    Ok((status, stdout))
+}
+
 /// Inspects an external `.7z` archive's central header via `7z l -slt` or `tar -tvf` to enforce
 /// zero-symlink, zero-traversal, and bounded-byte invariants *before* spawning disk extraction.
 pub(crate) fn verify_and_extract_7z_archive(
@@ -398,10 +513,13 @@ pub(crate) fn verify_and_extract_7z_archive(
             .stderr(Stdio::null());
         apply_default_background_flags(&mut list_cmd, configurator);
 
-        if let Ok(list_out) = list_cmd.output()
-            && list_out.status.success()
+        if let Ok((status, stdout)) = run_archive_tool_with_timeout(
+            &mut list_cmd,
+            ARCHIVE_TOOL_TIMEOUT,
+            MAX_ARCHIVE_LIST_STDOUT_BYTES,
+        ) && status.success()
         {
-            let manifest_text = decode_7z_manifest_entries_utf8(&list_out.stdout)?;
+            let manifest_text = decode_7z_manifest_entries_utf8(&stdout)?;
             // Fail closed immediately on any security violation without falling through to tar.
             audit_7z_slt_manifest(&manifest_text, max_entries, max_total_bytes)?;
 
@@ -415,7 +533,12 @@ pub(crate) fn verify_and_extract_7z_archive(
                 .stderr(Stdio::null());
             apply_default_background_flags(&mut extract_cmd, configurator);
 
-            let status = extract_cmd.status().map_err(|err| {
+            let (status, _) = run_archive_tool_with_timeout(
+                &mut extract_cmd,
+                ARCHIVE_TOOL_TIMEOUT,
+                MAX_ARCHIVE_LIST_STDOUT_BYTES,
+            )
+            .map_err(|err| {
                 OcrError::PluginInvalid(format!("failed to run 7z extraction: {err}"))
             })?;
             if status.success() {
@@ -436,10 +559,13 @@ pub(crate) fn verify_and_extract_7z_archive(
         .stderr(Stdio::null());
     apply_default_background_flags(&mut tar_list, configurator);
 
-    if let Ok(list_out) = tar_list.output()
-        && list_out.status.success()
+    if let Ok((status, stdout)) = run_archive_tool_with_timeout(
+        &mut tar_list,
+        ARCHIVE_TOOL_TIMEOUT,
+        MAX_ARCHIVE_LIST_STDOUT_BYTES,
+    ) && status.success()
     {
-        let manifest_text = String::from_utf8(list_out.stdout).map_err(|_| {
+        let manifest_text = String::from_utf8(stdout).map_err(|_| {
             OcrError::PluginInvalid("tar manifest contains non-UTF-8 entry paths".to_owned())
         })?;
         audit_tar_verbose_manifest(&manifest_text, max_entries, max_total_bytes)?;
@@ -455,8 +581,11 @@ pub(crate) fn verify_and_extract_7z_archive(
             .stderr(Stdio::null());
         apply_default_background_flags(&mut tar_extract, configurator);
 
-        if let Ok(status) = tar_extract.status()
-            && status.success()
+        if let Ok((status, _)) = run_archive_tool_with_timeout(
+            &mut tar_extract,
+            ARCHIVE_TOOL_TIMEOUT,
+            MAX_ARCHIVE_LIST_STDOUT_BYTES,
+        ) && status.success()
         {
             return Ok(());
         }
@@ -643,5 +772,33 @@ drwxr-xr-x  0 501    20          0 Jan 15 12:00 RapidOCR-json/
                 "case {case} poisoned entry bytes unexpectedly passed"
             );
         }
+    }
+}
+#[cfg(test)]
+mod archive_path_validation_tests {
+    use super::*;
+
+    #[test]
+    fn counterexample_archive_path_rejects_windows_trailing_space_and_reserved_segments() {
+        for bad in [
+            ".. \\evil.txt",
+            "safe/.. /evil.txt",
+            "dir/.../file.txt",
+            "sub/file. ",
+            "CON",
+            "dir/com1.txt",
+        ] {
+            assert!(
+                validate_archive_relative_path(bad).is_err(),
+                "archive path {bad:?} must be rejected"
+            );
+        }
+        assert!(validate_archive_relative_path("safe/dir/file.txt").is_ok());
+    }
+
+    #[test]
+    fn counterexample_7z_manifest_rejects_duplicate_path_field() {
+        let slt = "----------\nPath = ../../evil\nPath = safe\nSize = 1\n";
+        assert!(audit_7z_slt_manifest(slt, 10, 1024).is_err());
     }
 }

@@ -266,15 +266,32 @@ pub(crate) fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(), 
 }
 
 pub(crate) fn validate_plugin_id(id: &str) -> Result<(), OcrError> {
-    let valid = !id.is_empty()
+    let allowed_chars = !id.is_empty()
         && id.len() <= 64
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    let single_normal_component = {
+        let mut components = Path::new(id).components();
+        matches!(components.next(), Some(std::path::Component::Normal(_)))
+            && components.next().is_none()
+    };
+    let valid = allowed_chars
+        && single_normal_component
+        && !id.ends_with('.')
+        && !is_windows_reserved_device_name(id);
     if !valid {
         return Err(OcrError::PluginInvalid(format!("invalid plugin id: {id}")));
     }
     Ok(())
+}
+
+fn is_windows_reserved_device_name(id: &str) -> bool {
+    let stem = id.split('.').next().unwrap_or(id).to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
 }
 
 #[cfg(feature = "network")]
@@ -499,8 +516,12 @@ fn replace_plugin_dir_with_ops(
         )));
     }
 
-    if had_existing {
-        let _ = remove_dir(backup_dir);
+    if had_existing && let Err(err) = remove_dir(backup_dir) {
+        tracing::warn!(
+            error = %err,
+            backup = %backup_dir.display(),
+            "OCR plugin backup cleanup failed; next reinstall will retry the same path"
+        );
     }
     Ok(())
 }
@@ -728,5 +749,30 @@ mod tests {
                 let _ = fs::remove_dir_all(&root);
             }
         }
+    }
+}
+#[cfg(test)]
+mod remediation_r3_001_tests {
+    use super::*;
+
+    #[test]
+    fn counterexample_validate_plugin_id_rejects_dot_and_dotdot() {
+        for bad in [
+            ".",
+            "..",
+            "a/..",
+            "..\\x",
+            "",
+            "a/b",
+            "rapidocr.",
+            "CON",
+            "com1",
+        ] {
+            assert!(
+                validate_plugin_id(bad).is_err(),
+                "plugin id {bad:?} must be rejected"
+            );
+        }
+        assert!(validate_plugin_id("rapidocr.official").is_ok());
     }
 }

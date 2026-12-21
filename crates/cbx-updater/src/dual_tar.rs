@@ -132,6 +132,12 @@ fn extract_dual_binaries_from_tar_gz(
         let size = parse_tar_octal(&header[124..136])?;
         let typeflag = header[156];
         let padded_size = round_up_tar_block(size)?;
+        total_extracted = total_extracted.saturating_add(size);
+        if total_extracted > MAX_TOTAL_EXTRACTED_BYTES {
+            return Err(UpdaterError::Install(
+                "release tarball exceeds total extraction budget".to_owned(),
+            ));
+        }
 
         match typeflag {
             // GNU LongName (`L`) supplies the full path for the immediately following entry.
@@ -209,12 +215,6 @@ fn extract_dual_binaries_from_tar_gz(
                 return Err(UpdaterError::Install(format!(
                     "release tarball entry `{leaf_name}` exceeds maximum permitted size"
                 )));
-            }
-            total_extracted = total_extracted.saturating_add(size);
-            if total_extracted > MAX_TOTAL_EXTRACTED_BYTES {
-                return Err(UpdaterError::Install(
-                    "release tarball exceeds total extraction budget".to_owned(),
-                ));
             }
             copy_exact_to_file(&mut reader, dest, size)?;
             let pad = padded_size.saturating_sub(size);

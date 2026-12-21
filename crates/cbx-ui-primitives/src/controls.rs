@@ -202,7 +202,7 @@ pub fn render_selectable_text_box(
             with_input_arbiter(WindowInputArbiter::on_text_input_mouse_down);
             cx.stop_propagation();
         })
-        .on_key_down(move |ev: &KeyDownEvent, _, cx| {
+        .capture_key_down(move |ev: &KeyDownEvent, _, cx| {
             let ks = &ev.keystroke;
             let primary_mod = if use_cmd {
                 ks.modifiers.platform && !ks.modifiers.control

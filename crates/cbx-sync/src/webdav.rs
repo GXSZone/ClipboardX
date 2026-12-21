@@ -463,7 +463,6 @@ pub struct WebDavTransport {
     remote_root: String,
     auth_header: Zeroizing<String>,
     agent: Agent,
-    ensured_dirs: Mutex<BTreeSet<String>>,
 }
 
 impl WebDavTransport {
@@ -507,7 +506,6 @@ impl WebDavTransport {
             remote_root,
             auth_header,
             agent,
-            ensured_dirs: Mutex::new(BTreeSet::new()),
         })
     }
 
@@ -515,6 +513,13 @@ impl WebDavTransport {
     pub fn test_connection(&self) -> Result<(), SyncError> {
         self.ensure_dir("")?;
         let _ = self.exists("repo_meta.json")?;
+        // A real write probe (not just MKCOL/HEAD) catches read-only credentials that return
+        // 405/501 on MKCOL but 401/403 on the first upload.
+        let probe_name = format!(".clipboardx-write-probe-{}", std::process::id());
+        self.put_bytes(&probe_name, b"clipboardx-write-probe")?;
+        let segments = self.combined_rel_segments(&probe_name)?;
+        let url = self.build_url(&segments, false);
+        let _ = self.execute_webdav_request("DELETE", "DELETE", &url, &[], &[]);
         Ok(())
     }
 
@@ -600,23 +605,13 @@ impl SyncTransport for WebDavTransport {
             return Ok(());
         }
 
+        // Always issue MKCOL: a long-lived transport must recover when the remote collection is
+        // externally cleared; a process-lifetime cache would skip required directory creation.
         let mut prefix = Vec::with_capacity(segments.len());
         for seg in segments {
             prefix.push(seg);
-            let cache_key = prefix.join("/");
-            let already_ensured = self
-                .ensured_dirs
-                .lock()
-                .map(|g| g.contains(&cache_key))
-                .unwrap_or(false);
-            if already_ensured {
-                continue;
-            }
             let dir_url = self.build_url(&prefix, true);
             self.run_mkcol_url(&dir_url)?;
-            if let Ok(mut guard) = self.ensured_dirs.lock() {
-                guard.insert(cache_key);
-            }
         }
         Ok(())
     }

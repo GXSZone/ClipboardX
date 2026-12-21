@@ -425,6 +425,7 @@ mod macos_impl {
     /// releases its `App` borrow, updating the main window frame through `compute_frame`.
     unsafe fn run_interactive_frame_tracking_session(
         flush_end: bool,
+        start_mouse_override: Option<(f64, f64)>,
         compute_frame: impl Fn(CocoaFrameRect, (f64, f64), (f64, f64)) -> CocoaFrameRect,
     ) {
         if RESIZE_SESSION_ACTIVE.swap(true, Ordering::AcqRel) {
@@ -454,8 +455,10 @@ mod macos_impl {
             }
 
             let start_frame = cg_rect_to_cocoa(msg_rect0(win, sel(c"frame")));
-            let start_loc = msg_point0(ns_event_cls, sel(c"mouseLocation"));
-            let start_mouse = (start_loc.x, start_loc.y);
+            let start_mouse = start_mouse_override.unwrap_or_else(|| {
+                let start_loc = msg_point0(ns_event_cls, sel(c"mouseLocation"));
+                (start_loc.x, start_loc.y)
+            });
             let mut last_frame = start_frame;
             let ns_date_cls = cls(c"NSDate");
             let date_sel = sel(c"dateWithTimeIntervalSinceNow:");
@@ -522,6 +525,7 @@ mod macos_impl {
                             }
                             break;
                         }
+                        msg_void1_ptr(app, send_event_sel, event);
                     }
                     NS_EVENT_TYPE_RIGHT_MOUSE_DOWN => break,
                     _ => {}
@@ -543,7 +547,7 @@ mod macos_impl {
         let max_outer = content_max_size_points(max_vis_w, max_vis_h, CUSTOM_SHADOW_MARGIN_LOGICAL);
         // SAFETY: Runs on `_dispatch_main_q` outside active GPUI borrows.
         unsafe {
-            run_interactive_frame_tracking_session(true, |start, origin_mouse, cur_mouse| {
+            run_interactive_frame_tracking_session(true, None, |start, origin_mouse, cur_mouse| {
                 compute_cocoa_resize_frame(
                     start,
                     origin_mouse,
@@ -556,10 +560,17 @@ mod macos_impl {
         }
     }
 
-    unsafe extern "C" fn run_interactive_drag_session(_context: *mut c_void) {
+    unsafe extern "C" fn run_interactive_drag_session(context: *mut c_void) {
+        // SAFETY: Context is a Box<(f64, f64)> allocated by begin_native_window_drag; it is
+        // reclaimed exactly once here before entering the tracking loop.
+        let start_mouse = if context.is_null() {
+            None
+        } else {
+            Some(*unsafe { Box::from_raw(context.cast::<(f64, f64)>()) })
+        };
         // SAFETY: Runs on `_dispatch_main_q` outside active GPUI borrows.
         unsafe {
-            run_interactive_frame_tracking_session(false, compute_cocoa_drag_frame);
+            run_interactive_frame_tracking_session(false, start_mouse, compute_cocoa_drag_frame);
         }
     }
 
@@ -822,7 +833,12 @@ mod macos_impl {
                         msg_void1_ptr(win, sel(c"performWindowDragWithEvent:"), event);
                     }
                     MacosWindowDragStrategy::ManualTrackingFallback => {
-                        dispatch_main_async(null_mut(), run_interactive_drag_session);
+                        let loc = msg_point0(ns_event_cls, sel(c"mouseLocation"));
+                        let baseline = Box::into_raw(Box::new((loc.x, loc.y)));
+                        dispatch_main_async(
+                            baseline.cast::<c_void>(),
+                            run_interactive_drag_session,
+                        );
                     }
                 }
             }

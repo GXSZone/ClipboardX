@@ -388,6 +388,11 @@ fn apply_signal(
             state.retention_tracker.force_startup_or_config_sweep();
             state.otp_sweep_armed = config.load().portable.auto_expire_otp_seconds > 0
                 && engine.has_active_otp_items().unwrap_or(true);
+            if config.load().local.background_auto_update && !state.update_check_in_flight {
+                // A config change that turns background updates on must not wait out the
+                // previous multi-hour delay; make the next check eligible immediately.
+                state.next_update_check_at = Some(Instant::now());
+            }
         }
         MaintenanceSignal::ScrubberArmed => {}
         MaintenanceSignal::PeriodicUpdateFinished { failed } => {

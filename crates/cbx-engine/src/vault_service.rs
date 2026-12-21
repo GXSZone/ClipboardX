@@ -387,7 +387,7 @@ mod tests {
             VaultFailureKind::PassphraseTooShort
         );
 
-        svc.init_with_passphrase(b"pass-1", false)?;
+        svc.init_with_passphrase(b"pass-1234", false)?;
         assert_eq!(unlocks.load(Ordering::SeqCst), 1);
         let dek = svc.export_unlocked_dek().ok_or("expected exported DEK")?;
 
@@ -401,7 +401,7 @@ mod tests {
         assert_eq!(locks.load(Ordering::SeqCst), 1);
 
         let wrong_err = svc
-            .unlock_with_passphrase(b"wrong", false)
+            .unlock_with_passphrase(b"wrong-pass", false)
             .err()
             .ok_or("expected wrong passphrase error")?;
         assert_eq!(

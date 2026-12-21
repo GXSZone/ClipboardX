@@ -549,21 +549,35 @@ impl SettingsView {
                     cx.listener(move |_, _, _, cx| {
                         let rt_bg = Rc::clone(&rt_clear);
                         let engine = rt_bg.engine.clone();
+                        let modal_guard = rt_bg.enter_modal_dialog();
                         cx.spawn(async move |this, cx| {
-                            let removed = cx
+                            let _modal_guard = modal_guard;
+                            let result = cx
                                 .background_executor()
-                                .spawn(async move { engine.clear_unprotected().unwrap_or(0) })
+                                .spawn(async move { engine.clear_unprotected() })
                                 .await;
                             let _ = this.update(cx, |view, cx| {
-                                rt_bg.reconcile_paste_queue();
-                                let msg = crate::t!(
-                                    "settings.storage.clear_unpinned_msg",
-                                    count = removed
-                                )
-                                .into_owned();
-                                view.refresh_tab_metrics(SettingsTab::StorageBackup);
-                                rt_bg.notify_ui(UiEvent::HistoryUpdated);
-                                view.set_storage_feedback(msg, false, true, cx);
+                                match result {
+                                    Ok(removed) => {
+                                        rt_bg.reconcile_paste_queue();
+                                        let msg = crate::t!(
+                                            "settings.storage.clear_unpinned_msg",
+                                            count = removed
+                                        )
+                                        .into_owned();
+                                        view.refresh_tab_metrics(SettingsTab::StorageBackup);
+                                        rt_bg.notify_ui(UiEvent::HistoryUpdated);
+                                        view.set_storage_feedback(msg, false, true, cx);
+                                    }
+                                    Err(err) => {
+                                        let msg = crate::t!(
+                                            "settings.storage.clear_unpinned_err",
+                                            error = err.to_string()
+                                        )
+                                        .into_owned();
+                                        view.set_storage_feedback(msg, true, true, cx);
+                                    }
+                                }
                             });
                         })
                         .detach();

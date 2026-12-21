@@ -147,7 +147,37 @@ fn enforce_owner_only_permissions(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn enforce_owner_only_permissions(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let username = std::env::var("USERNAME")
+        .map_err(|_| std::io::Error::other("USERNAME is unavailable for ACL enforcement"))?;
+    let principal = match std::env::var("USERDOMAIN") {
+        Ok(domain) if !domain.is_empty() && !username.contains('\\') => {
+            format!("{domain}\\{username}")
+        }
+        _ => username,
+    };
+    let status = Command::new("icacls")
+        .arg(path)
+        .arg("/inheritance:r")
+        .arg("/grant:r")
+        .arg(format!("{principal}:F"))
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()?;
+    if !status.success() {
+        return Err(std::io::Error::other(format!(
+            "icacls failed to restrict owner-only ACL for {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 fn enforce_owner_only_permissions(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }

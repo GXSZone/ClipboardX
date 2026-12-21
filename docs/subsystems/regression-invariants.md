@@ -120,3 +120,47 @@ cargo test -p cbx-shell-fsm --test fsm_model_check exhaustive_bfs -- --nocapture
 | `ee90e78` `4784f65` | 桌面贴图与 DWM 窗口行为 | M | 待环境验证 |
 | `13aa604` | 快捷键冲突与平台降级 | R | `fourth_queue_hotkey_slot_validates_conflicts_degrades_gracefully_and_supports_win_hooks` |
 | `aa28f63` | Ditto 浮点置顶列与界面颜色 | P+R+M | `regression_real_sticky_columns_and_group_pinning_to_favorites`<br>`property_ditto_favorites_match_any_positive_sticky_column_or_retention_flag` |
+
+## OCR 插件与归档边界
+
+[validate_plugin_id](../../crates/cbx-ocr/src/catalog.rs) 只接受单个 `Component::Normal` 且不含路径分隔符的插件 ID：空串、`.`、`..`、尾随点、Windows 保留设备名（`CON`、`PRN`、`AUX`、`NUL`、`COM1..9`、`LPT1..9`）与任何含 `/`、`\` 的输入均拒绝。`OcrPluginManager::uninstall`、安装目标目录与 `list_installed` 必须复用同一校验，失败不得触碰插件目录父级。
+
+[normalized_archive_relative_components](../../crates/cbx-ocr/src/archive_gate.rs) 是 ZIP、7z、tar 归档条目的唯一路径校验入口：拒绝空路径、控制字符、绝对路径或盘符、`..` 段、尾随空格或点段、Windows 保留设备名与非法文件名字符；ZIP 解压按归一化小写路径去重，`./plugin.json` 与 `Plugin.json` 之类的重复条目一律拒绝；7z 技术清单解析拒绝同一条目重复 `Path` 字段。7z/tar 的列表与解压统一经有界命令执行，带超时与 stdout 字节上限；OCR 插件 worker 以独立进程组启动，释放或读取线程启动失败时终止整个进程组，避免孙进程持有管道导致读线程永久阻塞。
+
+## 剪贴板序列、隐私与文本编解码
+
+- [ClipboardSequenceTracker::record_outcome](../../crates/platform/cbx-platform-shared/src/clipboard/watcher.rs) 在 `Captured` 或 `SkippedByPolicy` 时只结算进入时观察到的 `observed_seq`；读后观察到更新的 `latest_seq` 时保持未结算，保证新复制不被永久跳过。
+- [is_windows_confidential_format_value](../../crates/platform/cbx-platform-shared/src/clipboard/privacy_markers.rs) 对 `CanIncludeInClipboardHistory` 缺失或不可读的 DWORD 采取 fail-closed：`None` 视为机密，只有 `Some(1)` 才放行。
+- [has_substantive_rtf](../../crates/platform/cbx-platform-shared/src/clipboard/html_codec.rs) 在反斜杠后遇非 ASCII 字符按 UTF-8 字符边界前进，禁止落入多字节字符内部切片。
+- Windows 机密写入先写隐私标记再写主载荷与 native formats；watcher `stop` 幂等并清零 HWND；键盘钩子静默脱钩看门狗以 `GetLastInputInfo.dwTime` 判定近期键盘活动。
+- macOS pasteboard 写入在全部校验与构造完成后再 `prepareForNewContents`；UTI 匹配忽略 ASCII 大小写；主队列粘贴板 handoff 使用可取消 token 注册表，主队列阻塞时超时方可回收任务且不能泄漏 `Arc`。
+- Linux Portal 信号 MatchRule 限定 `sender = org.freedesktop.portal.Desktop`；X11 Claim 校验 `SetSelectionOwner` 与 owner，`SelectionNotify` 校验 `property == prop_atom` 与 requestor；跨格式读取在 owner 变化或同 owner 的 TIMESTAMP 变化时判定撕裂并返回 Busy。
+
+## 存储一致性、搜索与性能
+
+- [HistoryStore::gc_blobs_if_unreferenced](../../crates/cbx-storage/src/history_maintenance.rs) 与 `RetentionRepo::sweep_orphan_blobs` 在连接锁持有期间完成引用复检与 blob 删除，杜绝并发 upsert 复用同哈希后被删的 TOCTOU。
+- `purge_expired_otp` 的候选查询、保护列复验与 tombstone 合并进同一 `IMMEDIATE` 事务；`apply_remote_sync_event` 仅在 LWW 守卫通过后才物化远端 inline 图像 CAS；同步组名统一经 `validate_group_name`。
+- [VaultStore::init_with_passphrase](../../crates/cbx-storage/src/vault.rs) 在 envelope 写失败时清理新建 `vault.db`、WAL、SHM；`toggle_auto_submit` 与 `delete_entry` 对不存在条目返回 `NotFound`。
+- [aead_envelope.rs](../../crates/cbx-storage/src/aead_envelope.rs) 对新凭据/新仓库强制 8 字节下限，同时保留 4 字节以上 legacy 派生路径以打开旧 vault、archive 与 sync 数据；[fs_atomic.rs](../../crates/cbx-storage/src/fs_atomic.rs) 在 Unix 使用 0o600、在 Windows 使用 owner-only ACL。
+- 图像解码统一经 `image::Limits`（最大边 16384、最大分配 256 MiB）的有界 helper；[history_queries.rs](../../crates/cbx-storage/src/history_queries.rs) 的 Rust 后置过滤分支使用有界 overfetch `LIMIT`；[history_sync_export.rs](../../crates/cbx-storage/src/history_sync_export.rs) 批量预加载 items、tags 与 canonical formats，避免逐 UUID N+1 查询。
+- [HotIndex::upsert_batch](../../crates/cbx-engine/src/hot_index.rs) 在批量分组变更与置顶序号同步时只重排一次；时间线定位缓存按 tab 延迟构建并在任何相关变更后失效。
+
+## 运行时、IPC 与配置
+
+- [sync_worker.rs](../../crates/cbx-app/src/runtime/sync_worker.rs) 在 `sync_in_flight_depth > 0` 时阻塞等待而不再自旋；[ipc_dispatch.rs](../../crates/cbx-app/src/daemon/ipc_dispatch.rs) 在 `!is_current` 时入口直接返回，退休 worker 的命令不再执行。
+- 配置重载仅在 `active_ocr_plugin` 变化时释放或刷新 OCR 暖进程；[ConfigPersister](../../crates/cbx-app/src/runtime/config_persister.rs) 的 `pending_startup` 只在保存成功后清除，失败时保留重试。
+- daemon 的 `HistoryMutated` 仅当 engine revision 实际变化时才记录本地变更；auto-sync pull 后同步更新 `last_seen_revision`。
+- [worker_bridge.rs](../../crates/cbx-app/src/daemon/worker_bridge.rs) 与 [worker_process.rs](../../crates/cbx-app/src/daemon/worker_process.rs) 使用有界写队列和专用 writer thread；逐帧 ACK 超时返回 `AckUncertain`，UI 与守护主循环不得在写锁内阻塞。
+
+## WebDAV 与更新器
+
+- [webdav.rs](../../crates/cbx-sync/src/webdav.rs) 不保留进程期 `ensured_dirs` 缓存跳过 MKCOL，远端目录被清空后可重新建立；`test_connection` 增加真实写探测并清理。
+- `compact_local_batches_if_needed` 的错误必须向上传播；`extract_child_filename_from_href` 校验父级目录段等于 `current_dir_leaf`。
+- [sync_card.rs](../../crates/cbx-app/src/settings/sync_card.rs) 在连接测试或手动同步成功后，把当前实际使用的 WebDAV 密码与有效 E2EE 主口令写回凭据存储并通知后台 worker 重新加载；测试时表单 E2EE 为空则保留已保存值；未变化的凭据不重复写入。成功提示明确区分凭据已保存与保存失败。
+- [github.rs](../../crates/cbx-updater/src/github.rs) 拒绝缺少顶层 `manifest_signature_hex` 的 schema v1 manifest；[dual_tar.rs](../../crates/cbx-updater/src/dual_tar.rs) 对所有条目累计提取预算，[installer.rs](../../crates/cbx-updater/src/installer.rs) 的单二进制更新先做 hardlink 优先、原子 copy 回退的快照而不再移走 live 路径。
+
+## UI、主题与平台边界
+
+- [window_root.rs](../../crates/cbx-ui-primitives/src/window_root.rs) 与 [controls.rs](../../crates/cbx-ui-primitives/src/controls.rs) 选区复制在捕获阶段处理快捷键、保留首尾空白，并通过统一复制通道触发自写抑制与提示音。
+- [bento.rs](../../crates/cbx-ui-primitives/src/bento.rs) 的开关控件提供 `Role::Switch`、ARIA 状态与描述、tab stop、Enter/Space 键盘触发和可访问性 Click 动作；禁用状态不可聚焦。
+- [theme.rs](../../crates/cbx-ui-primitives/src/theme.rs) 主题同步在修改组件主题后刷新 Base 语义 token 与窗口；[display.rs](../../crates/platform/cbx-platform-macos/src/display.rs) 在许可预检通过时启用取色器，并在旧截图 API 返回 nil 时回退有界 `screencapture` 路径。

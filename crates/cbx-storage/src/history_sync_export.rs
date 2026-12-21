@@ -8,7 +8,7 @@ use cbx_model::{
     CANONICAL_MIME_IMAGE_PNG, ClipKind, ClipLifecycleState, FormatTier, SmartSubtype, StorageError,
     SyncOpKind,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
 use serde_json::Value;
 
@@ -225,8 +225,17 @@ impl SyncOplogRepo<'_> {
             Vec::with_capacity(ordered_entries.len().saturating_add(group_events.len()));
         stamped_events.extend(group_events);
 
+        let uuids: Vec<String> = ordered_entries
+            .iter()
+            .map(|entry| entry.sync_uuid.clone())
+            .collect();
+        let mut items_by_uuid = load_export_items_by_uuids_conn(&conn, &uuids)?;
+        let item_ids: Vec<i64> = items_by_uuid.values().map(|item| item.id).collect();
+        let mut tags_by_item = load_item_tags_by_ids_conn(&conn, &item_ids)?;
+        let mut formats_by_item = load_canonical_formats_by_ids_conn(&conn, &item_ids)?;
+
         for entry in ordered_entries {
-            let maybe_item = load_export_item_by_uuid_conn(&conn, &entry.sync_uuid)?;
+            let maybe_item = items_by_uuid.remove(&entry.sync_uuid);
             match maybe_item {
                 None => {
                     stamped_events.push((
@@ -296,8 +305,11 @@ impl SyncOplogRepo<'_> {
                     continue;
                 }
                 Some(item) => {
-                    let tags = load_item_tags_conn(&conn, item.id)?;
-                    let formats = self.export_canonical_formats_conn(&conn, &item)?;
+                    let tags = tags_by_item.remove(&item.id).unwrap_or_default();
+                    let formats = self.export_canonical_formats_for_rows(
+                        &item,
+                        formats_by_item.remove(&item.id).unwrap_or_default(),
+                    )?;
                     let effective_hlc = if item.hlc_clock > entry.max_hlc {
                         item.hlc_clock
                     } else {
@@ -354,45 +366,11 @@ impl SyncOplogRepo<'_> {
         Ok((events, max_seq))
     }
 
-    fn export_canonical_formats_conn(
+    fn export_canonical_formats_for_rows(
         &self,
-        conn: &Connection,
         item: &ExportItemRow,
+        mut raw_formats: Vec<NewFormatRecord>,
     ) -> Result<Vec<SyncFormatPayload>, StorageError> {
-        let mut stmt = conn
-            .prepare(
-                "SELECT format_name, inline_data, blob_hash, byte_size
-                 FROM item_formats
-                 WHERE item_id = ?1 AND tier = 'canonical'
-                 ORDER BY sort_order ASC, id ASC",
-            )
-            .map_err(|err| StorageError::Database(format!("prepare canonical formats: {err}")))?;
-
-        let rows = stmt
-            .query_map(params![item.id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<Vec<u8>>>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, i64>(3)?,
-                ))
-            })
-            .map_err(|err| StorageError::Database(format!("query canonical formats: {err}")))?;
-
-        let mut raw_formats = Vec::new();
-        for row in rows {
-            let (format_name, inline_data, blob_hash, byte_size_i64) =
-                row.map_err(|err| StorageError::Database(err.to_string()))?;
-            raw_formats.push(NewFormatRecord {
-                tier: FormatTier::Canonical,
-                os_kind: None,
-                format_name,
-                inline_data,
-                blob_hash,
-                byte_size: byte_size_i64.max(0) as u64,
-            });
-        }
-
         if raw_formats.is_empty() && matches!(item.kind, ClipKind::Text | ClipKind::RichText) {
             raw_formats.push(NewFormatRecord::canonical_inline(
                 cbx_model::CANONICAL_MIME_TEXT_PLAIN,
@@ -439,68 +417,137 @@ impl SyncOplogRepo<'_> {
     }
 }
 
-fn load_export_item_by_uuid_conn(
-    conn: &Connection,
-    sync_uuid: &str,
-) -> Result<Option<ExportItemRow>, StorageError> {
-    conn.query_row(
-        "SELECT c.id, c.content_hash, c.kind, c.detected_subtype, c.detected_lang,
-                c.preview_text, c.search_text, c.pinyin_index, c.ocr_text, c.alias,
-                c.derived_text,
-                c.is_pinned, c.pin_order, g.name, c.meta_json,
-                c.created_at, c.updated_at, c.lifecycle_state, c.hlc_clock
-         FROM clip_items c
-         LEFT JOIN groups g ON g.id = c.group_id
-         WHERE c.sync_uuid = ?1",
-        params![sync_uuid],
-        |r| {
-            let kind_raw: String = r.get(2)?;
-            let subtype_raw: String = r.get(3)?;
-            let pinned_i64: i64 = r.get(11)?;
-            let lifecycle_raw: String = r.get(17)?;
-            Ok(ExportItemRow {
-                id: r.get(0)?,
-                content_hash: r.get(1)?,
-                kind: ClipKind::parse(&kind_raw).unwrap_or(ClipKind::Text),
-                subtype: SmartSubtype::parse(&subtype_raw),
-                detected_lang: r.get(4)?,
-                preview_text: r.get(5)?,
-                search_text: r.get(6)?,
-                pinyin_index: r.get(7)?,
-                ocr_text: r.get(8)?,
-                alias: r.get(9)?,
-                derived_text: r.get(10)?,
-                is_favorite: pinned_i64 != 0,
-                pin_order: r.get(12)?,
-                group_name: r.get(13)?,
-                meta_json: r.get(14)?,
-                created_at: r.get(15)?,
-                updated_at: r.get(16)?,
-                lifecycle: ClipLifecycleState::parse(&lifecycle_raw),
-                hlc_clock: r.get(18)?,
-            })
-        },
-    )
-    .optional()
-    .map_err(|err| StorageError::Database(format!("load export item {sync_uuid}: {err}")))
+fn sql_placeholders(count: usize) -> String {
+    vec!["?"; count].join(",")
 }
 
-fn load_item_tags_conn(conn: &Connection, item_id: i64) -> Result<Vec<String>, StorageError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT t.name
+fn load_export_items_by_uuids_conn(
+    conn: &Connection,
+    uuids: &[String],
+) -> Result<BTreeMap<String, ExportItemRow>, StorageError> {
+    let mut out = BTreeMap::new();
+    for chunk in uuids.chunks(400) {
+        let sql = format!(
+            "SELECT c.sync_uuid, c.id, c.content_hash, c.kind, c.detected_subtype, c.detected_lang,
+                    c.preview_text, c.search_text, c.pinyin_index, c.ocr_text, c.alias,
+                    c.derived_text, c.is_pinned, c.pin_order, g.name, c.meta_json,
+                    c.created_at, c.updated_at, c.lifecycle_state, c.hlc_clock
+             FROM clip_items c
+             LEFT JOIN groups g ON g.id = c.group_id
+             WHERE c.sync_uuid IN ({})",
+            sql_placeholders(chunk.len())
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|err| StorageError::Database(format!("prepare batch export items: {err}")))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                let sync_uuid: String = r.get(0)?;
+                let kind_raw: String = r.get(3)?;
+                let subtype_raw: String = r.get(4)?;
+                let pinned_i64: i64 = r.get(12)?;
+                let lifecycle_raw: String = r.get(18)?;
+                Ok((
+                    sync_uuid,
+                    ExportItemRow {
+                        id: r.get(1)?,
+                        content_hash: r.get(2)?,
+                        kind: ClipKind::parse(&kind_raw).unwrap_or(ClipKind::Text),
+                        subtype: SmartSubtype::parse(&subtype_raw),
+                        detected_lang: r.get(5)?,
+                        preview_text: r.get(6)?,
+                        search_text: r.get(7)?,
+                        pinyin_index: r.get(8)?,
+                        ocr_text: r.get(9)?,
+                        alias: r.get(10)?,
+                        derived_text: r.get(11)?,
+                        is_favorite: pinned_i64 != 0,
+                        pin_order: r.get(13)?,
+                        group_name: r.get(14)?,
+                        meta_json: r.get(15)?,
+                        created_at: r.get(16)?,
+                        updated_at: r.get(17)?,
+                        lifecycle: ClipLifecycleState::parse(&lifecycle_raw),
+                        hlc_clock: r.get(19)?,
+                    },
+                ))
+            })
+            .map_err(|err| StorageError::Database(format!("query batch export items: {err}")))?;
+        for row in rows {
+            let (uuid, item) = row.map_err(|err| StorageError::Database(err.to_string()))?;
+            out.insert(uuid, item);
+        }
+    }
+    Ok(out)
+}
+
+fn load_item_tags_by_ids_conn(
+    conn: &Connection,
+    ids: &[i64],
+) -> Result<BTreeMap<i64, Vec<String>>, StorageError> {
+    let mut out: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    for chunk in ids.chunks(400) {
+        let sql = format!(
+            "SELECT it.item_id, t.name
              FROM item_tags it
              JOIN tags t ON t.id = it.tag_id
-             WHERE it.item_id = ?1
-             ORDER BY t.name ASC",
-        )
-        .map_err(|err| StorageError::Database(format!("prepare load_item_tags_conn: {err}")))?;
-    let rows = stmt
-        .query_map(params![item_id], |r| r.get::<_, String>(0))
-        .map_err(|err| StorageError::Database(format!("query load_item_tags_conn: {err}")))?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+             WHERE it.item_id IN ({})
+             ORDER BY it.item_id ASC, t.name ASC",
+            sql_placeholders(chunk.len())
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|err| StorageError::Database(format!("prepare batch tags: {err}")))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|err| StorageError::Database(format!("query batch tags: {err}")))?;
+        for row in rows {
+            let (id, name) = row.map_err(|err| StorageError::Database(err.to_string()))?;
+            out.entry(id).or_default().push(name);
+        }
+    }
+    Ok(out)
+}
+
+fn load_canonical_formats_by_ids_conn(
+    conn: &Connection,
+    ids: &[i64],
+) -> Result<BTreeMap<i64, Vec<NewFormatRecord>>, StorageError> {
+    let mut out: BTreeMap<i64, Vec<NewFormatRecord>> = BTreeMap::new();
+    for chunk in ids.chunks(400) {
+        let sql = format!(
+            "SELECT item_id, format_name, inline_data, blob_hash, byte_size
+             FROM item_formats
+             WHERE tier = 'canonical' AND item_id IN ({})
+             ORDER BY item_id ASC, sort_order ASC, id ASC",
+            sql_placeholders(chunk.len())
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|err| {
+            StorageError::Database(format!("prepare batch canonical formats: {err}"))
+        })?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    NewFormatRecord {
+                        tier: FormatTier::Canonical,
+                        os_kind: None,
+                        format_name: r.get(1)?,
+                        inline_data: r.get(2)?,
+                        blob_hash: r.get(3)?,
+                        byte_size: r.get::<_, i64>(4)?.max(0) as u64,
+                    },
+                ))
+            })
+            .map_err(|err| {
+                StorageError::Database(format!("query batch canonical formats: {err}"))
+            })?;
+        for row in rows {
+            let (id, format) = row.map_err(|err| StorageError::Database(err.to_string()))?;
+            out.entry(id).or_default().push(format);
+        }
     }
     Ok(out)
 }

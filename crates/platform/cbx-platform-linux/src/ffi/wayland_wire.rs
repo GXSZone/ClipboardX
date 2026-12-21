@@ -366,6 +366,18 @@ impl<'a> WlPayloadCursor<'a> {
         })?;
         self.offset = end;
         let content_len = len_with_nul.saturating_sub(1);
+        if raw[content_len] != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Wayland string missing NUL terminator",
+            ));
+        }
+        if raw[content_len + 1..].iter().any(|&b| b != 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Wayland string non-zero padding",
+            ));
+        }
         Ok(String::from_utf8_lossy(&raw[..content_len]).into_owned())
     }
 }

@@ -169,6 +169,10 @@ mod win_impl {
                 }
                 return None;
             }
+            // SAFETY: `bits` owns `byte_len` writable bytes from CreateDIBSection; the zero-fill is in-bounds.
+            unsafe {
+                std::ptr::write_bytes(bits.cast::<u8>(), 0, byte_len);
+            }
             #[cfg(test)]
             adjust_guard_balance(1);
             Some(Self {

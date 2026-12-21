@@ -5,6 +5,9 @@
 //! server-side titlebars or borders, while eliminating the unwanted 20px Linux CSD inset and four
 //! unused overlay entities per popup window across all platforms.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use gpui_kit::base::{TextSelection, TextSelectionLayer, active_focus_trap};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::{
@@ -15,6 +18,20 @@ use gpui_kit::{
 actions!(cbx_window_root, [TabNext, TabPrev, CopySelection]);
 
 const WINDOW_ROOT_KEY_CONTEXT: &str = "CbxWindowRoot";
+
+type SelectionCopyHandler = Rc<dyn Fn(String)>;
+
+thread_local! {
+    static SELECTION_COPY_HANDLER: RefCell<Option<SelectionCopyHandler>> = const { RefCell::new(None) };
+}
+
+/// Installs the host clipboard handler used for window-level text selection copies so they share
+/// the app's self-write suppression and copy-cue feedback instead of bypassing it.
+pub fn set_selection_copy_handler(handler: Option<SelectionCopyHandler>) {
+    SELECTION_COPY_HANDLER.with(|slot| {
+        *slot.borrow_mut() = handler;
+    });
+}
 
 #[derive(Default)]
 struct WindowRootKeyBindingsInstalled;
@@ -120,12 +137,17 @@ impl BorderlessWindowRoot {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let text = TextSelection::selected_text(window, cx).trim().to_string();
-        if text.is_empty() {
+        let text = TextSelection::selected_text(window, cx);
+        if text.trim().is_empty() {
             cx.propagate();
             return;
         }
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let handler = SELECTION_COPY_HANDLER.with(|slot| slot.borrow().clone());
+        if let Some(handler) = handler {
+            handler(text);
+        } else {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
     }
 }
 

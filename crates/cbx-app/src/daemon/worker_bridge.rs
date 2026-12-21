@@ -27,6 +27,7 @@ use super::ipc::{
 };
 
 const RPC_ACK_TIMEOUT: Duration = Duration::from_millis(2_000);
+const WRITE_FRAME_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Push notifications received from the parent thin daemon over `stdin`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +48,11 @@ pub enum WorkerPushEvent {
     ParentDisconnected,
 }
 
+struct WriterFrame {
+    bytes: Vec<u8>,
+    done: SyncSender<Result<(), String>>,
+}
+
 enum PendingReply {
     Ack(Result<(), PlatformError>),
     VaultDek(Option<(Zeroizing<[u8; 32]>, Option<u64>)>),
@@ -60,7 +66,7 @@ struct PendingState {
 
 /// Thread-safe RPC client owned by an ephemeral `--ui-worker` process.
 pub struct WorkerIpcClient {
-    writer: Mutex<Box<dyn Write + Send>>,
+    writer_tx: SyncSender<WriterFrame>,
     next_req_id: AtomicU64,
     pending: Arc<Mutex<PendingState>>,
 }
@@ -216,8 +222,30 @@ impl WorkerIpcClient {
             on_push_on_err(WorkerPushEvent::ParentDisconnected);
         }
 
+        // Dedicated writer thread: callers never block on a stalled pipe or writer lock.
+        let (writer_tx, writer_rx) = mpsc::sync_channel::<WriterFrame>(128);
+        if let Err(err) = thread::Builder::new()
+            .name("clipboardx-worker-ipc-tx".to_owned())
+            .spawn(move || {
+                let mut writer = writer;
+                for frame in writer_rx {
+                    let result = writer
+                        .write_all(&frame.bytes)
+                        .and_then(|()| writer.flush())
+                        .map_err(|err| err.to_string());
+                    let failed = result.is_err();
+                    let _ = frame.done.send(result);
+                    if failed {
+                        break;
+                    }
+                }
+            })
+        {
+            tracing::error!(error = %err, "failed to spawn worker IPC writer thread");
+        }
+
         Arc::new(Self {
-            writer: Mutex::new(Box::new(writer)),
+            writer_tx,
             next_req_id: AtomicU64::new(1),
             pending,
         })
@@ -226,13 +254,32 @@ impl WorkerIpcClient {
     fn send_msg(&self, msg: &WorkerToDaemonMsg) -> Result<(), PlatformError> {
         let frame = encode_ipc_frame(msg)
             .map_err(|err| PlatformError::Clipboard(format!("encode IPC frame failed: {err}")))?;
-        let mut out = self
-            .writer
-            .lock()
-            .map_err(|_| PlatformError::Clipboard("worker IPC writer lock poisoned".to_owned()))?;
-        out.write_all(frame.as_bytes())
-            .and_then(|()| out.flush())
-            .map_err(|err| PlatformError::Clipboard(format!("write worker IPC failed: {err}")))
+        let (done_tx, done_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        self.writer_tx
+            .try_send(WriterFrame {
+                bytes: frame.as_bytes().to_vec(),
+                done: done_tx,
+            })
+            .map_err(|err| match err {
+                mpsc::TrySendError::Full(_) => PlatformError::Clipboard(
+                    "worker IPC write queue full (daemon not reading)".to_owned(),
+                ),
+                mpsc::TrySendError::Disconnected(_) => {
+                    PlatformError::Clipboard("worker IPC writer disconnected".to_owned())
+                }
+            })?;
+        match done_rx.recv_timeout(WRITE_FRAME_TIMEOUT) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(PlatformError::Clipboard(format!(
+                "write worker IPC failed: {err}"
+            ))),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(PlatformError::Clipboard(
+                "timed out writing worker IPC frame".to_owned(),
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(PlatformError::Clipboard(
+                "worker IPC writer disconnected".to_owned(),
+            )),
+        }
     }
 
     /// Sends an ACK-mandatory [`DaemonCommand`] over the pipe and waits for the correlated
@@ -263,12 +310,20 @@ impl WorkerIpcClient {
             Ok(PendingReply::VaultDek(_)) => Err(PlatformError::Clipboard(
                 "unexpected IPC reply type".to_owned(),
             )),
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Ok(mut state) = self.pending.lock() {
                     state.waiters.remove(&req_id);
                 }
-                Err(PlatformError::Clipboard(
+                Err(PlatformError::AckUncertain(
                     "timed out waiting for daemon clipboard acknowledgement".to_owned(),
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Ok(mut state) = self.pending.lock() {
+                    state.waiters.remove(&req_id);
+                }
+                Err(PlatformError::AckUncertain(
+                    "daemon IPC disconnected while waiting for acknowledgement".to_owned(),
                 ))
             }
         }

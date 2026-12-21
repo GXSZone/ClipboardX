@@ -25,7 +25,7 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
-    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_MESSAGE, IsHungAppWindow, RegisterClassW,
@@ -505,7 +505,7 @@ pub(crate) unsafe fn set_clipboard_bytes_unlocked(
     }
     // SAFETY: Allocates moveable global heap block sized to `bytes.len().max(1)`.
     let hglobal = unsafe {
-        GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1))
+        GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len().max(1))
             .map_err(|err| PlatformError::Clipboard(format!("GlobalAlloc failed: {err}")))?
     };
     // SAFETY: Locks newly allocated `hglobal` to copy `bytes`.

@@ -654,9 +654,11 @@ impl CoreEngine {
     pub(super) fn refresh_pin_orders_in_hot_index(&mut self) -> Result<(), ClipboardXError> {
         let pinned_ids = self.store.clips().list_pinned_ids()?;
         let missing = self.hot_index.sync_pin_orders(&pinned_ids);
+        let mut candidates = Vec::with_capacity(missing.len());
         for pid in missing {
-            self.upsert_hot_item_from_storage(pid)?;
+            candidates.push(self.store.clips().load_hot_candidate_by_id(pid)?);
         }
+        self.hot_index.upsert_batch(candidates);
         Ok(())
     }
 

@@ -81,8 +81,6 @@ impl SyncOplogRepo<'_> {
             ))
         })?;
 
-        let materialized = self.prepare_remote_clip_formats(clip)?;
-
         let (applied, orphaned_blobs) = {
             let mut conn = self.lock_conn()?;
             let tx = conn
@@ -97,7 +95,7 @@ impl SyncOplogRepo<'_> {
                 None => find_local_item_by_hash_tx(&tx, &clip.content_hash)?,
             };
 
-            if let Some(existing) = target {
+            if let Some(existing) = &target {
                 if existing.lifecycle == ClipLifecycleState::Tombstone
                     && existing.hlc_clock.as_str() >= canonical_remote_hlc.as_str()
                 {
@@ -107,7 +105,12 @@ impl SyncOplogRepo<'_> {
                 if existing.hlc_clock.as_str() >= canonical_remote_hlc.as_str() {
                     return Ok(false);
                 }
+            }
+            // Materialize remote inline image formats only after the LWW guard passes so stale
+            // events never leave unreferenced CAS blobs behind.
+            let materialized = self.prepare_remote_clip_formats(clip)?;
 
+            if let Some(existing) = target {
                 let mut stale_blobs = BTreeSet::new();
                 let mut old_pin = existing.pin_order;
                 if existing.content_hash != clip.content_hash
@@ -755,7 +758,10 @@ fn resolve_or_create_group_tx(
     group_name: Option<&str>,
     now_ms: i64,
 ) -> Result<Option<i64>, StorageError> {
-    let Some(trimmed) = group_name.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(trimmed) = group_name
+        .map(crate::history_maintenance::validate_group_name)
+        .transpose()?
+    else {
         return Ok(None);
     };
     tx.execute(

@@ -38,7 +38,8 @@ pub const SQLITE_WAL_AUTOCHECKPOINT_PAGES: i64 = 256;
 pub use aead_envelope::{
     AEAD_KEY_LEN, AEAD_NONCE_LEN, AEAD_SALT_LEN, AEAD_TAG_LEN, AeadEnvelope, AeadEnvelopeKey,
     DEFAULT_ARGON2_M_COST_KIB, DEFAULT_ARGON2_T_COST, MIN_AEAD_PASSPHRASE_BYTES,
-    generate_aead_nonce, generate_aead_salt, validate_aead_passphrase,
+    MIN_LEGACY_AEAD_PASSPHRASE_BYTES, generate_aead_nonce, generate_aead_salt,
+    validate_aead_passphrase,
 };
 pub use compress::{compress_lz77, decompress_lz77, is_likely_precompressed};
 pub use crypto::{

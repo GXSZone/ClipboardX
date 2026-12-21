@@ -531,22 +531,30 @@ impl SettingsView {
                     false,
                     false,
                     s,
-                    cx.listener(move |this, _, _, cx| {
-                        match verify_installed_plugin_sha256(&plugin_for_verify) {
-                            Ok(digest) => {
-                                let short = digest.get(..12).unwrap_or(&digest);
-                                let msg = format!(
-                                    "{} ({short}…)",
-                                    crate::t!("settings.ocr.sha256_verified_ok")
-                                );
-                                this.ocr_status = Some(msg.clone());
-                                this.show_feedback_toast(msg, false, cx);
-                            }
-                            Err(err) => {
-                                this.ocr_status = Some(err.clone());
-                                this.show_feedback_toast(err, true, cx);
-                            }
-                        }
+                    cx.listener(move |_, _, _, cx| {
+                        let path = plugin_for_verify.clone();
+                        cx.spawn(async move |this, cx| {
+                            let result = cx
+                                .background_executor()
+                                .spawn(async move { verify_installed_plugin_sha256(&path) })
+                                .await;
+                            let _ = this.update(cx, |this, cx| match result {
+                                Ok(digest) => {
+                                    let short = digest.get(..12).unwrap_or(&digest);
+                                    let msg = format!(
+                                        "{} ({short}…)",
+                                        crate::t!("settings.ocr.sha256_verified_ok")
+                                    );
+                                    this.ocr_status = Some(msg.clone());
+                                    this.show_feedback_toast(msg, false, cx);
+                                }
+                                Err(err) => {
+                                    this.ocr_status = Some(err.clone());
+                                    this.show_feedback_toast(err, true, cx);
+                                }
+                            });
+                        })
+                        .detach();
                     }),
                 ))
                 .child(div().flex_1())

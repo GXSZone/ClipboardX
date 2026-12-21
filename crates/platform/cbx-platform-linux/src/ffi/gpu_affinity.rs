@@ -645,9 +645,11 @@ pub fn detect_linux_ui_worker_gpu_env_overrides() -> Vec<(String, String)> {
         return Vec::new();
     }
     let mut existing = ExistingGpuEnv::from_std_env();
-    for (k, v) in std::env::vars() {
-        if !v.trim().is_empty() {
-            existing.defined_keys.insert(k);
+    for (k, v) in std::env::vars_os() {
+        if !v.to_string_lossy().trim().is_empty() {
+            existing
+                .defined_keys
+                .insert(k.to_string_lossy().into_owned());
         }
     }
     let xdg = std::env::var("XDG_DATA_DIRS").ok();

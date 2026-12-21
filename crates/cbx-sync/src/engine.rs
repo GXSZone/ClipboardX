@@ -791,13 +791,13 @@ fn execute_push_stage(
             rel_path: batch_rel,
         });
         local_manifest.batches.sort_by_key(|b| b.max_seq);
-        let _ = compact_local_batches_if_needed(
+        let _compacted = compact_local_batches_if_needed(
             ctx.transport,
             master_key,
             local_node_id,
             &mut local_manifest,
             ctx.now_ms,
-        );
+        )?;
         save_node_manifest_cached(
             ctx.transport,
             master_key,
@@ -1219,7 +1219,7 @@ fn verify_existing_repository_meta(
     let mut salt = [0u8; E2EE_REPO_SALT_LEN];
     salt.copy_from_slice(&salt_vec);
 
-    let master_key = E2eeMasterKey::derive(passphrase, &salt)?;
+    let master_key = E2eeMasterKey::derive_legacy(passphrase, &salt)?;
     if let Some(check_bytes) = transport.get_optional(KEY_CHECK_PATH)? {
         let plain = open_e2ee_payload(&master_key, AAD_KEY_CHECK, &check_bytes).map_err(|_| {
             SyncError::InvalidPassphrase(

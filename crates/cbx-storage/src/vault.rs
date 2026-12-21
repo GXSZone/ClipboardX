@@ -474,6 +474,13 @@ impl VaultStore {
         self.open_with_dek(dek)?;
         if let Err(err) = write_passphrase_envelope(&self.envelope_path, passphrase, &dek_copy) {
             self.lock();
+            let wal_path = PathBuf::from(format!("{}-wal", self.db_path.display()));
+            let shm_path = PathBuf::from(format!("{}-shm", self.db_path.display()));
+            for path in [&self.db_path, &wal_path, &shm_path, &self.envelope_path] {
+                if path.exists() {
+                    let _ = fs::remove_file(path);
+                }
+            }
             return Err(err);
         }
         if let Some(store) = trusted_secret_store
@@ -710,7 +717,8 @@ impl VaultStore {
     pub fn toggle_auto_submit(&self, id: VaultEntryId, now_ms: i64) -> Result<bool, StorageError> {
         self.gate
             .with_session(SessionAccessMode::ActiveUserAction, |sess| {
-                sess.conn
+                let affected = sess
+                    .conn
                     .execute(
                         "UPDATE vault_entries
                          SET auto_submit = CASE WHEN auto_submit = 0 THEN 1 ELSE 0 END,
@@ -721,6 +729,9 @@ impl VaultStore {
                     .map_err(|err| {
                         StorageError::Database(format!("toggle auto_submit failed: {err}"))
                     })?;
+                if affected == 0 {
+                    return Err(StorageError::NotFound(id.to_string()));
+                }
 
                 let val: i64 = sess
                     .conn
@@ -740,11 +751,15 @@ impl VaultStore {
     pub fn delete_entry(&self, id: VaultEntryId) -> Result<(), StorageError> {
         self.gate
             .with_session(SessionAccessMode::ActiveUserAction, |sess| {
-                sess.conn
+                let affected = sess
+                    .conn
                     .execute("DELETE FROM vault_entries WHERE id = ?1", params![id.0])
                     .map_err(|err| {
                         StorageError::Database(format!("delete vault entry failed: {err}"))
                     })?;
+                if affected == 0 {
+                    return Err(StorageError::NotFound(id.to_string()));
+                }
                 Ok(())
             })
     }

@@ -8,7 +8,7 @@
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::{AppConfig, LayoutSpec, SettingsTab, WebDavSyncCadence};
+use cbx_model::{AppConfig, LayoutSpec, SettingsTab, StorageError, WebDavSyncCadence};
 use cbx_sync::{WebDavSyncStatusRecord, WebDavSyncTrigger};
 use cbx_ui_primitives::{
     ThemePalette, reset_blind_drag_click_guard, scaled_toggle_track, was_blind_drag_consumed,
@@ -28,8 +28,8 @@ use super::shared::{
 };
 
 const DEFAULT_WEBDAV_REMOTE_DIR: &str = "ClipboardX-Sync";
-const MIN_E2EE_PASSPHRASE_CHARS: usize = 6;
-const MIN_E2EE_PASSPHRASE_BYTES: usize = 6;
+const MIN_E2EE_PASSPHRASE_CHARS: usize = 8;
+const MIN_E2EE_PASSPHRASE_BYTES: usize = 8;
 
 /// Distinguishes the active in-flight WebDAV card operation so the user receives immediate,
 /// accurate progress feedback without blocking tab switching or window dismissal.
@@ -134,6 +134,70 @@ pub(super) fn build_sync_input_entities(
 fn is_valid_e2ee_passphrase(passphrase: &str) -> bool {
     passphrase.len() >= MIN_E2EE_PASSPHRASE_BYTES
         && passphrase.chars().count() >= MIN_E2EE_PASSPHRASE_CHARS
+}
+
+fn sync_credentials_already_saved(
+    creds_store: &crate::runtime::SyncCredentialsStore,
+    webdav_password: &str,
+    e2ee_passphrase: &[u8],
+) -> bool {
+    creds_store.load().ok().flatten().is_some_and(|(pw, e2ee)| {
+        pw.as_str() == webdav_password && e2ee.as_slice() == e2ee_passphrase
+    })
+}
+
+fn matches_saved_legacy_e2ee_passphrase(
+    creds_store: &crate::runtime::SyncCredentialsStore,
+    passphrase: &str,
+) -> bool {
+    creds_store.load().ok().flatten().is_some_and(|(_, saved)| {
+        saved.len() >= cbx_storage::MIN_LEGACY_AEAD_PASSPHRASE_BYTES
+            && saved.as_slice() == passphrase.as_bytes()
+    })
+}
+
+fn persist_sync_credentials_if_changed(
+    creds_store: &crate::runtime::SyncCredentialsStore,
+    webdav_password: &str,
+    e2ee_passphrase: &[u8],
+) -> Result<bool, StorageError> {
+    if sync_credentials_already_saved(creds_store, webdav_password, e2ee_passphrase) {
+        return Ok(false);
+    }
+    creds_store.save(webdav_password, e2ee_passphrase)?;
+    Ok(true)
+}
+
+fn persist_webdav_credentials_after_connection_test(
+    creds_store: &crate::runtime::SyncCredentialsStore,
+    webdav_password: &str,
+    form_e2ee_passphrase: &str,
+) -> Result<bool, StorageError> {
+    let e2ee_passphrase = if form_e2ee_passphrase.is_empty() {
+        match creds_store.load()? {
+            Some((_, existing)) if !existing.is_empty() => existing,
+            _ => return Ok(false),
+        }
+    } else if is_valid_e2ee_passphrase(form_e2ee_passphrase) {
+        Zeroizing::new(form_e2ee_passphrase.as_bytes().to_vec())
+    } else {
+        match creds_store.load()? {
+            Some((_, existing))
+                if existing.len() >= cbx_storage::MIN_LEGACY_AEAD_PASSPHRASE_BYTES
+                    && existing.as_slice() == form_e2ee_passphrase.as_bytes() =>
+            {
+                existing
+            }
+            _ => return Ok(false),
+        }
+    };
+    if creds_store.load()?.is_some_and(|(pw, e2ee)| {
+        pw.as_str() == webdav_password && e2ee.as_slice() == e2ee_passphrase.as_slice()
+    }) {
+        return Ok(false);
+    }
+    creds_store.save(webdav_password, &e2ee_passphrase)?;
+    Ok(true)
 }
 
 impl SettingsView {
@@ -260,14 +324,17 @@ impl SettingsView {
             return;
         }
         let vals = self.read_sync_form_values(cx);
-        if !vals.e2ee_passphrase.is_empty() && !is_valid_e2ee_passphrase(&vals.e2ee_passphrase) {
+        let creds_store = self.runtime.sync_credentials_store();
+        if !vals.e2ee_passphrase.is_empty()
+            && !is_valid_e2ee_passphrase(&vals.e2ee_passphrase)
+            && !matches_saved_legacy_e2ee_passphrase(&creds_store, &vals.e2ee_passphrase)
+        {
             self.sync.status = Some((crate::t!("sync.missing_e2ee_pass_err").into_owned(), true));
             cx.notify();
             return;
         }
 
         self.begin_sync_action(SyncBusyAction::SavingCredentials, &vals, cx);
-        let creds_store = self.runtime.sync_credentials_store();
         let webdav_pw = vals.webdav_password;
         let e2ee_pw = Zeroizing::new(vals.e2ee_passphrase.as_bytes().to_vec());
 
@@ -311,23 +378,52 @@ impl SettingsView {
 
         self.begin_sync_action(SyncBusyAction::TestingConnection, &vals, cx);
         let engine = self.runtime.engine.clone();
+        let creds_store = self.runtime.sync_credentials_store();
+        let webdav_password_for_save = vals.webdav_password.clone();
+        let e2ee_passphrase_for_save = vals.e2ee_passphrase.clone();
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let (result, save_result) = cx
                 .background_executor()
                 .spawn(async move {
-                    engine.test_webdav_connection(
+                    let result = engine.test_webdav_connection(
                         vals.endpoint_url,
                         vals.username,
                         vals.webdav_password,
                         vals.remote_dir,
-                    )
+                    );
+                    let save_result = if result.is_ok() {
+                        persist_webdav_credentials_after_connection_test(
+                            &creds_store,
+                            &webdav_password_for_save,
+                            &e2ee_passphrase_for_save,
+                        )
+                    } else {
+                        Ok(false)
+                    };
+                    (result, save_result)
                 })
                 .await;
-            let _ = this.update(cx, |view, cx| match result {
-                Ok(()) => {
+            let _ = this.update(cx, |view, cx| match (result, save_result) {
+                (Err(err), _) => view.finish_sync_action(err.to_string(), true, true, cx),
+                (Ok(()), Ok(true)) => {
+                    view.runtime.invalidate_webdav_sync_caches();
+                    view.finish_sync_action(
+                        crate::t!("sync.test_ok_saved").into_owned(),
+                        false,
+                        true,
+                        cx,
+                    )
+                }
+                (Ok(()), Ok(false)) => {
                     view.finish_sync_action(crate::t!("sync.test_ok").into_owned(), false, true, cx)
                 }
-                Err(err) => view.finish_sync_action(err.to_string(), true, true, cx),
+                (Ok(()), Err(err)) => view.finish_sync_action(
+                    crate::t!("sync.test_ok_creds_save_failed", error = err.to_string())
+                        .into_owned(),
+                    true,
+                    true,
+                    cx,
+                ),
             });
         })
         .detach();
@@ -343,7 +439,10 @@ impl SettingsView {
             cx.notify();
             return;
         }
-        if !is_valid_e2ee_passphrase(&vals.e2ee_passphrase) {
+        let creds_store = self.runtime.sync_credentials_store();
+        if !is_valid_e2ee_passphrase(&vals.e2ee_passphrase)
+            && !matches_saved_legacy_e2ee_passphrase(&creds_store, &vals.e2ee_passphrase)
+        {
             self.sync.status = Some((crate::t!("sync.missing_e2ee_pass_err").into_owned(), true));
             cx.notify();
             return;
@@ -352,10 +451,11 @@ impl SettingsView {
         self.begin_sync_action(SyncBusyAction::SyncingBidirectional, &vals, cx);
         let engine = self.runtime.engine.clone();
         let data_dir = self.runtime.data_dir().to_path_buf();
-        let creds_store = self.runtime.sync_credentials_store();
         let e2ee_bytes = Zeroizing::new(vals.e2ee_passphrase.as_bytes().to_vec());
+        let save_password = vals.webdav_password.clone();
+        let save_e2ee = e2ee_bytes.clone();
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let (result, save_result) = cx
                 .background_executor()
                 .spawn(async move {
                     let seeded_derived_key = creds_store
@@ -373,12 +473,21 @@ impl SettingsView {
                         data_dir: &data_dir,
                         seeded_derived_key,
                     });
+                    let save_result = if res.is_ok() {
+                        persist_sync_credentials_if_changed(
+                            &creds_store,
+                            &save_password,
+                            save_e2ee.as_slice(),
+                        )
+                    } else {
+                        Ok(false)
+                    };
                     if let Ok(ref exec) = res
                         && let Some(ref new_key) = exec.updated_derived_key
                     {
                         let _ = creds_store.update_cached_derived_key(Some(new_key));
                     }
-                    res
+                    (res, save_result)
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
@@ -386,25 +495,45 @@ impl SettingsView {
                     .runtime
                     .record_manual_webdav_sync_outcome(result.as_ref().map(|exec| exec.report));
                 view.sync.cached_last_status = Some(record);
-                match result {
-                    Ok(exec) => {
+                match (result, save_result) {
+                    (Ok(exec), save_result) => {
                         let report = exec.report;
+                        let credentials_saved = matches!(save_result, Ok(true));
+                        if credentials_saved {
+                            view.runtime.notify_sync_config_changed();
+                        }
                         view.refresh_tab_metrics(SettingsTab::StorageBackup);
                         view.runtime.notify_ui(UiEvent::HistoryUpdated);
                         view.runtime.notify_ui(UiEvent::UpdateStateChanged);
-                        view.finish_sync_action(
-                            crate::t!(
-                                "sync.sync_ok",
-                                pushed = report.pushed_events,
-                                pulled = report.pulled_events
-                            )
-                            .into_owned(),
-                            false,
-                            false,
-                            cx,
-                        );
+                        match save_result {
+                            Ok(_) => {
+                                let message = if credentials_saved {
+                                    crate::t!(
+                                        "sync.sync_ok_saved",
+                                        pushed = report.pushed_events,
+                                        pulled = report.pulled_events
+                                    )
+                                } else {
+                                    crate::t!(
+                                        "sync.sync_ok",
+                                        pushed = report.pushed_events,
+                                        pulled = report.pulled_events
+                                    )
+                                };
+                                view.finish_sync_action(message.into_owned(), false, false, cx);
+                            }
+                            Err(err) => {
+                                let message = crate::t!(
+                                    "sync.sync_ok_creds_save_failed",
+                                    pushed = report.pushed_events,
+                                    pulled = report.pulled_events,
+                                    error = err.to_string()
+                                );
+                                view.finish_sync_action(message.into_owned(), true, true, cx);
+                            }
+                        }
                     }
-                    Err(err) => {
+                    (Err(err), _) => {
                         view.runtime.notify_ui(UiEvent::UpdateStateChanged);
                         view.finish_sync_action(err.to_string(), true, false, cx);
                     }
@@ -867,7 +996,7 @@ mod tests {
         assert!(!is_valid_e2ee_passphrase("12345"));
         // Two 3-byte CJK characters equal 6 bytes but only 2 characters -> must reject (< 6 chars).
         assert!(!is_valid_e2ee_passphrase("加密"));
-        assert!(is_valid_e2ee_passphrase("123456"));
-        assert!(is_valid_e2ee_passphrase("端到端主口令"));
+        assert!(is_valid_e2ee_passphrase("12345678"));
+        assert!(is_valid_e2ee_passphrase("端到端加密主口令"));
     }
 }

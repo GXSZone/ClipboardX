@@ -440,6 +440,54 @@ impl HistoryPanel {
         .detach();
     }
 
+    /// Single entry point for vault entry deletion: requires the two-step confirm state that
+    /// the vault detail pane uses, and reports failures instead of swallowing them.
+    pub(super) fn request_vault_delete(
+        &mut self,
+        id: cbx_model::VaultEntryId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.vault_ui.confirm_delete_id == Some(id) {
+            self.vault_ui.confirm_delete_id = None;
+            self.vault_delete_confirm_task = None;
+            if let Err(err) = self.runtime.engine.delete_vault_entry(id) {
+                tracing::warn!(error = %err, "delete vault entry failed");
+                self.show_toast(
+                    crate::t!(
+                        "settings.about.diag_action_failed_toast",
+                        error = err.to_string()
+                    )
+                    .into_owned(),
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+            if self
+                .revealed_vault_secret
+                .as_ref()
+                .is_some_and(|(vid, _)| *vid == id)
+            {
+                self.revealed_vault_secret = None;
+            }
+            self.refresh_items(cx);
+        } else {
+            self.vault_ui.confirm_delete_id = Some(id);
+            cx.notify();
+            self.vault_delete_confirm_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(3))
+                    .await;
+                let _ = this.update(cx, |panel, cx| {
+                    if panel.vault_ui.confirm_delete_id == Some(id) {
+                        panel.vault_ui.confirm_delete_id = None;
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+    }
+
     pub(super) fn delete_selected(&mut self, cx: &mut Context<'_, Self>) {
         if self.is_dual_batch_mode() {
             // In dual-pane batch management mode, Delete strictly removes explicitly checked
@@ -460,17 +508,8 @@ impl HistoryPanel {
             Some(RowEntry::Clip(summary)) => {
                 self.delete_clip_with_undo(summary.id, cx);
             }
-            Some(RowEntry::Vault(entry))
-                if self.runtime.engine.delete_vault_entry(entry.id).is_ok() =>
-            {
-                if self
-                    .revealed_vault_secret
-                    .as_ref()
-                    .is_some_and(|(vid, _)| *vid == entry.id)
-                {
-                    self.revealed_vault_secret = None;
-                }
-                self.refresh_items(cx);
+            Some(RowEntry::Vault(entry)) => {
+                self.request_vault_delete(entry.id, cx);
             }
             _ => {}
         }
@@ -654,6 +693,7 @@ impl HistoryPanel {
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "batch assign group failed");
+                    panel.show_toast(err.to_string(), cx);
                 }
             });
         })

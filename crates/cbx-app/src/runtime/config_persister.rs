@@ -53,10 +53,10 @@ fn persist_dirty_generations(
         .lock()
         .map_err(|_| "config persistence lock poisoned".to_owned())?;
     let (target_config_gen, persisted_config_gen, target_window_gen, persisted_window_gen, startup) = {
-        let mut g = generations
+        let g = generations
             .lock()
             .map_err(|_| "config persistence generation lock poisoned".to_owned())?;
-        let startup = g.pending_startup.take();
+        let startup = g.pending_startup;
         (
             g.desired_config_gen,
             g.persisted_config_gen,
@@ -97,8 +97,15 @@ fn persist_dirty_generations(
             }
         }
     }
-    if let Some(enabled) = startup {
+    if let Some(enabled) = startup
+        && persist_result.is_ok()
+    {
         startup_sync(enabled);
+        if let Ok(mut g) = generations.lock()
+            && g.pending_startup == Some(enabled)
+        {
+            g.pending_startup = None;
+        }
     }
     persist_result
 }
@@ -623,5 +630,57 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&blocker);
+    }
+
+    #[test]
+    fn counterexample_pending_startup_survives_disk_save_failure() {
+        let blocker = std::env::temp_dir().join(format!(
+            "cbx_cfg_blocker_startup_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        assert!(std::fs::write(&blocker, b"not-a-directory").is_ok());
+        let store = ConfigStore::new(blocker.join("config.toml"));
+        let cfg = Arc::new(ArcSwap::from_pointee(AppConfig::default()));
+        let called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let called_for_closure = Arc::clone(&called);
+        let persister = ConfigPersister::spawn(
+            store,
+            cfg,
+            Arc::new(move |enabled| {
+                if enabled {
+                    called_for_closure.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
+            }),
+        );
+        persister.schedule_save(Some(true));
+        assert!(persister.flush().is_err());
+        assert_eq!(called.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert_eq!(
+            persister
+                .generations
+                .lock()
+                .ok()
+                .and_then(|g| g.pending_startup),
+            Some(true),
+            "pending_startup must survive a failed config save"
+        );
+
+        let _ = std::fs::remove_file(&blocker);
+        assert!(std::fs::create_dir_all(&blocker).is_ok());
+        persister.schedule_save(None);
+        assert!(persister.flush().is_ok());
+        assert_eq!(called.load(std::sync::atomic::Ordering::Acquire), 1);
+        assert_eq!(
+            persister
+                .generations
+                .lock()
+                .ok()
+                .and_then(|g| g.pending_startup),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&blocker);
     }
 }

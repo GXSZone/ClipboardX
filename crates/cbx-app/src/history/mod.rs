@@ -25,6 +25,7 @@ mod toolbox_popover;
 mod topbar_tooltips;
 mod undo;
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -256,6 +257,8 @@ pub struct HistoryPanel {
     pub(super) content_editing_id: Option<ClipItemId>,
     pub(super) preview_textarea: Entity<TextareaState>,
     pub(super) last_synced_preview_sig: Option<(ClipItemId, u64, usize)>,
+    pub(super) vault_totp_cache:
+        RefCell<Option<(VaultEntryId, u64, Option<cbx_model::TotpSnapshot>)>>,
     pub(super) color_picker: Option<ColorPickerOverlayState>,
     pub(super) lan_drop: Option<LanDropModalState>,
     pub(super) group_popover: GroupPopoverState,
@@ -429,6 +432,7 @@ impl HistoryPanel {
             content_editing_id: None,
             preview_textarea,
             last_synced_preview_sig: None,
+            vault_totp_cache: RefCell::new(None),
             color_picker: None,
             lan_drop: None,
             group_popover: GroupPopoverState::default(),
@@ -1164,7 +1168,7 @@ impl Render for HistoryPanel {
             self.render_batch_manage_header_strip(slim_visual, is_accounts, ui_scale, &palette, cx);
         let paste_queue_banner =
             self.render_paste_queue_banner(slim_visual, ui_scale, &palette, cx);
-        let update_banner = self.render_update_banner(slim_visual, ui_scale, &palette);
+        let update_banner = self.render_update_banner(slim_visual, ui_scale, &palette, cx);
         let list_body = if show_slim_locked_vault {
             right_pane
                 .take()

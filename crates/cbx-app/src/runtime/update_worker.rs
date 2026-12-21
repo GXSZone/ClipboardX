@@ -121,6 +121,11 @@ where
         return false;
     }
 
+    if let Ok(mut s) = status_arc.lock() {
+        *s = UpdateStatus::Checking;
+    }
+    let _ = ui_tx.send(UiEvent::UpdateStateChanged);
+    trigger_ui_wakeup(&ui_wakeup);
     let on_done = Arc::new(Mutex::new(Some(on_done)));
     let on_done_err = Arc::clone(&on_done);
     spawn_tracked_task(
@@ -141,12 +146,26 @@ where
                         }
                         let _ = ui_tx.send(UiEvent::UpdateStateChanged);
                         trigger_ui_wakeup(&ui_wakeup);
+                    } else if let Ok(mut s) = status_arc.lock() {
+                        *s = UpdateStatus::UpToDate;
                     }
                     false
                 }
-                Ok(None) => false,
+                Ok(None) => {
+                    if let Ok(mut s) = status_arc.lock() {
+                        *s = UpdateStatus::UpToDate;
+                    }
+                    let _ = ui_tx.send(UiEvent::UpdateStateChanged);
+                    trigger_ui_wakeup(&ui_wakeup);
+                    false
+                }
                 Err(err) => {
                     tracing::debug!(error = %err, "background update check skipped");
+                    if let Ok(mut s) = status_arc.lock() {
+                        *s = UpdateStatus::Error(err.to_string());
+                    }
+                    let _ = ui_tx.send(UiEvent::UpdateStateChanged);
+                    trigger_ui_wakeup(&ui_wakeup);
                     true
                 }
             };

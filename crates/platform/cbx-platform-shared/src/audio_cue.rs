@@ -9,7 +9,7 @@
 use std::f32::consts::TAU;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use cbx_model::SoundCue;
 
@@ -58,10 +58,15 @@ impl AudioCueThrottle {
 
     /// Evaluates [`Self::try_acquire_at`] against the current wall-clock millisecond timestamp.
     pub fn try_acquire_now(&self) -> bool {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(1);
+        static MONOTONIC_ORIGIN: OnceLock<Instant> = OnceLock::new();
+        let now_ms = u64::try_from(
+            MONOTONIC_ORIGIN
+                .get_or_init(Instant::now)
+                .elapsed()
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX)
+        .max(1);
         self.try_acquire_at(now_ms)
     }
 }

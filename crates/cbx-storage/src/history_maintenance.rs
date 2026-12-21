@@ -759,8 +759,11 @@ impl RetentionRepo<'_> {
     /// while preserving favorited, top-pinned, grouped, and tagged entries.
     pub fn purge_expired_otp(&self, cutoff_updated_ms: i64) -> Result<usize, StorageError> {
         let now_ms = current_unix_ms().max(cutoff_updated_ms);
-        let candidates: Vec<(i64, String)> = {
-            let conn = self.lock_conn()?;
+        let (candidates, orphaned) = {
+            let mut conn = self.lock_conn()?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| StorageError::Database(format!("purge_otp tx: {err}")))?;
             let sql = format!(
                 "SELECT id, COALESCE(sync_uuid, ''), meta_json
                  FROM clip_items
@@ -768,49 +771,42 @@ impl RetentionRepo<'_> {
                    AND updated_at <= ?1
                    AND meta_json LIKE '%\"is_otp\":true%'"
             );
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|err| StorageError::Database(format!("purge_otp prepare: {err}")))?;
-            let rows = stmt
-                .query_map(params![cutoff_updated_ms], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                })
-                .map_err(|err| StorageError::Database(format!("purge_otp query: {err}")))?;
-            let mut list = Vec::new();
-            for row in rows {
-                let (id, uuid, meta) =
-                    row.map_err(|err| StorageError::Database(err.to_string()))?;
-                let is_otp = serde_json::from_str::<serde_json::Value>(&meta)
-                    .ok()
-                    .and_then(|v| v["is_otp"].as_bool())
-                    .unwrap_or(false);
-                if is_otp {
-                    list.push((id, uuid));
+            let mut candidates = Vec::new();
+            {
+                let mut stmt = tx
+                    .prepare(&sql)
+                    .map_err(|err| StorageError::Database(format!("purge_otp prepare: {err}")))?;
+                let rows = stmt
+                    .query_map(params![cutoff_updated_ms], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(|err| StorageError::Database(format!("purge_otp query: {err}")))?;
+                for row in rows {
+                    let (id, uuid, meta) =
+                        row.map_err(|err| StorageError::Database(err.to_string()))?;
+                    let is_otp = serde_json::from_str::<serde_json::Value>(&meta)
+                        .ok()
+                        .and_then(|v| v["is_otp"].as_bool())
+                        .unwrap_or(false);
+                    if is_otp {
+                        candidates.push((id, uuid));
+                    }
                 }
             }
-            list
-        };
-
-        if candidates.is_empty() {
-            return Ok(0);
-        }
-
-        let deleted = candidates.len();
-        let orphaned = {
-            let mut conn = self.lock_conn()?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|err| StorageError::Database(format!("purge_otp tx: {err}")))?;
+            if candidates.is_empty() {
+                return Ok(0);
+            }
             let blobs = self.0.tombstone_targets_tx(&tx, &candidates, now_ms)?;
             tx.commit()
                 .map_err(|err| StorageError::Database(format!("purge_otp commit: {err}")))?;
-            blobs
+            (candidates, blobs)
         };
 
+        let deleted = candidates.len();
         self.gc_blobs_if_unreferenced(orphaned)?;
         let _ = self.0.reclaim_disk_space();
         Ok(deleted)
@@ -897,28 +893,27 @@ impl RetentionRepo<'_> {
             return Ok(0);
         }
 
-        let live_refs: HashSet<String> = {
-            let conn = self.lock_conn()?;
-            let mut refs = HashSet::new();
-            for sql in [
-                "SELECT thumb_ref FROM clip_items WHERE thumb_ref IS NOT NULL",
-                "SELECT blob_hash FROM item_formats WHERE blob_hash IS NOT NULL",
-            ] {
-                let mut stmt = conn.prepare(sql).map_err(|err| {
-                    StorageError::Database(format!("sweep_orphan_blobs prepare: {err}"))
+        // Keep the connection lock held across reference re-check and unlink so a concurrent
+        // upsert through the same HistoryStore cannot reuse a blob between check and removal.
+        let conn = self.lock_conn()?;
+        let mut live_refs = HashSet::new();
+        for sql in [
+            "SELECT thumb_ref FROM clip_items WHERE thumb_ref IS NOT NULL",
+            "SELECT blob_hash FROM item_formats WHERE blob_hash IS NOT NULL",
+        ] {
+            let mut stmt = conn.prepare(sql).map_err(|err| {
+                StorageError::Database(format!("sweep_orphan_blobs prepare: {err}"))
+            })?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|err| {
+                    StorageError::Database(format!("sweep_orphan_blobs query: {err}"))
                 })?;
-                let rows = stmt
-                    .query_map([], |r| r.get::<_, String>(0))
-                    .map_err(|err| {
-                        StorageError::Database(format!("sweep_orphan_blobs query: {err}"))
-                    })?;
-                for row in rows {
-                    let hash = row.map_err(|err| StorageError::Database(err.to_string()))?;
-                    refs.insert(hash.to_ascii_lowercase());
-                }
+            for row in rows {
+                let hash = row.map_err(|err| StorageError::Database(err.to_string()))?;
+                live_refs.insert(hash.to_ascii_lowercase());
             }
-            refs
-        };
+        }
 
         let mut removed = 0usize;
         for (hash, path) in stale_disk_blobs {
@@ -926,6 +921,7 @@ impl RetentionRepo<'_> {
                 removed += 1;
             }
         }
+        drop(conn);
         Ok(removed)
     }
 }
@@ -947,26 +943,27 @@ impl HistoryStore {
             return Ok(());
         }
 
-        let unreferenced = {
-            let conn = self.lock_conn()?;
-            let mut stmt = conn
-                .prepare_cached(GC_BLOB_REFERENCED_EXISTS_SQL)
-                .map_err(|err| StorageError::Database(format!("gc ref prepare failed: {err}")))?;
-            let mut dead = Vec::with_capacity(candidates.len());
-            for hash in candidates {
-                let referenced: bool = stmt
-                    .query_row(params![hash.as_str()], |r| r.get(0))
-                    .map_err(|err| StorageError::Database(format!("gc ref check failed: {err}")))?;
-                if !referenced {
-                    dead.push(hash);
-                }
+        // Hold the connection lock across reference checks and blob removal so a concurrent
+        // upsert on the same HistoryStore cannot re-reference a hash between check and unlink.
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare_cached(GC_BLOB_REFERENCED_EXISTS_SQL)
+            .map_err(|err| StorageError::Database(format!("gc ref prepare failed: {err}")))?;
+        let mut dead = Vec::with_capacity(candidates.len());
+        for hash in candidates {
+            let referenced: bool = stmt
+                .query_row(params![hash.as_str()], |r| r.get(0))
+                .map_err(|err| StorageError::Database(format!("gc ref check failed: {err}")))?;
+            if !referenced {
+                dead.push(hash);
             }
-            dead
-        };
+        }
+        drop(stmt);
 
-        for hash in unreferenced {
+        for hash in dead {
             self.blobs().remove_if_exists(&hash)?;
         }
+        drop(conn);
         Ok(())
     }
 }

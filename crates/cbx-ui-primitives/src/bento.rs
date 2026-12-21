@@ -8,8 +8,8 @@
 use cbx_model::{BadgeTone, DsRadius, DsType, LayoutSpec, ThemeTokens};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, Hsla, MouseButton, SharedString,
-    Stateful, Styled, Window, div, px,
+    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, Hsla, MouseButton, Role, SharedString,
+    Stateful, Styled, Toggled, Window, div, px,
 };
 
 use crate::assets::{AppIcon, KitIcon, app_icon, kit_icon};
@@ -17,7 +17,7 @@ use crate::controls::{
     SegmentClickHandler, reset_blind_drag_click_guard, scaled_toggle_track, spx,
     was_blind_drag_consumed,
 };
-use crate::theme::{ThemePalette, inter_font_family};
+use crate::theme::{ThemePalette, inter_font_family, wcag_contrast_ratio};
 
 /// Visual tier for a settings card title/subtitle stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,10 +264,27 @@ pub fn bento_switch_card(
 ) -> AnyElement {
     let m = SettingsTypography::scaled_card_metrics(SettingsTitleStyle::Card, ui_scale);
     let eid: ElementId = id.into();
-    let debug_id = eid.to_string();
+    let debug_eid = eid.clone();
+    let label_text = label.to_owned();
+    let sublabel_text = sublabel.to_owned();
     div()
         .id(eid)
-        .debug_selector(move || debug_id.clone())
+        .debug_selector(move || debug_eid.to_string())
+        .role(Role::Switch)
+        .aria_label(label_text)
+        .aria_toggled(if enabled {
+            Toggled::True
+        } else {
+            Toggled::False
+        })
+        .when(!sublabel.is_empty(), |el| {
+            el.aria_description(sublabel_text)
+        })
+        .when(!disabled, |el| {
+            el.focusable()
+                .tab_index(0)
+                .focus(|style| style.border_1().border_color(palette.accent_blue))
+        })
         .when(!disabled, |el| el.cursor_pointer())
         .when(disabled, |el| el.opacity(0.52))
         .w_full()
@@ -375,12 +392,13 @@ pub fn segmented_track_bar(
     palette: &ThemePalette,
 ) -> AnyElement {
     let s = spec.ui_scale;
-    let active_weight = if spec.font_px < 11.0 {
+    let active_weight = if spx(s, spec.font_px) < 11.0 {
         FontWeight::MEDIUM
     } else {
         bold_weight
     };
     let track_debug_id = id_prefix.to_owned();
+    let pill_shadows = palette.segmented_pill_shadows();
     div()
         .debug_selector(move || track_debug_id.clone())
         .when(spec.equal_width, |el| el.w_full())
@@ -394,8 +412,8 @@ pub fn segmented_track_bar(
             items
                 .into_iter()
                 .enumerate()
-                .map(|(idx, (label, active, cb))| {
-                    let pill_shadows = palette.segmented_pill_shadows();
+                .map(move |(idx, (label, active, cb))| {
+                    let pill_shadows = pill_shadows.clone();
                     let pill_id = SharedString::from(format!("{id_prefix}-{idx}"));
                     let pill_debug_id = pill_id.clone();
                     div()
@@ -508,12 +526,12 @@ pub fn keycap_pill(
     let (bg, fg, weight) = match tone {
         KeycapTone::Default => (
             palette.bg_keycap,
-            palette.text_placeholder,
+            palette.text_secondary,
             FontWeight::MEDIUM,
         ),
         KeycapTone::Muted => (
             palette.bg_keycap,
-            palette.text_placeholder,
+            palette.text_secondary,
             FontWeight::MEDIUM,
         ),
         KeycapTone::Selected => (
@@ -561,21 +579,43 @@ pub fn micro_type_tag_colors(
     } else {
         palette.bg_recessed
     };
+    let accessible = |bg: Hsla, preferred: Hsla| {
+        if wcag_contrast_ratio(bg, preferred) >= 4.5 {
+            preferred
+        } else {
+            palette.text_primary
+        }
+    };
     match tone {
-        BadgeTone::Slate => (lifted_neutral_bg, palette.text_muted),
+        BadgeTone::Slate => (
+            lifted_neutral_bg,
+            accessible(lifted_neutral_bg, palette.text_muted),
+        ),
         BadgeTone::Ink => (lifted_neutral_bg, palette.text_secondary),
-        BadgeTone::Blue => (
-            if elevated {
+        BadgeTone::Blue => {
+            let bg = if elevated {
                 palette.bg_subcard
             } else {
                 palette.accent_blue_soft
-            },
-            palette.accent_blue_ink,
-        ),
-        BadgeTone::Green => (palette.accent_green_soft, palette.accent_green_ink),
-        BadgeTone::Purple => (palette.accent_purple_soft, palette.accent_purple_ink),
-        BadgeTone::Amber => (palette.accent_amber_soft, palette.accent_amber_ink),
-        BadgeTone::Red => (palette.accent_red_soft, palette.accent_red_ink),
+            };
+            (bg, accessible(bg, palette.accent_blue_ink))
+        }
+        BadgeTone::Green => {
+            let bg = palette.accent_green_soft;
+            (bg, accessible(bg, palette.accent_green_ink))
+        }
+        BadgeTone::Purple => {
+            let bg = palette.accent_purple_soft;
+            (bg, accessible(bg, palette.accent_purple_ink))
+        }
+        BadgeTone::Amber => {
+            let bg = palette.accent_amber_soft;
+            (bg, accessible(bg, palette.accent_amber_ink))
+        }
+        BadgeTone::Red => {
+            let bg = palette.accent_red_soft;
+            (bg, accessible(bg, palette.accent_red_ink))
+        }
     }
 }
 
@@ -627,7 +667,7 @@ pub fn enter_keycap_pill(tone: KeycapTone, ui_scale: f32, palette: &ThemePalette
     let (bg, fg) = match tone {
         KeycapTone::Default => (palette.bg_keycap, palette.text_muted),
         KeycapTone::Muted => (palette.bg_keycap, palette.text_muted),
-        KeycapTone::Selected => (palette.bg_selected_keycap, palette.accent_blue),
+        KeycapTone::Selected => (palette.bg_selected_keycap, palette.accent_blue_ink),
         KeycapTone::SolidBlue => (palette.accent_blue, palette.accent_on_primary),
     };
     div()
@@ -705,10 +745,10 @@ pub fn action_dock_primary_btn(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let eid: ElementId = id.into();
-    let debug_id = eid.to_string();
+    let debug_eid = eid.clone();
     div()
         .id(eid)
-        .debug_selector(move || debug_id.clone())
+        .debug_selector(move || debug_eid.to_string())
         .cursor_pointer()
         .h(px(spx(ui_scale, LayoutSpec::ACTION_DOCK_HEIGHT)))
         .px(px(spx(ui_scale, 10.0)))
@@ -757,10 +797,10 @@ pub fn action_dock_secondary_btn(
     };
     let shadows = palette.segmented_pill_shadows();
     let eid: ElementId = id.into();
-    let debug_id = eid.to_string();
+    let debug_eid = eid.clone();
     div()
         .id(eid)
-        .debug_selector(move || debug_id.clone())
+        .debug_selector(move || debug_eid.to_string())
         .cursor_pointer()
         .h(px(spx(ui_scale, LayoutSpec::ACTION_DOCK_HEIGHT)))
         .px(px(spx(ui_scale, 10.0)))
@@ -802,10 +842,10 @@ pub fn action_dock_soft_btn(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let eid: ElementId = id.into();
-    let debug_id = eid.to_string();
+    let debug_eid = eid.clone();
     div()
         .id(eid)
-        .debug_selector(move || debug_id.clone())
+        .debug_selector(move || debug_eid.to_string())
         .cursor_pointer()
         .h(px(spx(ui_scale, LayoutSpec::ACTION_DOCK_HEIGHT)))
         .px(px(spx(ui_scale, 10.0)))
@@ -855,10 +895,10 @@ pub fn action_dock_icon_btn(
     };
     let shadows = palette.segmented_pill_shadows();
     let eid: ElementId = id.into();
-    let debug_id = eid.to_string();
+    let debug_eid = eid.clone();
     div()
         .id(eid)
-        .debug_selector(move || debug_id.clone())
+        .debug_selector(move || debug_eid.to_string())
         .cursor_pointer()
         .size(px(spx(ui_scale, LayoutSpec::ACTION_DOCK_HEIGHT)))
         .rounded(px(spx(ui_scale, LayoutSpec::ACTION_DOCK_RADIUS)))

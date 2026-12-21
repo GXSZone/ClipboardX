@@ -681,7 +681,7 @@ impl AppRuntime {
         };
 
         let thumbs_dir = paths.data_dir.join("thumbs");
-        Ok(Rc::new(Self {
+        let runtime = Rc::new(Self {
             data_dir: paths.data_dir,
             bootstrap_dir: paths.bootstrap_dir,
             data_dir_source: paths.source,
@@ -743,9 +743,10 @@ impl AppRuntime {
             worker_ready_sent: AtomicBool::new(false),
             hot_index_expanded: AtomicBool::new(!ephemeral_ui_worker),
             last_hotkey_issue,
-        }))
+        });
+        services::install_window_selection_copy_handler(&runtime);
+        Ok(runtime)
     }
-
     /// Returns a wait-free [`SnapshotReadHandle`] for high-refresh UI views.
     pub fn snapshot_handle(&self) -> SnapshotReadHandle {
         self.snapshot.clone()
@@ -756,7 +757,6 @@ impl AppRuntime {
     pub fn render_snapshot(&self) -> Arc<RenderSnapshot> {
         self.snapshot.load_full()
     }
-
     fn build_hotkey_issue_callback(&self) -> HotkeyRegistrationIssueCallback {
         let sink = Arc::clone(&self.last_hotkey_issue);
         let toast_slot = Arc::clone(&self.pending_toast);
@@ -1064,6 +1064,7 @@ impl AppRuntime {
     /// Mutates persistent settings atomically, updates runtime locale/autostart/engine config,
     /// schedules a serial `config.toml` save off the UI thread, and notifies open UI windows.
     pub fn update_config(&self, mutator: impl FnOnce(&mut AppConfig)) -> AppConfig {
+        let previous_snapshot = self.snapshot_config();
         let (snapshot_arc, (prev_locale, prev_startup, prev_ocr_plugin)) = self
             .mutate_config_locked(|cfg| {
                 let prev = (
@@ -1093,7 +1094,10 @@ impl AppRuntime {
 
         let sync_startup = (snapshot.local.launch_at_startup != prev_startup)
             .then_some(snapshot.local.launch_at_startup);
-        self.save_config_and_sync_daemon(sync_startup);
+        if !self.save_config_and_sync_daemon(sync_startup) {
+            self.rollback_config_update(&previous_snapshot, &snapshot);
+            return (*previous_snapshot).clone();
+        }
         snapshot
     }
 
@@ -1107,11 +1111,13 @@ impl AppRuntime {
             .sync_config_reloaded(&self.config_persister, required_hotkey_slot)
     }
 
-    fn save_config_and_sync_daemon(&self, sync_startup: Option<bool>) {
+    fn save_config_and_sync_daemon(&self, sync_startup: Option<bool>) -> bool {
         if let Err(err) = self.save_config_and_sync_daemon_checked(sync_startup, None) {
             tracing::warn!(error = %err, "failed to persist or synchronize configuration update");
             self.push_toast(err);
+            return false;
         }
+        true
     }
 
     pub(super) fn save_window_state_and_sync_daemon(&self) {

@@ -109,9 +109,9 @@ pub fn encode_eis_frame(object_id: u64, opcode: u32, payload: &[u8]) -> io::Resu
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "EIS msglen overflow"))?;
 
     let mut out = Vec::with_capacity(total_len);
-    out.extend_from_slice(&object_id.to_le_bytes());
-    out.extend_from_slice(&msglen_u32.to_le_bytes());
-    out.extend_from_slice(&opcode.to_le_bytes());
+    out.extend_from_slice(&object_id.to_ne_bytes());
+    out.extend_from_slice(&msglen_u32.to_ne_bytes());
+    out.extend_from_slice(&opcode.to_ne_bytes());
     out.extend_from_slice(payload);
     Ok(out)
 }
@@ -121,11 +121,11 @@ pub fn read_eis_frame<R: Read>(reader: &mut R) -> io::Result<EisFrame> {
     let mut header = [0u8; EIS_HEADER_BYTES];
     reader.read_exact(&mut header)?;
 
-    let object_id = u64::from_le_bytes([
+    let object_id = u64::from_ne_bytes([
         header[0], header[1], header[2], header[3], header[4], header[5], header[6], header[7],
     ]);
-    let msglen = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
-    let opcode = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+    let msglen = u32::from_ne_bytes([header[8], header[9], header[10], header[11]]) as usize;
+    let opcode = u32::from_ne_bytes([header[12], header[13], header[14], header[15]]);
 
     if !(EIS_HEADER_BYTES..=MAX_EIS_FRAME_BYTES).contains(&msglen) || !msglen.is_multiple_of(4) {
         return Err(io::Error::new(
@@ -159,11 +159,11 @@ impl EisPayloadBuilder {
     }
 
     pub(crate) fn put_u32(&mut self, val: u32) {
-        self.buf.extend_from_slice(&val.to_le_bytes());
+        self.buf.extend_from_slice(&val.to_ne_bytes());
     }
 
     pub(crate) fn put_u64(&mut self, val: u64) {
-        self.buf.extend_from_slice(&val.to_le_bytes());
+        self.buf.extend_from_slice(&val.to_ne_bytes());
     }
 
     pub(crate) fn put_string(&mut self, text: &str) -> io::Result<()> {
@@ -210,7 +210,7 @@ impl<'a> EisPayloadCursor<'a> {
                 "truncated EIS u32 argument",
             ));
         }
-        let val = u32::from_le_bytes([
+        let val = u32::from_ne_bytes([
             self.bytes[self.offset],
             self.bytes[self.offset + 1],
             self.bytes[self.offset + 2],
@@ -231,7 +231,7 @@ impl<'a> EisPayloadCursor<'a> {
                 "truncated EIS u64 argument",
             ));
         }
-        let val = u64::from_le_bytes([
+        let val = u64::from_ne_bytes([
             self.bytes[self.offset],
             self.bytes[self.offset + 1],
             self.bytes[self.offset + 2],
@@ -367,11 +367,11 @@ pub(crate) fn read_unix_eis_frame_with_fd(
     let mut attached_fd = None;
     recv_exact_capturing_fd(raw_fd, &mut header, &mut attached_fd)?;
 
-    let object_id = u64::from_le_bytes([
+    let object_id = u64::from_ne_bytes([
         header[0], header[1], header[2], header[3], header[4], header[5], header[6], header[7],
     ]);
-    let msglen = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
-    let opcode = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+    let msglen = u32::from_ne_bytes([header[8], header[9], header[10], header[11]]) as usize;
+    let opcode = u32::from_ne_bytes([header[12], header[13], header[14], header[15]]);
 
     if !(EIS_HEADER_BYTES..=MAX_EIS_FRAME_BYTES).contains(&msglen) || !msglen.is_multiple_of(4) {
         return Err(io::Error::new(

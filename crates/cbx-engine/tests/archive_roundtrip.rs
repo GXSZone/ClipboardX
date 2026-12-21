@@ -379,8 +379,8 @@ fn property_archive_config_merge_preserves_host_security_invariants_across_all_o
 }
 
 #[test]
-fn counterexample_cbx_v2_archive_roundtrips_large_richtext_formats_tags_and_derived_text()
--> TestResult {
+fn counterexample_v2_archive_roundtrips_large_richtext_formats_tags_and_derived_text() -> TestResult
+{
     let dir = temp_dir("v2_full_formats_tags_derived")?;
     let src_dir = dir.join("src");
     let dst_dir = dir.join("dst");

@@ -168,7 +168,16 @@ fn extract_child_filename_from_href(raw_href: &str, current_dir_leaf: &str) -> O
         .next()
         .unwrap_or("")
         .trim_matches('/');
-    let leaf = clean_path.rsplit('/').next().unwrap_or("");
+    let raw_segments: Vec<&str> = clean_path.split('/').filter(|s| !s.is_empty()).collect();
+    let leaf = raw_segments.last().copied().unwrap_or("");
+    let parent_ok = match raw_segments.len() {
+        0 => false,
+        1 => current_dir_leaf.is_empty(),
+        _ => raw_segments[raw_segments.len() - 2].eq_ignore_ascii_case(current_dir_leaf),
+    };
+    if !parent_ok {
+        return None;
+    }
     let decoded = percent_decode_str(leaf);
     let decoded_trimmed = decoded.trim();
     if !decoded_trimmed.is_empty()

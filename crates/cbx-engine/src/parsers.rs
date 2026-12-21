@@ -28,13 +28,17 @@ pub struct ColorFormats {
 /// Computes HEX, RGB, HSL, OKLCH (Bjorn Ottosson matrix), and WCAG contrast ratios
 /// from a `#RRGGBB` string, falling back cleanly to `#3B82F6` on malformed inputs.
 pub fn compute_color_formats(hex: &str) -> ColorFormats {
-    let cleaned = hex.trim().strip_prefix('#').unwrap_or("3B82F6");
-    let padded = if cleaned.len() >= 6 {
-        &cleaned[..6]
-    } else {
-        "3B82F6"
-    };
-    let val = u32::from_str_radix(padded, 16).unwrap_or(0x3B82F6);
+    const FALLBACK_HEX: &str = "3B82F6";
+    let cleaned = hex.trim().strip_prefix('#').unwrap_or(FALLBACK_HEX);
+    let parsed = cleaned
+        .get(..6)
+        .filter(|candidate| candidate.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|candidate| {
+            u32::from_str_radix(candidate, 16)
+                .ok()
+                .map(|val| (candidate, val))
+        });
+    let (padded, val) = parsed.unwrap_or((FALLBACK_HEX, 0x3B82F6));
     let color = RgbColor::from_hex(val);
     let r = color.r;
     let g = color.g;
@@ -509,5 +513,20 @@ mod tests {
         assert!(code_tokens.contains(&("pub", SyntaxTokenKind::Purple)));
         assert!(code_tokens.contains(&("fn", SyntaxTokenKind::Purple)));
         assert!(code_tokens.contains(&("'剪贴板'", SyntaxTokenKind::Green)));
+    }
+
+    #[test]
+    fn counterexample_compute_color_formats_non_ascii_does_not_panic() {
+        for input in ["#a中中中", "#中abc", "a中中中", "#12345"] {
+            let result = std::panic::catch_unwind(|| compute_color_formats(input));
+            assert!(
+                result.is_ok(),
+                "compute_color_formats must not panic on input {input:?}"
+            );
+            let formats = compute_color_formats(input);
+            assert_eq!(formats.hex, "#3B82F6", "malformed input {input:?}");
+            assert_eq!((formats.r, formats.g, formats.b), (0x3B, 0x82, 0xF6));
+        }
+        assert_eq!(compute_color_formats("#3B82F6").hex, "#3B82F6");
     }
 }

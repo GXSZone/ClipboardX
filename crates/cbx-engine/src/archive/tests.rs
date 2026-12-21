@@ -510,7 +510,7 @@ fn counterexample_encrypted_export_reports_locked_vault_and_fails_closed_on_vaul
 }
 
 #[test]
-fn counterexample_cbx_vault_restore_preserves_distinct_sites_with_same_title_and_username()
+fn counterexample_vault_restore_preserves_distinct_sites_with_same_title_and_username()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = temp_archive_dir("vault_distinct_sites")?;
     let src_dir = dir.join("src");
@@ -592,7 +592,7 @@ fn counterexample_cbx_vault_restore_preserves_distinct_sites_with_same_title_and
 }
 
 #[test]
-fn counterexample_cbx_import_missing_blob_leaves_zero_orphan_groups()
+fn counterexample_import_missing_blob_leaves_zero_orphan_groups()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Read;
 

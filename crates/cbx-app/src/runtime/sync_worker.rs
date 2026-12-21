@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use cbx_engine::CoreEngineActor;
@@ -346,7 +346,9 @@ fn run_periodic_webdav_sync_loop(deps: PeriodicWebDavSyncDeps, wake_rx: Receiver
             continue;
         }
         if sync_in_flight_depth.load(Ordering::Acquire) > 0 {
-            // Manual sync is currently active; wait for its completion signal.
+            // Manual sync is active: park briefly instead of hot-spinning one core. The next
+            // loop turn still drains any queued ManualSyncCompleted signal and reschedules.
+            std::thread::sleep(Duration::from_millis(200));
             continue;
         }
 

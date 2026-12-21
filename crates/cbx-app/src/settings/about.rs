@@ -586,12 +586,34 @@ impl SettingsView {
                         is_downloading,
                         false,
                         s,
-                        cx.listener(move |_, _, _, cx| {
+                        cx.listener(move |this, _, _, cx| {
                             if is_external_manual {
                                 let _ = rt_dl.open_external_release_page(&dl_info.release_url);
                             } else if is_ready {
-                                if matches!(rt_apply.apply_staged_update_and_handoff(), Ok(true)) {
-                                    cx.quit();
+                                match rt_apply.apply_staged_update_and_handoff() {
+                                    Ok(true) => cx.quit(),
+                                    Ok(false) => {
+                                        this.show_feedback_toast(
+                                            crate::t!(
+                                                "settings.about.diag_action_failed_toast",
+                                                error = "staged update is not ready"
+                                            )
+                                            .into_owned(),
+                                            true,
+                                            cx,
+                                        );
+                                    }
+                                    Err(err) => {
+                                        this.show_feedback_toast(
+                                            crate::t!(
+                                                "settings.about.diag_action_failed_toast",
+                                                error = err.to_string()
+                                            )
+                                            .into_owned(),
+                                            true,
+                                            cx,
+                                        );
+                                    }
                                 }
                             } else {
                                 rt_dl.download_update_async(dl_info.clone());

@@ -32,7 +32,7 @@ use self::codec::{
     ARCHIVE_FORMAT_VERSION_V1, ARCHIVE_FORMAT_VERSION_V2, ARCHIVE_FORMAT_VERSION_V3,
     ARCHIVE_V3_BLOB_MAGIC, CbxArchiveFormat, CbxArchivedClipItem, CbxBundle, CbxManifest,
     MAX_MANIFEST_BYTES, MAX_PAYLOAD_BYTES, NONCE_LEN, build_archive_manifest_aad,
-    build_archive_v3_blob_aad, derive_archive_key, is_valid_sha256_hex,
+    build_archive_v3_blob_aad, derive_archive_key, derive_archive_key_legacy, is_valid_sha256_hex,
     parse_archived_preferences_tolerant, read_zip_entry_bounded, reconstruct_archived_formats,
 };
 use crate::pinyin_index::build_pinyin_index;
@@ -312,7 +312,7 @@ impl CbxArchive {
         let (manifest, derived_key, encrypted_payload) = if let Some(pass) = passphrase {
             if pass.len() < MIN_AEAD_PASSPHRASE_BYTES {
                 return Err(ArchiveError::InvalidFormat(
-                    "archive passphrase must be at least 4 bytes".to_owned(),
+                    "archive passphrase must be at least 8 bytes".to_owned(),
                 )
                 .into());
             }
@@ -543,7 +543,7 @@ impl CbxArchive {
             };
 
             let aad = build_archive_manifest_aad(&manifest);
-            let key = derive_archive_key(pass, &salt)?;
+            let key = derive_archive_key_legacy(pass, &salt)?;
             let opened = AeadEnvelope::open_detached(&key, &nonce_arr, &aad, &cipher_bytes)
                 .map_err(|_| ArchiveError::BadPassphrase)?;
             (Some(key), opened)

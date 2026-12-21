@@ -179,7 +179,9 @@ pub fn is_windows_dword_flag_confidential_format(format_name: &str) -> bool {
 pub fn is_windows_confidential_format_value(format_name: &str, dword_value: Option<u32>) -> bool {
     match windows_privacy_rule_kind(format_name) {
         Some(WindowsPrivacyRuleKind::PresenceOnly) => true,
-        Some(WindowsPrivacyRuleKind::ZeroDwordMeansConfidential) => dword_value == Some(0),
+        Some(WindowsPrivacyRuleKind::ZeroDwordMeansConfidential) => {
+            dword_value.is_none_or(|value| value == 0)
+        }
         None => false,
     }
 }

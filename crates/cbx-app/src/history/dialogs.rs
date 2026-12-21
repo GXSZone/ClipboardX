@@ -332,18 +332,31 @@ impl HistoryPanel {
 
         let engine = self.runtime.engine.clone();
         cx.spawn(async move |this, cx| {
-            let removed = cx
+            let result = cx
                 .background_executor()
-                .spawn(async move { engine.clear_unprotected().unwrap_or(0) })
+                .spawn(async move { engine.clear_unprotected() })
                 .await;
-            let _ = this.update(cx, |panel, cx| {
-                panel.runtime.reconcile_paste_queue();
-                panel.item_cache.clear();
-                panel.refresh_items_with_scroll(cx, true);
-                panel.show_toast(
-                    crate::t!("settings.storage.clear_unpinned_msg", count = removed).to_string(),
-                    cx,
-                );
+            let _ = this.update(cx, |panel, cx| match result {
+                Ok(removed) => {
+                    panel.runtime.reconcile_paste_queue();
+                    panel.item_cache.clear();
+                    panel.refresh_items_with_scroll(cx, true);
+                    panel.show_toast(
+                        crate::t!("settings.storage.clear_unpinned_msg", count = removed)
+                            .to_string(),
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    panel.show_toast(
+                        crate::t!(
+                            "settings.storage.clear_unpinned_err",
+                            error = err.to_string()
+                        )
+                        .to_string(),
+                        cx,
+                    );
+                }
             });
         })
         .detach();

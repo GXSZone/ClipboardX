@@ -613,13 +613,15 @@ impl ClipRepo<'_> {
         let needs_rust_post_filter = !unicode_tokens_lower.is_empty()
             || !filters.unicode_tag_groups.is_empty()
             || filters.unicode_app_lower.is_some();
-        let limit_sql = if !needs_rust_post_filter {
-            filters
-                .bind_vals
-                .push(rusqlite::types::Value::Integer(spec.limit as i64));
-            format!("LIMIT ?{}", filters.bind_vals.len())
-        } else {
+        let limit_sql = if needs_rust_post_filter {
+            // Unicode case folding is applied in Rust after the SQL prefilter; an SQL LIMIT
+            // here would truncate the candidate window before matching rows outside it.
             String::new()
+        } else {
+            filters.bind_vals.push(rusqlite::types::Value::Integer(
+                i64::try_from(spec.limit).unwrap_or(i64::MAX),
+            ));
+            format!("LIMIT ?{}", filters.bind_vals.len())
         };
 
         let sql = format!(
@@ -1145,6 +1147,34 @@ mod tests {
         assert_eq!(gr_hits.len(), 1);
         assert_eq!(gr_hits[0].summary.id, id_gr);
 
+        Ok(())
+    }
+
+    #[test]
+    fn unicode_post_filter_does_not_truncate_results_past_sql_candidate_window() -> TestResult {
+        let dir = TempDirGuard::new("unicode_limit_regression")?;
+        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+        let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+
+        let target = store.clips().upsert_item(&sample_text_rec(
+            "h_unicode_oldest",
+            "Ωmega historic target",
+            1,
+        ))?;
+        for i in 0..4_100_i64 {
+            store.clips().upsert_item(&sample_text_rec(
+                &format!("h_unicode_noise_{i}"),
+                &format!("unrelated ascii entry {i}"),
+                10_000 + i,
+            ))?;
+        }
+
+        let hits =
+            store
+                .clips()
+                .query_search_candidates(FilterTab::All, None, "ωmega", false, 5)?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].summary.id, target);
         Ok(())
     }
 

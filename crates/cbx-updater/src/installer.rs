@@ -392,7 +392,6 @@ pub fn apply_atomic_binary_replacement(
 
     let original_mode = existing_unix_mode(target_binary);
     let backup_path = backup_path_for(target_binary);
-    let _ = fs::remove_file(&backup_path);
 
     apply_atomic_binary_replacement_with_ops(
         staged_binary,
@@ -401,7 +400,7 @@ pub fn apply_atomic_binary_replacement(
         original_mode,
         || target_binary.exists(),
         ensure_executable_permissions,
-        |from, to| fs::rename(from, to),
+        snapshot_live_binary_to_backup,
         |staged, target, mode| match fs::rename(staged, target) {
             Ok(()) => Ok(()),
             Err(_) => copy_then_atomic_rename(staged, target, mode),
@@ -409,6 +408,22 @@ pub fn apply_atomic_binary_replacement(
         |backup, target| fs::rename(backup, target),
     )?;
     Ok(backup_path)
+}
+
+/// Snapshots the live executable to its `.old` backup without unlinking or moving the live path.
+/// Prefers a zero-copy hard link; falls back to an atomic copy when the filesystem cannot link.
+fn snapshot_live_binary_to_backup(live: &Path, backup: &Path) -> std::io::Result<()> {
+    let tmp = backup.with_file_name(format!(
+        "{}.snapshot.{}",
+        backup.file_name().and_then(|n| n.to_str()).unwrap_or("old"),
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&tmp);
+    if fs::hard_link(live, &tmp).is_err() {
+        copy_then_atomic_rename(live, &tmp, existing_unix_mode(live))?;
+    }
+    let _ = fs::remove_file(backup);
+    fs::rename(&tmp, backup)
 }
 
 #[expect(
@@ -487,9 +502,11 @@ pub fn mark_staged_update_protected(updates_dir: &Path, staged: &StagedUpdate) {
         return;
     };
     let marker_path = updates_dir.join(ACTIVE_STAGED_UPDATE_MARKER);
-    let payload = ActiveStagedMarker {
-        entries: vec![entry_name],
-    };
+    let mut entries = load_protected_staging_entries(updates_dir);
+    if !entries.contains(&entry_name) {
+        entries.push(entry_name);
+    }
+    let payload = ActiveStagedMarker { entries };
     if let Ok(raw) = serde_json::to_vec(&payload) {
         let _ = fs::create_dir_all(updates_dir);
         let tmp = updates_dir.join(format!(

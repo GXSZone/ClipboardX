@@ -104,12 +104,12 @@ fn trusted_vault_upgrades_to_passphrase_without_clobbering_existing_entries() ->
     let entry_id = store.create_entry(&draft, "github", 1000)?;
     store.lock();
 
-    store.attach_passphrase_via_trusted(b"1234", &secrets, true)?;
+    store.attach_passphrase_via_trusted(b"12345678", &secrets, true)?;
     assert!(store.has_passphrase_envelope());
     assert_eq!(store.list_row_metas("")?.len(), 1);
 
     store.lock();
-    store.unlock_with_passphrase(b"1234")?;
+    store.unlock_with_passphrase(b"12345678")?;
     let detail = store.get_secret_detail(entry_id)?;
     assert_eq!(detail.username, "octocat");
     assert_eq!(detail.login_url, "https://github.com/login");
@@ -121,7 +121,7 @@ fn trusted_vault_upgrades_to_passphrase_without_clobbering_existing_entries() ->
     assert!(metas[0].has_totp);
 
     store.lock();
-    assert!(store.unlock_with_passphrase(b"9999").is_err());
+    assert!(store.unlock_with_passphrase(b"99999999").is_err());
     Ok(())
 }
 
@@ -141,7 +141,7 @@ fn init_with_passphrase_refuses_to_clobber_existing_db_and_reset_recovers() -> T
 
     store.reset_vault(&secrets)?;
     assert!(!store.exists());
-    store.init_with_passphrase(b"1234", Some(&secrets))?;
+    store.init_with_passphrase(b"12345678", Some(&secrets))?;
     assert!(store.has_passphrase_envelope());
     assert!(store.list_row_metas("")?.is_empty());
     Ok(())

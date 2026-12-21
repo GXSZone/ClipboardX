@@ -19,7 +19,9 @@ pub const AEAD_NONCE_LEN: usize = 24;
 /// 128-bit Poly1305 authentication tag length.
 pub const AEAD_TAG_LEN: usize = 16;
 /// Minimum accepted passphrase byte length across storage, sync, and archive envelopes.
-pub const MIN_AEAD_PASSPHRASE_BYTES: usize = 4;
+pub const MIN_AEAD_PASSPHRASE_BYTES: usize = 8;
+/// Legacy minimum accepted only when opening data written before the stricter policy.
+pub const MIN_LEGACY_AEAD_PASSPHRASE_BYTES: usize = 4;
 /// Standard interactive `Argon2id` memory cost (`64 MiB`).
 pub const DEFAULT_ARGON2_M_COST_KIB: u32 = 64 * 1024;
 /// Standard interactive `Argon2id` iteration count (`t = 3`).
@@ -71,7 +73,25 @@ impl AeadEnvelopeKey {
         m_cost_kib: u32,
         t_cost: u32,
     ) -> Result<Self, StorageError> {
-        validate_aead_passphrase(passphrase)?;
+        Self::derive_argon2id_with_cost_min(
+            passphrase,
+            salt,
+            m_cost_kib,
+            t_cost,
+            MIN_AEAD_PASSPHRASE_BYTES,
+        )
+    }
+
+    fn derive_argon2id_with_cost_min(
+        passphrase: &[u8],
+        salt: &[u8],
+        m_cost_kib: u32,
+        t_cost: u32,
+        min_passphrase_bytes: usize,
+    ) -> Result<Self, StorageError> {
+        if passphrase.len() < min_passphrase_bytes {
+            return Err(StorageError::VaultPassphraseTooShort);
+        }
         let params = Params::new(m_cost_kib, t_cost, 1, Some(AEAD_KEY_LEN))
             .map_err(|err| StorageError::Crypto(format!("invalid argon2id params: {err}")))?;
         let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
@@ -80,6 +100,18 @@ impl AeadEnvelopeKey {
             .hash_password_into(passphrase, salt, &mut *derived)
             .map_err(|err| StorageError::Crypto(format!("argon2id KDF failed: {err}")))?;
         Ok(Self { key: derived })
+    }
+
+    /// Derives a legacy key for opening vaults, archives, or sync repositories created before
+    /// the 8-byte policy; never use this path when creating new encrypted data.
+    pub fn derive_argon2id_legacy(passphrase: &[u8], salt: &[u8]) -> Result<Self, StorageError> {
+        Self::derive_argon2id_with_cost_min(
+            passphrase,
+            salt,
+            DEFAULT_ARGON2_M_COST_KIB,
+            DEFAULT_ARGON2_T_COST,
+            MIN_LEGACY_AEAD_PASSPHRASE_BYTES,
+        )
     }
 
     /// Derives a 256-bit key via `Argon2id` followed by domain-separated `HKDF-SHA256` expansion.
@@ -91,6 +123,28 @@ impl AeadEnvelopeKey {
         t_cost: u32,
     ) -> Result<Self, StorageError> {
         let ikm = Self::derive_argon2id_with_cost(passphrase, salt, m_cost_kib, t_cost)?;
+        Self::expand_hkdf_sha256(&ikm, salt, hkdf_info)
+    }
+
+    /// Legacy-opening variant of `derive_argon2id_hkdf_with_cost` for existing sync repositories.
+    pub fn derive_argon2id_hkdf_with_cost_legacy(
+        passphrase: &[u8],
+        salt: &[u8],
+        hkdf_info: &[u8],
+        m_cost_kib: u32,
+        t_cost: u32,
+    ) -> Result<Self, StorageError> {
+        let ikm = Self::derive_argon2id_with_cost_min(
+            passphrase,
+            salt,
+            m_cost_kib,
+            t_cost,
+            MIN_LEGACY_AEAD_PASSPHRASE_BYTES,
+        )?;
+        Self::expand_hkdf_sha256(&ikm, salt, hkdf_info)
+    }
+
+    fn expand_hkdf_sha256(ikm: &Self, salt: &[u8], hkdf_info: &[u8]) -> Result<Self, StorageError> {
         let hk = Hkdf::<Sha256>::new(Some(salt), ikm.as_bytes());
         let mut expanded = Zeroizing::new([0u8; AEAD_KEY_LEN]);
         hk.expand(hkdf_info, &mut *expanded)
@@ -207,6 +261,17 @@ impl AeadEnvelope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_passphrase_can_open_old_envelopes_but_strict_creation_requires_eight_bytes() {
+        assert!(matches!(
+            AeadEnvelopeKey::derive_argon2id_with_cost(b"old6ch", &[0x33; 16], 1024, 1),
+            Err(StorageError::VaultPassphraseTooShort)
+        ));
+        let ok = AeadEnvelopeKey::derive_argon2id_legacy(b"old6ch", &[0x33; 16]);
+        assert!(ok.is_ok());
+        assert!(AeadEnvelopeKey::derive_argon2id_legacy(b"abc", &[0x33; 16]).is_err());
+    }
 
     #[test]
     fn counterexample_aead_envelope_rejects_aad_swap_magic_mismatch_and_short_passphrase() {

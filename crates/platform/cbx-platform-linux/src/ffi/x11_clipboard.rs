@@ -172,8 +172,12 @@ impl X11ClipboardSession {
                 if ev.event_type == SELECTION_NOTIFY
                     && ev.sel_notify.selection == clipboard_atom
                     && ev.sel_notify.target == target_atom
+                    && ev.sel_notify._requestor == self.win
                 {
                     if ev.sel_notify.property == 0 {
+                        return None;
+                    }
+                    if ev.sel_notify.property != prop_atom {
                         return None;
                     }
                     break;
@@ -422,6 +426,24 @@ pub(crate) fn probe_x11_transaction(
     if check_confidential && os_confidential {
         return NativeClipboardProbe::ConfidentialBlocked;
     }
+    let timestamp_atom = formats
+        .iter()
+        .any(|f| f.eq_ignore_ascii_case("TIMESTAMP"))
+        .then(|| sess.intern("TIMESTAMP"))
+        .flatten();
+    let read_owner_timestamp = |atom: c_ulong| -> Option<u64> {
+        let (_, fmt, nitems, raw) =
+            sess.request_selection_raw(clip_atom, atom, atom, incr_atom, 16, true)?;
+        if fmt != 32 || nitems == 0 {
+            return None;
+        }
+        let size = std::mem::size_of::<c_ulong>();
+        let slice = raw.get(..size)?;
+        let mut buf = [0u8; std::mem::size_of::<c_ulong>()];
+        buf.copy_from_slice(slice);
+        Some(c_ulong::from_ne_bytes(buf))
+    };
+    let owner_timestamp_before = timestamp_atom.and_then(read_owner_timestamp);
 
     let read_mime = |mime: &str, limit: usize, reject_oversized: bool| -> Option<Vec<u8>> {
         let atom = sess.intern(mime)?;
@@ -509,9 +531,13 @@ pub(crate) fn probe_x11_transaction(
     // SAFETY: Re-checks selection owner after reading all targets so a concurrent external
     // selection claim never yields a torn cross-application multi-format snapshot.
     let owner_after = unsafe { (sess.api.get_selection_owner)(sess.dpy, clip_atom) };
-    if is_x11_selection_owner_torn(ulong_to_u64(owner), ulong_to_u64(owner_after)) {
+    let owner_timestamp_after = timestamp_atom.and_then(read_owner_timestamp);
+    let owner_changed = is_x11_selection_owner_torn(ulong_to_u64(owner), ulong_to_u64(owner_after));
+    let timestamp_changed =
+        owner_timestamp_before.is_some() && owner_timestamp_before != owner_timestamp_after;
+    if owner_changed || timestamp_changed {
         return NativeClipboardProbe::Busy(
-            "X11 clipboard selection owner changed during read".to_owned(),
+            "X11 clipboard selection owner/timestamp changed during read".to_owned(),
         );
     }
 
@@ -703,14 +729,22 @@ fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>) {
                         }
                         owner_timestamp =
                             acquire_server_timestamp(&sess, stamp_prop_atom, &mut deferred_events);
-                        let _ = (sess.api.set_selection_owner)(
+                        let set_ok = (sess.api.set_selection_owner)(
                             sess.dpy,
                             clip_atom,
                             sess.win,
                             owner_timestamp,
-                        );
+                        ) != 0;
+                        let acquired_owner = (sess.api.get_selection_owner)(sess.dpy, clip_atom);
                         let _ = (sess.api.flush)(sess.dpy);
-                        let _ = reply.send(Ok(()));
+                        if !set_ok || acquired_owner != sess.win {
+                            let _ = reply.send(Err(
+                                "X11 SetSelectionOwner failed or clipboard ownership was not acquired"
+                                    .to_owned(),
+                            ));
+                        } else {
+                            let _ = reply.send(Ok(()));
+                        }
                     }
                     OwnerCommand::Clear(reply) => {
                         active_map.clear();

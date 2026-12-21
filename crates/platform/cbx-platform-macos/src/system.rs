@@ -6,6 +6,8 @@
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -335,7 +337,29 @@ fn spawn_pipe_collector<R: Read + Send + 'static>(pipe: Option<R>) -> thread::Jo
     })
 }
 
+#[cfg(unix)]
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+fn terminate_vision_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    let pid = child.id();
+    let _ = child.kill();
+    #[cfg(unix)]
+    {
+        const SIGKILL: i32 = 9;
+        // SAFETY: Negative pid targets the process group created by process_group(0) for this child.
+        unsafe {
+            let _ = kill(-(pid as i32), SIGKILL);
+        }
+    }
+    let _ = child.wait();
+}
+
 fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, OcrError> {
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -352,8 +376,7 @@ fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Outp
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_vision_process_group(&mut child);
                     let _ = stdout_handle.join();
                     let _ = stderr_handle.join();
                     return Err(OcrError::Inference("macOS Vision OCR timed out".to_owned()));
@@ -362,8 +385,7 @@ fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Outp
                 thread::sleep(remaining.min(SWIFT_WAIT_POLL_INTERVAL));
             }
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_vision_process_group(&mut child);
                 let _ = stdout_handle.join();
                 let _ = stderr_handle.join();
                 return Err(OcrError::Inference(format!(

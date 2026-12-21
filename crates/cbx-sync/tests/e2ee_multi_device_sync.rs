@@ -305,6 +305,20 @@ fn handle_webdav_request(
                 );
             }
         }
+        "DELETE" => {
+            let Ok(mut fmap) = files.lock() else {
+                return;
+            };
+            if fmap.remove(&clean_path).is_some() {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            } else {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        }
         "PROPFIND" => {
             let Ok(fmap) = files.lock() else {
                 return;

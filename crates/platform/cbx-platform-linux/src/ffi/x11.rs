@@ -153,6 +153,11 @@ unsafe extern "C" fn x11_chained_error_handler(dpy: *mut c_void, err: *mut c_voi
         let prev_fn: XErrorHandler = unsafe { std::mem::transmute(prev) };
         return unsafe { prev_fn(dpy, err) };
     }
+    if prev == 0 {
+        tracing::error!(
+            "unhandled X11 protocol error on a foreign display (no previous handler installed)"
+        );
+    }
     0
 }
 

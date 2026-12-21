@@ -79,10 +79,11 @@ impl ClipboardSequenceTracker {
         let observed = observed_seq.filter(|&s| s != 0);
         let latest = latest_seq.filter(|&s| s != 0);
         let effective = latest.or(observed);
+        let settled_on_success = observed.or(latest);
 
         match outcome {
             ClipboardCaptureOutcome::Captured | ClipboardCaptureOutcome::SkippedByPolicy => {
-                if let Some(seq) = effective {
+                if let Some(seq) = settled_on_success {
                     self.settled_seq = Some(seq);
                 }
                 self.retrying_seq = None;

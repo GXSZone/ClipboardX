@@ -165,16 +165,29 @@ enum WorkerLineEvent {
 
 struct WarmWorker {
     child: Child,
-    stdin: BufWriter<ChildStdin>,
+    stdin: Option<BufWriter<ChildStdin>>,
     stdout_rx: Receiver<WorkerLineEvent>,
     last_used: Instant,
     next_id: u64,
 }
 
+fn terminate_warm_worker_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        // The worker is spawned as its own process-group leader (process_group(0)); signal the
+        // whole group so grandchildren that inherited stdout cannot keep the reader thread alive.
+        let _ = Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 impl Drop for WarmWorker {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        terminate_warm_worker_tree(&mut self.child);
     }
 }
 
@@ -213,9 +226,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
             if buf.is_empty() {
                 return Ok(None);
             }
-            return String::from_utf8(buf)
-                .map(Some)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
         }
 
         if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
@@ -229,9 +240,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
             }
             buf.extend_from_slice(&available[..take_len]);
             reader.consume(take_len);
-            return String::from_utf8(buf)
-                .map(Some)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
         }
 
         let chunk_len = available.len();
@@ -484,6 +493,11 @@ impl JsonRpcOcrProvider {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         apply_default_background_flags(&mut cmd, self.command_configurator.as_ref());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
 
         let mut child = spawn_with_etxtbsy_retry(&mut cmd)?;
 
@@ -499,15 +513,14 @@ impl JsonRpcOcrProvider {
         let stdout_rx = match spawn_stdout_reader(stdout) {
             Ok(rx) => rx,
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_warm_worker_tree(&mut child);
                 return Err(err);
             }
         };
 
         let worker = WarmWorker {
             child,
-            stdin: BufWriter::new(stdin),
+            stdin: Some(BufWriter::new(stdin)),
             stdout_rx,
             last_used: Instant::now(),
             next_id: 1,
@@ -617,6 +630,43 @@ impl OcrProvider for JsonRpcOcrProvider {
     }
 }
 
+fn write_worker_line_with_timeout(
+    worker: &mut WarmWorker,
+    line: &[u8],
+    timeout: Duration,
+) -> Result<(), OcrError> {
+    let Some(mut stdin) = worker.stdin.take() else {
+        return Err(OcrError::Inference(
+            "OCR worker stdin unavailable after a previous write timeout".to_owned(),
+        ));
+    };
+    let data = line.to_vec();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let spawn = thread::Builder::new()
+        .name("cbx-ocr-stdin-write".to_owned())
+        .spawn(move || {
+            let result = stdin.write_all(&data).and_then(|()| stdin.flush());
+            let _ = tx.send((stdin, result));
+        });
+    if spawn.is_err() {
+        return Err(OcrError::Inference(
+            "spawn OCR worker stdin writer failed".to_owned(),
+        ));
+    }
+    match rx.recv_timeout(timeout) {
+        Ok((stdin, Ok(()))) => {
+            worker.stdin = Some(stdin);
+            Ok(())
+        }
+        Ok((_, Err(err))) => Err(OcrError::Inference(format!(
+            "write OCR request failed: {err}"
+        ))),
+        Err(_) => Err(OcrError::Inference(
+            "OCR worker stdin write timed out".to_owned(),
+        )),
+    }
+}
+
 fn send_rpc_request(
     worker: &mut WarmWorker,
     plugin_id: &str,
@@ -640,11 +690,7 @@ fn send_rpc_request(
         .map_err(|err| OcrError::Inference(format!("serialize RPC request: {err}")))?;
     line.push('\n');
 
-    worker
-        .stdin
-        .write_all(line.as_bytes())
-        .and_then(|()| worker.stdin.flush())
-        .map_err(|err| OcrError::Inference(format!("write RPC request failed: {err}")))?;
+    write_worker_line_with_timeout(worker, line.as_bytes(), timeout)?;
 
     let deadline = Instant::now() + timeout;
     let resp_line = match recv_line_before(&worker.stdout_rx, deadline)? {
@@ -741,11 +787,7 @@ fn send_rapidocr_json_request(
         .map_err(|err| OcrError::Inference(format!("serialize RapidOCR request: {err}")))?;
     line.push('\n');
 
-    worker
-        .stdin
-        .write_all(line.as_bytes())
-        .and_then(|()| worker.stdin.flush())
-        .map_err(|err| OcrError::Inference(format!("write RapidOCR request failed: {err}")))?;
+    write_worker_line_with_timeout(worker, line.as_bytes(), timeout)?;
 
     let deadline = Instant::now() + timeout;
     let mut resp_line = String::new();

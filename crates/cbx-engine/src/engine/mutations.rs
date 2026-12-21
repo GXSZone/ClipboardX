@@ -247,14 +247,16 @@ impl CoreEngine {
     ) -> Result<usize, ClipboardXError> {
         let updated = self.store.taxonomy().assign_group_batch(ids, group_id)?;
         if updated > 0 {
+            let mut candidates = Vec::new();
             for &item_id in ids {
                 if !self.hot_index.update_group(item_id, group_id)
                     && group_id.is_some()
                     && let Ok(cand) = self.store.clips().load_hot_candidate_by_id(item_id)
                 {
-                    self.hot_index.upsert(cand);
+                    candidates.push(cand);
                 }
             }
+            self.hot_index.upsert_batch(candidates);
             self.apply_effects(MutationEffects::SNAPSHOT)?;
         }
         Ok(updated)

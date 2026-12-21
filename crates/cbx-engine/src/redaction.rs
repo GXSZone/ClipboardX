@@ -100,7 +100,7 @@ impl SensitiveDetector for DeterministicSpanDetector {
     }
 
     fn detect_spans(&self, text: &str) -> Vec<RedactionSpan> {
-        let scan_window = utf8_prefix_window(text, MAX_REDACTION_SCAN_BYTES);
+        let scan_window = text;
         if scan_window.trim().is_empty() {
             return Vec::new();
         }
@@ -268,13 +268,16 @@ pub fn build_preview_redaction(
 pub fn mask_span_slice(slice: &str, kind: SensitiveKind) -> String {
     match kind {
         SensitiveKind::PrivateKey => {
-            let first_line = slice
-                .lines()
-                .next()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .unwrap_or("-----BEGIN PRIVATE KEY-----");
-            format!("{first_line} •••• [REDACTED]")
+            let first_line = slice.lines().next().map(str::trim).unwrap_or("");
+            let has_multiple_lines = slice.lines().count() > 1;
+            if has_multiple_lines
+                && first_line.starts_with("-----BEGIN ")
+                && first_line.ends_with("-----")
+            {
+                format!("{first_line} •••• [REDACTED]")
+            } else {
+                "•••• [REDACTED]".to_owned()
+            }
         }
         SensitiveKind::Phone => {
             let chars: Vec<char> = slice.chars().collect();
@@ -335,17 +338,6 @@ pub(crate) fn mask_token_middle(token: &str) -> String {
     let head: String = chars[..keep].iter().collect();
     let tail: String = chars[len - keep..].iter().collect();
     format!("{head}••••{tail}")
-}
-
-fn utf8_prefix_window(input: &str, max_bytes: usize) -> &str {
-    if input.len() <= max_bytes {
-        return input;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    &input[..end]
 }
 
 fn is_ascii_word_byte(b: u8) -> bool {
@@ -413,35 +405,72 @@ fn collect_secret_assignment_spans(text: &str, out: &mut Vec<RedactionSpan>) {
     }
 }
 
-pub(crate) fn find_secret_assignment_value_range(line: &str) -> Option<(usize, usize)> {
-    let eq_idx = line.find('=')?;
-    let lhs = line[..eq_idx].trim();
-    if lhs.is_empty() || lhs.len() > 64 || lhs.contains("://") {
-        return None;
-    }
-    let key_last = lhs.split_whitespace().last().unwrap_or(lhs);
+pub(crate) fn is_secret_assignment_key_name(key_last: &str) -> bool {
     let key_clean = key_last.trim_matches(['"', '\'']);
     let key_lower = key_clean.to_ascii_lowercase();
-    let is_secret_key = key_lower.contains("api_key")
+    key_lower.contains("api_key")
         || key_lower.contains("apikey")
         || key_lower.contains("secret")
         || key_lower.contains("password")
         || key_lower.contains("passwd")
         || key_lower.contains("access_token")
         || key_lower.contains("auth_token")
-        || key_lower.contains("private_key");
-    if !is_secret_key {
+        || key_lower.contains("private_key")
+}
+
+pub(crate) fn find_secret_assignment_value_range(line: &str) -> Option<(usize, usize)> {
+    // URL query parameter assignments: scan each &-separated parameter rather than rejecting
+    // every lhs containing `://`.
+    if let Some(q) = line.find('?') {
+        let mut base = q + 1;
+        for part in line[q + 1..].split('&') {
+            if let Some(eq) = part.find('=')
+                && is_secret_assignment_key_name(&part[..eq])
+            {
+                let rhs_base = base + eq + 1;
+                if let Some(range) = secret_assignment_value_range_from(line, rhs_base) {
+                    return Some(range);
+                }
+            }
+            base += part.len() + 1;
+        }
+    }
+    // JSON (`"api_key": "..."`) and YAML (`api_key: ...`) key/value forms.
+    let mut colon_search = 0usize;
+    while let Some(rel) = line[colon_search..].find(':') {
+        let colon = colon_search + rel;
+        let lhs = line[..colon].trim();
+        if !lhs.is_empty()
+            && lhs.len() <= 64
+            && !lhs.contains("://")
+            && is_secret_assignment_key_name(lhs.split_whitespace().last().unwrap_or(lhs))
+            && let Some(range) = secret_assignment_value_range_from(line, colon + 1)
+        {
+            return Some(range);
+        }
+        colon_search = colon + 1;
+    }
+    let eq_idx = line.find('=')?;
+    let lhs = line[..eq_idx].trim();
+    if lhs.is_empty() || lhs.len() > 64 || lhs.contains("://") {
+        return None;
+    }
+    let key_last = lhs.split_whitespace().last().unwrap_or(lhs);
+    if !is_secret_assignment_key_name(key_last) {
         return None;
     }
 
-    let rhs_base = eq_idx + 1;
+    secret_assignment_value_range_from(line, eq_idx + 1)
+}
+
+fn secret_assignment_value_range_from(line: &str, rhs_base: usize) -> Option<(usize, usize)> {
     let rhs = &line[rhs_base..];
     let leading_ws = rhs.len() - rhs.trim_start().len();
     let trimmed_start = rhs_base + leading_ws;
     let mut val_start = trimmed_start;
     let mut val_end = rhs_base + rhs.trim_end().len();
 
-    if val_end > val_start && line.as_bytes()[val_end - 1] == b';' {
+    if val_end > val_start && matches!(line.as_bytes()[val_end - 1], b';' | b',') {
         val_end -= 1;
     }
     if val_end >= val_start + 2 {
@@ -516,7 +545,7 @@ pub fn has_high_confidence_secret(text: &str) -> bool {
     if text.is_empty() {
         return false;
     }
-    let scan_window = utf8_prefix_window(text, MAX_REDACTION_SCAN_BYTES);
+    let scan_window = text;
     let mut spans = Vec::new();
     collect_pem_private_key_spans(scan_window, &mut spans);
     if !spans.is_empty() {
@@ -575,6 +604,9 @@ fn collect_vendor_token_spans(text: &str, out: &mut Vec<RedactionSpan>) {
             let mut end = i + prefix.len();
             while end < bytes.len() && is_token_byte(bytes[end]) {
                 end += 1;
+            }
+            while end > i + prefix.len() && matches!(bytes[end - 1], b'.' | b'-') {
+                end -= 1;
             }
             let token = &text[i..end];
             let body = &token[prefix.len()..];
@@ -1051,5 +1083,46 @@ mod tests {
         assert!(!crate::text_hygiene::is_high_confidence_secret_text(
             short_aiza
         ));
+    }
+}
+
+#[cfg(test)]
+mod redaction_secret_detection_tests {
+    use super::*;
+
+    #[test]
+    fn counterexample_vendor_token_followed_by_period_is_still_detected() {
+        let sample = format!("x ghp_{}.", "a".repeat(36));
+        assert!(redact_preview_text(&sample).is_some());
+    }
+
+    #[test]
+    fn counterexample_secret_after_64k_prefix_is_detected() {
+        let mut sample = "a".repeat(64 * 1024);
+        sample.push_str(" ghp_");
+        sample.push_str(&"a".repeat(36));
+        assert!(has_high_confidence_secret(&sample));
+        assert!(redact_preview_text(&sample).is_some());
+    }
+
+    #[test]
+    fn counterexample_single_line_private_key_masked_without_body() {
+        let sample = "-----BEGIN PRIVATE KEY-----MIIFakeSecretBody-----END PRIVATE KEY-----";
+        let Some(red) = redact_preview_text(sample) else {
+            unreachable!("private key must be redacted");
+        };
+        assert!(!red.masked_text.contains("MIIFakeSecretBody"));
+    }
+
+    #[test]
+    fn counterexample_json_and_yaml_secret_assignments_are_detected() {
+        assert!(redact_preview_text("{\"api_key\": \"abcdefghijklmnop\"}").is_some());
+        assert!(redact_preview_text("api_key: abcdefghijklmnop").is_some());
+    }
+
+    #[test]
+    fn counterexample_url_query_secret_assignment_is_detected() {
+        let sample = "https://example.com/path?api_key=supersecretvalue123&x=1";
+        assert!(redact_preview_text(sample).is_some());
     }
 }

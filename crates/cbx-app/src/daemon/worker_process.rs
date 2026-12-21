@@ -2,8 +2,9 @@
 
 use std::io::{BufReader, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::sync::mpsc::{self, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,7 @@ const WORKER_SHUTDOWN_GRACE: Duration = Duration::from_millis(1_500);
 pub(crate) struct ActiveUiWorker {
     pub(crate) id: u64,
     pub(crate) child: Child,
-    pub(crate) stdin: ChildStdin,
+    pub(crate) stdin_tx: SyncSender<Vec<u8>>,
     pub(crate) spawned_at: Instant,
     pub(crate) ready: bool,
     pub(crate) exiting: bool,
@@ -35,10 +36,17 @@ impl ActiveUiWorker {
         let Ok(frame) = encode_ipc_frame(msg) else {
             return false;
         };
-        self.stdin
-            .write_all(frame.as_bytes())
-            .and_then(|()| self.stdin.flush())
-            .is_ok()
+        match self.stdin_tx.try_send(frame.as_bytes().to_vec()) {
+            Ok(()) => true,
+            Err(mpsc::TrySendError::Full(_)) => {
+                tracing::warn!(
+                    worker_id = self.id,
+                    "UI worker IPC write queue full; dropping frame"
+                );
+                false
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => false,
+        }
     }
 
     pub(crate) fn send_ack<E: std::fmt::Display>(&mut self, req_id: u64, res: Result<(), E>) {
@@ -131,6 +139,32 @@ where
         return None;
     };
 
+    let (stdin_tx, stdin_rx) = mpsc::sync_channel::<Vec<u8>>(128);
+    if let Err(err) = thread::Builder::new()
+        .name(format!("clipboardx-worker-tx-{worker_id}"))
+        .spawn(move || {
+            let mut stdin = stdin;
+            for frame in stdin_rx {
+                if stdin
+                    .write_all(&frame)
+                    .and_then(|()| stdin.flush())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+    {
+        tracing::error!(
+            error = %err,
+            worker_id,
+            "failed to spawn UI worker stdin writer thread; terminating orphan child"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+
     if let Err(err) = thread::Builder::new()
         .name(format!("clipboardx-worker-rx-{worker_id}"))
         .spawn(move || {
@@ -155,7 +189,7 @@ where
             worker_id,
             "failed to spawn UI worker stdout reader thread; terminating orphan child"
         );
-        drop(stdin);
+        drop(stdin_tx);
         let _ = child.kill();
         let _ = child.wait();
         return None;
@@ -164,7 +198,7 @@ where
     Some(ActiveUiWorker {
         id: worker_id,
         child,
-        stdin,
+        stdin_tx,
         spawned_at: Instant::now(),
         ready: false,
         exiting: false,

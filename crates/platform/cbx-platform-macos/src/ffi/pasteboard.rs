@@ -6,8 +6,11 @@
 //! sanitization, UTF-16 decoding, and `NSBitmapImageRep` TIFF-to-PNG transcoding off the main
 //! thread.
 
+use std::any::Any;
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use cbx_model::{
@@ -53,13 +56,29 @@ fn lock_general_pasteboard() -> MutexGuard<'static, ()> {
     }
 }
 
+type PasteboardJob = Arc<dyn Any + Send + Sync>;
+
+static PASTEBOARD_JOBS: OnceLock<Mutex<HashMap<usize, PasteboardJob>>> = OnceLock::new();
+static NEXT_PASTEBOARD_JOB_ID: AtomicUsize = AtomicUsize::new(1);
+
+fn pasteboard_jobs() -> &'static Mutex<HashMap<usize, PasteboardJob>> {
+    PASTEBOARD_JOBS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 unsafe extern "C" fn execute_main_queue_pasteboard_job<F, R>(raw_ctx: *mut c_void)
 where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
-    // SAFETY: `raw_ctx` was created via `Arc::into_raw` in `run_pasteboard_transaction`.
-    let job = unsafe { Arc::from_raw(raw_ctx.cast::<MainQueueHandoffJob<F, R>>()) };
+    let token = raw_ctx as usize;
+    let Some(job) = pasteboard_jobs()
+        .lock()
+        .ok()
+        .and_then(|mut jobs| jobs.remove(&token))
+        .and_then(|job| Arc::downcast::<MainQueueHandoffJob<F, R>>(job).ok())
+    else {
+        return;
+    };
     job.execute_on_main(|op| {
         let _pb_lock = lock_general_pasteboard();
         let _pool = AutoreleasePool::new();
@@ -83,11 +102,33 @@ where
             Some(op())
         }
         MacosPasteboardThreadRoute::DispatchToMainQueueBounded => {
-            run_main_queue_handoff_bounded(MAIN_QUEUE_PASTEBOARD_HANDOFF_TIMEOUT, op, |job| {
-                let raw_ptr = Arc::into_raw(job).cast_mut().cast::<c_void>();
-                dispatch_main_async(raw_ptr, execute_main_queue_pasteboard_job::<F, R>);
-                wake_appkit_event_pump();
-            })
+            let token_slot = Arc::new(AtomicUsize::new(0));
+            let enqueue_token = Arc::clone(&token_slot);
+            let result = run_main_queue_handoff_bounded(
+                MAIN_QUEUE_PASTEBOARD_HANDOFF_TIMEOUT,
+                op,
+                move |job| {
+                    let token = NEXT_PASTEBOARD_JOB_ID.fetch_add(1, Ordering::AcqRel);
+                    enqueue_token.store(token, Ordering::Release);
+                    if let Ok(mut jobs) = pasteboard_jobs().lock() {
+                        jobs.insert(token, job);
+                    }
+                    dispatch_main_async(
+                        token as *mut c_void,
+                        execute_main_queue_pasteboard_job::<F, R>,
+                    );
+                    wake_appkit_event_pump();
+                },
+            );
+            if result.is_none() {
+                let token = token_slot.load(Ordering::Acquire);
+                if token != 0
+                    && let Ok(mut jobs) = pasteboard_jobs().lock()
+                {
+                    jobs.remove(&token);
+                }
+            }
+            result
         }
     }
 }
@@ -207,7 +248,7 @@ unsafe fn read_types_from_pasteboard_ptr(pb: *mut c_void) -> Vec<String> {
         if !is_nsarray_instance(types) {
             return Vec::new();
         }
-        let count = msg_usize0(types, sel(c"count"));
+        let count = msg_usize0(types, sel(c"count")).min(512);
         let obj_at = sel(c"objectAtIndex:");
         let mut out = Vec::with_capacity(count);
         for i in 0..count {
@@ -328,7 +369,7 @@ pub(crate) fn read_pasteboard_raw(
                                        limit: usize|
              -> MacosBoundedReadOutcome<CapturedTextField> {
                 for &candidate in candidates {
-                    if !formats.iter().any(|f| f == candidate) {
+                    if !formats.iter().any(|f| f.eq_ignore_ascii_case(candidate)) {
                         continue;
                     }
                     let Some(uti) = rust_to_nsstring(candidate) else {
@@ -723,8 +764,6 @@ fn write_pasteboard_transaction(
                     "NSPasteboard.generalPasteboard unavailable".to_owned(),
                 ));
             }
-            prepare_pasteboard_for_write(pb, write_plan.prepare_options);
-
             let set_str = sel(c"setString:forType:");
             let set_data = sel(c"setData:forType:");
 
@@ -779,6 +818,7 @@ fn write_pasteboard_transaction(
                 if write_plan.attach_confidential_markers {
                     populate_confidential_markers_on_target(first_item, set_data)?;
                 }
+                prepare_pasteboard_for_write(pb, write_plan.prepare_options);
                 if !msg_bool1_ptr(pb, sel(c"writeObjects:"), arr) {
                     return Err(PlatformError::Clipboard(
                         "NSPasteboard writeObjects: file items failed".to_owned(),
@@ -880,6 +920,7 @@ fn write_pasteboard_transaction(
             }
 
             let arr = msg_ptr1_ptr(cls(c"NSArray"), sel(c"arrayWithObject:"), item.cast_const());
+            prepare_pasteboard_for_write(pb, write_plan.prepare_options);
             if arr.is_null() || !msg_bool1_ptr(pb, sel(c"writeObjects:"), arr) {
                 return Err(PlatformError::Clipboard(
                     "NSPasteboard writeObjects: single item failed".to_owned(),

@@ -2,6 +2,7 @@
 //! and background/manual self-update orchestration.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -764,14 +765,11 @@ impl AppRuntime {
         let enabled_and_configured =
             cfg.local.webdav_sync_enabled && !cfg.local.webdav_endpoint_url.trim().is_empty();
         let is_syncing = self.has_in_flight_sync();
-        let last_status = if self.is_ephemeral_ui_worker() {
-            self.load_last_webdav_sync_status()
-        } else {
-            self.last_webdav_sync_status
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-        };
+        let last_status = self
+            .last_webdav_sync_status
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
         WebDavSyncUiSnapshot {
             enabled_and_configured,
             is_syncing,
@@ -1307,6 +1305,40 @@ impl AppRuntime {
         self.notify_ui(UiEvent::ConfigUpdated);
         Ok(())
     }
+
+    /// Restores every in-memory config surface to the pre-mutation snapshot after a failed
+    /// persistence/synchronization so config memory can never lead config.toml.
+    pub(super) fn rollback_config_update(
+        &self,
+        previous: &cbx_model::AppConfig,
+        snapshot: &cbx_model::AppConfig,
+    ) {
+        self.config.store(Arc::new(previous.clone()));
+        crate::i18n::set_locale(previous.portable.locale.code());
+        self.sync_tray_labels();
+        self.capture_gate.update_from_config(previous);
+        self.platform
+            .sync_user_app_paste_rules(&self.data_dir, &previous.portable.app_paste_rules);
+        let _ = self.engine.update_config(previous.clone());
+        if snapshot.local.active_ocr_plugin != previous.local.active_ocr_plugin {
+            self.ocr_worker.release_warm_worker();
+            self.ocr_registry
+                .refresh(previous.local.active_ocr_plugin.as_deref());
+        }
+        self.notify_ui(UiEvent::ConfigUpdated);
+    }
+}
+
+pub(super) fn install_window_selection_copy_handler(runtime: &Rc<AppRuntime>) {
+    let weak_runtime = Rc::downgrade(runtime);
+    cbx_ui_primitives::set_selection_copy_handler(Some(Rc::new(move |text: String| {
+        if let Some(runtime) = weak_runtime.upgrade()
+            && let Err(err) =
+                runtime.write_clipboard_with_copy_cue(&ClipboardPayload::Text { plain: text })
+        {
+            tracing::warn!(error = %err, "window root selection copy failed");
+        }
+    })));
 }
 
 #[cfg(test)]

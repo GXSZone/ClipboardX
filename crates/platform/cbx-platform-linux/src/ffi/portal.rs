@@ -393,6 +393,7 @@ mod linux_imp {
         let rule = zbus::MatchRule::builder()
             .msg_type(MessageType::Signal)
             .interface(iface)
+            .and_then(|b| b.sender(PORTAL_DEST))
             .map(|b| b.build())
             .unwrap_or_else(|_| {
                 zbus::MatchRule::builder()

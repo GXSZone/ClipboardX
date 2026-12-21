@@ -96,9 +96,12 @@ impl OcrRuntimeRegistry {
         if let Ok(mut guard) = self.state.write() {
             guard.verified_plugin = None;
             guard.stale = true;
+            self.available_fast
+                .store(native_available, Ordering::Release);
+        } else {
+            self.available_fast
+                .store(native_available, Ordering::Release);
         }
-        self.available_fast
-            .store(native_available, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -118,8 +121,10 @@ impl OcrRuntimeRegistry {
             guard.active_plugin = normalized;
             guard.verified_plugin = verified;
             guard.stale = false;
+            self.available_fast.store(available, Ordering::Release);
+        } else {
+            self.available_fast.store(available, Ordering::Release);
         }
-        self.available_fast.store(available, Ordering::Release);
         self.generation.fetch_add(1, Ordering::AcqRel);
         available
     }
@@ -152,8 +157,12 @@ impl OcrRuntimeRegistry {
         let Some(plugin) = verified else {
             return Arc::clone(&self.native_fallback);
         };
+        let Ok(verified_sha256) = verify_installed_plugin_integrity(plugin) else {
+            return Arc::clone(&self.native_fallback);
+        };
         let mut provider =
-            JsonRpcOcrProvider::new(plugin.manifest.clone(), plugin.install_dir.clone());
+            JsonRpcOcrProvider::new(plugin.manifest.clone(), plugin.install_dir.clone())
+                .with_expected_executable_sha256(verified_sha256);
         if let Some(configurator) = self.command_configurator.as_ref() {
             provider = provider.with_command_configurator(Arc::clone(configurator));
         }

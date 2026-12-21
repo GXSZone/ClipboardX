@@ -311,13 +311,13 @@ pub fn extract_masked_pixel_rgb(
 
 /// Parses X11 `WM_CLASS` property bytes (`instance\0class\0`) into `(instance, class)`.
 pub fn parse_wm_class_bytes(bytes: &[u8]) -> (Option<String>, Option<String>) {
-    let mut parts = bytes
-        .split(|&b| b == 0)
-        .filter(|seg| !seg.is_empty())
-        .map(|seg| String::from_utf8_lossy(seg).trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let instance = parts.next();
-    let class_name = parts.next();
+    let normalise = |seg: &[u8]| {
+        let text = String::from_utf8_lossy(seg).trim().to_owned();
+        if text.is_empty() { None } else { Some(text) }
+    };
+    let mut parts = bytes.split(|&b| b == 0);
+    let instance = normalise(parts.next().unwrap_or(&[]));
+    let class_name = normalise(parts.next().unwrap_or(&[]));
     (instance, class_name)
 }
 

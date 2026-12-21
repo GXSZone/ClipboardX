@@ -2,6 +2,7 @@
 //! `O(1)` `u64` character-bitmask zero-false-negative search pre-filtering, hybrid search
 //! ranking, and protected-item eviction invariants.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -175,6 +176,8 @@ pub struct HotIndex {
     /// Slot indices kept strictly sorted by `(pin_order.is_none(), pin_order, Reverse(updated_at_ms), Reverse(id))`
     /// so empty-keyword browsing stops after collecting `limit` rows with zero per-query sorting.
     sorted_slots: Vec<usize>,
+    /// Lazily built timeline rank projection for the last `(FilterTab, exclude_favorites)` lookup.
+    timeline_ranks: RefCell<Option<(FilterTab, bool, Vec<usize>)>>,
     // Upper bound on (updated_at_ms, id) for any nonresident ordinary row.
     cold_ceiling: Option<(i64, i64)>,
     total_db_count: u64,
@@ -249,6 +252,7 @@ impl HotIndex {
             candidates: Vec::with_capacity(cap_hint),
             id_to_slot: HashMap::with_capacity(cap_hint),
             sorted_slots: Vec::with_capacity(cap_hint),
+            timeline_ranks: RefCell::new(None),
             cold_ceiling,
             total_db_count,
             soft_cap,
@@ -300,6 +304,7 @@ impl HotIndex {
 
     /// Inserts or updates one row, preserving the order of all unaffected slots.
     pub fn upsert(&mut self, candidate: SearchCandidate) {
+        self.clear_timeline_ranks();
         let old = self.id_to_slot.get(&candidate.summary.id).copied();
         let reorder = old.is_none_or(|slot| {
             self.updated_at_ms[slot] != candidate.summary.updated_at_ms
@@ -315,11 +320,30 @@ impl HotIndex {
         self.evict_to_soft_cap();
     }
 
+    /// Inserts or updates many rows while rebuilding the sorted projection at most once.
+    pub fn upsert_batch(&mut self, candidates: impl IntoIterator<Item = SearchCandidate>) {
+        self.clear_timeline_ranks();
+        let mut reorder = false;
+        for candidate in candidates {
+            let old = self.id_to_slot.get(&candidate.summary.id).copied();
+            reorder |= old.is_none_or(|slot| {
+                self.updated_at_ms[slot] != candidate.summary.updated_at_ms
+                    || self.pin_orders[slot] != candidate.summary.pin_order
+            });
+            self.push_or_replace_without_evict(candidate);
+        }
+        if reorder {
+            self.rebuild_sorted_slots();
+        }
+        self.evict_to_soft_cap();
+    }
+
     /// Removes the slot, repairing the only other position affected by swap removal.
     pub fn remove(&mut self, id: ClipItemId) -> bool {
         let Some(&slot) = self.id_to_slot.get(&id) else {
             return false;
         };
+        self.clear_timeline_ranks();
         self.sorted_slots.remove(self.sorted_position(slot));
         let last = self.len() - 1;
         if slot != last {
@@ -410,6 +434,10 @@ impl HotIndex {
     }
 
     /// Iterates over all resident [`ClipSummary`] projections currently stored in [`HotIndex`].
+    fn clear_timeline_ranks(&self) {
+        self.timeline_ranks.borrow_mut().take();
+    }
+
     pub fn resident_summaries(&self) -> impl Iterator<Item = &ClipSummary> {
         self.candidates.iter().map(|c| &c.summary)
     }
@@ -419,6 +447,7 @@ impl HotIndex {
         let Some(&slot) = self.id_to_slot.get(&id) else {
             return false;
         };
+        self.clear_timeline_ranks();
         self.is_favorite[slot] = pinned;
         self.candidates[slot].summary.is_favorite = pinned;
         if !pinned {
@@ -712,28 +741,43 @@ impl HotIndex {
         tab: FilterTab,
         hide_favorites_in_all: bool,
     ) -> Option<usize> {
-        if tab == FilterTab::Accounts || !self.id_to_slot.contains_key(&id) {
+        if tab == FilterTab::Accounts {
             return None;
         }
+        let slot = *self.id_to_slot.get(&id)?;
         let exclude_favorites = hide_favorites_in_all && tab == FilterTab::All;
-        let mut pos = 0usize;
-        for &slot in &self.sorted_slots {
-            if (exclude_favorites && self.is_favorite[slot])
-                || !columns_match_filter_tab(
+        let matches = |slot: usize| {
+            !(exclude_favorites && self.is_favorite[slot])
+                && columns_match_filter_tab(
                     self.kinds[slot],
                     self.subtypes[slot],
                     self.is_favorite[slot],
                     tab,
                 )
-            {
-                continue;
-            }
-            if self.ids[slot] == id {
-                return Some(pos);
-            }
-            pos += 1;
+        };
+        if !matches(slot) {
+            return None;
         }
-        None
+        let mut cache = self.timeline_ranks.borrow_mut();
+        let needs_rebuild = cache
+            .as_ref()
+            .is_none_or(|(cached_tab, cached_exclude, _)| {
+                *cached_tab != tab || *cached_exclude != exclude_favorites
+            });
+        if needs_rebuild {
+            let mut ranks = vec![0usize; self.ids.len()];
+            let mut pos = 0usize;
+            for &sorted_slot in &self.sorted_slots {
+                if matches(sorted_slot) {
+                    ranks[sorted_slot] = pos;
+                    pos += 1;
+                }
+            }
+            *cache = Some((tab, exclude_favorites, ranks));
+        }
+        cache
+            .as_ref()
+            .and_then(|(_, _, ranks)| ranks.get(slot).copied())
     }
 
     /// Verifies structural SoA invariants, `char_masks` and `subseq_pair_masks` synchronization,
@@ -857,6 +901,7 @@ impl HotIndex {
     }
 
     fn rebuild_sorted_slots(&mut self) {
+        self.clear_timeline_ranks();
         let mut slots = std::mem::take(&mut self.sorted_slots);
         slots.clear();
         slots.extend(0..self.len());
@@ -954,6 +999,7 @@ impl HotIndex {
     }
 
     fn swap_remove_slot(&mut self, slot: usize) {
+        self.clear_timeline_ranks();
         let removed_id = self.ids.swap_remove(slot);
         let _ = self.kinds.swap_remove(slot);
         let _ = self.subtypes.swap_remove(slot);
@@ -1017,6 +1063,34 @@ mod tests {
             last_pasted_at_ms: None,
             paste_apps_json: "{}".to_owned(),
         }
+    }
+
+    #[test]
+    fn timeline_rank_cache_rebuilds_after_protected_item_eviction() -> TestResult {
+        let mut hot = HotIndex::new(1);
+        let mut grouped = make_candidate(1, "grouped", 100);
+        grouped.summary.group_id = Some(GroupId(1));
+        let mut favorite = make_candidate(2, "favorite", 300);
+        favorite.summary.is_favorite = true;
+        hot.upsert(grouped);
+        hot.upsert(favorite);
+
+        assert_eq!(
+            hot.locate_timeline_index(ClipItemId(2), FilterTab::All, false),
+            Some(0)
+        );
+        assert_eq!(
+            hot.locate_timeline_index(ClipItemId(1), FilterTab::All, false),
+            Some(1)
+        );
+        assert!(hot.update_group(ClipItemId(1), None));
+        assert!(!hot.contains(ClipItemId(1)));
+        assert_eq!(
+            hot.locate_timeline_index(ClipItemId(2), FilterTab::All, false),
+            Some(0)
+        );
+        hot.validate_invariants()?;
+        Ok(())
     }
 
     #[test]

@@ -544,16 +544,35 @@ mod linux_imp {
             select_opts.insert("restore_token", Value::from(tok.as_str()));
         }
 
-        if let Ok(select_req_path) = rd_proxy
+        let select_req_path = match rd_proxy
             .call::<_, _, OwnedObjectPath>("SelectDevices", &(session_obj.clone(), select_opts))
         {
-            let _ = wait_for_portal_response(
-                &conn,
-                &mut sig_iter,
-                select_req_path.as_str(),
-                &stop_never,
-                CREATE_SESSION_TIMEOUT,
-            );
+            Ok(path) => path,
+            Err(err) => {
+                close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
+                return Err(PlatformError::Clipboard(format!(
+                    "Portal SelectDevices failed: {err}"
+                )));
+            }
+        };
+        match wait_for_portal_response(
+            &conn,
+            &mut sig_iter,
+            select_req_path.as_str(),
+            &stop_never,
+            CREATE_SESSION_TIMEOUT,
+        ) {
+            Ok((0, _)) => {}
+            Ok((code, _)) => {
+                close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
+                return Err(PlatformError::Unsupported(format!(
+                    "Portal SelectDevices declined or failed (code {code})"
+                )));
+            }
+            Err(reason) => {
+                close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
+                return Err(PlatformError::Clipboard(reason));
+            }
         }
 
         let req_clip_opts: HashMap<&str, Value<'_>> = HashMap::new();
@@ -571,6 +590,7 @@ mod linux_imp {
         let clip_rule = zbus::MatchRule::builder()
             .msg_type(MessageType::Signal)
             .interface(PORTAL_CLIPBOARD_IFACE)
+            .and_then(|b| b.sender(PORTAL_DEST))
             .and_then(|b| b.path(PORTAL_OBJECT_PATH))
             .map(|b| b.build())
             .map_err(|err| {
@@ -875,6 +895,13 @@ mod linux_imp {
             })
             .map_err(|err| {
                 session.close_best_effort();
+                if let Ok(mut slot) = session_slot().lock()
+                    && slot
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, &session))
+                {
+                    *slot = None;
+                }
                 PlatformError::Clipboard(format!("spawn Portal Clipboard worker failed: {err}"))
             })?;
 

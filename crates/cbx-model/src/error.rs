@@ -67,6 +67,9 @@ pub enum PlatformError {
     #[error("clipboard operation failed: {0}")]
     Clipboard(String),
 
+    #[error("IPC command acknowledgement uncertain (command may have executed): {0}")]
+    AckUncertain(String),
+
     #[error("global hotkey registration failed: {0}")]
     Hotkey(String),
 

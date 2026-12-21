@@ -440,6 +440,7 @@ impl HistoryPanel {
         self.scoped_clear_ids = None;
         self.multi_selection.clear();
         self.undo_stack.prune_expired_at(Instant::now());
+        self.last_synced_preview_sig = None;
         sync_readonly_textarea(&self.preview_textarea, "", window, cx);
         if self.content_editing_id.is_none() {
             sync_readonly_textarea(&self.content_input, "", window, cx);

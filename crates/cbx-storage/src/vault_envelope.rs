@@ -88,7 +88,7 @@ pub(crate) fn unwrap_passphrase_envelope(
     let mut nonce_arr = [0u8; AEAD_NONCE_LEN];
     nonce_arr.copy_from_slice(&nonce_raw);
 
-    let kek = AeadEnvelopeKey::derive_argon2id(passphrase, &salt)?;
+    let kek = AeadEnvelopeKey::derive_argon2id_legacy(passphrase, &salt)?;
     let plain = AeadEnvelope::open_detached(&kek, &nonce_arr, ENVELOPE_AAD, &wrapped)?;
     if plain.len() != DEK_LEN {
         return Err(StorageError::Crypto(
@@ -99,4 +99,40 @@ pub(crate) fn unwrap_passphrase_envelope(
     let mut dek = Zeroizing::new([0u8; DEK_LEN]);
     dek.copy_from_slice(&plain);
     Ok(dek)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn unwraps_legacy_short_passphrase_envelope() -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("cbx_vault_legacy_{}_{}", std::process::id(), nanos));
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("vault.key.json");
+
+        let salt = generate_aead_salt();
+        let nonce = generate_aead_nonce();
+        let dek = Zeroizing::new([0x5Au8; DEK_LEN]);
+        let kek = AeadEnvelopeKey::derive_argon2id_legacy(b"oldpass", &salt)?;
+        let wrapped = AeadEnvelope::seal_detached(&kek, &nonce, ENVELOPE_AAD, &*dek)?;
+        let envelope = PassphraseEnvelope {
+            version: 1,
+            salt_hex: hex::encode(salt),
+            nonce_hex: hex::encode(nonce),
+            wrapped_dek_hex: hex::encode(wrapped),
+        };
+        fs::write(&path, serde_json::to_vec(&envelope)?)?;
+
+        let opened = unwrap_passphrase_envelope(&path, b"oldpass")?;
+        assert_eq!(&*opened, &*dek);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }
