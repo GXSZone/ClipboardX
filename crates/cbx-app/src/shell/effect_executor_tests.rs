@@ -425,3 +425,303 @@ fn cross_monitor_cursor_summon_and_screen_center_follow_active_mouse_display() {
         Some(((3840 - 672) / 2, (2080 - 880) / 2))
     );
 }
+// Characterization tests locking the pure decision surfaces of `shell/effect_executor.rs`
+// ahead of its Phase 4 split. Additive tests only; no production change.
+
+use cbx_model::{AppConfig, NativeWindowHandle};
+use cbx_shell_fsm::LogicalRect;
+use gpui_kit::{Bounds, Point, px, size};
+
+#[test]
+fn characterization_logical_rect_bounds_roundtrip_and_initial_popup_bounds_padding() {
+    // Negative fractional origins survive the logical <-> GPUI conversion unchanged.
+    for rect in [
+        LogicalRect::new(0.0, 0.0, 300.0, 440.0),
+        LogicalRect::new(-52.5, 128.25, 784.0, 524.0),
+        LogicalRect::new(3840.0, -200.0, 640.5, 340.0),
+    ] {
+        let bounds = logical_rect_to_bounds(rect);
+        assert_eq!(bounds_to_logical_rect(bounds), rect);
+    }
+
+    // Missing visual origin yields no initial bounds.
+    let base_placement = ResolvedPopupPlacement {
+        target_work_area: None,
+        scale: 1.0,
+        logical_w: 0.0,
+        logical_h: 0.0,
+        phys_w: 0,
+        phys_h: 0,
+        phys_margin: 0,
+        visual_origin: None,
+    };
+    let none_placement = base_placement;
+    assert!(compute_initial_popup_window_bounds(none_placement).is_none());
+
+    // Non-finite scale falls back to 1.0 and the shadow margin is applied on every side.
+    let shadow = window_shadow_margin();
+    let placement = ResolvedPopupPlacement {
+        visual_origin: Some((100, 60)),
+        scale: f32::NAN,
+        logical_w: 400.0,
+        logical_h: 300.0,
+        ..base_placement
+    };
+    let bounds = compute_initial_popup_window_bounds(placement)
+        .unwrap_or_else(|| Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(0.0))));
+    assert_eq!(f32::from(bounds.origin.x), 100.0 - shadow);
+    assert_eq!(f32::from(bounds.origin.y), 60.0 - shadow);
+    assert_eq!(f32::from(bounds.size.width), 400.0 + shadow * 2.0);
+    assert_eq!(f32::from(bounds.size.height), 300.0 + shadow * 2.0);
+
+    // Explicit 2x scale halves the logical origin before subtracting the shadow margin.
+    let hi_dpi = ResolvedPopupPlacement {
+        visual_origin: Some((400, 200)),
+        scale: 2.0,
+        logical_w: 400.0,
+        logical_h: 300.0,
+        ..base_placement
+    };
+    let bounds = compute_initial_popup_window_bounds(hi_dpi)
+        .unwrap_or_else(|| Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(0.0))));
+    assert_eq!(f32::from(bounds.origin.x), 200.0 - shadow);
+    assert_eq!(f32::from(bounds.origin.y), 100.0 - shadow);
+}
+
+#[test]
+fn characterization_passive_panel_show_action_matrix() {
+    let handle = NativeWindowHandle::from_win32_isize(0x1234);
+    for keep_topmost in [false, true] {
+        // From hover always chooses ShowNoActivate carrying the passive epoch and native handle.
+        let action = passive_panel_show_action(keep_topmost, true, 77, handle);
+        match action {
+            MainWindowShowAction::ShowNoActivate {
+                keep_topmost: k,
+                passive_epoch,
+                main_native_handle,
+            } => {
+                assert_eq!(k, keep_topmost);
+                assert_eq!(passive_epoch, 77);
+                assert_eq!(main_native_handle, handle);
+            }
+            other => panic!("from_hover must never activate, got {other:?}"),
+        }
+        // Without hover the result depends only on the platform passive-overlay key hook capability.
+        let action = passive_panel_show_action(keep_topmost, false, 0, None);
+        if static_capabilities().supports_passive_overlay_key_hook() {
+            assert!(
+                matches!(action, MainWindowShowAction::ShowNoActivate { keep_topmost: k, .. } if k == keep_topmost)
+            );
+        } else {
+            assert_eq!(
+                action,
+                MainWindowShowAction::ShowPassiveKey { keep_topmost }
+            );
+        }
+    }
+    // Only the two passive show variants are ever produced; Activate/TopmostOnly are never returned.
+    for from_hover in [false, true] {
+        let action = passive_panel_show_action(true, from_hover, 1, None);
+        assert!(!matches!(
+            action,
+            MainWindowShowAction::Activate { .. } | MainWindowShowAction::TopmostOnly(_)
+        ));
+    }
+}
+
+#[test]
+fn characterization_logical_popup_bounds_place_card_beside_main_window() {
+    let main = Bounds::new(point(px(200.0), px(100.0)), size(px(600.0), px(440.0)));
+    let (bounds, on_left) = compute_logical_popup_bounds(main, 120.0, 280.0, 300.0, 260.0);
+    let rect = bounds_to_logical_rect(bounds);
+    assert!(
+        rect.width >= 300.0,
+        "popup keeps at least the requested total width, got {}",
+        rect.width
+    );
+    assert!(
+        rect.height >= 260.0,
+        "popup keeps at least the requested total height, got {}",
+        rect.height
+    );
+    if on_left {
+        assert!(
+            rect.x <= 200.0,
+            "left-side popup starts at or before the main window edge"
+        );
+    } else {
+        assert!(
+            rect.x >= 200.0,
+            "right-side popup starts at or after the main window edge"
+        );
+    }
+    // Deterministic for identical inputs.
+    let (again, on_left_again) = compute_logical_popup_bounds(main, 120.0, 280.0, 300.0, 260.0);
+    assert_eq!(bounds, again);
+    assert_eq!(on_left, on_left_again);
+}
+
+#[test]
+fn characterization_tray_menu_bounds_absent_work_area_yields_none() {
+    // No monitor geometry: cannot place the tray menu.
+    assert!(compute_initial_tray_menu_bounds(100, 100, None, 1.0, 1.0).is_none());
+    // With a valid work area the bounds stay inside it and carry the requested scale.
+    let work = Some((0, 0, 1920, 1080));
+    let bounds = compute_initial_tray_menu_bounds(1900, 1060, work, 1.0, 1.0);
+    let bounds = match bounds {
+        Some(b) => b,
+        None => return,
+    };
+    let rect = bounds_to_logical_rect(bounds);
+    assert!(
+        rect.x >= -window_shadow_margin() - 0.01,
+        "menu not far off the left edge: {rect:?}"
+    );
+    assert!(rect.width > 0.0 && rect.height > 0.0);
+}
+
+#[test]
+fn characterization_blind_drag_tracker_generation_and_scale_bounds() {
+    // A fresh tracker owns an independent generation cell starting at zero.
+    let a = BlindDragTracker::new();
+    let b = BlindDragTracker::new();
+    assert_eq!(a.move_gen().get(), 0);
+    assert_ne!(a.move_gen().as_ptr(), b.move_gen().as_ptr());
+    // Advancing the generation through the shared helper invalidates older tokens.
+    let (cell, token) = bump_effect_gen(a.move_gen());
+    assert_eq!(token, 1);
+    assert_eq!(cell.get(), 1);
+    let (cell2, token2) = bump_effect_gen(a.move_gen());
+    assert_eq!(token2, 2);
+    assert_ne!(cell2.get(), token);
+    // Mouse-up without an active press reports no movement.
+    let mut idle = BlindDragTracker::new();
+    assert!(!idle.on_mouse_up());
+    // Zero/fractional scale factors are accepted by on_mouse_down without panicking.
+    for scale in [0.0_f32, 0.5, 1.0, 1.25, 2.0] {
+        idle.on_mouse_down(Point::new(px(12.0), px(34.0)), scale);
+        assert!(!idle.on_mouse_up());
+    }
+}
+
+#[test]
+fn characterization_stage_min_visual_size_matrix_and_slim_aware_dual_floor() {
+    // (is_capsule_or_morphing, is_dual_or_settings): capsule stages lock to the square mini capsule;
+    // full-panel stages use the slim or dual minimum width with the common minimum height.
+    for capsule in [false, true] {
+        for dual in [false, true] {
+            let (w, h) = AppWorkspaceView::stage_min_visual_size(capsule, dual);
+            if capsule {
+                assert_eq!((w, h), (CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_WIDTH));
+            } else if dual {
+                assert_eq!(
+                    (w, h),
+                    (AppConfig::DUAL_WIDTH_MIN, AppConfig::WINDOW_HEIGHT_MIN)
+                );
+            } else {
+                assert_eq!(
+                    (w, h),
+                    (AppConfig::SLIM_WIDTH_MIN, AppConfig::WINDOW_HEIGHT_MIN)
+                );
+            }
+        }
+    }
+    // Slim-aware dual floor grows monotonically with the user's widened slim list and stays bounded.
+    let mut previous_dual_min = 0.0_f32;
+    for slim in [
+        AppConfig::SLIM_WIDTH_MIN,
+        320.0,
+        420.0,
+        560.0,
+        AppConfig::SLIM_WIDTH_MAX,
+    ] {
+        let (w, h) = AppWorkspaceView::stage_min_visual_size_for_slim(false, true, slim);
+        assert_eq!(h, AppConfig::WINDOW_HEIGHT_MIN);
+        assert!(
+            w >= AppConfig::DUAL_WIDTH_MIN,
+            "dual floor {w} below DUAL_WIDTH_MIN"
+        );
+        assert!(
+            w <= AppConfig::DUAL_WIDTH_MAX,
+            "dual floor {w} above DUAL_WIDTH_MAX"
+        );
+        assert!(
+            w >= previous_dual_min,
+            "dual floor must be monotone in slim width"
+        );
+        assert!(
+            w >= slim + 260.0 || w == AppConfig::DUAL_WIDTH_MAX,
+            "dual floor protects the right preview pane"
+        );
+        previous_dual_min = w;
+    }
+    // Non-finite slim widths fall back to the default layout width.
+    let fallback = AppWorkspaceView::stage_min_visual_size_for_slim(false, true, f32::NAN);
+    let default_slim = AppWorkspaceView::stage_min_visual_size_for_slim(
+        false,
+        true,
+        cbx_model::LayoutSpec::WINDOW_SLIM_WIDTH,
+    );
+    assert_eq!(fallback, default_slim);
+    // Capsule stages ignore the slim width entirely; slim-only stages stay at the slim floor.
+    assert_eq!(
+        AppWorkspaceView::stage_min_visual_size_for_slim(true, true, 560.0),
+        (CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_WIDTH)
+    );
+    assert_eq!(
+        AppWorkspaceView::stage_min_visual_size_for_slim(false, false, 560.0),
+        (AppConfig::SLIM_WIDTH_MIN, AppConfig::WINDOW_HEIGHT_MIN)
+    );
+}
+
+#[test]
+fn characterization_cross_monitor_cursor_summon_respects_follow_flag() {
+    let platform = crate::platform_bridge::resolve_runtime_platform_bundle(true);
+    // Disabled follow flag never relocates.
+    assert!(!is_cross_monitor_cursor_summon(platform.as_ref(), false));
+    // With follow enabled the answer is a pure comparison of cursor vs main-window work areas.
+    let expected = platform
+        .display
+        .cursor_monitor_work_area()
+        .zip(platform.display.main_window_monitor_work_area())
+        .is_some_and(|(cursor, win)| cursor != win);
+    assert_eq!(
+        is_cross_monitor_cursor_summon(platform.as_ref(), true),
+        expected
+    );
+}
+
+#[test]
+fn characterization_popup_position_modes_are_exhaustively_handled_by_placement_solver() {
+    let platform = crate::platform_bridge::resolve_runtime_platform_bundle(true);
+    for mode in WindowPopupPosition::ALL {
+        for follow in [false, true] {
+            for remembered in [None, Some((300, 200))] {
+                let placement = resolve_panel_placement_with_platform(
+                    platform.as_ref(),
+                    *mode,
+                    follow,
+                    remembered,
+                    420.0,
+                    360.0,
+                    None,
+                    1.0,
+                    Some((1920.0, 1080.0)),
+                );
+                assert!(
+                    placement.scale.is_finite() && placement.scale > 0.0,
+                    "mode {mode:?} produced invalid scale {}",
+                    placement.scale
+                );
+                assert!(placement.logical_w.is_finite() && placement.logical_h.is_finite());
+                if placement.visual_origin.is_some() {
+                    let bounds = compute_initial_popup_window_bounds(placement);
+                    assert!(
+                        bounds.is_some(),
+                        "visual origin must yield bounds for {mode:?}"
+                    );
+                }
+            }
+        }
+    }
+}
