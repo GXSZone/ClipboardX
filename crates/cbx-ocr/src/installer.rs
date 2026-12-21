@@ -1441,6 +1441,5 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
-    #[path = "../../installer_id_binding_tests.rs"]
     mod installer_id_binding_tests;
 }
