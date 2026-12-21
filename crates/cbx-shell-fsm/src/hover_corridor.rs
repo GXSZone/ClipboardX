@@ -431,16 +431,20 @@ pub fn next_hover_bridge_action(
     if over_preview || keyboard_pinned {
         return HoverBridgeAction::KeepOpen;
     }
+    // Pointer back inside the main window cancels any armed leave grace: the caller clears its
+    // `leave_at` stamp on KeepOpen, so returning into the panel must not keep a stale deadline
+    // that would close the preview while the cursor rests on the main window.
+    if over_main_window {
+        return HoverBridgeAction::KeepOpen;
+    }
     if let Some(left) = leave_at {
         if now.saturating_duration_since(left) >= Duration::from_millis(HOVER_BRIDGE_GRACE_MS) {
             HoverBridgeAction::CloseNow
         } else {
             HoverBridgeAction::KeepOpen
         }
-    } else if !over_main_window {
-        HoverBridgeAction::ArmGraceTimer(now)
     } else {
-        HoverBridgeAction::KeepOpen
+        HoverBridgeAction::ArmGraceTimer(now)
     }
 }
 
@@ -734,6 +738,29 @@ mod tests {
         assert_eq!(
             next_hover_bridge_action(None, false, false, false, t_leave),
             HoverBridgeAction::ArmGraceTimer(t_leave)
+        );
+        // Returning into the main window must cancel the pending leave deadline instead of
+        // closing the preview while the pointer rests on the panel.
+        assert_eq!(
+            next_hover_bridge_action(
+                Some(t0),
+                false,
+                false,
+                true,
+                t0 + Duration::from_millis(HOVER_BRIDGE_GRACE_MS + 50)
+            ),
+            HoverBridgeAction::KeepOpen
+        );
+        // Leaving both windows still closes once the grace period elapses.
+        assert_eq!(
+            next_hover_bridge_action(
+                Some(t0),
+                false,
+                false,
+                false,
+                t0 + Duration::from_millis(HOVER_BRIDGE_GRACE_MS)
+            ),
+            HoverBridgeAction::CloseNow
         );
 
         let layout = HoverPopupLayoutInput {

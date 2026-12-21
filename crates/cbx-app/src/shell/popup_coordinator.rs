@@ -573,7 +573,12 @@ impl ShellController {
             now,
         );
         match action {
-            HoverBridgeAction::KeepOpen => {}
+            HoverBridgeAction::KeepOpen => {
+                if over_main {
+                    // Returning to the main panel cancels the pending leave deadline.
+                    self.hover_preview_leave_at = None;
+                }
+            }
             HoverBridgeAction::ArmGraceTimer(at) => {
                 self.hover_preview_leave_at = Some(at);
             }
