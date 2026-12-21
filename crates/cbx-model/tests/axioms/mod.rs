@@ -6,3 +6,4 @@ mod docs_sync;
 mod hygiene;
 mod platform;
 mod privacy;
+mod refactor_guardrails;
