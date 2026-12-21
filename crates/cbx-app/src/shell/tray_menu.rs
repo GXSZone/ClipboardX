@@ -17,8 +17,8 @@ use gpui_kit::{
 
 use crate::focus_driver::focus_raw_handle;
 use crate::platform_bridge::{ui_weight_bold, window_shadow_margin};
-use crate::runtime::AppRuntime;
 use crate::t;
+use crate::view_ports::TrayMenuPort;
 
 /// Actions dispatched from the custom GPUI tray context menu to `ShellController`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +29,7 @@ pub enum TrayMenuCommand {
 
 /// Borderless GPUI tray context menu matching ClipboardX's zero-border rounded aesthetic.
 pub struct TrayMenuView {
-    runtime: Rc<AppRuntime>,
+    runtime: Rc<dyn TrayMenuPort>,
     on_action: Rc<dyn Fn(TrayMenuCommand)>,
     focus_handle: FocusHandle,
     entrance_started_at: Option<Instant>,
@@ -43,7 +43,7 @@ impl Focusable for TrayMenuView {
 
 impl TrayMenuView {
     pub fn new(
-        runtime: Rc<AppRuntime>,
+        runtime: Rc<dyn TrayMenuPort>,
         on_action: Rc<dyn Fn(TrayMenuCommand)>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,

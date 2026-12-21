@@ -51,3 +51,25 @@ impl ColorLoupePort for AppRuntime {
         self.platform.display.monitor_scale_factor_at(x, y)
     }
 }
+
+/// Capabilities required by the tray context menu: theme configuration and pause/ignore state.
+pub trait TrayMenuPort: 'static {
+    /// Returns the latest immutable configuration snapshot for theme resolution.
+    fn snapshot_config(&self) -> Arc<AppConfig>;
+    /// Whether clipboard capture is currently paused.
+    fn is_paused(&self) -> bool;
+    /// Whether the next clipboard copy is armed to be ignored.
+    fn is_ignore_next_copy_armed(&self) -> bool;
+}
+
+impl TrayMenuPort for AppRuntime {
+    fn snapshot_config(&self) -> Arc<AppConfig> {
+        AppRuntime::snapshot_config(self)
+    }
+    fn is_paused(&self) -> bool {
+        AppRuntime::is_paused(self)
+    }
+    fn is_ignore_next_copy_armed(&self) -> bool {
+        AppRuntime::is_ignore_next_copy_armed(self)
+    }
+}

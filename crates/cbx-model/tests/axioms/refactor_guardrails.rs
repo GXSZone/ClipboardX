@@ -675,7 +675,6 @@ const UI_HOST_COUPLING_BASELINE: &[(&str, usize)] = &[
     ("crates/cbx-app/src/shell/hover_preview/mod.rs", 2),
     ("crates/cbx-app/src/shell/mod.rs", 3),
     ("crates/cbx-app/src/shell/pin_sticker.rs", 2),
-    ("crates/cbx-app/src/shell/tray_menu.rs", 2),
     ("crates/cbx-app/src/shell/workspace_view.rs", 3),
 ];
 
