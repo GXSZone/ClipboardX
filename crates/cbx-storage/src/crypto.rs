@@ -23,7 +23,7 @@ const IMAGE_SLIM_MIN_BYTES: usize = 256 * 1024;
 const MAX_DECODE_IMAGE_EDGE: u32 = 16_384;
 const MAX_DECODE_IMAGE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 
-fn bounded_decode_limits() -> image::Limits {
+pub(crate) fn bounded_decode_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_DECODE_IMAGE_EDGE);
     limits.max_image_height = Some(MAX_DECODE_IMAGE_EDGE);
@@ -306,7 +306,7 @@ impl BlobStore {
         if png_bytes.len() < IMAGE_SLIM_MIN_BYTES || !png_bytes.starts_with(b"\x89PNG\r\n\x1A\n") {
             return (png_bytes.to_vec(), "PNG");
         }
-        let Ok(decoded) = image::load_from_memory(png_bytes) else {
+        let Some(decoded) = decode_image_bounded(png_bytes) else {
             return (png_bytes.to_vec(), "PNG");
         };
         let mut webp_buf = Cursor::new(Vec::new());
@@ -339,7 +339,9 @@ impl BlobStore {
     ) -> Result<(String, u64, &'static str, Option<String>), StorageError> {
         let can_slim =
             png_bytes.len() >= IMAGE_SLIM_MIN_BYTES && png_bytes.starts_with(b"\x89PNG\r\n\x1A\n");
-        let decoded = image::load_from_memory(png_bytes).ok();
+        // Decode through the shared bounded-limits helper (max edge 16384, max alloc 256 MiB) so a
+        // hostile/oversized image cannot trigger unbounded allocation on the ingest path.
+        let decoded = decode_image_bounded(png_bytes);
 
         let (blob_ref, stored_len, format_tag) = if can_slim && let Some(ref img) = decoded {
             let mut webp_buf = Cursor::new(Vec::new());
@@ -806,6 +808,38 @@ mod tests {
         assert!(!passthrough.was_resized);
         assert_eq!((passthrough.out_w, passthrough.out_h), (400, 200));
         assert_eq!(&passthrough.bgra[0..4], &[0x56, 0x34, 0x12, 0xFF]);
+        Ok(())
+    }
+
+    #[test]
+    fn counterexample_oversized_image_is_never_decoded_by_optimize_or_thumbnail_paths() -> TestResult
+    {
+        // Valid PNG whose width exceeds MAX_DECODE_IMAGE_EDGE (16384). Default image limits would
+        // still accept it, so only the bounded ingest helpers refuse to decode it.
+        let oversized_w = MAX_DECODE_IMAGE_EDGE + 1;
+        let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            oversized_w,
+            4,
+            image::Rgba([0x10, 0x20, 0x30, 0xFF]),
+        ));
+        let png = encode_fast_png(&img)?;
+        assert!(decode_image_bounded(&png).is_none());
+
+        let dir = TempDirGuard::new("blob_oversized")?;
+        let store = BlobStore::new(dir.path().to_path_buf())?;
+        let (blob_hash, stored_len, tag, thumb_ref) =
+            store.put_optimized_image_with_thumbnail(&png)?;
+        assert_eq!(tag, "PNG");
+        assert_eq!(stored_len as usize, png.len());
+        assert!(
+            thumb_ref.is_none(),
+            "oversized image must not be decoded for a thumbnail"
+        );
+        assert_eq!(store.get_bytes(&blob_hash)?, png);
+
+        let (optimized, optimized_tag) = BlobStore::optimize_image_bytes(&png);
+        assert_eq!(optimized_tag, "PNG");
+        assert_eq!(optimized, png);
         Ok(())
     }
 }

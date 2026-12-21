@@ -527,7 +527,12 @@ fn decode_cf_hdrop(bytes: &[u8]) -> Vec<String> {
 
 fn decode_image_dimensions(bytes: &[u8], format: ImageFormat) -> Option<(u32, u32)> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let img = image::load_from_memory_with_format(bytes, format).ok()?;
+        let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+        reader.limits(crate::crypto::bounded_decode_limits());
+        let img = reader.decode().ok()?;
+        if img.width() == 0 || img.height() == 0 {
+            return None;
+        }
         Some((img.width(), img.height()))
     }))
     .unwrap_or_else(|_| {
@@ -585,7 +590,11 @@ fn convert_dib_to_png_inner(dib: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     bmp.extend_from_slice(&pixel_offset.to_le_bytes());
     bmp.extend_from_slice(dib);
 
-    let img = image::load_from_memory_with_format(&bmp, ImageFormat::Bmp).ok()?;
+    let mut reader = image::ImageReader::new(Cursor::new(&bmp))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(crate::crypto::bounded_decode_limits());
+    let img = reader.decode().ok()?;
     let width = img.width();
     let height = img.height();
     let mut png_out = Vec::new();
