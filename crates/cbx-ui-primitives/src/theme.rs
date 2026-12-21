@@ -699,7 +699,8 @@ pub fn hex_to_hsla(color: RgbColor, alpha: f32) -> Hsla {
 /// Parses `#RRGGBB` string colors for dynamic swatch tiles.
 pub fn parse_hex_str_hsla(raw: &str) -> Option<Hsla> {
     let trimmed = raw.trim().strip_prefix('#')?;
-    if trimmed.len() != 6 {
+    // Require exactly six ASCII hex digits; `from_str_radix` alone would accept a leading '+'.
+    if trimmed.len() != 6 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let val = u32::from_str_radix(trimmed, 16).ok()?;

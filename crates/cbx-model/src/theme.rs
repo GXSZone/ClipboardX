@@ -94,15 +94,18 @@ impl RgbColor {
 
     /// Parses `#RRGGBB`, `RRGGBB`, or shorthand `#RGB` / `RGB` strings into an [`RgbColor`].
     pub fn parse_hex(raw: &str) -> Option<Self> {
-        let cleaned = raw.trim().trim_start_matches('#');
+        // Strip at most one leading '#' and require pure ASCII hex digits. `trim_start_matches('#')`
+        // plus `from_str_radix` would silently accept malformed inputs such as "##123456" or
+        // "+12345" (Rust's radix parser permits a leading '+').
+        let cleaned = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+        if cleaned.is_empty() || !cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         match cleaned.len() {
             6 => u32::from_str_radix(cleaned, 16).ok().map(Self::from_hex),
             3 => {
                 let mut expanded = String::with_capacity(6);
                 for ch in cleaned.chars() {
-                    if !ch.is_ascii_hexdigit() {
-                        return None;
-                    }
                     expanded.push(ch);
                     expanded.push(ch);
                 }
@@ -747,6 +750,19 @@ mod tests {
             Some(RgbColor::from_hex(0xAABBCC))
         );
         assert!(RgbColor::parse_hex("not-hex").is_none());
+        // Malformed inputs must be rejected, not silently reinterpreted via radix parsing.
+        assert!(RgbColor::parse_hex("+12345").is_none());
+        assert!(RgbColor::parse_hex("##123456").is_none());
+        assert!(RgbColor::parse_hex("#+12345").is_none());
+        assert!(RgbColor::parse_hex("#12 345").is_none());
+        assert_eq!(
+            RgbColor::parse_hex("  #123456  "),
+            Some(RgbColor::from_hex(0x123456))
+        );
+        assert_eq!(
+            RgbColor::parse_hex("#abc"),
+            Some(RgbColor::from_hex(0xAABBCC))
+        );
 
         let (light_tokens, light_dark) =
             MINIMAL_LIGHT_TOKENS.with_custom_colors(false, Some("#F3F1EC"), Some("#475569"));
