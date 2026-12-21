@@ -19,17 +19,21 @@ use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentThreadId, INFINITE, SetEvent, WaitForSingleObject,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, LASTINPUTINFO, SendInput, VIRTUAL_KEY, VK_CONTROL,
-    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU,
-    VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB, VK_V,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB, VK_V,
+};
+use windows::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
+    RIDEV_INPUTSINK, RIM_TYPEKEYBOARD, RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED, MSG, PM_NOREMOVE, PeekMessageW,
     PostMessageW, PostThreadMessageW, RegisterClassW, SetTimer, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WM_HOTKEY, WM_KEYDOWN,
-    WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WM_HOTKEY, WM_INPUT,
+    WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -46,36 +50,40 @@ pub(crate) fn current_tick_ms() -> u64 {
 }
 
 const WATCHDOG_TIMER_ID: usize = 0xCB01;
-const WATCHDOG_TIMER_INTERVAL_MS: u32 = 15_000;
-const SILENT_UNHOOK_STALE_THRESHOLD_MS: u64 = 2_000;
-const SILENT_UNHOOK_INPUT_ACTIVITY_WINDOW_MS: u32 = 2_000;
+/// Watchdog cadence: short enough that a physical key missed by a silently unhooked low-level
+/// hook is detected and repaired within a couple of seconds.
+const WATCHDOG_TIMER_INTERVAL_MS: u32 = 2_000;
+/// Tolerance between the raw-input notification and the low-level hook callback for the same
+/// keystroke; ordering of WM_INPUT vs WH_KEYBOARD_LL delivery is not strictly guaranteed, so a
+/// raw key is only treated as "missed by the hook" when it arrived clearly after the hook tick.
+const SILENT_UNHOOK_RACE_TOLERANCE_MS: u64 = 250;
 const SILENT_UNHOOK_REINSTALL_COOLDOWN_MS: u64 = 10_000;
 const WM_APP_REFRESH_HOOK_ORDER: u32 = 0x80CB;
 const HOOK_ORDER_REFRESH_COOLDOWN_MS: u64 = 2_500;
+/// HID usage page/usage for generic keyboard raw input (`UsagePage.Generic`, `Usage.Keyboard`).
+const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
+const HID_USAGE_GENERIC_KEYBOARD: u16 = 0x06;
 
 /// Pure watchdog decision determining whether `WH_KEYBOARD_LL` was silently unhooked by Windows
 /// after a `LowLevelHooksTimeout` (300ms) stall.
+///
+/// Evidence comes from raw keyboard input (WM_INPUT, physical keyboard usage page), not from
+/// `GetLastInputInfo` which also advances for mouse movement/clicks. A reinstall is warranted
+/// only when a raw keyboard event was observed clearly after the last hook callback tick
+/// (`last_raw_keyboard_tick_ms > last_hook_tick_ms + tolerance`) and the cooldown has elapsed.
 pub(crate) const fn should_reinstall_silently_unhooked(
-    keyboard_physically_active: bool,
+    last_raw_keyboard_tick_ms: u64,
     now_tick_ms: u64,
     last_hook_tick_ms: u64,
     last_reinstall_tick_ms: u64,
 ) -> bool {
-    if !keyboard_physically_active {
+    if last_raw_keyboard_tick_ms == 0
+        || last_raw_keyboard_tick_ms
+            <= last_hook_tick_ms.saturating_add(SILENT_UNHOOK_RACE_TOLERANCE_MS)
+    {
         return false;
     }
-    let since_last_hook = now_tick_ms.saturating_sub(last_hook_tick_ms);
-    let since_last_reinstall = now_tick_ms.saturating_sub(last_reinstall_tick_ms);
-    since_last_hook >= SILENT_UNHOOK_STALE_THRESHOLD_MS
-        && since_last_reinstall >= SILENT_UNHOOK_REINSTALL_COOLDOWN_MS
-}
-
-/// Pure watchdog input-activity check based on `GetLastInputInfo.dwTime` (32-bit tick count).
-pub(crate) const fn is_keyboard_recently_active_from_last_input(
-    now_tick_ms: u64,
-    last_input_tick_ms: u32,
-) -> bool {
-    (now_tick_ms as u32).wrapping_sub(last_input_tick_ms) <= SILENT_UNHOOK_INPUT_ACTIVITY_WINDOW_MS
+    now_tick_ms.saturating_sub(last_reinstall_tick_ms) >= SILENT_UNHOOK_REINSTALL_COOLDOWN_MS
 }
 
 /// Cooldown gate bounding on-summon `WH_KEYBOARD_LL` LIFO chain-priority refreshes.
@@ -367,6 +375,13 @@ struct HookThreadState {
     mod_tracker: HookStreamModifierTracker,
     last_hook_tick_ms: u64,
     last_reinstall_tick_ms: u64,
+    /// Tick of the most recent physical keyboard `WM_INPUT` observed on the watcher window.
+    /// Independent of `WH_KEYBOARD_LL`, so a silently unhooked hook leaves this advancing while
+    /// `last_hook_tick_ms` stalls — the only reliable evidence of a missed keystroke.
+    last_raw_keyboard_tick_ms: u64,
+    /// Set when raw input reports a physical keyboard event whose matching hook callback never
+    /// arrived within the race tolerance; consumed by the watchdog tick.
+    raw_keyboard_since_hook_tick: bool,
 }
 
 thread_local! {
@@ -413,6 +428,8 @@ impl LowLevelKeyboardHook {
                         mod_tracker,
                         last_hook_tick_ms: now_ms,
                         last_reinstall_tick_ms: now_ms,
+                        last_raw_keyboard_tick_ms: 0,
+                        raw_keyboard_since_hook_tick: false,
                     });
                 });
 
@@ -431,7 +448,21 @@ impl LowLevelKeyboardHook {
                         };
                         if let Some(hwnd) = power_hwnd {
                             RUNTIME_HOOK_CONTROL_HWND.store(hwnd.0 as usize, Ordering::Release);
-                            // SAFETY: Schedules a 15-second silent-unhook watchdog timer on `hwnd`.
+                            // Observe physical keyboard input via raw input (WM_INPUT) on the
+                            // watcher window so the watchdog can detect a silently unhooked
+                            // WH_KEYBOARD_LL without being fooled by mouse-only activity.
+                            let rid = RAWINPUTDEVICE {
+                                usUsagePage: HID_USAGE_PAGE_GENERIC,
+                                usUsage: HID_USAGE_GENERIC_KEYBOARD,
+                                dwFlags: RIDEV_INPUTSINK,
+                                hwndTarget: hwnd,
+                            };
+                            // SAFETY: `rid` is a valid RAWINPUTDEVICE for the generic keyboard usage
+                            // page; failure is non-fatal (watchdog simply lacks raw-input evidence).
+                            let _ = unsafe {
+                                RegisterRawInputDevices(&[rid], size_of::<RAWINPUTDEVICE>() as u32)
+                            };
+                            // SAFETY: Schedules the silent-unhook watchdog timer on `hwnd`.
                             unsafe {
                                 let _ = SetTimer(
                                     Some(hwnd),
@@ -621,21 +652,47 @@ fn refresh_hook_order_if_cooled_down() {
     });
 }
 
-fn is_keyboard_recently_active(now_ms: u64) -> bool {
-    let mut lii = LASTINPUTINFO {
-        cbSize: size_of::<LASTINPUTINFO>() as u32,
-        dwTime: 0,
+/// Returns `true` when a `WM_INPUT` packet describes a physical keyboard event (not mouse/HID
+/// noise and not an injected key such as ClipboardX's own synthesized Ctrl+V or Alt-mask).
+/// Pure decision over the packet type and keyboard flags for deterministic unit testing.
+pub(crate) const fn is_physical_keyboard_raw_input(raw_type: u32, vkey: u16, flags: u16) -> bool {
+    // RI_KEY_MAKE / RI_KEY_BREAK (bit 0) both represent real physical keyboard activity; only
+    // the overrun sentinel (0xFF make code), empty vkey, and injected flag are filtered out.
+    const KEYBOARD_OVERRUN_MAKE_CODE: u16 = 0xFF;
+    const LLKHF_INJECTED: u32 = 0x10;
+    raw_type == RIM_TYPEKEYBOARD.0
+        && vkey != 0
+        && (flags & KEYBOARD_OVERRUN_MAKE_CODE) != KEYBOARD_OVERRUN_MAKE_CODE
+        && (flags as u32 & LLKHF_INJECTED) == 0
+}
+
+/// Handles `WM_INPUT` on the watcher window: records physical keyboard activity independent of
+/// the low-level hook so the watchdog can tell a live-but-idle hook from a silently removed one.
+unsafe fn handle_raw_keyboard_input(lparam: LPARAM) -> bool {
+    let mut raw = RAWINPUT::default();
+    let mut size = size_of::<RAWINPUT>() as u32;
+    // SAFETY: `raw` is a valid writable RAWINPUT buffer of `size` bytes and `lparam` is the
+    // HRAWINPUT handle supplied by WM_INPUT.
+    let read = unsafe {
+        GetRawInputData(
+            HRAWINPUT(lparam.0 as *mut core::ffi::c_void),
+            RID_INPUT,
+            Some((&mut raw as *mut RAWINPUT).cast::<core::ffi::c_void>()),
+            &mut size,
+            size_of::<RAWINPUTHEADER>() as u32,
+        )
     };
-    // SAFETY: `lii.cbSize` is initialized to `sizeof(LASTINPUTINFO)`.
-    if !unsafe { GetLastInputInfo(&mut lii).as_bool() } {
+    if read == u32::MAX || read == 0 {
         return false;
     }
-    is_keyboard_recently_active_from_last_input(now_ms, lii.dwTime)
+    // SAFETY: `raw.header.dwType` discriminates the active union variant; only read `keyboard`
+    // when the packet is a keyboard report.
+    let (vkey, flags) = unsafe { (raw.data.keyboard.VKey, raw.data.keyboard.Flags) };
+    is_physical_keyboard_raw_input(raw.header.dwType, vkey, flags)
 }
 
 fn check_silent_unhook_watchdog() {
     let now_ms = current_tick_ms();
-    let keyboard_active = is_keyboard_recently_active(now_ms);
     THREAD_HOOK_STATE.with(|cell| {
         let Ok(mut borrow) = cell.try_borrow_mut() else {
             return;
@@ -643,14 +700,22 @@ fn check_silent_unhook_watchdog() {
         let Some(state) = borrow.as_mut() else {
             return;
         };
+        let raw_evidence = if state.raw_keyboard_since_hook_tick {
+            state.last_raw_keyboard_tick_ms
+        } else {
+            0
+        };
         if !should_reinstall_silently_unhooked(
-            keyboard_active,
+            raw_evidence,
             now_ms,
             state.last_hook_tick_ms,
             state.last_reinstall_tick_ms,
         ) {
+            // Consume stale evidence so a key already served by the hook does not accumulate.
+            state.raw_keyboard_since_hook_tick = false;
             return;
         }
+        state.raw_keyboard_since_hook_tick = false;
         state.handler.on_power_resume();
         state
             .mod_tracker
@@ -689,6 +754,20 @@ unsafe extern "system" fn power_watcher_wndproc(
         reinstall_hook_on_power_resume();
     } else if msg == WM_TIMER && wparam.0 == WATCHDOG_TIMER_ID {
         check_silent_unhook_watchdog();
+    } else if msg == WM_INPUT {
+        // SAFETY: WM_INPUT lparam is the HRAWINPUT handle owned by the message.
+        if unsafe { handle_raw_keyboard_input(lparam) } {
+            let now_ms = current_tick_ms();
+            THREAD_HOOK_STATE.with(|cell| {
+                if let Ok(mut borrow) = cell.try_borrow_mut()
+                    && let Some(state) = borrow.as_mut()
+                {
+                    state.last_raw_keyboard_tick_ms = now_ms;
+                    state.raw_keyboard_since_hook_tick = true;
+                }
+            });
+        }
+        return LRESULT(0);
     } else if msg == WM_APP_REFRESH_HOOK_ORDER {
         refresh_hook_order_if_cooled_down();
         return LRESULT(0);
@@ -1442,25 +1521,54 @@ mod send_input_tests {
     }
 
     #[test]
-    fn counterexample_silent_unhook_watchdog_requires_active_keyboard_stale_hook_and_cooldown() {
-        assert!(!should_reinstall_silently_unhooked(false, 50_000, 1_000, 0));
-        assert!(!should_reinstall_silently_unhooked(true, 50_000, 49_500, 0));
+    fn counterexample_silent_unhook_watchdog_requires_missed_physical_key_and_cooldown() {
+        // No physical keyboard evidence at all (e.g. only mouse activity) -> never reinstall.
+        assert!(!should_reinstall_silently_unhooked(0, 50_000, 1_000, 0));
+        // Raw keyboard event arrived while the hook was still serving keys -> hook is alive.
         assert!(!should_reinstall_silently_unhooked(
-            true, 50_000, 40_000, 45_000
+            49_000, 50_000, 48_900, 0
         ));
+        // Raw key within the race tolerance of the hook callback -> still alive (delivery order).
+        assert!(!should_reinstall_silently_unhooked(
+            49_000, 50_000, 48_900, 0
+        ));
+        assert!(!should_reinstall_silently_unhooked(
+            49_000, 50_000, 48_800, 0
+        ));
+        // Cooldown not yet elapsed -> defer.
+        assert!(!should_reinstall_silently_unhooked(
+            49_000, 50_000, 47_000, 45_000
+        ));
+        // Physical key arrived clearly after the last hook callback and cooldown elapsed -> repair.
         assert!(should_reinstall_silently_unhooked(
-            true, 50_000, 47_000, 30_000
+            49_000, 50_000, 47_000, 30_000
         ));
     }
 
     #[test]
-    fn counterexample_watchdog_uses_last_input_dwtime_with_wrap() {
-        assert!(is_keyboard_recently_active_from_last_input(50_000, 49_000));
-        assert!(!is_keyboard_recently_active_from_last_input(50_000, 47_000));
-        assert!(is_keyboard_recently_active_from_last_input(
-            0x1_0000_0100,
-            0xFFFF_FF00
+    fn counterexample_raw_input_filter_ignores_mouse_injected_and_overrun_packets() {
+        // Physical keyboard make/break on the keyboard usage page counts as evidence.
+        assert!(is_physical_keyboard_raw_input(RIM_TYPEKEYBOARD.0, 0x41, 0));
+        assert!(is_physical_keyboard_raw_input(
+            RIM_TYPEKEYBOARD.0,
+            0x41,
+            0x01
         ));
+        // Mouse packets (dwType == 0) never count as keyboard activity.
+        assert!(!is_physical_keyboard_raw_input(0, 0, 0));
+        // Injected keystrokes (LLKHF_INJECTED = 0x10), e.g. our own Ctrl+V synthesis, are ignored.
+        assert!(!is_physical_keyboard_raw_input(
+            RIM_TYPEKEYBOARD.0,
+            0x56,
+            0x10
+        ));
+        // Overrun sentinel make code (0xFF) and empty vkey are ignored.
+        assert!(!is_physical_keyboard_raw_input(
+            RIM_TYPEKEYBOARD.0,
+            0x41,
+            0xFF
+        ));
+        assert!(!is_physical_keyboard_raw_input(RIM_TYPEKEYBOARD.0, 0, 0));
     }
 
     #[test]
