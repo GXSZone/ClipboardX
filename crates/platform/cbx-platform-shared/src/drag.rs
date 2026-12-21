@@ -183,7 +183,7 @@ pub fn temp_drag_dir() -> PathBuf {
         {
             return PathBuf::from(runtime).join(format!("clipboardx-drag{uid_suffix}"));
         }
-        return std::env::temp_dir().join(format!("clipboardx-drag{uid_suffix}"));
+        std::env::temp_dir().join(format!("clipboardx-drag{uid_suffix}"))
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
