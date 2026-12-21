@@ -573,3 +573,183 @@ fn counterexample_file_size_ratchet_flags_growth_and_new_large_files_only() {
     assert_eq!(v.len(), 1);
     assert!(v[0].contains("new file at 1300 lines"));
 }
+
+// ---------------------------------------------------------------------------
+// A5: host-coupling ratchet (UI layers must not add Rc<AppRuntime>; AppRuntime fields frozen)
+// ---------------------------------------------------------------------------
+
+/// UI-layer directories whose production code must not add new `Rc<AppRuntime>` occurrences.
+const UI_HOST_COUPLING_DIRS: &[&str] = &[
+    "crates/cbx-app/src/history",
+    "crates/cbx-app/src/shell",
+    "crates/cbx-app/src/settings",
+    "crates/cbx-app/src/vault",
+];
+
+/// Counts `Rc<AppRuntime>` occurrences in stripped production code.
+pub(crate) fn count_rc_app_runtime(stripped_prod: &str) -> usize {
+    stripped_prod.matches("Rc<AppRuntime>").count()
+}
+
+/// Collects `(relative path, Rc<AppRuntime> count)` for production files under the UI dirs.
+fn ui_host_coupling_counts(root: &std::path::Path) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    for dir in UI_HOST_COUPLING_DIRS {
+        let mut files = Vec::new();
+        collect_rs_files(&root.join(dir), &mut files);
+        for file in files {
+            let rel = file
+                .strip_prefix(root)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel.ends_with("_tests.rs") || rel.ends_with("tests.rs") || rel.contains("/tests/") {
+                continue;
+            }
+            let raw = fs::read_to_string(&file).unwrap_or_default();
+            let prod = strip_production_code(&raw);
+            let stripped = crate::strip_rust_comments_and_strings(&prod);
+            let count = count_rc_app_runtime(&stripped);
+            if count > 0 {
+                out.push((rel, count));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+#[ignore = "maintenance helper: prints UI-layer Rc<AppRuntime> baseline and AppRuntime field count"]
+fn print_ui_host_coupling_baseline() {
+    let root = workspace_root();
+    for (rel, count) in ui_host_coupling_counts(&root) {
+        println!("    (\"{rel}\", {count}),");
+    }
+    println!("AppRuntime fields: {}", app_runtime_field_count(&root));
+}
+
+/// Counts struct fields of `AppRuntime` in `runtime/mod.rs` (lines with `name: Type,` between the
+/// struct opening and its closing brace).
+fn app_runtime_field_count(root: &std::path::Path) -> usize {
+    let raw =
+        fs::read_to_string(root.join("crates/cbx-app/src/runtime/mod.rs")).unwrap_or_default();
+    let mut in_struct = false;
+    let mut depth = 0i32;
+    let mut fields = 0usize;
+    for line in raw.lines() {
+        if !in_struct {
+            if line.trim_start().starts_with("pub struct AppRuntime {") {
+                in_struct = true;
+                depth = 1;
+            }
+            continue;
+        }
+        depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+        if depth <= 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.ends_with(',')
+            && trimmed.contains(':')
+            && !trimmed.starts_with("//")
+            && !trimmed.starts_with('#')
+        {
+            fields += 1;
+        }
+    }
+    fields
+}
+
+/// Registered `Rc<AppRuntime>` occurrences per UI-layer production file; only shrink.
+const UI_HOST_COUPLING_BASELINE: &[(&str, usize)] = &[
+    ("crates/cbx-app/src/history/mod.rs", 2),
+    ("crates/cbx-app/src/settings/mod.rs", 2),
+    ("crates/cbx-app/src/shell/color_loupe.rs", 2),
+    ("crates/cbx-app/src/shell/context_popup.rs", 2),
+    ("crates/cbx-app/src/shell/hover_preview/mod.rs", 2),
+    ("crates/cbx-app/src/shell/mod.rs", 3),
+    ("crates/cbx-app/src/shell/pin_sticker.rs", 2),
+    ("crates/cbx-app/src/shell/tray_menu.rs", 2),
+    ("crates/cbx-app/src/shell/workspace_view.rs", 3),
+];
+
+/// Registered `AppRuntime` struct field count; must never grow.
+const APP_RUNTIME_FIELD_CAP: usize = 55;
+
+/// Returns violations for UI-layer `Rc<AppRuntime>` counts against the registered baseline.
+pub(crate) fn host_coupling_violations(
+    files: &[(String, usize)],
+    baseline: &[(&str, usize)],
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (rel, count) in files {
+        if *count == 0 {
+            continue;
+        }
+        match baseline.iter().find(|(b_rel, _)| b_rel == rel) {
+            Some((_, cap)) => {
+                if count > cap {
+                    violations.push(format!("{rel} increased Rc<AppRuntime> occurrences to {count} (baseline {cap})"));
+                }
+            }
+            None => violations.push(format!("{rel} introduces Rc<AppRuntime> in a UI file with no registered baseline ({count} occurrences); depend on a narrow capability port instead")),
+        }
+    }
+    violations
+}
+
+#[test]
+fn ui_layers_forbid_new_rc_app_runtime_and_app_runtime_field_growth() {
+    let root = workspace_root();
+    let files = ui_host_coupling_counts(&root);
+    let violations = host_coupling_violations(&files, UI_HOST_COUPLING_BASELINE);
+    assert!(
+        violations.is_empty(),
+        "host coupling ratchet violated:\n{}",
+        violations.join("\n")
+    );
+    let fields = app_runtime_field_count(&root);
+    assert!(
+        fields > 0 && fields <= APP_RUNTIME_FIELD_CAP,
+        "AppRuntime field count must stay within the registered cap {APP_RUNTIME_FIELD_CAP}, found {fields}"
+    );
+}
+
+#[test]
+fn counterexample_host_coupling_ratchet_flags_new_and_raised_and_allows_reductions() {
+    let baseline: &[(&str, usize)] = &[("crates/cbx-app/src/shell/mod.rs", 3)];
+    assert!(
+        host_coupling_violations(
+            &[("crates/cbx-app/src/shell/mod.rs".to_string(), 3)],
+            baseline
+        )
+        .is_empty()
+    );
+    assert!(
+        host_coupling_violations(
+            &[("crates/cbx-app/src/shell/mod.rs".to_string(), 0)],
+            baseline
+        )
+        .is_empty()
+    );
+    let raised = host_coupling_violations(
+        &[("crates/cbx-app/src/shell/mod.rs".to_string(), 4)],
+        baseline,
+    );
+    assert_eq!(raised.len(), 1);
+    assert!(raised[0].contains("increased Rc<AppRuntime>"));
+    let new_file = host_coupling_violations(
+        &[("crates/cbx-app/src/settings/new_panel.rs".to_string(), 1)],
+        baseline,
+    );
+    assert_eq!(new_file.len(), 1);
+    assert!(new_file[0].contains("introduces Rc<AppRuntime>"));
+    // Detector counts only production occurrences and ignores comments/strings/test items.
+    let sample = "struct A { runtime: Rc<AppRuntime>, other: Rc<AppRuntime> }\n// Rc<AppRuntime> in comment\nconst S: &str = \"Rc<AppRuntime>\";\n#[cfg(test)]\nmod t { fn x(_: Rc<AppRuntime>) {} }";
+    let prod = strip_production_code(sample);
+    assert_eq!(
+        count_rc_app_runtime(&crate::strip_rust_comments_and_strings(&prod)),
+        2
+    );
+}
