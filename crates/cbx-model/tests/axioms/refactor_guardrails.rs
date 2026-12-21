@@ -671,7 +671,6 @@ fn app_runtime_field_count(root: &std::path::Path) -> usize {
 const UI_HOST_COUPLING_BASELINE: &[(&str, usize)] = &[
     ("crates/cbx-app/src/history/mod.rs", 2),
     ("crates/cbx-app/src/settings/mod.rs", 2),
-    ("crates/cbx-app/src/shell/color_loupe.rs", 2),
     ("crates/cbx-app/src/shell/context_popup.rs", 2),
     ("crates/cbx-app/src/shell/hover_preview/mod.rs", 2),
     ("crates/cbx-app/src/shell/mod.rs", 3),
@@ -681,7 +680,7 @@ const UI_HOST_COUPLING_BASELINE: &[(&str, usize)] = &[
 ];
 
 /// Registered `AppRuntime` struct field count; must never grow.
-const APP_RUNTIME_FIELD_CAP: usize = 55;
+const APP_RUNTIME_FIELD_CAP: usize = 52;
 
 /// Returns violations for UI-layer `Rc<AppRuntime>` counts against the registered baseline.
 pub(crate) fn host_coupling_violations(

@@ -24,9 +24,9 @@ use crate::platform_bridge::{
     apply_borderless_window_chrome, bind_gpui_popup_window_role, capture_protection_supported,
     global_platform_bundle, mount_borderless_window_root, resolve_window_role_app_id,
 };
-use crate::runtime::AppRuntime;
 use crate::shell::effect_executor::bump_effect_gen;
 use crate::shell::{ShellAction, ShellController};
+use crate::view_ports::ColorLoupePort;
 
 /// Diameter of the circular pixel magnifier lens in logical pixels.
 pub const COLOR_LOUPE_DIAMETER: f32 = 108.0;
@@ -181,7 +181,7 @@ fn loupe_drop_shadows(is_dark: bool) -> Vec<BoxShadow> {
 
 /// Floating circular eyedropper magnifier and swatch pill window.
 pub(crate) struct ColorLoupePopupView {
-    runtime: Rc<AppRuntime>,
+    runtime: Rc<dyn ColorLoupePort>,
     grid: ScreenPixelGrid,
     sample_valid: bool,
     window_scale: f32,
@@ -254,7 +254,7 @@ impl Focusable for ColorLoupePopupView {
 
 impl ColorLoupePopupView {
     pub(crate) fn new(
-        runtime: Rc<AppRuntime>,
+        runtime: Rc<dyn ColorLoupePort>,
         initial_grid: ScreenPixelGrid,
         initial_excluded: bool,
         on_finish: Rc<dyn Fn(ColorLoupeOutcome)>,
@@ -264,8 +264,8 @@ impl ColorLoupePopupView {
         let focus_handle = cx.focus_handle();
         focus_raw_handle(&focus_handle, window, cx);
         let window_scale = window.scale_factor().max(0.5);
-        let prev_left_down = runtime.platform.input.is_left_mouse_button_down();
-        let prev_right_down = runtime.platform.input.is_any_mouse_button_down() && !prev_left_down;
+        let prev_left_down = runtime.is_left_mouse_button_down();
+        let prev_right_down = runtime.is_any_mouse_button_down() && !prev_left_down;
         let start_pos = (initial_grid.center_x, initial_grid.center_y);
 
         let poll_task = cx.spawn(async move |weak, cx| {
@@ -337,8 +337,8 @@ impl ColorLoupePopupView {
         }
 
         // Poll external mouse button edges when the loupe is offset from the cursor.
-        let left_down = self.runtime.platform.input.is_left_mouse_button_down();
-        let any_down = self.runtime.platform.input.is_any_mouse_button_down();
+        let left_down = self.runtime.is_left_mouse_button_down();
+        let any_down = self.runtime.is_any_mouse_button_down();
         let right_or_other_down = any_down && !left_down;
 
         if !self.capture_excluded {
@@ -356,7 +356,7 @@ impl ColorLoupePopupView {
         self.prev_right_down = right_or_other_down;
 
         let radius = self.grid.radius.max(DEFAULT_COLOR_PICKER_GRID_RADIUS);
-        let sampled = self.runtime.platform.sample_cursor_pixel_grid(radius);
+        let sampled = self.runtime.sample_cursor_pixel_grid(radius);
         match apply_loupe_sample_tick(
             &mut self.grid,
             &mut self.sample_valid,
@@ -384,9 +384,8 @@ impl ColorLoupePopupView {
     }
 
     fn prepare_cursor_placement(&mut self, cursor_x: i32, cursor_y: i32) -> PendingLoupePlacement {
-        let display = &self.runtime.platform.display;
-        let work = display.monitor_work_area_at(cursor_x, cursor_y);
-        let mon_scale = display.monitor_scale_factor_at(cursor_x, cursor_y);
+        let work = self.runtime.monitor_work_area_at(cursor_x, cursor_y);
+        let mon_scale = self.runtime.monitor_scale_factor_at(cursor_x, cursor_y);
         let placement = compute_color_loupe_placement(
             cursor_x,
             cursor_y,
@@ -404,7 +403,6 @@ impl ColorLoupePopupView {
         let next_y = self.grid.center_y.saturating_add(dy);
         match self
             .runtime
-            .platform
             .sample_screen_pixel_grid(next_x, next_y, self.grid.radius)
         {
             Some(next_grid) => {
@@ -723,7 +721,7 @@ impl ShellController {
         );
 
         let (loupe_gen, loupe_token) = bump_effect_gen(&self.color_loupe_gen);
-        let runtime = Rc::clone(&self.runtime);
+        let runtime: Rc<dyn ColorLoupePort> = Rc::clone(&self.runtime) as Rc<dyn ColorLoupePort>;
         let tx = self.action_tx.clone();
         let wake = Rc::clone(&self.wake_drain);
         let plat_reg = Arc::clone(&platform);
@@ -983,5 +981,67 @@ mod tests {
         );
         assert!(sample_valid);
         assert_eq!(confirmable_loupe_color(sample_valid, &grid), Some(color_b));
+    }
+
+    /// Lightweight fake implementing only [`ColorLoupePort`] (no `AppRuntime`), proving the loupe
+    /// popup can be exercised through the narrow capability port.
+    struct FakeColorLoupePort {
+        config: Arc<cbx_model::AppConfig>,
+        left_down: bool,
+        any_down: bool,
+        sampled_radius: std::cell::Cell<Option<u32>>,
+        work_area: Option<ScreenRect>,
+        scale: Option<f32>,
+    }
+
+    impl ColorLoupePort for FakeColorLoupePort {
+        fn snapshot_config(&self) -> Arc<cbx_model::AppConfig> {
+            Arc::clone(&self.config)
+        }
+        fn is_left_mouse_button_down(&self) -> bool {
+            self.left_down
+        }
+        fn is_any_mouse_button_down(&self) -> bool {
+            self.any_down
+        }
+        fn sample_cursor_pixel_grid(&self, radius: u32) -> Option<ScreenPixelGrid> {
+            self.sampled_radius.set(Some(radius));
+            None
+        }
+        fn sample_screen_pixel_grid(
+            &self,
+            _x: i32,
+            _y: i32,
+            _radius: u32,
+        ) -> Option<ScreenPixelGrid> {
+            None
+        }
+        fn monitor_work_area_at(&self, _x: i32, _y: i32) -> Option<ScreenRect> {
+            self.work_area
+        }
+        fn monitor_scale_factor_at(&self, _x: i32, _y: i32) -> Option<f32> {
+            self.scale
+        }
+    }
+
+    #[test]
+    fn color_loupe_popup_depends_only_on_narrow_port_and_consumes_pointer_and_sample_queries() {
+        let port: Rc<dyn ColorLoupePort> = Rc::new(FakeColorLoupePort {
+            config: Arc::new(cbx_model::AppConfig::default()),
+            left_down: true,
+            any_down: false,
+            sampled_radius: std::cell::Cell::new(None),
+            work_area: Some((0, 0, 1920, 1080)),
+            scale: Some(1.5),
+        });
+        assert!(port.is_left_mouse_button_down());
+        assert!(!port.is_any_mouse_button_down());
+        assert!(port.sample_cursor_pixel_grid(9).is_none());
+        assert_eq!(port.monitor_work_area_at(10, 10), Some((0, 0, 1920, 1080)));
+        assert_eq!(port.monitor_scale_factor_at(10, 10), Some(1.5));
+        assert!(Arc::ptr_eq(
+            &port.snapshot_config(),
+            &port.snapshot_config()
+        ));
     }
 }

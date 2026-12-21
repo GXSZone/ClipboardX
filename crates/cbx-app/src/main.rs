@@ -37,6 +37,7 @@ pub mod runtime;
 pub mod settings;
 pub mod shell;
 pub mod vault;
+mod view_ports;
 pub mod view_types;
 
 use std::io::Write;
