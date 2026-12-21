@@ -1,6 +1,8 @@
 //! Keyless content-addressed plaintext/LZ77-compressed `BlobStore` (`blobs/<2-hex>/<sha256>.blob`),
 //! lossless WebP image slimming, thumbnail generation, and strong password generation.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -312,21 +314,56 @@ impl BlobStore {
 
     /// Acquires the cross-process advisory lock guarding CAS blob staging against garbage
     /// collection. The lock file lives inside the blob root and is never treated as a blob.
+    ///
+    /// The OS advisory lock is acquired by the outermost holder on the calling thread for this
+    /// blob root; nested acquisitions on the same thread (for example a GC lease held while
+    /// `apply_remote_sync_event` stages inline images) share the outer lease instead of
+    /// deadlocking on the non-reentrant OS file lock. Other threads and processes always
+    /// contend on the OS lock, which is released when the outermost lease on the thread drops.
     pub fn lock_blob_lifecycle(&self) -> Result<BlobLifecycleLease, StorageError> {
+        let key = self.root_dir.clone();
+        let already_held = LIFECYCLE_LOCK_DEPTH.with(|depth| {
+            let mut map = depth.borrow_mut();
+            let entry = map.entry(key.clone()).or_insert(0);
+            if *entry > 0 {
+                *entry += 1;
+                true
+            } else {
+                false
+            }
+        });
+        if already_held {
+            return Ok(BlobLifecycleLease::new(Box::new(NestedLifecycleGuard {
+                key,
+            })));
+        }
         let lock_path = self.root_dir.join(".gc.lock");
-        let file = fs::OpenOptions::new()
+        let file = match fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
             .open(&lock_path)
-            .map_err(|err| {
-                StorageError::BlobIo(format!("open blob lifecycle lock failed: {err}"))
-            })?;
-        file.lock().map_err(|err| {
-            StorageError::BlobIo(format!("acquire blob lifecycle lock failed: {err}"))
-        })?;
-        Ok(BlobLifecycleLease::new(Box::new(file)))
+        {
+            Ok(file) => file,
+            Err(err) => {
+                return Err(StorageError::BlobIo(format!(
+                    "open blob lifecycle lock failed: {err}"
+                )));
+            }
+        };
+        if let Err(err) = file.lock() {
+            return Err(StorageError::BlobIo(format!(
+                "acquire blob lifecycle lock failed: {err}"
+            )));
+        }
+        LIFECYCLE_LOCK_DEPTH.with(|depth| {
+            depth.borrow_mut().insert(key.clone(), 1);
+        });
+        Ok(BlobLifecycleLease::new(Box::new(OuterLifecycleGuard {
+            _file: file,
+            key,
+        })))
     }
 
     /// Reads and SHA-256-verifies a plaintext or `CXPZ` keyless-compressed blob by hash.
@@ -472,7 +509,12 @@ impl BlobStore {
         self.put_bytes(&encoded)
     }
 
-    /// Deletes a blob file if present on disk.
+    /// Deletes a blob file if present on disk and clears its pending marker.
+    ///
+    /// Lock contract: callers that race with staging writers must hold the blob lifecycle lease
+    /// (see [`Self::lock_blob_lifecycle`]) across the reference check, this deletion and marker
+    /// cleanup. The current production caller (`HistoryStore::gc_blobs_if_unreferenced`) holds
+    /// that lease; direct callers without the lease are only safe for blobs no writer can stage.
     pub fn remove_if_exists(&self, hash: &str) -> Result<(), StorageError> {
         let path = self.blob_path(hash)?;
         if path.exists() {
@@ -508,6 +550,45 @@ impl BlobStore {
     }
 }
 
+thread_local! {
+    /// Per-thread, per-blob-root nesting depth for [`BlobStore::lock_blob_lifecycle`].
+    static LIFECYCLE_LOCK_DEPTH: RefCell<HashMap<PathBuf, usize>> = RefCell::new(HashMap::new());
+}
+
+/// Releases the OS advisory lock and clears the thread-local depth entry for the root.
+struct OuterLifecycleGuard {
+    _file: fs::File,
+    key: PathBuf,
+}
+
+impl Drop for OuterLifecycleGuard {
+    fn drop(&mut self) {
+        LIFECYCLE_LOCK_DEPTH.with(|depth| {
+            depth.borrow_mut().remove(&self.key);
+        });
+        // `_file` closes after this body, releasing the OS advisory lock.
+    }
+}
+
+/// Decrements the thread-local nesting depth for a nested acquisition; the OS lock stays with
+/// the outermost lease held by this thread.
+struct NestedLifecycleGuard {
+    key: PathBuf,
+}
+
+impl Drop for NestedLifecycleGuard {
+    fn drop(&mut self) {
+        LIFECYCLE_LOCK_DEPTH.with(|depth| {
+            let mut map = depth.borrow_mut();
+            if let Some(entry) = map.get_mut(&self.key) {
+                *entry = entry.saturating_sub(1);
+                if *entry == 0 {
+                    map.remove(&self.key);
+                }
+            }
+        });
+    }
+}
 impl BlobStorePort for BlobStore {
     fn lock_blob_lifecycle(&self) -> Result<BlobLifecycleLease, StorageError> {
         Self::lock_blob_lifecycle(self)
@@ -521,27 +602,43 @@ impl BlobStorePort for BlobStore {
             })?;
         }
         let now = std::time::SystemTime::now();
-        match fs::File::create(&path) {
-            Ok(_) => {}
-            Err(err) => {
-                return Err(StorageError::BlobIo(format!(
-                    "write pending blob marker failed: {err}"
-                )));
-            }
-        }
-        // Touch the mtime explicitly so a reused marker is refreshed on every staging attempt.
-        let _ = fs::File::options()
+        // Create and touch through the same handle so a reused marker's mtime is refreshed
+        // deterministically; any failure is surfaced instead of silently leaving a stale marker.
+        let file = fs::OpenOptions::new()
+            .create(true)
             .write(true)
+            .truncate(false)
             .open(&path)
-            .and_then(|f| f.set_modified(now));
+            .map_err(|err| {
+                StorageError::BlobIo(format!("open pending blob marker failed: {err}"))
+            })?;
+        file.set_modified(now).map_err(|err| {
+            StorageError::BlobIo(format!("refresh pending blob marker failed: {err}"))
+        })?;
         Ok(())
     }
 
     fn mark_blobs_committed(&self, hashes: &[String]) {
+        let mut failed = 0usize;
         for hash in hashes {
-            if let Ok(path) = self.pending_marker_path(hash) {
-                let _ = fs::remove_file(path);
+            let path = match self.pending_marker_path(hash) {
+                Ok(path) => path,
+                Err(_) => {
+                    failed += 1;
+                    continue;
+                }
+            };
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => failed += 1,
             }
+        }
+        if failed > 0 {
+            tracing::warn!(
+                failed,
+                "pending blob marker cleanup failed; GC defers reclaim until marker expiry"
+            );
         }
     }
 

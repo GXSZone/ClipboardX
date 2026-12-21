@@ -663,3 +663,115 @@ fn characterization_update_text_record_and_ocr_text_update_search_and_clear_deri
     assert_eq!(cleared.summary.ocr_text, "");
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// R-01: lifecycle lease reentrancy, marker error propagation and cleanup observability
+// ---------------------------------------------------------------------------
+
+#[test]
+fn r01_lifecycle_lease_is_reentrant_on_same_thread_and_excludes_other_threads() -> TestResult {
+    use std::sync::Arc as StdArc;
+    use std::time::{Duration, Instant};
+
+    let dir = TempDirGuard::new("lease_reentrant")?;
+    let blobs: StdArc<BlobStore> = StdArc::new(BlobStore::new(dir.path().join("blobs"))?);
+    // Outer lease on this thread.
+    let outer = blobs.lock_blob_lifecycle()?;
+    // Nested acquisitions on the same thread must succeed immediately instead of deadlocking on
+    // the non-reentrant OS file lock (e.g. GC lease held while staging inline images).
+    let started = Instant::now();
+    let nested_a = blobs.lock_blob_lifecycle()?;
+    let nested_b = blobs.lock_blob_lifecycle()?;
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "nested acquisition must not block"
+    );
+
+    // Another thread still contends on the OS lock while any lease on this thread is alive.
+    let start = Instant::now();
+    let probe = StdArc::clone(&blobs);
+    let handle = std::thread::spawn(move || {
+        let res = probe.lock_blob_lifecycle();
+        (res.is_ok(), start.elapsed())
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    drop(nested_b);
+    drop(nested_a);
+    std::thread::sleep(Duration::from_millis(100));
+    // Outer lease is still held, so the other thread must still be waiting.
+    drop(outer);
+    let (ok, waited) = handle.join().map_err(|_| "probe thread panicked")?;
+    assert!(ok);
+    assert!(
+        waited >= Duration::from_millis(250),
+        "other thread must wait for outer lease, waited {waited:?}"
+    );
+
+    // After the outer lease drops, the same thread can acquire again without leftover depth.
+    let again = blobs.lock_blob_lifecycle()?;
+    drop(again);
+    Ok(())
+}
+
+#[test]
+fn r01_mark_blob_pending_propagates_marker_open_failure() -> TestResult {
+    let dir = TempDirGuard::new("marker_error")?;
+    let root = dir.path().join("blobs");
+    let blobs = BlobStore::new(root.clone())?;
+    let payload = b"marker open failure payload";
+    let hash = sha256_hex(payload);
+    // Make the marker path a directory so creating/opening the marker file must fail.
+    let marker = root.join(".pending").join(format!("{hash}.pending"));
+    fs::create_dir_all(&marker)?;
+    let res = blobs.put_bytes(payload);
+    assert!(
+        matches!(res, Err(StorageError::BlobIo(_))),
+        "marker failure must surface as BlobIo, got {res:?}"
+    );
+    assert_eq!(
+        blobs.blob_file_len(&hash),
+        0,
+        "blob is not written when its marker cannot be published"
+    );
+    // Cleanup: remove the blocking directory so TempDirGuard can remove the tree.
+    fs::remove_dir(&marker)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn r01_marker_cleanup_failure_is_observable_and_does_not_break_commit() -> TestResult {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::Duration;
+
+    let dir = TempDirGuard::new("cleanup_observable")?;
+    let (store, blobs) = open_store(&dir)?;
+    let root = dir.path().join("blobs");
+    let staged = blobs.put_bytes(b"cleanup observability payload")?;
+    let marker = root.join(".pending").join(format!("{staged}.pending"));
+    // Hold the marker without delete sharing so post-commit cleanup cannot remove it.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&marker)?;
+    let id = store
+        .clips()
+        .upsert_item(&blob_record("obs", "observable", &staged, 1_000))?;
+    assert!(marker.exists());
+    // The row is committed and readable even though marker cleanup failed.
+    assert!(store.clips().get_item(id).is_ok());
+    // While the fresh marker survives, GC defers reclaim even after the row is deleted.
+    store.clips().delete_item(id)?;
+    assert!(
+        blobs.blob_file_len(&staged) > 0,
+        "fresh leftover marker defers reclaim"
+    );
+    drop(held);
+    fs::remove_file(&marker)?;
+    let removed = store
+        .retention()
+        .sweep_orphan_blobs(&root, Duration::ZERO)?;
+    assert_eq!(removed, 1);
+    assert_eq!(blobs.blob_file_len(&staged), 0);
+    Ok(())
+}
