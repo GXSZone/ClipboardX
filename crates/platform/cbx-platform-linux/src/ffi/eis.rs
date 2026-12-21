@@ -1,6 +1,6 @@
 //! Pure-safe Emulated Input Server (`EIS` / `libei` 1.0) wire-protocol keyboard sender client.
 //!
-//! Implements 16-byte little-endian EIS frame encoding/decoding, sender handshake negotiation,
+//! Implements 16-byte native-endian EIS frame encoding/decoding, sender handshake negotiation,
 //! `ei_pingpong` keepalive responses, dynamic `ei_seat` capability discovery and binding for
 //! `ei_keyboard`, `ei_device` emulation framing, and automatic LIFO modifier/key release with
 //! `stop_emulating` teardown if an intermediate write fails. Contains zero `unsafe` code.
@@ -33,7 +33,7 @@ const EI_HANDSHAKE_EVT_HANDSHAKE_VERSION: u32 = 0;
 const EI_HANDSHAKE_EVT_INTERFACE_VERSION: u32 = 1;
 const EI_HANDSHAKE_EVT_CONNECTION: u32 = 2;
 
-const EI_CONTEXT_TYPE_SENDER: u32 = 1;
+const EI_CONTEXT_TYPE_SENDER: u32 = 2;
 
 const EI_CONNECTION_REQ_DISCONNECT: u32 = 1;
 const EI_CONNECTION_EVT_DISCONNECTED: u32 = 0;
@@ -509,11 +509,13 @@ impl<S: Read + Write> EisKeyboardSession<S> {
         // never triggers a spurious `WouldBlock` that desynchronizes the wire stream.
         set_nonblocking(reader, false)?;
         reader.read_exact(&mut header[1..])?;
-        let object_id = u64::from_le_bytes([
+        // libei/brei serializes header and payload fields in the EIS implementation's native byte
+        // order (see brei-shared.c `brei_marshal_message`), matching `read_eis_frame`/`encode_eis_frame`.
+        let object_id = u64::from_ne_bytes([
             header[0], header[1], header[2], header[3], header[4], header[5], header[6], header[7],
         ]);
-        let msglen = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
-        let opcode = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+        let msglen = u32::from_ne_bytes([header[8], header[9], header[10], header[11]]) as usize;
+        let opcode = u32::from_ne_bytes([header[12], header[13], header[14], header[15]]);
         if !(EIS_HEADER_BYTES..=MAX_EIS_FRAME_BYTES).contains(&msglen) || !msglen.is_multiple_of(4)
         {
             return Err(io::Error::new(
@@ -1339,6 +1341,46 @@ mod tests {
             .find(|f| f.object_id == TEST_DEV_ID && f.opcode == EI_DEVICE_REQ_START_EMULATING)
             .and_then(|f| EisPayloadCursor::new(&f.payload).take_u32().ok());
         assert_eq!(start_serial, Some(314));
+        Ok(())
+    }
+
+    #[test]
+    fn counterexample_eis_handshake_declares_sender_context_type_per_libei_spec() -> io::Result<()>
+    {
+        // libei `ei_handshake.context_type` enum: receiver = 1, sender = 2. This client emits
+        // sender-only requests (`ei_device.start_emulating`, `ei_keyboard.key`, `ei_device.frame`),
+        // so it must negotiate `sender` or a spec-compliant EIS disconnects/drops every key.
+        let duplex = MemoryDuplexStream::new(build_standard_server_handshake_script(), None);
+        let mut session = EisKeyboardSession::connect_and_bind(duplex)?;
+        session.send_key_steps(&eis_paste_steps(PasteShortcut::PrimaryV))?;
+        let written = session.into_inner().tx;
+        let frames = decode_all_frames(&written)?;
+
+        let ctx_frame = frames
+            .iter()
+            .find(|f| f.object_id == EI_HANDSHAKE_ID && f.opcode == EI_HANDSHAKE_REQ_CONTEXT_TYPE)
+            .ok_or_else(|| io::Error::other("client never sent ei_handshake.context_type"))?;
+        let mut cur = EisPayloadCursor::new(&ctx_frame.payload);
+        assert_eq!(cur.take_u32()?, 2, "context_type must be sender (2)");
+
+        // The handshake request ordering is fixed: handshake_version first, then context_type,
+        // name, interface_version entries and finish last before the connection event.
+        let handshake_ops: Vec<u32> = frames
+            .iter()
+            .filter(|f| f.object_id == EI_HANDSHAKE_ID)
+            .map(|f| f.opcode)
+            .collect();
+        assert_eq!(
+            handshake_ops.first(),
+            Some(&EI_HANDSHAKE_REQ_HANDSHAKE_VERSION)
+        );
+        assert_eq!(handshake_ops.get(1), Some(&EI_HANDSHAKE_REQ_CONTEXT_TYPE));
+        assert_eq!(handshake_ops.last(), Some(&EI_HANDSHAKE_REQ_FINISH));
+        assert!(
+            frames
+                .iter()
+                .any(|f| f.object_id == TEST_DEV_ID && f.opcode == EI_DEVICE_REQ_START_EMULATING)
+        );
         Ok(())
     }
 }
