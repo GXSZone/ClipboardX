@@ -53,6 +53,16 @@ struct WriterFrame {
     done: SyncSender<Result<(), String>>,
 }
 
+/// Outcome of attempting to enqueue and flush one IPC frame.
+enum FrameSendOutcome {
+    /// Writer thread confirmed the frame was flushed to the pipe.
+    Delivered,
+    /// Frame could not be enqueued or the writer failed; nothing more will be delivered.
+    Failed(PlatformError),
+    /// Write wait elapsed, but the frame remains queued and may still be flushed later.
+    TimedOut,
+}
+
 enum PendingReply {
     Ack(Result<(), PlatformError>),
     VaultDek(Option<(Zeroizing<[u8; 32]>, Option<u64>)>),
@@ -252,33 +262,51 @@ impl WorkerIpcClient {
     }
 
     fn send_msg(&self, msg: &WorkerToDaemonMsg) -> Result<(), PlatformError> {
-        let frame = encode_ipc_frame(msg)
-            .map_err(|err| PlatformError::Clipboard(format!("encode IPC frame failed: {err}")))?;
+        match self.send_msg_outcome(msg) {
+            FrameSendOutcome::Delivered => Ok(()),
+            FrameSendOutcome::Failed(err) => Err(err),
+            FrameSendOutcome::TimedOut => Err(PlatformError::AckUncertain(
+                "timed out writing worker IPC frame; the queued frame may still be delivered"
+                    .to_owned(),
+            )),
+        }
+    }
+
+    /// Enqueues one frame on the dedicated writer thread and waits up to
+    /// [`WRITE_FRAME_TIMEOUT`]. A timeout is reported separately from a hard failure because the
+    /// frame stays in the writer queue and may still reach the daemon once the pipe drains.
+    fn send_msg_outcome(&self, msg: &WorkerToDaemonMsg) -> FrameSendOutcome {
+        let frame = match encode_ipc_frame(msg) {
+            Ok(frame) => frame,
+            Err(err) => {
+                return FrameSendOutcome::Failed(PlatformError::Clipboard(format!(
+                    "encode IPC frame failed: {err}"
+                )));
+            }
+        };
         let (done_tx, done_rx) = mpsc::sync_channel::<Result<(), String>>(1);
-        self.writer_tx
-            .try_send(WriterFrame {
-                bytes: frame.as_bytes().to_vec(),
-                done: done_tx,
-            })
-            .map_err(|err| match err {
+        if let Err(err) = self.writer_tx.try_send(WriterFrame {
+            bytes: frame.as_bytes().to_vec(),
+            done: done_tx,
+        }) {
+            return FrameSendOutcome::Failed(match err {
                 mpsc::TrySendError::Full(_) => PlatformError::Clipboard(
                     "worker IPC write queue full (daemon not reading)".to_owned(),
                 ),
                 mpsc::TrySendError::Disconnected(_) => {
                     PlatformError::Clipboard("worker IPC writer disconnected".to_owned())
                 }
-            })?;
+            });
+        }
         match done_rx.recv_timeout(WRITE_FRAME_TIMEOUT) {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => Err(PlatformError::Clipboard(format!(
+            Ok(Ok(())) => FrameSendOutcome::Delivered,
+            Ok(Err(err)) => FrameSendOutcome::Failed(PlatformError::Clipboard(format!(
                 "write worker IPC failed: {err}"
             ))),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(PlatformError::Clipboard(
-                "timed out writing worker IPC frame".to_owned(),
-            )),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(PlatformError::Clipboard(
-                "worker IPC writer disconnected".to_owned(),
-            )),
+            Err(mpsc::RecvTimeoutError::Timeout) => FrameSendOutcome::TimedOut,
+            Err(mpsc::RecvTimeoutError::Disconnected) => FrameSendOutcome::Failed(
+                PlatformError::Clipboard("worker IPC writer disconnected".to_owned()),
+            ),
         }
     }
 
@@ -299,11 +327,35 @@ impl WorkerIpcClient {
             state.waiters.insert(req_id, tx);
         }
         let msg = WorkerToDaemonMsg::Command { req_id, command };
-        if let Err(err) = self.send_msg(&msg) {
-            if let Ok(mut state) = self.pending.lock() {
-                state.waiters.remove(&req_id);
+        match self.send_msg_outcome(&msg) {
+            FrameSendOutcome::Delivered => {}
+            FrameSendOutcome::Failed(err) => {
+                if let Ok(mut state) = self.pending.lock() {
+                    state.waiters.remove(&req_id);
+                }
+                return Err(err);
             }
-            return Err(err);
+            FrameSendOutcome::TimedOut => {
+                // The frame is already queued and the writer thread may still flush it once the
+                // pipe drains. Never report "not delivered": wait for the correlated ACK within
+                // the same budget, otherwise report AckUncertain so callers (e.g. the sequential
+                // paste queue) do not retry a command that can still execute twice.
+                return match rx.recv_timeout(RPC_ACK_TIMEOUT) {
+                    Ok(PendingReply::Ack(res)) => res,
+                    Ok(PendingReply::VaultDek(_)) => Err(PlatformError::AckUncertain(
+                        "unexpected IPC reply type after delayed write".to_owned(),
+                    )),
+                    Err(_) => {
+                        if let Ok(mut state) = self.pending.lock() {
+                            state.waiters.remove(&req_id);
+                        }
+                        Err(PlatformError::AckUncertain(
+                            "write timed out and no daemon acknowledgement arrived; the command may still execute"
+                                .to_owned(),
+                        ))
+                    }
+                };
+            }
         }
         match rx.recv_timeout(RPC_ACK_TIMEOUT) {
             Ok(PendingReply::Ack(res)) => res,
@@ -526,11 +578,18 @@ impl WorkerIpcClient {
                 target_exe: target_str,
             },
         };
-        if let Err(err) = self.send_msg(&msg) {
-            if let Ok(mut state) = self.pending.lock() {
-                state.waiters.remove(&req_id);
+        match self.send_msg_outcome(&msg) {
+            FrameSendOutcome::Delivered => {}
+            FrameSendOutcome::Failed(err) => {
+                if let Ok(mut state) = self.pending.lock() {
+                    state.waiters.remove(&req_id);
+                }
+                return Err(RelaunchRequestError::NotDelivered(err.to_string()));
             }
-            return Err(RelaunchRequestError::NotDelivered(err.to_string()));
+            FrameSendOutcome::TimedOut => {
+                // Queued frame may still be flushed by the writer thread; fall through to wait
+                // for the correlated ACK instead of misreporting it as undelivered.
+            }
         }
         match rx.recv_timeout(RPC_ACK_TIMEOUT) {
             Ok(PendingReply::Ack(Ok(()))) => Ok(()),
@@ -982,5 +1041,87 @@ mod tests {
         assert!(client.auto_paste_checked(None, "seq").is_err());
         drop(client);
         let _ = t_ok.join();
+    }
+    /// Writer whose first flush is held until `release` is signalled, simulating a daemon pipe
+    /// that is temporarily blocked while the worker writer thread is still alive.
+    struct GatedWriter {
+        tx: Sender<Vec<u8>>,
+        release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl Write for GatedWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let (lock, cvar) = &*self.release;
+            let mut released = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*released {
+                released = cvar.wait(released).unwrap_or_else(|e| e.into_inner());
+            }
+            self.tx
+                .send(buf.to_vec())
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "channel closed"))?;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn counterexample_delayed_write_then_late_ack_is_not_reported_as_plain_failure() {
+        let (w2d_tx, w2d_rx) = mpsc::channel::<Vec<u8>>();
+        let (d2w_tx, d2w_rx) = mpsc::channel::<Vec<u8>>();
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let release_ctl = Arc::clone(&release);
+
+        let daemon = thread::spawn(move || {
+            let mut reader = BufReader::new(ChannelReader::new(w2d_rx));
+            let mut writer = ChannelWriter { tx: d2w_tx };
+            let mut scratch = Vec::new();
+            loop {
+                match read_next_ipc_frame::<_, WorkerToDaemonMsg>(&mut reader, &mut scratch) {
+                    Ok(IpcFrameRead::Frame(WorkerToDaemonMsg::Command { req_id, .. })) => {
+                        let ack = encode_ipc_frame(&DaemonToWorkerMsg::Ack {
+                            req_id,
+                            ok: true,
+                            error: None,
+                        })
+                        .unwrap_or_default();
+                        let _ = writer.write_all(ack.as_bytes());
+                    }
+                    Ok(IpcFrameRead::Eof) | Err(_) => break,
+                    _ => {}
+                }
+            }
+        });
+
+        let client = WorkerIpcClient::connect_streams(
+            BufReader::new(ChannelReader::new(d2w_rx)),
+            GatedWriter {
+                tx: w2d_tx,
+                release,
+            },
+            Arc::new(|_| {}),
+        );
+
+        // Release the writer shortly after WRITE_FRAME_TIMEOUT (500ms) has elapsed, well within
+        // RPC_ACK_TIMEOUT: the frame is flushed late and the daemon still executes the command.
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(700));
+            let (lock, cvar) = &*release_ctl;
+            if let Ok(mut released) = lock.lock() {
+                *released = true;
+                cvar.notify_all();
+            }
+        });
+
+        let res = client.set_paste_queue_recording(true);
+        drop(client);
+        let _ = releaser.join();
+        let _ = daemon.join();
+        assert!(
+            res.is_ok(),
+            "a delayed write followed by a real ACK must succeed, got: {res:?}"
+        );
     }
 }
