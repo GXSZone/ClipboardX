@@ -301,32 +301,16 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let s = ui_scale;
-        let rt_days = Rc::clone(&self.runtime);
-        let rt_items = Rc::clone(&self.runtime);
-        let rt_mb = Rc::clone(&self.runtime);
-        let rt_prune = Rc::clone(&self.runtime);
-        let rt_reclaim = Rc::clone(&self.runtime);
-        let rt_clear = Rc::clone(&self.runtime);
-        let current_mb = (cfg.portable.retention.max_item_bytes / (1024 * 1024)).max(1);
-
-        let days_value = if cfg.portable.retention.max_days == 0 {
-            crate::t!("settings.storage.keep_days_never").into_owned()
-        } else {
-            crate::t!(
-                "settings.storage.keep_days_val",
-                days = cfg.portable.retention.max_days
-            )
-            .into_owned()
-        };
-        let items_value = if cfg.portable.retention.max_items == 0 {
-            crate::t!("settings.storage.max_items_unlimited").into_owned()
-        } else {
-            crate::t!(
-                "settings.storage.max_items_val",
-                items = format_thousands(cfg.portable.retention.max_items)
-            )
-            .into_owned()
-        };
+        let selectors = self.render_retention_selector_row(cfg, s, bold_weight, palette, cx);
+        let action_row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(spx(s, 6.0)))
+            .child(self.render_prune_now_button(cfg.portable.locale, s, palette, cx))
+            .child(self.render_reclaim_space_button(cfg.portable.locale, s, palette, cx))
+            .child(div().flex_1())
+            .child(self.render_clear_unpinned_button(bold_weight, s, palette, cx));
 
         bento_subcard(
             10.0,
@@ -336,254 +320,8 @@ impl SettingsView {
             s,
             palette,
         )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_stretch()
-                .gap(px(spx(s, 8.0)))
-                .child(retention_selector_cell(
-                    "ret-days",
-                    &crate::t!("settings.storage.keep_days_label"),
-                    &days_value,
-                    cfg.portable.retention.max_days == 0,
-                    s,
-                    bold_weight,
-                    palette,
-                    cx.listener(move |this, _, _, cx| {
-                        this.storage.retention_action_status = None;
-                        rt_days.update_config(|c| {
-                            c.portable.retention.max_days =
-                                next_cycle(KEEP_DAYS_OPTIONS, c.portable.retention.max_days);
-                        });
-                        cx.notify();
-                    }),
-                ))
-                .child(retention_selector_cell(
-                    "ret-items",
-                    &crate::t!("settings.storage.max_items_label"),
-                    &items_value,
-                    cfg.portable.retention.max_items == 0,
-                    s,
-                    bold_weight,
-                    palette,
-                    cx.listener(move |this, _, _, cx| {
-                        this.storage.retention_action_status = None;
-                        rt_items.update_config(|c| {
-                            c.portable.retention.max_items =
-                                next_cycle(MAX_ITEMS_OPTIONS, c.portable.retention.max_items);
-                        });
-                        cx.notify();
-                    }),
-                ))
-                .child(retention_selector_cell(
-                    "ret-mb",
-                    &crate::t!("settings.storage.max_size_label"),
-                    &crate::t!("settings.storage.max_size_val", mb = current_mb),
-                    false,
-                    s,
-                    bold_weight,
-                    palette,
-                    cx.listener(move |this, _, _, cx| {
-                        this.storage.retention_action_status = None;
-                        rt_mb.update_config(|c| {
-                            let mb = next_cycle(
-                                MAX_MB_OPTIONS,
-                                (c.portable.retention.max_item_bytes / (1024 * 1024)).max(1),
-                            );
-                            c.portable.retention.max_item_bytes = mb * 1024 * 1024;
-                        });
-                        cx.notify();
-                    }),
-                )),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(px(spx(s, 6.0)))
-                .child(card_action_btn(
-                    "settings-prune-now",
-                    &crate::t!("settings.storage.prune_now"),
-                    26.0,
-                    10.0,
-                    9.5,
-                    palette.bg_control_secondary,
-                    palette.text_secondary,
-                    FontWeight::MEDIUM,
-                    false,
-                    false,
-                    s,
-                    cx.listener({
-                        let locale = cfg.portable.locale;
-                        move |this, _, _, cx| {
-                            let rt_bg = Rc::clone(&rt_prune);
-                            let engine = rt_bg.engine.clone();
-                            let data_dir = rt_bg.data_dir().to_path_buf();
-                            let updates_dir = rt_bg.updates_dir().to_path_buf();
-                            this.run_settings_background_job(
-                                cx,
-                                move || {
-                                    let removed = engine.prune_retention()?;
-                                    match engine.reclaim_disk_space() {
-                                        Ok(outcome) if outcome.wal_checkpoint_busy => {
-                                            tracing::info!(
-                                                "post-prune WAL truncation deferred due to active reader"
-                                            );
-                                        }
-                                        Ok(_) => {}
-                                        Err(err) => {
-                                            tracing::warn!(
-                                                error = %err,
-                                                "post-prune disk reclaim failed"
-                                            );
-                                        }
-                                    }
-                                    let _ = crate::runtime::prune_transient_disk_caches(
-                                        &data_dir,
-                                        &updates_dir,
-                                    );
-                                    Ok::<_, cbx_model::ClipboardXError>(removed)
-                                },
-                                move |view, result, cx| match result {
-                                    Ok(removed) => {
-                                        view.refresh_tab_metrics(SettingsTab::StorageBackup);
-                                        let msg = format_prune_feedback_message(
-                                            locale,
-                                            removed,
-                                            view.storage.cached_total_count,
-                                            view.storage.cached_usage.total_bytes(),
-                                        );
-                                        rt_bg.notify_ui(UiEvent::HistoryUpdated);
-                                        view.set_storage_feedback(msg, false, true, cx);
-                                    }
-                                    Err(err) => {
-                                        view.set_storage_feedback(err.to_string(), true, true, cx);
-                                    }
-                                },
-                            );
-                        }
-                    }),
-                ))
-                .child(card_action_btn(
-                    "settings-reclaim-disk-space",
-                    &crate::t!("settings.storage.reclaim_space"),
-                    26.0,
-                    10.0,
-                    9.5,
-                    palette.bg_control_secondary,
-                    palette.text_secondary,
-                    FontWeight::MEDIUM,
-                    false,
-                    false,
-                    s,
-                    cx.listener({
-                        let locale = cfg.portable.locale;
-                        move |this, _, _, cx| {
-                            let before_bytes = this.storage.cached_usage.total_bytes();
-                            let engine = rt_reclaim.engine.clone();
-                            let data_dir = rt_reclaim.data_dir().to_path_buf();
-                            let updates_dir = rt_reclaim.updates_dir().to_path_buf();
-                            this.run_settings_background_job(
-                                cx,
-                                move || {
-                                    let reclaim_outcome = engine.reclaim_disk_space()?;
-                                    let transient_reclaimed =
-                                        crate::runtime::prune_transient_disk_caches(
-                                            &data_dir,
-                                            &updates_dir,
-                                        );
-                                    Ok::<
-                                        (cbx_model::DiskReclaimOutcome, u64),
-                                        cbx_model::ClipboardXError,
-                                    >((
-                                        reclaim_outcome,
-                                        transient_reclaimed,
-                                    ))
-                                },
-                                move |view, result, cx| match result {
-                                    Ok((reclaim_outcome, transient_reclaimed)) => {
-                                        view.refresh_tab_metrics(SettingsTab::StorageBackup);
-                                        let after_bytes = view.storage.cached_usage.total_bytes();
-                                        let msg = format_reclaim_feedback_message(
-                                            locale,
-                                            before_bytes.saturating_add(transient_reclaimed),
-                                            after_bytes,
-                                            reclaim_outcome.wal_checkpoint_busy,
-                                        );
-                                        view.set_storage_feedback(
-                                            msg,
-                                            reclaim_outcome.wal_checkpoint_busy,
-                                            true,
-                                            cx,
-                                        );
-                                    }
-                                    Err(err) => {
-                                        let msg = crate::t!(
-                                            "settings.storage.reclaim_err_msg",
-                                            error = err.to_string()
-                                        )
-                                        .into_owned();
-                                        view.refresh_tab_metrics(SettingsTab::StorageBackup);
-                                        view.set_storage_feedback(msg, true, true, cx);
-                                    }
-                                },
-                            );
-                        }
-                    }),
-                ))
-                .child(div().flex_1())
-                .child(card_action_btn(
-                    "settings-clear-unpinned",
-                    &crate::t!("settings.storage.clear_unpinned_btn"),
-                    26.0,
-                    10.0,
-                    9.5,
-                    palette.accent_red_soft,
-                    palette.accent_red,
-                    bold_weight,
-                    false,
-                    false,
-                    s,
-                    cx.listener(move |_, _, _, cx| {
-                        let rt_bg = Rc::clone(&rt_clear);
-                        let engine = rt_bg.engine.clone();
-                        let modal_guard = rt_bg.enter_modal_dialog();
-                        cx.spawn(async move |this, cx| {
-                            let _modal_guard = modal_guard;
-                            let result = cx
-                                .background_executor()
-                                .spawn(async move { engine.clear_unprotected() })
-                                .await;
-                            let _ = this.update(cx, |view, cx| {
-                                match result {
-                                    Ok(removed) => {
-                                        rt_bg.reconcile_paste_queue();
-                                        let msg = crate::t!(
-                                            "settings.storage.clear_unpinned_msg",
-                                            count = removed
-                                        )
-                                        .into_owned();
-                                        view.refresh_tab_metrics(SettingsTab::StorageBackup);
-                                        rt_bg.notify_ui(UiEvent::HistoryUpdated);
-                                        view.set_storage_feedback(msg, false, true, cx);
-                                    }
-                                    Err(err) => {
-                                        let msg = crate::t!(
-                                            "settings.storage.clear_unpinned_err",
-                                            error = err.to_string()
-                                        )
-                                        .into_owned();
-                                        view.set_storage_feedback(msg, true, true, cx);
-                                    }
-                                }
-                            });
-                        })
-                        .detach();
-                    }),
-                )),
-        )
+        .child(selectors)
+        .child(action_row)
         .when_some(
             self.storage.retention_action_status.clone(),
             |el, (msg, is_err)| {
@@ -628,6 +366,295 @@ impl SettingsView {
             },
         )
         .into_any_element()
+    }
+
+    /// Renders the three retention policy selector cells (days, item count, max item size).
+    fn render_retention_selector_row(
+        &self,
+        cfg: &AppConfig,
+        s: f32,
+        bold_weight: FontWeight,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let rt_days = Rc::clone(&self.runtime);
+        let rt_items = Rc::clone(&self.runtime);
+        let rt_mb = Rc::clone(&self.runtime);
+        let current_mb = (cfg.portable.retention.max_item_bytes / (1024 * 1024)).max(1);
+
+        let days_value = if cfg.portable.retention.max_days == 0 {
+            crate::t!("settings.storage.keep_days_never").into_owned()
+        } else {
+            crate::t!(
+                "settings.storage.keep_days_val",
+                days = cfg.portable.retention.max_days
+            )
+            .into_owned()
+        };
+        let items_value = if cfg.portable.retention.max_items == 0 {
+            crate::t!("settings.storage.max_items_unlimited").into_owned()
+        } else {
+            crate::t!(
+                "settings.storage.max_items_val",
+                items = format_thousands(cfg.portable.retention.max_items)
+            )
+            .into_owned()
+        };
+
+        div()
+            .w_full()
+            .flex()
+            .items_stretch()
+            .gap(px(spx(s, 8.0)))
+            .child(retention_selector_cell(
+                "ret-days",
+                &crate::t!("settings.storage.keep_days_label"),
+                &days_value,
+                cfg.portable.retention.max_days == 0,
+                s,
+                bold_weight,
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    this.storage.retention_action_status = None;
+                    rt_days.update_config(|c| {
+                        c.portable.retention.max_days =
+                            next_cycle(KEEP_DAYS_OPTIONS, c.portable.retention.max_days);
+                    });
+                    cx.notify();
+                }),
+            ))
+            .child(retention_selector_cell(
+                "ret-items",
+                &crate::t!("settings.storage.max_items_label"),
+                &items_value,
+                cfg.portable.retention.max_items == 0,
+                s,
+                bold_weight,
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    this.storage.retention_action_status = None;
+                    rt_items.update_config(|c| {
+                        c.portable.retention.max_items =
+                            next_cycle(MAX_ITEMS_OPTIONS, c.portable.retention.max_items);
+                    });
+                    cx.notify();
+                }),
+            ))
+            .child(retention_selector_cell(
+                "ret-mb",
+                &crate::t!("settings.storage.max_size_label"),
+                &crate::t!("settings.storage.max_size_val", mb = current_mb),
+                false,
+                s,
+                bold_weight,
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    this.storage.retention_action_status = None;
+                    rt_mb.update_config(|c| {
+                        let mb = next_cycle(
+                            MAX_MB_OPTIONS,
+                            (c.portable.retention.max_item_bytes / (1024 * 1024)).max(1),
+                        );
+                        c.portable.retention.max_item_bytes = mb * 1024 * 1024;
+                    });
+                    cx.notify();
+                }),
+            ))
+            .into_any_element()
+    }
+
+    /// Renders the prune-now retention button with its background job callback.
+    fn render_prune_now_button(
+        &self,
+        locale: Locale,
+        s: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let rt_prune = Rc::clone(&self.runtime);
+        card_action_btn(
+            "settings-prune-now",
+            &crate::t!("settings.storage.prune_now"),
+            26.0,
+            10.0,
+            9.5,
+            palette.bg_control_secondary,
+            palette.text_secondary,
+            FontWeight::MEDIUM,
+            false,
+            false,
+            s,
+            cx.listener(move |this, _, _, cx| {
+                let rt_bg = Rc::clone(&rt_prune);
+                let engine = rt_bg.engine.clone();
+                let data_dir = rt_bg.data_dir().to_path_buf();
+                let updates_dir = rt_bg.updates_dir().to_path_buf();
+                this.run_settings_background_job(
+                    cx,
+                    move || {
+                        let removed = engine.prune_retention()?;
+                        match engine.reclaim_disk_space() {
+                            Ok(outcome) if outcome.wal_checkpoint_busy => {
+                                tracing::info!(
+                                    "post-prune WAL truncation deferred due to active reader"
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "post-prune disk reclaim failed"
+                                );
+                            }
+                        }
+                        let _ =
+                            crate::runtime::prune_transient_disk_caches(&data_dir, &updates_dir);
+                        Ok::<_, cbx_model::ClipboardXError>(removed)
+                    },
+                    move |view, result, cx| match result {
+                        Ok(removed) => {
+                            view.refresh_tab_metrics(SettingsTab::StorageBackup);
+                            let msg = format_prune_feedback_message(
+                                locale,
+                                removed,
+                                view.storage.cached_total_count,
+                                view.storage.cached_usage.total_bytes(),
+                            );
+                            rt_bg.notify_ui(UiEvent::HistoryUpdated);
+                            view.set_storage_feedback(msg, false, true, cx);
+                        }
+                        Err(err) => {
+                            view.set_storage_feedback(err.to_string(), true, true, cx);
+                        }
+                    },
+                );
+            }),
+        )
+    }
+
+    /// Renders the reclaim-disk-space button with its background job callback.
+    fn render_reclaim_space_button(
+        &self,
+        locale: Locale,
+        s: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let rt_reclaim = Rc::clone(&self.runtime);
+        card_action_btn(
+            "settings-reclaim-disk-space",
+            &crate::t!("settings.storage.reclaim_space"),
+            26.0,
+            10.0,
+            9.5,
+            palette.bg_control_secondary,
+            palette.text_secondary,
+            FontWeight::MEDIUM,
+            false,
+            false,
+            s,
+            cx.listener(move |this, _, _, cx| {
+                let before_bytes = this.storage.cached_usage.total_bytes();
+                let engine = rt_reclaim.engine.clone();
+                let data_dir = rt_reclaim.data_dir().to_path_buf();
+                let updates_dir = rt_reclaim.updates_dir().to_path_buf();
+                this.run_settings_background_job(
+                    cx,
+                    move || {
+                        let reclaim_outcome = engine.reclaim_disk_space()?;
+                        let transient_reclaimed =
+                            crate::runtime::prune_transient_disk_caches(&data_dir, &updates_dir);
+                        Ok::<(cbx_model::DiskReclaimOutcome, u64), cbx_model::ClipboardXError>((
+                            reclaim_outcome,
+                            transient_reclaimed,
+                        ))
+                    },
+                    move |view, result, cx| match result {
+                        Ok((reclaim_outcome, transient_reclaimed)) => {
+                            view.refresh_tab_metrics(SettingsTab::StorageBackup);
+                            let after_bytes = view.storage.cached_usage.total_bytes();
+                            let msg = format_reclaim_feedback_message(
+                                locale,
+                                before_bytes.saturating_add(transient_reclaimed),
+                                after_bytes,
+                                reclaim_outcome.wal_checkpoint_busy,
+                            );
+                            view.set_storage_feedback(
+                                msg,
+                                reclaim_outcome.wal_checkpoint_busy,
+                                true,
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            let msg = crate::t!(
+                                "settings.storage.reclaim_err_msg",
+                                error = err.to_string()
+                            )
+                            .into_owned();
+                            view.refresh_tab_metrics(SettingsTab::StorageBackup);
+                            view.set_storage_feedback(msg, true, true, cx);
+                        }
+                    },
+                );
+            }),
+        )
+    }
+
+    /// Renders the clear-unpinned button with its async background clear callback.
+    fn render_clear_unpinned_button(
+        &self,
+        bold_weight: FontWeight,
+        s: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let rt_clear = Rc::clone(&self.runtime);
+        card_action_btn(
+            "settings-clear-unpinned",
+            &crate::t!("settings.storage.clear_unpinned_btn"),
+            26.0,
+            10.0,
+            9.5,
+            palette.accent_red_soft,
+            palette.accent_red,
+            bold_weight,
+            false,
+            false,
+            s,
+            cx.listener(move |_, _, _, cx| {
+                let rt_bg = Rc::clone(&rt_clear);
+                let engine = rt_bg.engine.clone();
+                let modal_guard = rt_bg.enter_modal_dialog();
+                cx.spawn(async move |this, cx| {
+                    let _modal_guard = modal_guard;
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { engine.clear_unprotected() })
+                        .await;
+                    let _ = this.update(cx, |view, cx| match result {
+                        Ok(removed) => {
+                            rt_bg.reconcile_paste_queue();
+                            let msg =
+                                crate::t!("settings.storage.clear_unpinned_msg", count = removed)
+                                    .into_owned();
+                            view.refresh_tab_metrics(SettingsTab::StorageBackup);
+                            rt_bg.notify_ui(UiEvent::HistoryUpdated);
+                            view.set_storage_feedback(msg, false, true, cx);
+                        }
+                        Err(err) => {
+                            let msg = crate::t!(
+                                "settings.storage.clear_unpinned_err",
+                                error = err.to_string()
+                            )
+                            .into_owned();
+                            view.set_storage_feedback(msg, true, true, cx);
+                        }
+                    });
+                })
+                .detach();
+            }),
+        )
     }
 
     fn render_pending_eviction_pool_card(
