@@ -58,14 +58,15 @@ fn zero_clippy_allows_zero_const_chunks_exact_and_high_cohesion_line_budget() {
 #[test]
 fn governance_files_brand_assets_and_forbidden_dirs_check() {
     let root = workspace_root();
-    for required in [
+    let required_docs = [
         "AGENTS.md",
         "CLAUDE.md",
         "LESSONS.md",
-        "docs/code-standards.md",
-        "docs/contributors.md",
-        "docs/subsystems/README.md",
         "docs/subsystems/platform-isolation.md",
+        "docs/subsystems/data-and-runtime.md",
+        "docs/subsystems/engineering-workflow.md",
+    ];
+    for required in required_docs.into_iter().chain([
         "assets/brand/app_icon.svg",
         "assets/brand/app_icon_256.png",
         "assets/brand/app_icon_1024.png",
@@ -74,7 +75,7 @@ fn governance_files_brand_assets_and_forbidden_dirs_check() {
         "assets/brand/tray_icon_64.png",
         "assets/brand/tray_icon_macos_template.svg",
         "assets/brand/tray_icon_macos_template_44.png",
-    ] {
+    ]) {
         assert!(
             root.join(required).is_file(),
             "required governance or brand file missing: {required}"
@@ -88,14 +89,17 @@ fn governance_files_brand_assets_and_forbidden_dirs_check() {
         "macOS release packaging must generate AppIcon.icns from assets/brand/app_icon_macos_1024.png"
     );
 
-    assert!(
-        !root.join("docs/superpowers").exists(),
-        "process draft directory docs/superpowers is strictly forbidden"
-    );
-    assert!(
-        !root.join("docs/arch-v2").exists(),
-        "internal planning directory docs/arch-v2 must not be committed"
-    );
+    for forbidden_dir in [
+        "docs/superpowers",
+        "docs/arch-v2",
+        "docs/architecture",
+        ".trae",
+    ] {
+        assert!(
+            !root.join(forbidden_dir).exists(),
+            "process or redundant directory `{forbidden_dir}` must not exist in the repository"
+        );
+    }
 }
 
 fn parse_flat_yaml_locale(raw: &str) -> BTreeMap<String, String> {

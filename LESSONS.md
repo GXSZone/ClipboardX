@@ -1,11 +1,11 @@
-<!-- reviewed-through: v0.8.23 (2026-12-21 +0800) -->
+<!-- reviewed-through: v0.8.23 (2026-12-23 +0800) -->
 # ClipboardX 实战经验教训库 (`LESSONS.md`)
 
 > 本文件记录真实踩坑沉淀的高信号规则。**改动代码前必读。**
 >
 > **运作规则**：
-> 1. 每条活跃教训须包含 **规则 → 原因 → 铁证 → `Seen`**；同一模式在不同日期命中 ≥3 次即晋升至 [docs/code-standards.md](docs/code-standards.md) 或 `crates/cbx-model/tests/architecture_axioms.rs` 机器门禁。
-> 2. 已由机器门禁强制拦截的旧规则压缩收录于下方「机器门禁速查表」，正文仅保留静态分析难以直接拦截的高频实战踩坑，控制上下文开销。
+> 1. 每条活跃教训须包含 **规则 → 原因 → 铁证 → `Seen`**；同一模式在不同日期命中 ≥3 次即晋升至 [docs/subsystems/engineering-workflow.md](docs/subsystems/engineering-workflow.md) 或 `crates/cbx-model/tests/architecture_axioms.rs` 机器门禁。
+> 2. 已由机器门禁拦截的规则归入下方速查表，正文仅保留无法静态检查的实战踩坑。
 
 ---
 
@@ -49,10 +49,13 @@
 - **铁证**：commit `0d1a0b8`、`crates/platform/cbx-platform-win/src/ffi/win32_hwnd.rs`。
 - **Seen**：1（2026-12-07）
 
-### 5. 持 GPUI `&mut App`/`&mut Context` 借用期间严禁同步调用触发 Win32 模态循环或同步 `WndProc` 的 API
-- **规则**：`SetWindowPos`、`ShowWindow`、`DoDragDrop`、同步 `SC_SIZE` 等严禁在持 GPUI `AppCell` 借用期间同步调用，须延后至 `async` 顶层或 `PostMessageW` 异步执行；跨屏浮窗须动态查目标屏 `monitor_scale_factor_at`。
-- **原因**：`WM_MOVE`/`WM_SIZE` 会同步重入 `AsyncApp::update_window`，持借用调用会报 `RefCell already borrowed` 丢布局更新或阻塞后台唤醒。
-- **铁证**：commit `e8388a8`、多屏防回归审计。
+### 5. 持 GPUI `&mut App`/`&mut Context`/`&mut Window` 借用期间严禁同步调用可重入原生 API
+- **规则**：
+  1. 持 GPUI 借用期间只做纯计算与状态写入，严禁同步调用 `SetWindowPos`、`ShowWindow`、`DoDragDrop`、同步 `SC_SIZE` 或任何会同步派发 `WM_MOVE`/`WM_SIZE`/`WM_NCCALCSIZE` 的原生 API；
+  2. 原生窗口可见性、位置、尺寸、置顶、阴影命中区变更统一经 `cx.spawn`、`window.defer` 或 `PostMessageW` 延后至异步顶层执行，并携带单调 `bounds_gen`/`focus_gen`/`geom_gen` 令牌确认请求未过期；
+  3. `render`/`window.draw` 同步路径禁止触碰原生窗口 API；跨屏浮窗须动态查目标屏 `monitor_scale_factor_at`；平台回调不得反向同步进入 GPUI（只经无锁队列 + wakeup）。
+- **原因**：`WM_MOVE`/`WM_SIZE` 会同步重入 `AsyncApp::update_window`，持借用调用会触发 `RefCell already borrowed` 丢布局更新或阻塞后台唤醒。
+- **铁证**：commit `e8388a8`、`crates/cbx-ui-shell/src/effect_main_window.rs`、`crates/cbx-ui-shell/src/workspace_render.rs`。
 - **Seen**：2（2026-12-07, 2026-12-09）
 
 ### 6. Release 必须保持 `panic = "unwind"`；设计软件格式过滤不得误杀纯选区图片

@@ -18,7 +18,18 @@ fn collect_md_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for path in sorted {
         if path.is_dir() {
             if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                && matches!(name, "target" | ".git" | "node_modules")
+                && matches!(
+                    name,
+                    "target"
+                        | ".git"
+                        | "node_modules"
+                        | "website"
+                        | "data"
+                        | ".trae"
+                        | ".cursor"
+                        | ".claude"
+                        | ".screenshots"
+                )
             {
                 continue;
             }

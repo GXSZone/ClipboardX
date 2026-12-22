@@ -1,13 +1,16 @@
 # ClipboardX 工程规范与架构宪章 (`AGENTS.md`)
 
-> 本文件为 ClipboardX 仓库的最高工程与架构契约。所有开发、重构、测试与代码审查必须严格遵守。
+> ClipboardX 仓库工程规范与架构契约。
 
-## 0. 开工必读与规范索引
+## 0. 规范索引
 
-- **改动代码前必须先读**：[LESSONS.md](LESSONS.md)（按日期计次演进的实战踩坑库；同一问题出现 ≥3 次即晋升为机器门禁）。
-- **代码规范与强验收门禁**：[docs/code-standards.md](docs/code-standards.md)（一提交一目标、故意打坏红绿验收、多 Agent worktree 防撞、Commit Body 审计留痕、Tag ≠ Release）。
-- **子系统契约文档**：[docs/subsystems/README.md](docs/subsystems/README.md)（含 [22-Crate 三层同异分离与单点排障契约](docs/subsystems/platform-isolation.md)；改子系统边界须同提交同步更新）。
-- **社区 PR 安全熔断与致谢**：[docs/contributors.md](docs/contributors.md)（Harm-First 安全预检、分级署名与人工裁决边界）。
+- **改动代码前先读**：[LESSONS.md](LESSONS.md)（机器门禁速查表与实战踩坑库；同类问题不同日期命中 ≥3 次晋升为机器门禁）。
+
+| 范围 | 对应文档 |
+| :--- | :--- |
+| `crates/platform/**`、跨端剪贴板/隐私/热键/窗口/托盘/拖拽与三端排障 | [docs/subsystems/platform-isolation.md](docs/subsystems/platform-isolation.md) |
+| `cbx-storage`、`cbx-engine`、`cbx-sync`、`cbx-ipc`、`cbx-runtime`、`cbx-daemon`、`cbx-updater`、`cbx-ocr` | [docs/subsystems/data-and-runtime.md](docs/subsystems/data-and-runtime.md) |
+| 提交验收、多 Agent 协作、发版与外部社区 PR 审查 | [docs/subsystems/engineering-workflow.md](docs/subsystems/engineering-workflow.md) |
 
 ---
 
@@ -23,7 +26,7 @@
 ```text
 crates/
 ├── cbx-model/                    # [SSOT][forbid(unsafe)] 领域模型、ThemeTokens、AppConfig、PlatformCapabilities、多屏几何、窗口角色注册表、声明式 CliSpec、事件与错误
-├── platform/                     # 三层同异分离平台子系统（保留 crates/platform/** 路径无缝对齐三端 CI）
+├── platform/                     # 三层同异分离平台子系统（保留 crates/platform/** 路径对齐三端 CI）
 │   ├── cbx-platform-shared/      # [forbid(unsafe)] 8 大正交后端 Trait + 跨端 100% 共享算法（防回环、多屏几何、热键 FSM、拖放编解码、单实例锁、隐私标记）
 │   ├── cbx-platform-win/         # [unsafe 隔离区] 共享唯一 src/ffi/ + 8 个零互调故障域单文件：{clipboard,desktop,display,drag,focus,input,system,window}.rs
 │   ├── cbx-platform-macos/       # [unsafe 隔离区] 共享唯一 src/ffi/ + 8 个零互调故障域单文件：{clipboard,desktop,display,drag,focus,input,system,window}.rs
@@ -74,6 +77,7 @@ crates/
 2. **三层同异分离与高内聚**：跨端共性算法沉入 `cbx-platform-shared`；同端共享底层 FFI 沉入唯一的 `src/ffi/`；各故障域能力物理隔离在独立单文件且禁止横向互调；源码注释统一使用简洁英文描述职责与设计意图，严禁出现过程性阶段或方案代号。
 3. **一步到位重构**：破坏式替换旧类型与旧字段，严禁保留过渡 shim、废弃别名或死代码。
 4. **务实瘦身依赖**：瘦身使用 `gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "component", "x11"] }`，D-Bus 栈（`ksni` / `zbus`）强制 `default-features = false` + `async-io`（零 `tokio`、零外部 `dbus-send` 子进程），保留 `regex` 与 `mimalloc`，严禁引入 `enigo` / `syntect` / `gpui-kit-assets` / `tracing-appender` / `reqwest` / `tokio` / `clipboard-rs` / `clipboard-win` / `arboard`。
+5. **文档边界**：仓库仅保留 `README.md`、`README.zh-CN.md`、`CHANGELOG.md`、`LICENSE-MIT`、`AGENTS.md`、`CLAUDE.md`、`LESSONS.md` 及 `docs/subsystems/` 下 3 份子系统契约；严禁提交过程草稿、一次性测试报告或冗余文档。
 
 ---
 
@@ -81,5 +85,13 @@ crates/
 
 - **工具链与 Lint**：`edition = "2024"`、`rust-version = "1.94"`；生产代码严禁 `unwrap` / `expect` / `panic` / `todo` / `unimplemented` 与任何 `#[allow(clippy::*)]`。
 - **内存与隐私安全**：全仓仅 `crates/platform/cbx-platform-{win,macos,linux}` 允许 `unsafe` 且每块必附 `// SAFETY:`，其余 19 个 Crate 强制 `#![forbid(unsafe_code)]`；密钥字节统一用 `zeroize::Zeroizing<...>`，剪贴板写回/还原用 RAII Guard；`tracing` 日志严禁输出剪贴板明文、账号、密码或窗口标题。
-- **提交前强门禁**：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo clippy -p cbx-app --bin clipboardx-daemon --no-default-features -- -D warnings`、`cargo test --workspace` 全绿；由 `crates/cbx-model/tests/architecture_axioms.rs` 自动强制校验精确 22-Crate DAG、`cbx-app/src` 仅保留 `main.rs` + `daemon_main.rs` 薄入口、同包兄弟能力文件零横向引用、`unsafe` 隔离、非平台零 `target_os`、Linux 零 `dbus-send`、全仓零 `#[allow(clippy::*)]`、禁用常量 `chunks_exact(N)`、禁止丢弃线程创建错误与 UI 关键写操作 `let _ =` 吞错、瘦身依赖、UI 零 `rusqlite`、单文件 `<= 1,500` 行高内聚上限、中英文键对称及治理文档完整性。
+- **提交前强门禁**：
+  ```powershell
+  cargo fmt --all -- --check
+  cargo check --workspace --all-targets
+  cargo clippy --workspace --all-targets -- -D warnings
+  cargo clippy -p cbx-app --bin clipboardx-daemon --no-default-features -- -D warnings
+  cargo test --workspace
+  ```
+  由 `crates/cbx-model/tests/architecture_axioms.rs` 自动校验精确 22-Crate DAG、`cbx-app/src` 仅保留 `main.rs` + `daemon_main.rs` 薄入口、同包兄弟能力文件零横向引用、`unsafe` 隔离、非平台零 `target_os`、Linux 零 `dbus-send`、全仓零 `#[allow(clippy::*)]`、禁用常量 `chunks_exact(N)`、禁止丢弃线程创建错误与 UI 关键写操作 `let _ =` 吞错、瘦身依赖、UI 零 `rusqlite`、单文件 `<= 1,500` 行高内聚上限、中英文键对称及治理文档完整性。
 - **测试组织**：单元测试内联于源码底部 `#[cfg(test)] mod tests`；集成/属性/契约测试置于各 crate 的 `tests/` 目录。
