@@ -1,0 +1,2 @@
+# Counterexample: corrupted TOML pointer must fail closed.
+version = [broken

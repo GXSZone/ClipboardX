@@ -1,0 +1,3 @@
+# Legacy retired ui_font_scale preset that migrates to ui_scale_percent = 125.
+locale = "zh-CN"
+ui_font_scale = "comfortable"

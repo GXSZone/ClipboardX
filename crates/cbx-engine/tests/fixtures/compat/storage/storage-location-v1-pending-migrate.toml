@@ -1,0 +1,13 @@
+version = 1
+custom_data_dir = "old-data"
+
+[pending_migration]
+from_dir = "old-data"
+to_dir = "new-data"
+target_is_default = false
+mode = "migrate_current"
+
+[last_notice]
+kind = "rolled_back_error"
+target_dir = "new-data"
+detail = "simulated interrupted copy"

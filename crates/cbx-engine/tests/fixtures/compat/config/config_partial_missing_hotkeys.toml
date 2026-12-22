@@ -1,0 +1,7 @@
+# Partial config written without any top-level hotkey fields; OS defaults must be restored.
+locale = "en-US"
+ui_scale_percent = 125
+
+[retention]
+max_days = 60
+max_items = 1500

@@ -1,0 +1,4 @@
+# Explicit ui_scale_percent must win over the legacy ui_font_scale preset.
+locale = "zh-CN"
+ui_font_scale = "comfortable"
+ui_scale_percent = 140

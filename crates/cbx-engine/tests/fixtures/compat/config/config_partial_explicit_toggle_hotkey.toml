@@ -1,0 +1,3 @@
+# Only toggle_hotkey is user-customized; omitted sibling hotkeys keep OS defaults.
+locale = "en-US"
+toggle_hotkey = "Ctrl+Alt+Space"

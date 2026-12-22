@@ -1,0 +1,8 @@
+{
+  "channel": "stable",
+  "manifest_signature_hex": "6687ce1238da10c6e2d2e74d04a034d2396ac6a13fb9427b778605f8c771a6d92eedbe0e10812e030b2439757d6805df1eb0e0ba18859e2762415af053c5fe08",
+  "notes": "Compatibility fixture release",
+  "published_at": "2026-12-22T00:00:00Z",
+  "schema_version": 2,
+  "version": "0.9.0"
+}

@@ -1,0 +1,3 @@
+# Counterexample: malformed TOML array must fail closed.
+locale = "en-US"
+app_blacklist = ["KeePassXC", "Bitwarden"

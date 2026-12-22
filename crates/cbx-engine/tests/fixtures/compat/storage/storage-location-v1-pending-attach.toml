@@ -1,0 +1,7 @@
+version = 1
+
+[pending_migration]
+from_dir = "active-data"
+to_dir = "interrupted-target"
+target_is_default = false
+mode = "attach_existing"

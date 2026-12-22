@@ -1,0 +1,3 @@
+# Counterexample: wrong type for a known scalar field must fail closed.
+locale = "en-US"
+ui_scale_percent = "not-a-number"

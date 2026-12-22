@@ -1,0 +1,10 @@
+# Forward-compatible config carrying unknown future keys and a custom hotkey.
+locale = "en-US"
+ui_scale_percent = 140
+toggle_hotkey = "Alt+Space"
+future_top_level_flag = true
+future_nested_table = { nested = 1 }
+
+[retention]
+max_items = 777
+future_retention_knob = "keep"

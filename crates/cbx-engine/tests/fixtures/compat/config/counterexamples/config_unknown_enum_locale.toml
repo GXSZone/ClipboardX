@@ -1,0 +1,2 @@
+# Counterexample: unknown enum variant must fail closed.
+locale = "xx-YY"

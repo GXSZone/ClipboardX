@@ -1,0 +1,16 @@
+{
+  "assets": {
+    "windows-x86_64": {
+      "sha256_hex": "70745f5cee0b713f967cd36673f1cf3279bb347a03c24ec96b1be1553e455db1",
+      "signature_hex": "f4fb7e216a0b5320c670b87c12c06f5ec8b8801e353de213617b245794472aa2f424a8300c63c1e9ae7386d3e4352cf0e51b8dadc72e6d0d09e4439ddba83b0f",
+      "size_bytes": 149,
+      "url": "http://example.invalid/download/clipboardx-windows-x86_64.zip"
+    }
+  },
+  "channel": "stable",
+  "manifest_signature_hex": "78bcac53d88481d0796d643073b0569cdcc18d8230a33086a0fb5bab57ea422a11f521383adc603e0ff648c8054ec98cde879a4963ba91b533995bbec9fbf70e",
+  "notes": "Insecure URL asset",
+  "published_at": "2026-12-22T00:00:00Z",
+  "schema_version": 2,
+  "version": "0.9.0"
+}

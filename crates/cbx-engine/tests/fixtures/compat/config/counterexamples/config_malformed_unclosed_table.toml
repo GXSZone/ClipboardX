@@ -1,0 +1,4 @@
+# Counterexample: malformed TOML table header must fail closed.
+locale = "en-US"
+[retention
+max_items = 1234

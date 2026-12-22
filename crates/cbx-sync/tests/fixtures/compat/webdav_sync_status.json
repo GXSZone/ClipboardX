@@ -1,0 +1,11 @@
+{
+  "last_attempt_at_ms": 1700000100000,
+  "last_success_at_ms": 1700000050000,
+  "pushed_events": 3,
+  "pulled_events": 2,
+  "pushed_blobs": 1,
+  "pulled_blobs": 4,
+  "last_error": "HTTP 429 Too Many Requests",
+  "rate_limited_until_ms": 1700000160000,
+  "trigger": "auto_periodic"
+}

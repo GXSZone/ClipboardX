@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "scope_hash": "d2af11f6571f9a9e9704ad664294c75171bb5a5b4e8540c17ba00985bf60aa1b",
+  "dirs_ensured": true,
+  "repo_salt_hex": "00112233445566778899aabbccddeeff",
+  "repo_epoch": 12345,
+  "key_check_verified": true,
+  "local_node_id": "0190f5c0-1111-7000-8000-000000000001",
+  "local_device_name": "Office-PC",
+  "local_latest_seq": 42,
+  "local_manifest_loaded": true,
+  "local_batches": [
+    {
+      "prev_seq": 0,
+      "max_seq": 20,
+      "rel_path": "batches/office/0-20.cxs"
+    },
+    {
+      "prev_seq": 20,
+      "max_seq": 42,
+      "rel_path": "batches/office/20-42.cxs"
+    }
+  ],
+  "known_nodes": ["peer-laptop", "peer-home"],
+  "root_manifest_synced": true,
+  "node_fingerprints": {
+    "peer-home": {
+      "etag": "\"v3\"",
+      "last_modified": "Sun, 20 Dec 2026 12:00:00 GMT",
+      "content_length": 512
+    },
+    "peer-laptop": {
+      "last_modified": "Sun, 20 Dec 2026 13:00:00 GMT",
+      "content_length": 640
+    }
+  }
+}

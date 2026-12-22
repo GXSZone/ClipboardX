@@ -1,0 +1,28 @@
+{
+  "assets": {
+    "linux-x86_64": {
+      "sha256_hex": "88bceaf5930ee974d7f98071eb66cf7b760af0167490534b1b3cd7adfc22e37c",
+      "signature_hex": "0ee8998015b0541e3648168761b4d8cd9886870fde928bab2042d6ea40d7ca4ed10fa169839637b8b6fd12d1b84270af65d3859523795fe905fc283a998d0d0d",
+      "size_bytes": 24,
+      "url": "https://example.invalid/download/clipboardx-linux-x86_64.AppImage"
+    },
+    "linux-x86_64-tarball": {
+      "sha256_hex": "f3078a4acd202067b1a0521e323cb10f6967fde1c60fba6c0decb1d4115c2994",
+      "signature_hex": "06cd7756b8668a944652335ea18d9229d022d1a4d23f78030377794bb49576470f31662b05f012e9b4352085e5ead0f47ff8557352e9ae9238a3a271cd431a06",
+      "size_bytes": 147,
+      "url": "https://example.invalid/download/clipboardx-linux-x86_64.tar.gz"
+    },
+    "windows-x86_64": {
+      "sha256_hex": "70745f5cee0b713f967cd36673f1cf3279bb347a03c24ec96b1be1553e455db1",
+      "signature_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "size_bytes": 149,
+      "url": "https://example.invalid/download/clipboardx-windows-x86_64.zip"
+    }
+  },
+  "channel": "stable",
+  "manifest_signature_hex": "6687ce1238da10c6e2d2e74d04a034d2396ac6a13fb9427b778605f8c771a6d92eedbe0e10812e030b2439757d6805df1eb0e0ba18859e2762415af053c5fe08",
+  "notes": "Compatibility fixture release",
+  "published_at": "2026-12-22T00:00:00Z",
+  "schema_version": 2,
+  "version": "0.9.0"
+}

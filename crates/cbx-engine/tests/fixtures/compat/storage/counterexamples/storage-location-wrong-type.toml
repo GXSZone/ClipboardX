@@ -1,0 +1,2 @@
+# Counterexample: wrong field type must fail closed.
+version = "one"

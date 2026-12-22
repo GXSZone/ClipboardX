@@ -1,0 +1,6 @@
+# Counterexample: wrong type inside a table must fail closed.
+locale = "en-US"
+
+[retention]
+max_days = 30
+max_items = "many"

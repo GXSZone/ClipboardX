@@ -210,6 +210,41 @@ CREATE INDEX IF NOT EXISTS idx_vault_updated ON vault_entries(updated_at DESC);
 INSERT OR REPLACE INTO vault_meta(key, value) VALUES ('version', '1');
 "#;
 
+fn reject_future_meta_version(
+    conn: &Connection,
+    meta_table: &str,
+    max_supported: u32,
+    label: &str,
+) -> Result<(), StorageError> {
+    if !table_exists(conn, meta_table)? {
+        return Ok(());
+    }
+    let raw: Option<String> = conn
+        .query_row(
+            &format!("SELECT value FROM {meta_table} WHERE key = 'version'"),
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| {
+            StorageError::database(format!("read {label} {meta_table} version failed: {err}"))
+        })?;
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let parsed = raw.trim().parse::<u32>().map_err(|_| {
+        StorageError::database(format!(
+            "corrupt {label} {meta_table} version {raw:?}: expected unsigned integer"
+        ))
+    })?;
+    if parsed > max_supported {
+        return Err(StorageError::database(format!(
+            "unsupported {label} schema version {parsed}: newer than supported v{max_supported}"
+        )));
+    }
+    Ok(())
+}
+
 fn table_exists(conn: &Connection, table_name: &str) -> Result<bool, StorageError> {
     let exists: i64 = conn
         .query_row(
@@ -226,6 +261,7 @@ pub fn migrate_history_db(
     conn: &Connection,
     blobs: &dyn BlobStorePort,
 ) -> Result<(), StorageError> {
+    reject_future_meta_version(conn, "schema_meta", 4, "history")?;
     if !table_exists(conn, "clip_items")? {
         conn.execute_batch(HISTORY_SCHEMA_V4_FRESH).map_err(|err| {
             StorageError::database(format!("history schema v4 init failed: {err}"))
@@ -1069,6 +1105,7 @@ fn ensure_index_definition(
 
 /// Applies idempotent schema migrations for `vault.db` (v1 -> v2).
 pub fn migrate_vault_db(conn: &Connection) -> Result<(), StorageError> {
+    reject_future_meta_version(conn, "vault_meta", 2, "vault")?;
     conn.execute_batch(VAULT_SCHEMA_V1)
         .map_err(|err| StorageError::database(format!("vault migration v1 failed: {err}")))?;
     migrate_vault_v2(conn)
