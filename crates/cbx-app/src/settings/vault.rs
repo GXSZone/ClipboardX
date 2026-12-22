@@ -21,6 +21,12 @@ use super::shared::{
 
 const VAULT_TIMEOUT_OPTIONS: &[u32] = &[5, 10, 15, 30, 60];
 
+/// Segmented unlock-policy items paired with the explanatory subtitle.
+struct VaultPolicySegments {
+    policy_sub: String,
+    items: Vec<(String, bool, SegmentClickHandler)>,
+}
+
 impl SettingsView {
     pub(super) fn submit_vault_passphrase_change(
         &mut self,
@@ -109,7 +115,88 @@ impl SettingsView {
     ) -> AnyElement {
         let s = cfg.ui_scale_factor();
         let bold = ui_weight_bold();
+        let has_envelope = self.runtime.render_snapshot().vault_has_passphrase;
+        let status_card = self.render_vault_status_card(cfg, palette, cx);
+        let policy = self.build_vault_policy_segments(cfg, cx);
+        let pol_spec = SegmentedTrackSpec {
+            pill_pad_y: 3.0,
+            pill_pad_x: 7.0,
+            ..SegmentedTrackSpec::settings_compact(s)
+        };
 
+        let unlock_policy_card = bento_horizontal_card(
+            &crate::t!("settings.vault_privacy.unlock_strategy_label"),
+            None,
+            Some(&policy.policy_sub),
+            segmented_track_bar("vault-policy-seg", pol_spec, bold, policy.items, palette),
+            11.0,
+            13.0,
+            12.0,
+            s,
+            palette,
+        );
+
+        let restore_card = self.config_switch_card(
+            "toggle-restore-after-fill",
+            &crate::t!("settings.vault_privacy.restore_clipboard"),
+            &crate::t!("settings.vault_privacy.restore_clipboard_sub"),
+            cfg.portable.restore_clipboard_after_autofill,
+            false,
+            s,
+            palette,
+            cx,
+            |c| {
+                c.portable.restore_clipboard_after_autofill =
+                    !c.portable.restore_clipboard_after_autofill
+            },
+        );
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(spx(s, 10.0)))
+            .child(status_card)
+            .when(self.vault.pass_changing, |el| {
+                el.child(self.render_passphrase_form(has_envelope, s, bold, palette, cx))
+            })
+            .when_some(self.vault.pass_status.clone(), |el, (msg, ok)| {
+                let (bg, fg) = if ok {
+                    (palette.accent_green_soft, palette.accent_green_ink)
+                } else {
+                    (palette.accent_red_soft, palette.accent_red)
+                };
+                el.child(status_banner(msg, bg, fg, s, false))
+            })
+            .child(sec_head(
+                &crate::t!("settings.vault_privacy.section_unlock_head"),
+                None,
+                s,
+                palette,
+            ))
+            .child(unlock_policy_card)
+            .when(
+                cfg.local.vault_unlock_policy == VaultUnlockPolicy::PromptWithTimeout,
+                |el| el.child(self.render_vault_timeout_subcard(cfg, s, bold, palette, cx)),
+            )
+            .child(sec_head(
+                &crate::t!("settings.vault_privacy.section_autofill_head"),
+                None,
+                s,
+                palette,
+            ))
+            .child(restore_card)
+            .into_any_element()
+    }
+
+    /// Renders the top vault lock-status card with passphrase toggle and lock-now actions.
+    fn render_vault_status_card(
+        &self,
+        cfg: &AppConfig,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let s = cfg.ui_scale_factor();
         let snap = self.runtime.render_snapshot();
         let unlocked = snap.vault_unlocked;
         let has_envelope = snap.vault_has_passphrase;
@@ -138,7 +225,7 @@ impl SettingsView {
         };
 
         let rt_lock = Rc::clone(&self.runtime);
-        let status_card = div()
+        div()
             .w_full()
             .min_h(px(spx(s, 54.0)))
             .rounded(px(spx(s, LayoutSpec::SETTINGS_CARD_RADIUS)))
@@ -228,8 +315,15 @@ impl SettingsView {
                         }),
                     )),
             )
-            .into_any_element();
+            .into_any_element()
+    }
 
+    /// Builds the unlock-policy segmented control items and supporting subtitle.
+    fn build_vault_policy_segments(
+        &self,
+        cfg: &AppConfig,
+        cx: &mut Context<'_, Self>,
+    ) -> VaultPolicySegments {
         let secret_store_state = self.cached_capabilities.secret_store_state();
         let supports_trusted = secret_store_state.is_supported();
         let policy_sub = secret_store_state
@@ -244,12 +338,7 @@ impl SettingsView {
             Locale::EnUs => format!("{}m Timeout", cfg.local.vault_timeout_minutes),
         };
         let rt_pol = Rc::clone(&self.runtime);
-        let pol_spec = SegmentedTrackSpec {
-            pill_pad_y: 3.0,
-            pill_pad_x: 7.0,
-            ..SegmentedTrackSpec::settings_compact(s)
-        };
-        let pol_items: Vec<(String, bool, SegmentClickHandler)> = vec![
+        let items: Vec<(String, bool, SegmentClickHandler)> = vec![
             (
                 crate::t!("settings.vault_privacy.policy_trusted_short").into_owned(),
                 supports_trusted
@@ -373,89 +462,35 @@ impl SettingsView {
                 })),
             ),
         ];
+        VaultPolicySegments { policy_sub, items }
+    }
 
-        let unlock_policy_card = bento_horizontal_card(
-            &crate::t!("settings.vault_privacy.unlock_strategy_label"),
-            None,
-            Some(&policy_sub),
-            segmented_track_bar("vault-policy-seg", pol_spec, bold, pol_items, palette),
-            11.0,
-            13.0,
-            12.0,
-            s,
-            palette,
-        );
-
-        let restore_card = self.config_switch_card(
-            "toggle-restore-after-fill",
-            &crate::t!("settings.vault_privacy.restore_clipboard"),
-            &crate::t!("settings.vault_privacy.restore_clipboard_sub"),
-            cfg.portable.restore_clipboard_after_autofill,
-            false,
-            s,
-            palette,
-            cx,
-            |c| {
-                c.portable.restore_clipboard_after_autofill =
-                    !c.portable.restore_clipboard_after_autofill
-            },
-        );
-
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(spx(s, 10.0)))
-            .child(status_card)
-            .when(self.vault.pass_changing, |el| {
-                el.child(self.render_passphrase_form(has_envelope, s, bold, palette, cx))
-            })
-            .when_some(self.vault.pass_status.clone(), |el, (msg, ok)| {
-                let (bg, fg) = if ok {
-                    (palette.accent_green_soft, palette.accent_green_ink)
-                } else {
-                    (palette.accent_red_soft, palette.accent_red)
-                };
-                el.child(status_banner(msg, bg, fg, s, false))
-            })
-            .child(sec_head(
-                &crate::t!("settings.vault_privacy.section_unlock_head"),
-                None,
-                s,
+    /// Renders the idle-timeout minute selector subcard under the unlock policy card.
+    fn render_vault_timeout_subcard(
+        &self,
+        cfg: &AppConfig,
+        s: f32,
+        bold: FontWeight,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        bento_subcard(6.0, 10.0, 0.0, LayoutSpec::SETTINGS_CARD_RADIUS, s, palette)
+            .child(self.config_enum_segmented(
+                "vault-timeout-mins-seg",
+                SegmentedTrackSpec::settings_full_width(s),
+                bold,
                 palette,
+                cfg.local.vault_timeout_minutes,
+                VAULT_TIMEOUT_OPTIONS.iter().copied().map(|mins| {
+                    let lbl = match cfg.portable.locale {
+                        Locale::ZhCn => format!("{mins} 分钟"),
+                        Locale::EnUs => format!("{mins} min"),
+                    };
+                    (lbl, mins)
+                }),
+                |c, mins| c.local.vault_timeout_minutes = mins,
+                cx,
             ))
-            .child(unlock_policy_card)
-            .when(
-                cfg.local.vault_unlock_policy == VaultUnlockPolicy::PromptWithTimeout,
-                |el| {
-                    el.child(
-                        bento_subcard(6.0, 10.0, 0.0, LayoutSpec::SETTINGS_CARD_RADIUS, s, palette)
-                            .child(self.config_enum_segmented(
-                                "vault-timeout-mins-seg",
-                                SegmentedTrackSpec::settings_full_width(s),
-                                bold,
-                                palette,
-                                cfg.local.vault_timeout_minutes,
-                                VAULT_TIMEOUT_OPTIONS.iter().copied().map(|mins| {
-                                    let lbl = match cfg.portable.locale {
-                                        Locale::ZhCn => format!("{mins} 分钟"),
-                                        Locale::EnUs => format!("{mins} min"),
-                                    };
-                                    (lbl, mins)
-                                }),
-                                |c, mins| c.local.vault_timeout_minutes = mins,
-                                cx,
-                            )),
-                    )
-                },
-            )
-            .child(sec_head(
-                &crate::t!("settings.vault_privacy.section_autofill_head"),
-                None,
-                s,
-                palette,
-            ))
-            .child(restore_card)
             .into_any_element()
     }
 
