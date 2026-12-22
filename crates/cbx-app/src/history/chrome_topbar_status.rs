@@ -1,0 +1,361 @@
+//! Top-bar left status cluster rendering for [`HistoryPanel`]: vault account status and
+//! new-account actions, the listening/pause pill, the WebDAV sync pill and the active-group chip.
+//!
+//! Moved verbatim from `history/chrome.rs`; behavior is unchanged.
+
+use cbx_model::{DsRadius, DsType};
+use cbx_ui_primitives::{
+    AppIcon, KitIcon, app_icon, kit_icon, reset_blind_drag_click_guard, spx,
+    was_blind_drag_consumed,
+};
+use gpui_kit::prelude::*;
+use gpui_kit::{AnyElement, Context, FontWeight, MouseButton, div, px};
+
+use crate::focus_driver::focus_text_input;
+use crate::history::topbar_tooltips::{TopbarTooltipSpec, attach_topbar_tooltip};
+use crate::runtime::services::WebDavSyncUiSnapshot;
+
+use super::HistoryPanel;
+use super::PanelChromeCtx;
+
+impl HistoryPanel {
+    pub(in crate::history) fn render_top_left_status(
+        &self,
+        ctx: &PanelChromeCtx<'_>,
+        sync_ui: &WebDavSyncUiSnapshot,
+        sync_has_error: bool,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        if ctx.is_accounts {
+            self.render_accounts_status_cluster(ctx, cx)
+        } else {
+            self.render_history_status_cluster(ctx, sync_ui, sync_has_error, cx)
+        }
+    }
+
+    fn render_accounts_status_cluster(
+        &self,
+        ctx: &PanelChromeCtx<'_>,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let palette = ctx.palette;
+        let ui_scale = ctx.ui_scale;
+        let vault_unlocked = ctx.vault_unlocked;
+
+        let (dot_bg, status_fg, status_text) = if vault_unlocked {
+            (
+                palette.accent_green,
+                palette.accent_green_ink,
+                crate::t!("vault.status_unlocked").to_string(),
+            )
+        } else {
+            (
+                palette.accent_amber,
+                palette.accent_amber_ink,
+                crate::t!("vault.status_locked_pill").to_string(),
+            )
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(spx(ui_scale, 8.0)))
+            .min_w_0()
+            .child(
+                div()
+                    .id("topbar-vault-status-pill")
+                    .when(vault_unlocked, |d| d.cursor_pointer())
+                    .flex()
+                    .items_center()
+                    .gap(px(spx(ui_scale, 5.0)))
+                    .flex_shrink_0()
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                        reset_blind_drag_click_guard();
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if vault_unlocked && !was_blind_drag_consumed() {
+                            this.lock_vault_now(window, cx);
+                        }
+                    }))
+                    .child(div().size(px(spx(ui_scale, 6.0))).rounded_full().bg(dot_bg))
+                    .child(
+                        div()
+                            .text_size(px(spx(ui_scale, DsType::CAPTION_PX)))
+                            .line_height(px(spx(ui_scale, DsType::CAPTION_LH)))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(status_fg)
+                            .child(status_text),
+                    ),
+            )
+            .child(
+                div()
+                    .id("btn-new-account")
+                    .cursor_pointer()
+                    .h(px(spx(ui_scale, 22.0)))
+                    .px(px(spx(ui_scale, 8.0)))
+                    .rounded(px(spx(ui_scale, DsRadius::PILL)))
+                    .bg(palette.accent_blue)
+                    .hover(|s| s.opacity(0.92))
+                    .flex()
+                    .items_center()
+                    .gap(px(spx(ui_scale, 4.0)))
+                    .flex_shrink_0()
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                        reset_blind_drag_click_guard();
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if !was_blind_drag_consumed() {
+                            if this.runtime.render_snapshot().vault_unlocked {
+                                this.vault_ui.open_new(window, cx);
+                                cx.notify();
+                            } else {
+                                focus_text_input(&this.vault_ui.passphrase_input, None, window, cx);
+                            }
+                        }
+                    }))
+                    .child(app_icon(
+                        AppIcon::Plus,
+                        spx(ui_scale, 11.0),
+                        palette.accent_on_primary,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(spx(ui_scale, DsType::CAPTION_PX)))
+                            .line_height(px(spx(ui_scale, DsType::CAPTION_LH)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.accent_on_primary)
+                            .child(crate::t!("topbar.new_account").to_string()),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_history_status_cluster(
+        &self,
+        ctx: &PanelChromeCtx<'_>,
+        sync_ui: &WebDavSyncUiSnapshot,
+        sync_has_error: bool,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let palette = ctx.palette;
+        let ui_scale = ctx.ui_scale;
+        let is_paused = ctx.is_paused;
+        let dot_bg = if is_paused {
+            palette.accent_amber
+        } else {
+            palette.accent_green
+        };
+        let status_text = if is_paused {
+            crate::t!("footer.paused").to_string()
+        } else {
+            crate::t!("topbar.listening_active").to_string()
+        };
+        let active_group_name = self
+            .active_group
+            .and_then(|gid| self.groups.iter().find(|g| g.id == gid))
+            .map(|g| g.name.clone());
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(spx(ui_scale, 8.0)))
+            .min_w_0()
+            .child(
+                div()
+                    .id("topbar-listening-status-pill")
+                    .debug_selector(|| "topbar-listening-status-pill".to_owned())
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(spx(ui_scale, 5.0)))
+                    .flex_shrink_0()
+                    .hover(|s| s.opacity(0.82))
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                        reset_blind_drag_click_guard();
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !was_blind_drag_consumed() {
+                            let _ = this.runtime.toggle_pause();
+                            cx.notify();
+                        }
+                    }))
+                    .child(div().size(px(spx(ui_scale, 6.0))).rounded_full().bg(dot_bg))
+                    .child(
+                        div()
+                            .text_size(px(spx(ui_scale, DsType::CAPTION_PX)))
+                            .line_height(px(spx(ui_scale, DsType::CAPTION_LH)))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(if is_paused {
+                                palette.accent_amber_ink
+                            } else {
+                                palette.text_placeholder
+                            })
+                            .child(status_text),
+                    ),
+            )
+            .when(sync_ui.enabled_and_configured, |row| {
+                row.child(self.webdav_sync_chip(ctx, sync_ui, sync_has_error, cx))
+            })
+            .when_some(active_group_name, |row, gname| {
+                row.child(self.active_group_chip(ctx, gname, cx))
+            })
+            .into_any_element()
+    }
+
+    fn webdav_sync_chip(
+        &self,
+        ctx: &PanelChromeCtx<'_>,
+        sync_ui: &WebDavSyncUiSnapshot,
+        sync_has_error: bool,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let palette = ctx.palette;
+        let ui_scale = ctx.ui_scale;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let is_rate_limited = sync_ui
+            .last_status
+            .as_ref()
+            .and_then(|s| s.rate_limited_until_ms)
+            .is_some_and(|until| until > now_ms);
+        let (fg_color, dot_opt, label_text) = if sync_ui.is_syncing {
+            (
+                palette.accent_blue_ink,
+                None,
+                crate::t!("sync.topbar_syncing").into_owned(),
+            )
+        } else if is_rate_limited {
+            (
+                palette.accent_amber_ink,
+                Some(palette.accent_amber),
+                crate::t!("sync.topbar_rate_limited").into_owned(),
+            )
+        } else if sync_has_error {
+            (
+                palette.accent_red,
+                Some(palette.accent_red),
+                crate::t!("sync.topbar_error").into_owned(),
+            )
+        } else if sync_ui.last_status.is_some() {
+            (
+                palette.text_placeholder,
+                None,
+                crate::t!("sync.topbar_synced").into_owned(),
+            )
+        } else {
+            (
+                palette.text_placeholder,
+                None,
+                crate::t!("sync.topbar_ready").into_owned(),
+            )
+        };
+        let tooltip_label = if sync_ui.is_syncing {
+            crate::t!("sync.topbar_tooltip_syncing").into_owned()
+        } else if let Some(ref rec) = sync_ui.last_status {
+            let (summary, _) = crate::settings::format_last_sync_summary(rec);
+            format!(
+                "{summary} · {}",
+                crate::t!("sync.topbar_tooltip_click_hint")
+            )
+        } else {
+            crate::t!("sync.topbar_tooltip_idle").into_owned()
+        };
+        let pill = div()
+            .id("topbar-webdav-sync-pill")
+            .debug_selector(|| "topbar-webdav-sync-pill".to_owned())
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(spx(ui_scale, 4.0)))
+            .flex_shrink_0()
+            .px(px(spx(ui_scale, 4.0)))
+            .py(px(spx(ui_scale, 2.0)))
+            .rounded(px(spx(ui_scale, DsRadius::MICRO_BTN)))
+            .hover(|s| s.bg(palette.bg_recessed))
+            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                reset_blind_drag_click_guard();
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                if !was_blind_drag_consumed() {
+                    let _ = this.runtime.trigger_manual_webdav_sync(true);
+                    cx.notify();
+                }
+            }))
+            .when_some(dot_opt, |el, dot_color| {
+                el.child(
+                    div()
+                        .size(px(spx(ui_scale, 5.0)))
+                        .rounded_full()
+                        .bg(dot_color),
+                )
+            })
+            .when(dot_opt.is_none(), |el| {
+                el.child(kit_icon(KitIcon::RefreshCw, spx(ui_scale, 10.5), fg_color))
+            })
+            .child(
+                div()
+                    .text_size(px(spx(ui_scale, DsType::CAPTION_PX)))
+                    .line_height(px(spx(ui_scale, DsType::CAPTION_LH)))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(fg_color)
+                    .child(label_text),
+            );
+        attach_topbar_tooltip(
+            pill,
+            TopbarTooltipSpec {
+                label: tooltip_label,
+                shortcut: None,
+            },
+            ui_scale,
+            palette,
+        )
+        .into_any_element()
+    }
+
+    fn active_group_chip(
+        &self,
+        ctx: &PanelChromeCtx<'_>,
+        gname: String,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let palette = ctx.palette;
+        let ui_scale = ctx.ui_scale;
+        div()
+            .id("topbar-active-group-chip")
+            .cursor_pointer()
+            .h(px(spx(ui_scale, 18.0)))
+            .px(px(spx(ui_scale, 6.0)))
+            .rounded(px(spx(ui_scale, DsRadius::MICRO_BTN)))
+            .bg(palette.accent_blue_soft)
+            .hover(|s| s.opacity(0.85))
+            .flex()
+            .items_center()
+            .gap(px(spx(ui_scale, 4.0)))
+            .max_w(px(spx(ui_scale, 120.0)))
+            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                reset_blind_drag_click_guard();
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                if !was_blind_drag_consumed() {
+                    this.toggle_group_popover(window, cx);
+                }
+            }))
+            .child(kit_icon(
+                KitIcon::Folder,
+                spx(ui_scale, 10.0),
+                palette.accent_blue_ink,
+            ))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(spx(ui_scale, DsType::MICRO_PX)))
+                    .line_height(px(spx(ui_scale, DsType::MICRO_LH)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.accent_blue_ink)
+                    .child(gname),
+            )
+            .into_any_element()
+    }
+}
