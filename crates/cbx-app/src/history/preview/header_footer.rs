@@ -443,6 +443,90 @@ fn render_text_top_utility_chips(
     )
 }
 
+fn render_files_top_utility_chip(
+    _item: &ClipItem,
+    prep: &PreparedPreview,
+    props: &PreviewRenderProps<'_>,
+    palette: &ThemePalette,
+    callbacks: &PreviewCallbacks,
+) -> Option<AnyElement> {
+    let ui_scale = props.ui_scale;
+    let copied_badge = props.copied_badge;
+
+    let paths: Vec<String> = prep.file_entries.iter().map(|(p, _)| p.clone()).collect();
+    if paths.is_empty() {
+        None
+    } else {
+        let cb = Rc::clone(&callbacks.on_copy_snippet);
+        let joined = format_file_paths_for_copy(&paths);
+        let show_copied = copied_badge == Some("top-files-copy-paths");
+        let label = if show_copied {
+            format!("{} ✓", crate::t!("preview.copied"))
+        } else {
+            crate::t!("preview.copy_paths").to_string()
+        };
+        Some(render_top_utility_chip(
+            "top-files-copy-paths",
+            label,
+            show_copied,
+            ui_scale,
+            palette,
+            move |cx| {
+                cb(
+                    SharedString::from("top-files-copy-paths"),
+                    joined.clone(),
+                    cx,
+                )
+            },
+        ))
+    }
+}
+
+fn top_jump_timeline_chip(
+    item: &ClipItem,
+    props: &PreviewRenderProps<'_>,
+    palette: &ThemePalette,
+    callbacks: &PreviewCallbacks,
+) -> Option<AnyElement> {
+    let summary = &item.summary;
+    let ui_scale = props.ui_scale;
+    props.show_jump_to_timeline.then(|| {
+        let jump_cb = Rc::clone(&callbacks.on_jump_to_timeline);
+        let jump_id = summary.id;
+        div()
+            .id("top-jump-timeline-chip")
+            .debug_selector(|| "top-jump-timeline-chip".to_owned())
+            .cursor_pointer()
+            .px(px(spx(ui_scale, 7.5)))
+            .py(px(spx(ui_scale, 3.0)))
+            .rounded(px(spx(ui_scale, 6.0)))
+            .bg(palette.accent_blue_soft)
+            .hover(|s| s.opacity(0.86))
+            .flex()
+            .items_center()
+            .gap(px(spx(ui_scale, 3.5)))
+            .text_size(px(spx(ui_scale, 10.0)))
+            .line_height(px(spx(ui_scale, 14.0)))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette.accent_blue)
+            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                reset_blind_drag_click_guard();
+            })
+            .on_click(move |_, win, cx| {
+                if !was_blind_drag_consumed() {
+                    jump_cb(jump_id, win, cx);
+                }
+            })
+            .child(app_icon(
+                AppIcon::Clock,
+                spx(ui_scale, 10.5),
+                palette.accent_blue,
+            ))
+            .child(crate::t!("preview.jump_to_timeline").to_string())
+            .into_any_element()
+    })
+}
+
 /// Renders the lightweight top metadata strip of the right preview island.
 pub(super) fn render_clean_top_meta(
     item: &ClipItem,
@@ -453,7 +537,6 @@ pub(super) fn render_clean_top_meta(
 ) -> AnyElement {
     let ui_scale = props.ui_scale;
     let group_name = props.group_name;
-    let copied_badge = props.copied_badge;
     let summary = &item.summary;
     let source = summary.source_app_name.as_deref().unwrap_or("System");
     let alias_trimmed = summary.alias.trim();
@@ -527,73 +610,10 @@ pub(super) fn render_clean_top_meta(
         ClipKind::Text | ClipKind::RichText => {
             render_text_top_utility_chips(item, prep, props, palette, callbacks)
         }
-        ClipKind::Files => {
-            let paths: Vec<String> = prep.file_entries.iter().map(|(p, _)| p.clone()).collect();
-            if paths.is_empty() {
-                None
-            } else {
-                let cb = Rc::clone(&callbacks.on_copy_snippet);
-                let joined = format_file_paths_for_copy(&paths);
-                let show_copied = copied_badge == Some("top-files-copy-paths");
-                let label = if show_copied {
-                    format!("{} ✓", crate::t!("preview.copied"))
-                } else {
-                    crate::t!("preview.copy_paths").to_string()
-                };
-                Some(render_top_utility_chip(
-                    "top-files-copy-paths",
-                    label,
-                    show_copied,
-                    ui_scale,
-                    palette,
-                    move |cx| {
-                        cb(
-                            SharedString::from("top-files-copy-paths"),
-                            joined.clone(),
-                            cx,
-                        )
-                    },
-                ))
-            }
-        }
+        ClipKind::Files => render_files_top_utility_chip(item, prep, props, palette, callbacks),
     };
 
-    let jump_timeline_chip: Option<AnyElement> = props.show_jump_to_timeline.then(|| {
-        let jump_cb = Rc::clone(&callbacks.on_jump_to_timeline);
-        let jump_id = summary.id;
-        div()
-            .id("top-jump-timeline-chip")
-            .debug_selector(|| "top-jump-timeline-chip".to_owned())
-            .cursor_pointer()
-            .px(px(spx(ui_scale, 7.5)))
-            .py(px(spx(ui_scale, 3.0)))
-            .rounded(px(spx(ui_scale, 6.0)))
-            .bg(palette.accent_blue_soft)
-            .hover(|s| s.opacity(0.86))
-            .flex()
-            .items_center()
-            .gap(px(spx(ui_scale, 3.5)))
-            .text_size(px(spx(ui_scale, 10.0)))
-            .line_height(px(spx(ui_scale, 14.0)))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(palette.accent_blue)
-            .on_mouse_down(MouseButton::Left, |_, _, _| {
-                reset_blind_drag_click_guard();
-            })
-            .on_click(move |_, win, cx| {
-                if !was_blind_drag_consumed() {
-                    jump_cb(jump_id, win, cx);
-                }
-            })
-            .child(app_icon(
-                AppIcon::Clock,
-                spx(ui_scale, 10.5),
-                palette.accent_blue,
-            ))
-            .child(crate::t!("preview.jump_to_timeline").to_string())
-            .into_any_element()
-    });
-
+    let jump_timeline_chip = top_jump_timeline_chip(item, props, palette, callbacks);
     let right_chips: Option<AnyElement> = match (jump_timeline_chip, utility_chip) {
         (Some(jump_chip), Some(util_chip)) => Some(
             div()
