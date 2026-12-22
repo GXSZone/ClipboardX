@@ -562,30 +562,8 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     };
 
-    let worker_args = daemon::parse_ui_worker_args(&cli_args);
-    if worker_args.is_ui_worker {
-        return run_ephemeral_ui_worker(worker_args);
-    }
-    if daemon::has_flag(&cli_args, daemon::CHECK_UPDATE_ONCE_CLI_FLAG) {
-        return run_check_update_once();
-    }
-    if daemon::has_flag(&cli_args, daemon::SYNC_WEBDAV_ONCE_CLI_FLAG) {
-        return run_sync_webdav_once(&cli_args);
-    }
-    if daemon::has_flag(&cli_args, daemon::INSTALL_GNOME_EXTENSION_CLI_FLAG) {
-        return launch::run_install_companion_bridge_cli();
-    }
-
-    let smoke_cfg = parse_smoke_launch_config(
-        &cli_args,
-        std::env::var("CLIPBOARDX_SMOKE_TEST").ok().as_deref(),
-        std::env::var("CLIPBOARDX_DATA_DIR").ok().as_deref(),
-    );
-    if daemon::is_daemon_smoke_requested(&cli_args) {
-        return launch::run_daemon_smoke_test(smoke_cfg.data_dir);
-    }
-    if smoke_cfg.enabled {
-        return run_smoke_test(smoke_cfg.data_dir);
+    if let Some(exit_code) = dispatch_early_cli_modes(&cli_args) {
+        return exit_code;
     }
 
     let helper_log_guard = if should_preinit_logging_for_cli(&cli_args) {
@@ -759,6 +737,36 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+/// Dispatches early CLI modes (UI worker, one-shot updater/sync, companion bridge, smoke tests).
+fn dispatch_early_cli_modes(cli_args: &[String]) -> Option<ExitCode> {
+    let worker_args = daemon::parse_ui_worker_args(cli_args);
+    if worker_args.is_ui_worker {
+        return Some(run_ephemeral_ui_worker(worker_args));
+    }
+    if daemon::has_flag(cli_args, daemon::CHECK_UPDATE_ONCE_CLI_FLAG) {
+        return Some(run_check_update_once());
+    }
+    if daemon::has_flag(cli_args, daemon::SYNC_WEBDAV_ONCE_CLI_FLAG) {
+        return Some(run_sync_webdav_once(cli_args));
+    }
+    if daemon::has_flag(cli_args, daemon::INSTALL_GNOME_EXTENSION_CLI_FLAG) {
+        return Some(launch::run_install_companion_bridge_cli());
+    }
+
+    let smoke_cfg = parse_smoke_launch_config(
+        cli_args,
+        std::env::var("CLIPBOARDX_SMOKE_TEST").ok().as_deref(),
+        std::env::var("CLIPBOARDX_DATA_DIR").ok().as_deref(),
+    );
+    if daemon::is_daemon_smoke_requested(cli_args) {
+        return Some(launch::run_daemon_smoke_test(smoke_cfg.data_dir));
+    }
+    if smoke_cfg.enabled {
+        return Some(run_smoke_test(smoke_cfg.data_dir));
+    }
+    None
 }
 
 #[cfg(test)]
