@@ -680,65 +680,68 @@ pub(crate) fn build_context_menu_with_source(
                 clean_source,
             }
         }
-        RowEntry::Vault(entry) => BuiltContextMenu {
-            base_width: VAULT_CONTEXT_MENU_WIDTH,
-            clean_source: None,
-            sections: vec![
-                ContextMenuSection::Header(crate::t!("context_menu.vault_header").to_string()),
-                ContextMenuSection::Item(Box::new(ContextMenuItem::new(
-                    "ctx-v-autofill",
-                    ContextMenuIcon::App(AppIcon::Bolt),
-                    crate::t!("context_menu.autofill").to_string(),
-                    Some(action_badge(ShortcutAction::PasteOrAutofill)),
-                    false,
-                    ContextMenuItemStyle::PrimaryDefault,
-                    ContextMenuAction::VaultAutofill {
-                        id: entry.id,
-                        action: AutofillAction::FullSequence,
-                    },
-                ))),
-                ContextMenuSection::Item(Box::new(ContextMenuItem::standard(
-                    "ctx-v-user",
-                    ContextMenuIcon::Kit(KitIcon::User),
-                    crate::t!("context_menu.paste_user").to_string(),
-                    Some(action_badge(ShortcutAction::PasteVaultUsername)),
-                    ContextMenuAction::VaultAutofill {
-                        id: entry.id,
-                        action: AutofillAction::UsernameOnly,
-                    },
-                ))),
-                ContextMenuSection::Item(Box::new(ContextMenuItem::standard(
-                    "ctx-v-pass",
-                    ContextMenuIcon::App(AppIcon::Key),
-                    crate::t!("context_menu.paste_pass").to_string(),
-                    Some(action_badge(ShortcutAction::PastePlainOrPasswordOnly)),
-                    ContextMenuAction::VaultAutofill {
-                        id: entry.id,
-                        action: AutofillAction::PasswordOnly,
-                    },
-                ))),
-                ContextMenuSection::Item(Box::new(ContextMenuItem::standard(
-                    "ctx-v-edit",
-                    ContextMenuIcon::App(AppIcon::Edit),
-                    crate::t!("context_menu.edit_vault").to_string(),
-                    Some(action_badge(ShortcutAction::EditContentOrVault)),
-                    ContextMenuAction::VaultEdit(entry.clone()),
-                ))),
-                ContextMenuSection::Divider,
-                ContextMenuSection::Item(Box::new(ContextMenuItem::new(
-                    "ctx-v-del",
-                    ContextMenuIcon::Kit(KitIcon::Trash),
-                    crate::t!("context_menu.delete_vault").to_string(),
-                    Some(action_badge(ShortcutAction::DeleteItem)),
-                    false,
-                    ContextMenuItemStyle::Danger,
-                    ContextMenuAction::VaultDelete(entry.id),
-                ))),
-            ],
-        },
+        RowEntry::Vault(entry) => build_vault_context_menu(entry),
     }
 }
 
+fn build_vault_context_menu(entry: &VaultRowMeta) -> BuiltContextMenu {
+    BuiltContextMenu {
+        base_width: VAULT_CONTEXT_MENU_WIDTH,
+        clean_source: None,
+        sections: vec![
+            ContextMenuSection::Header(crate::t!("context_menu.vault_header").to_string()),
+            ContextMenuSection::Item(Box::new(ContextMenuItem::new(
+                "ctx-v-autofill",
+                ContextMenuIcon::App(AppIcon::Bolt),
+                crate::t!("context_menu.autofill").to_string(),
+                Some(action_badge(ShortcutAction::PasteOrAutofill)),
+                false,
+                ContextMenuItemStyle::PrimaryDefault,
+                ContextMenuAction::VaultAutofill {
+                    id: entry.id,
+                    action: AutofillAction::FullSequence,
+                },
+            ))),
+            ContextMenuSection::Item(Box::new(ContextMenuItem::standard(
+                "ctx-v-user",
+                ContextMenuIcon::Kit(KitIcon::User),
+                crate::t!("context_menu.paste_user").to_string(),
+                Some(action_badge(ShortcutAction::PasteVaultUsername)),
+                ContextMenuAction::VaultAutofill {
+                    id: entry.id,
+                    action: AutofillAction::UsernameOnly,
+                },
+            ))),
+            ContextMenuSection::Item(Box::new(ContextMenuItem::standard(
+                "ctx-v-pass",
+                ContextMenuIcon::App(AppIcon::Key),
+                crate::t!("context_menu.paste_pass").to_string(),
+                Some(action_badge(ShortcutAction::PastePlainOrPasswordOnly)),
+                ContextMenuAction::VaultAutofill {
+                    id: entry.id,
+                    action: AutofillAction::PasswordOnly,
+                },
+            ))),
+            ContextMenuSection::Item(Box::new(ContextMenuItem::standard(
+                "ctx-v-edit",
+                ContextMenuIcon::App(AppIcon::Edit),
+                crate::t!("context_menu.edit_vault").to_string(),
+                Some(action_badge(ShortcutAction::EditContentOrVault)),
+                ContextMenuAction::VaultEdit(entry.clone()),
+            ))),
+            ContextMenuSection::Divider,
+            ContextMenuSection::Item(Box::new(ContextMenuItem::new(
+                "ctx-v-del",
+                ContextMenuIcon::Kit(KitIcon::Trash),
+                crate::t!("context_menu.delete_vault").to_string(),
+                Some(action_badge(ShortcutAction::DeleteItem)),
+                false,
+                ContextMenuItemStyle::Danger,
+                ContextMenuAction::VaultDelete(entry.id),
+            ))),
+        ],
+    }
+}
 fn section_height(sec: &ContextMenuSection, ui_scale: f32) -> f32 {
     match sec {
         ContextMenuSection::Header(_) => spx(ui_scale, VAULT_MENU_HEADER_H),
