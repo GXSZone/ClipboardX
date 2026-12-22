@@ -143,60 +143,10 @@ impl ClipRepo<'_> {
             // 1. Exact active `content_hash` hit: bump `updated_at` and `use_count`, merge missing
             //    `1:N` formats, refresh lightweight source window title metadata when present, and
             //    keep every user attribute untouched.
-            let active_exact: Option<(i64, String, String)> = tx
-                .query_row(
-                    "SELECT id, COALESCE(sync_uuid, ''), COALESCE(meta_json, '{}')
-                     FROM clip_items
-                     WHERE content_hash = ?1 AND lifecycle_state = 'active'",
-                    params![rec.content_hash],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()
-                .map_err(|err| {
-                    StorageError::database(format!("active dedup lookup failed: {err}"))
-                })?;
-
-            let outcome = if let Some((id, cur_uuid, cur_meta_json)) = active_exact {
-                let sync_uuid = ensure_sync_uuid(cur_uuid, rec.timestamp_ms);
-                let next_meta_json =
-                    merge_source_window_title_meta_json(&cur_meta_json, &rec.meta_json)
-                        .unwrap_or(cur_meta_json);
-                tx.execute(
-                    "UPDATE clip_items
-                     SET sync_uuid = ?1,
-                         lifecycle_state = 'active',
-                         deleted_at = NULL,
-                         updated_at = ?2,
-                         use_count = use_count + 1,
-                         source_app_name = COALESCE(?3, source_app_name),
-                         source_app_id = COALESCE(?4, source_app_id),
-                         meta_json = ?5,
-                         hlc_clock = ?6
-                     WHERE id = ?7",
-                    params![
-                        sync_uuid,
-                        rec.timestamp_ms,
-                        rec.source_app_name,
-                        rec.source_app_id,
-                        next_meta_json,
-                        hlc,
-                        id,
-                    ],
-                )
-                .map_err(|err| StorageError::database(format!("dedup bump failed: {err}")))?;
-
-                merge_missing_item_formats_tx(&tx, id, &effective_formats)?;
-                for h in effective_formats
-                    .iter()
-                    .filter_map(|f| f.blob_hash.as_ref())
-                {
-                    stale.insert(h.clone());
-                }
-                append_upsert_oplog_tx(&tx, &sync_uuid, &hlc, rec)?;
-                IngestWriteOutcome {
-                    id: ClipItemId(id),
-                    was_newly_created: false,
-                }
+            let outcome = if let Some(active) =
+                self.try_bump_active_exact_tx(&tx, rec, &effective_formats, &hlc, &mut stale)?
+            {
+                active
             } else if let Some(merged_id) = self.try_merge_recent_same_plain_tx(
                 &tx,
                 PlainMergeInput {
@@ -215,245 +165,10 @@ impl ClipRepo<'_> {
             } else {
                 // 3. Check for a pending-eviction row to restore losslessly, a tombstoned row to
                 //    resurrect, or insert fresh.
-                let pending_row: Option<(i64, String)> = tx
-                    .query_row(
-                        "SELECT id, COALESCE(sync_uuid, '')
-                         FROM clip_items
-                         WHERE content_hash = ?1 AND lifecycle_state = 'pending_eviction'",
-                        params![rec.content_hash],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(|err| {
-                        StorageError::database(format!(
-                            "pending_eviction dedup lookup failed: {err}"
-                        ))
-                    })?;
-
-                if let Some((id, cur_uuid)) = pending_row {
-                    let sync_uuid = ensure_sync_uuid(cur_uuid, rec.timestamp_ms);
-                    tx.execute(
-                        "UPDATE clip_items
-                         SET sync_uuid = ?1,
-                             lifecycle_state = 'active',
-                             deleted_at = NULL,
-                             updated_at = ?2,
-                             use_count = use_count + 1,
-                             source_app_name = COALESCE(?3, source_app_name),
-                             source_app_id = COALESCE(?4, source_app_id),
-                             hlc_clock = ?5
-                         WHERE id = ?6",
-                        params![
-                            sync_uuid,
-                            rec.timestamp_ms,
-                            rec.source_app_name,
-                            rec.source_app_id,
-                            hlc,
-                            id,
-                        ],
-                    )
-                    .map_err(|err| {
-                        StorageError::database(format!("restore pending_eviction hit: {err}"))
-                    })?;
-
-                    merge_missing_item_formats_tx(&tx, id, &effective_formats)?;
-                    for h in effective_formats
-                        .iter()
-                        .filter_map(|f| f.blob_hash.as_ref())
-                    {
-                        stale.insert(h.clone());
-                    }
-                    append_upsert_oplog_tx(&tx, &sync_uuid, &hlc, rec)?;
-                    IngestWriteOutcome {
-                        id: ClipItemId(id),
-                        was_newly_created: true,
-                    }
-                } else {
-                    let tomb_row: Option<(i64, String, Option<String>)> = tx
-                        .query_row(
-                            "SELECT id, COALESCE(sync_uuid, ''), thumb_ref
-                         FROM clip_items
-                         WHERE content_hash = ?1 AND lifecycle_state = 'tombstone'",
-                            params![rec.content_hash],
-                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                        )
-                        .optional()
-                        .map_err(|err| {
-                            StorageError::database(format!("tombstone dedup lookup failed: {err}"))
-                        })?;
-
-                    if let Some((id, cur_uuid, old_thumb)) = tomb_row {
-                        let sync_uuid = ensure_sync_uuid(cur_uuid, rec.timestamp_ms);
-                        if let Some(h) = old_thumb {
-                            stale.insert(h);
-                        }
-                        for h in collect_item_format_blob_hashes_tx(&tx, id)? {
-                            stale.insert(h);
-                        }
-
-                        tx.execute(
-                            "UPDATE clip_items
-                         SET sync_uuid = ?1,
-                             lifecycle_state = 'active',
-                             deleted_at = NULL,
-                             kind = ?2,
-                             detected_subtype = ?3,
-                             detected_lang = ?4,
-                             preview_text = ?5,
-                             search_text = ?6,
-                             pinyin_index = ?7,
-                             ocr_text = '',
-                             alias = '',
-                             derived_text = NULL,
-                             thumb_ref = ?8,
-                             meta_json = ?9,
-                             source_app_name = ?10,
-                             source_app_id = ?11,
-                             use_count = 1,
-                             byte_size = ?12,
-                             updated_at = ?13,
-                             hlc_clock = ?14
-                         WHERE id = ?15",
-                            params![
-                                sync_uuid,
-                                rec.kind.as_str(),
-                                rec.subtype.as_str(),
-                                rec.detected_lang,
-                                rec.preview_text,
-                                rec.search_text,
-                                rec.pinyin_index,
-                                rec.thumb_ref,
-                                rec.meta_json,
-                                rec.source_app_name,
-                                rec.source_app_id,
-                                rec.byte_size as i64,
-                                rec.timestamp_ms,
-                                hlc,
-                                id,
-                            ],
-                        )
-                        .map_err(|err| {
-                            StorageError::database(format!("resurrect tombstone failed: {err}"))
-                        })?;
-
-                        replace_item_formats_tx(&tx, id, &effective_formats)?;
-                        append_upsert_oplog_tx(&tx, &sync_uuid, &hlc, rec)?;
-                        IngestWriteOutcome {
-                            id: ClipItemId(id),
-                            was_newly_created: true,
-                        }
-                    } else {
-                        let sync_uuid = UuidV7::generate(rec.timestamp_ms).to_string();
-                        tx.execute(
-                            "INSERT INTO clip_items (
-                            content_hash, kind, detected_subtype, detected_lang,
-                            preview_text, search_text, pinyin_index,
-                            thumb_ref, meta_json,
-                            source_app_name, source_app_id, byte_size, created_at, updated_at,
-                            sync_uuid, lifecycle_state, hlc_clock
-                        ) VALUES (
-                            ?1, ?2, ?3, ?4,
-                            ?5, ?6, ?7,
-                            ?8, ?9,
-                            ?10, ?11, ?12, ?13, ?13,
-                            ?14, 'active', ?15
-                        )",
-                            params![
-                                rec.content_hash,
-                                rec.kind.as_str(),
-                                rec.subtype.as_str(),
-                                rec.detected_lang,
-                                rec.preview_text,
-                                rec.search_text,
-                                rec.pinyin_index,
-                                rec.thumb_ref,
-                                rec.meta_json,
-                                rec.source_app_name,
-                                rec.source_app_id,
-                                rec.byte_size as i64,
-                                rec.timestamp_ms,
-                                sync_uuid,
-                                hlc,
-                            ],
-                        )
-                        .map_err(|err| {
-                            StorageError::database(format!("insert clip item failed: {err}"))
-                        })?;
-
-                        let id = tx.last_insert_rowid();
-                        insert_new_item_formats_tx(&tx, id, &effective_formats)?;
-                        append_upsert_oplog_tx(&tx, &sync_uuid, &hlc, rec)?;
-                        IngestWriteOutcome {
-                            id: ClipItemId(id),
-                            was_newly_created: true,
-                        }
-                    }
-                }
+                self.restore_or_insert_item_tx(&tx, rec, &effective_formats, &hlc, &mut stale)?
             };
 
-            let trimmed_alias = alias.map(str::trim).filter(|s| !s.is_empty());
-            if trimmed_alias.is_some() || group_id.is_some() {
-                let sync_uuid: String = tx
-                    .query_row(
-                        "SELECT COALESCE(sync_uuid, '')
-                         FROM clip_items
-                         WHERE id = ?1 AND lifecycle_state = 'active'",
-                        params![outcome.id.0],
-                        |r| r.get(0),
-                    )
-                    .map_err(|err| {
-                        StorageError::database(format!("metadata sync_uuid lookup failed: {err}"))
-                    })?;
-                if let Some(alias_val) = trimmed_alias {
-                    let meta_hlc = self.next_hlc_sortable(rec.timestamp_ms);
-                    tx.execute(
-                        "UPDATE clip_items SET alias = ?1, hlc_clock = ?2 WHERE id = ?3",
-                        params![alias_val, meta_hlc, outcome.id.0],
-                    )
-                    .map_err(|err| {
-                        StorageError::database(format!("atomic update_alias failed: {err}"))
-                    })?;
-                    let payload = json!({ "field": "alias" }).to_string();
-                    append_sync_oplog_tx(
-                        &tx,
-                        &sync_uuid,
-                        SyncOpKind::Metadata,
-                        &meta_hlc,
-                        &payload,
-                        rec.timestamp_ms,
-                    )?;
-                }
-                if let Some(gid) = group_id {
-                    let group_exists: Option<i64> = tx
-                        .query_row("SELECT id FROM groups WHERE id = ?1", params![gid.0], |r| {
-                            r.get(0)
-                        })
-                        .optional()
-                        .map_err(|err| {
-                            StorageError::database(format!("verify group existence failed: {err}"))
-                        })?;
-                    if group_exists.is_none() {
-                        return Err(StorageError::not_found(format!("group {}", gid.0)));
-                    }
-                    let meta_hlc = self.next_hlc_sortable(rec.timestamp_ms);
-                    tx.execute(
-                        "UPDATE clip_items SET group_id = ?1, hlc_clock = ?2 WHERE id = ?3",
-                        params![gid.0, meta_hlc, outcome.id.0],
-                    )
-                    .map_err(|err| {
-                        StorageError::database(format!("atomic assign_group failed: {err}"))
-                    })?;
-                    let payload = json!({ "field": "group_id", "value": gid.0 }).to_string();
-                    append_sync_oplog_tx(
-                        &tx,
-                        &sync_uuid,
-                        SyncOpKind::Metadata,
-                        &meta_hlc,
-                        &payload,
-                        rec.timestamp_ms,
-                    )?;
-                }
-            }
+            self.apply_optional_metadata_tx(&tx, rec, outcome.id, alias, group_id)?;
 
             tx.commit()
                 .map_err(|err| StorageError::database(format!("ingest_record commit: {err}")))?;
@@ -480,6 +195,325 @@ impl ClipRepo<'_> {
         }
 
         Ok(outcome)
+    }
+
+    /// Handles an exact active `content_hash` hit by bumping usage counters, merging missing
+    /// formats, and refreshing source window title metadata without touching user attributes.
+    fn try_bump_active_exact_tx(
+        &self,
+        tx: &Transaction<'_>,
+        rec: &NewClipRecord,
+        effective_formats: &[NewFormatRecord],
+        hlc: &str,
+        stale: &mut BTreeSet<String>,
+    ) -> Result<Option<IngestWriteOutcome>, StorageError> {
+        let active_exact: Option<(i64, String, String)> = tx
+            .query_row(
+                "SELECT id, COALESCE(sync_uuid, ''), COALESCE(meta_json, '{}')
+                 FROM clip_items
+                 WHERE content_hash = ?1 AND lifecycle_state = 'active'",
+                params![rec.content_hash],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|err| StorageError::database(format!("active dedup lookup failed: {err}")))?;
+
+        let Some((id, cur_uuid, cur_meta_json)) = active_exact else {
+            return Ok(None);
+        };
+        let sync_uuid = ensure_sync_uuid(cur_uuid, rec.timestamp_ms);
+        let next_meta_json = merge_source_window_title_meta_json(&cur_meta_json, &rec.meta_json)
+            .unwrap_or(cur_meta_json);
+        tx.execute(
+            "UPDATE clip_items
+             SET sync_uuid = ?1,
+                 lifecycle_state = 'active',
+                 deleted_at = NULL,
+                 updated_at = ?2,
+                 use_count = use_count + 1,
+                 source_app_name = COALESCE(?3, source_app_name),
+                 source_app_id = COALESCE(?4, source_app_id),
+                 meta_json = ?5,
+                 hlc_clock = ?6
+             WHERE id = ?7",
+            params![
+                sync_uuid,
+                rec.timestamp_ms,
+                rec.source_app_name,
+                rec.source_app_id,
+                next_meta_json,
+                hlc,
+                id,
+            ],
+        )
+        .map_err(|err| StorageError::database(format!("dedup bump failed: {err}")))?;
+
+        merge_missing_item_formats_tx(tx, id, effective_formats)?;
+        for h in effective_formats
+            .iter()
+            .filter_map(|f| f.blob_hash.as_ref())
+        {
+            stale.insert(h.clone());
+        }
+        append_upsert_oplog_tx(tx, &sync_uuid, hlc, rec)?;
+        Ok(Some(IngestWriteOutcome {
+            id: ClipItemId(id),
+            was_newly_created: false,
+        }))
+    }
+
+    /// Restores a pending-eviction row, resurrects a tombstoned row, or inserts a fresh item.
+    fn restore_or_insert_item_tx(
+        &self,
+        tx: &Transaction<'_>,
+        rec: &NewClipRecord,
+        effective_formats: &[NewFormatRecord],
+        hlc: &str,
+        stale: &mut BTreeSet<String>,
+    ) -> Result<IngestWriteOutcome, StorageError> {
+        let pending_row: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT id, COALESCE(sync_uuid, '')
+                 FROM clip_items
+                 WHERE content_hash = ?1 AND lifecycle_state = 'pending_eviction'",
+                params![rec.content_hash],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|err| {
+                StorageError::database(format!("pending_eviction dedup lookup failed: {err}"))
+            })?;
+
+        if let Some((id, cur_uuid)) = pending_row {
+            let sync_uuid = ensure_sync_uuid(cur_uuid, rec.timestamp_ms);
+            tx.execute(
+                "UPDATE clip_items
+                 SET sync_uuid = ?1,
+                     lifecycle_state = 'active',
+                     deleted_at = NULL,
+                     updated_at = ?2,
+                     use_count = use_count + 1,
+                     source_app_name = COALESCE(?3, source_app_name),
+                     source_app_id = COALESCE(?4, source_app_id),
+                     hlc_clock = ?5
+                 WHERE id = ?6",
+                params![
+                    sync_uuid,
+                    rec.timestamp_ms,
+                    rec.source_app_name,
+                    rec.source_app_id,
+                    hlc,
+                    id,
+                ],
+            )
+            .map_err(|err| {
+                StorageError::database(format!("restore pending_eviction hit: {err}"))
+            })?;
+
+            merge_missing_item_formats_tx(tx, id, effective_formats)?;
+            for h in effective_formats
+                .iter()
+                .filter_map(|f| f.blob_hash.as_ref())
+            {
+                stale.insert(h.clone());
+            }
+            append_upsert_oplog_tx(tx, &sync_uuid, hlc, rec)?;
+            return Ok(IngestWriteOutcome {
+                id: ClipItemId(id),
+                was_newly_created: true,
+            });
+        }
+
+        let tomb_row: Option<(i64, String, Option<String>)> = tx
+            .query_row(
+                "SELECT id, COALESCE(sync_uuid, ''), thumb_ref
+                 FROM clip_items
+                 WHERE content_hash = ?1 AND lifecycle_state = 'tombstone'",
+                params![rec.content_hash],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|err| {
+                StorageError::database(format!("tombstone dedup lookup failed: {err}"))
+            })?;
+
+        if let Some((id, cur_uuid, old_thumb)) = tomb_row {
+            let sync_uuid = ensure_sync_uuid(cur_uuid, rec.timestamp_ms);
+            if let Some(h) = old_thumb {
+                stale.insert(h);
+            }
+            for h in collect_item_format_blob_hashes_tx(tx, id)? {
+                stale.insert(h);
+            }
+
+            tx.execute(
+                "UPDATE clip_items
+                 SET sync_uuid = ?1,
+                     lifecycle_state = 'active',
+                     deleted_at = NULL,
+                     kind = ?2,
+                     detected_subtype = ?3,
+                     detected_lang = ?4,
+                     preview_text = ?5,
+                     search_text = ?6,
+                     pinyin_index = ?7,
+                     ocr_text = '',
+                     alias = '',
+                     derived_text = NULL,
+                     thumb_ref = ?8,
+                     meta_json = ?9,
+                     source_app_name = ?10,
+                     source_app_id = ?11,
+                     use_count = 1,
+                     byte_size = ?12,
+                     updated_at = ?13,
+                     hlc_clock = ?14
+                 WHERE id = ?15",
+                params![
+                    sync_uuid,
+                    rec.kind.as_str(),
+                    rec.subtype.as_str(),
+                    rec.detected_lang,
+                    rec.preview_text,
+                    rec.search_text,
+                    rec.pinyin_index,
+                    rec.thumb_ref,
+                    rec.meta_json,
+                    rec.source_app_name,
+                    rec.source_app_id,
+                    rec.byte_size as i64,
+                    rec.timestamp_ms,
+                    hlc,
+                    id,
+                ],
+            )
+            .map_err(|err| StorageError::database(format!("resurrect tombstone failed: {err}")))?;
+
+            replace_item_formats_tx(tx, id, effective_formats)?;
+            append_upsert_oplog_tx(tx, &sync_uuid, hlc, rec)?;
+            return Ok(IngestWriteOutcome {
+                id: ClipItemId(id),
+                was_newly_created: true,
+            });
+        }
+
+        let sync_uuid = UuidV7::generate(rec.timestamp_ms).to_string();
+        tx.execute(
+            "INSERT INTO clip_items (
+                content_hash, kind, detected_subtype, detected_lang,
+                preview_text, search_text, pinyin_index,
+                thumb_ref, meta_json,
+                source_app_name, source_app_id, byte_size, created_at, updated_at,
+                sync_uuid, lifecycle_state, hlc_clock
+            ) VALUES (
+                ?1, ?2, ?3, ?4,
+                ?5, ?6, ?7,
+                ?8, ?9,
+                ?10, ?11, ?12, ?13, ?13,
+                ?14, 'active', ?15
+            )",
+            params![
+                rec.content_hash,
+                rec.kind.as_str(),
+                rec.subtype.as_str(),
+                rec.detected_lang,
+                rec.preview_text,
+                rec.search_text,
+                rec.pinyin_index,
+                rec.thumb_ref,
+                rec.meta_json,
+                rec.source_app_name,
+                rec.source_app_id,
+                rec.byte_size as i64,
+                rec.timestamp_ms,
+                sync_uuid,
+                hlc,
+            ],
+        )
+        .map_err(|err| StorageError::database(format!("insert clip item failed: {err}")))?;
+
+        let id = tx.last_insert_rowid();
+        insert_new_item_formats_tx(tx, id, effective_formats)?;
+        append_upsert_oplog_tx(tx, &sync_uuid, hlc, rec)?;
+        Ok(IngestWriteOutcome {
+            id: ClipItemId(id),
+            was_newly_created: true,
+        })
+    }
+
+    /// Applies an optional non-empty alias and custom group assignment inside the ingest tx.
+    fn apply_optional_metadata_tx(
+        &self,
+        tx: &Transaction<'_>,
+        rec: &NewClipRecord,
+        outcome_id: ClipItemId,
+        alias: Option<&str>,
+        group_id: Option<GroupId>,
+    ) -> Result<(), StorageError> {
+        let trimmed_alias = alias.map(str::trim).filter(|s| !s.is_empty());
+        if trimmed_alias.is_some() || group_id.is_some() {
+            let sync_uuid: String = tx
+                .query_row(
+                    "SELECT COALESCE(sync_uuid, '')
+                     FROM clip_items
+                     WHERE id = ?1 AND lifecycle_state = 'active'",
+                    params![outcome_id.0],
+                    |r| r.get(0),
+                )
+                .map_err(|err| {
+                    StorageError::database(format!("metadata sync_uuid lookup failed: {err}"))
+                })?;
+            if let Some(alias_val) = trimmed_alias {
+                let meta_hlc = self.next_hlc_sortable(rec.timestamp_ms);
+                tx.execute(
+                    "UPDATE clip_items SET alias = ?1, hlc_clock = ?2 WHERE id = ?3",
+                    params![alias_val, meta_hlc, outcome_id.0],
+                )
+                .map_err(|err| {
+                    StorageError::database(format!("atomic update_alias failed: {err}"))
+                })?;
+                let payload = json!({ "field": "alias" }).to_string();
+                append_sync_oplog_tx(
+                    tx,
+                    &sync_uuid,
+                    SyncOpKind::Metadata,
+                    &meta_hlc,
+                    &payload,
+                    rec.timestamp_ms,
+                )?;
+            }
+            if let Some(gid) = group_id {
+                let group_exists: Option<i64> = tx
+                    .query_row("SELECT id FROM groups WHERE id = ?1", params![gid.0], |r| {
+                        r.get(0)
+                    })
+                    .optional()
+                    .map_err(|err| {
+                        StorageError::database(format!("verify group existence failed: {err}"))
+                    })?;
+                if group_exists.is_none() {
+                    return Err(StorageError::not_found(format!("group {}", gid.0)));
+                }
+                let meta_hlc = self.next_hlc_sortable(rec.timestamp_ms);
+                tx.execute(
+                    "UPDATE clip_items SET group_id = ?1, hlc_clock = ?2 WHERE id = ?3",
+                    params![gid.0, meta_hlc, outcome_id.0],
+                )
+                .map_err(|err| {
+                    StorageError::database(format!("atomic assign_group failed: {err}"))
+                })?;
+                let payload = json!({ "field": "group_id", "value": gid.0 }).to_string();
+                append_sync_oplog_tx(
+                    tx,
+                    &sync_uuid,
+                    SyncOpKind::Metadata,
+                    &meta_hlc,
+                    &payload,
+                    rec.timestamp_ms,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Non-destructively merges `rec` into a specific active text/rich-text item `target_id`
