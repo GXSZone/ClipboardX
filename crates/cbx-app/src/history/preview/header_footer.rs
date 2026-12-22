@@ -195,6 +195,136 @@ fn render_url_top_meta_bar(
     )
 }
 
+fn render_image_top_utility_chip(
+    item: &ClipItem,
+    props: &PreviewRenderProps<'_>,
+    palette: &ThemePalette,
+    callbacks: &PreviewCallbacks,
+) -> Option<AnyElement> {
+    let summary = &item.summary;
+    let ui_scale = props.ui_scale;
+    let copied_badge = props.copied_badge;
+    let image_actual_size = props.image_actual_size;
+    let zh = is_zh_locale();
+
+    let set_fit_cb = Rc::clone(&callbacks.on_set_image_fit_mode);
+    let toggle_cb = Rc::clone(&callbacks.on_toggle_image_scale);
+    let save_cb = Rc::clone(&callbacks.on_save_image);
+    let img_id = summary.id;
+    let img_saved = copied_badge == Some("top-img-save-chip");
+    let fit_active = !image_actual_size;
+    let zoom_pct = (props.image_zoom_factor * 100.0).round() as u32;
+    let fit_label = if zh {
+        "适应窗口".to_owned()
+    } else {
+        crate::t!("preview.fit_scale").to_string()
+    };
+    let actual_label = if image_actual_size && zoom_pct != 100 {
+        format!("{zoom_pct}%")
+    } else {
+        crate::t!("preview.actual_scale").to_string()
+    };
+    let save_label = if img_saved {
+        format!("{} ✓", crate::t!("settings.saved"))
+    } else {
+        crate::t!("preview.save_png").to_string()
+    };
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(spx(ui_scale, 4.0)))
+            .child(
+                div()
+                    .id("top-img-fit-chip")
+                    .debug_selector(|| "top-img-fit-chip".to_owned())
+                    .cursor_pointer()
+                    .px(px(spx(ui_scale, 7.5)))
+                    .py(px(spx(ui_scale, 3.0)))
+                    .rounded(px(spx(ui_scale, 6.0)))
+                    .bg(if fit_active {
+                        palette.accent_blue_soft
+                    } else {
+                        palette.bg_control_secondary
+                    })
+                    .hover(|s| s.opacity(0.86))
+                    .text_size(px(spx(ui_scale, 10.0)))
+                    .line_height(px(spx(ui_scale, 14.0)))
+                    .font_weight(if fit_active {
+                        ui_weight_bold()
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if fit_active {
+                        palette.accent_blue
+                    } else {
+                        palette.text_secondary
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                        reset_blind_drag_click_guard();
+                    })
+                    .on_click(move |_, _, cx| {
+                        if !was_blind_drag_consumed() {
+                            set_fit_cb(false, cx);
+                        }
+                    })
+                    .child(fit_label),
+            )
+            .child(
+                div()
+                    .id("top-img-scale-chip")
+                    .debug_selector(|| "top-img-scale-chip".to_owned())
+                    .cursor_pointer()
+                    .px(px(spx(ui_scale, 7.5)))
+                    .py(px(spx(ui_scale, 3.0)))
+                    .rounded(px(spx(ui_scale, 6.0)))
+                    .bg(if image_actual_size {
+                        palette.accent_blue_soft
+                    } else {
+                        palette.bg_control_secondary
+                    })
+                    .hover(|s| s.opacity(0.86))
+                    .text_size(px(spx(ui_scale, 10.0)))
+                    .line_height(px(spx(ui_scale, 14.0)))
+                    .font_weight(if image_actual_size {
+                        ui_weight_bold()
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if image_actual_size {
+                        palette.accent_blue
+                    } else {
+                        palette.text_secondary
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                        reset_blind_drag_click_guard();
+                    })
+                    .on_click({
+                        let set_actual_cb = Rc::clone(&callbacks.on_set_image_fit_mode);
+                        move |_, _, cx| {
+                            if !was_blind_drag_consumed() {
+                                if image_actual_size && zoom_pct != 100 {
+                                    set_actual_cb(true, cx);
+                                } else {
+                                    toggle_cb(cx);
+                                }
+                            }
+                        }
+                    })
+                    .child(actual_label),
+            )
+            .child(render_top_utility_chip(
+                "top-img-save-chip",
+                save_label,
+                img_saved,
+                ui_scale,
+                palette,
+                move |cx| save_cb(img_id, cx),
+            ))
+            .into_any_element(),
+    )
+}
+
 /// Renders the lightweight top metadata strip of the right preview island.
 pub(super) fn render_clean_top_meta(
     item: &ClipItem,
@@ -205,7 +335,6 @@ pub(super) fn render_clean_top_meta(
 ) -> AnyElement {
     let ui_scale = props.ui_scale;
     let group_name = props.group_name;
-    let image_actual_size = props.image_actual_size;
     let copied_badge = props.copied_badge;
     let summary = &item.summary;
     let source = summary.source_app_name.as_deref().unwrap_or("System");
@@ -276,124 +405,7 @@ pub(super) fn render_clean_top_meta(
     let on_group = Rc::clone(&callbacks.on_edit_group);
 
     let utility_chip: Option<AnyElement> = match summary.kind {
-        ClipKind::Image => {
-            let set_fit_cb = Rc::clone(&callbacks.on_set_image_fit_mode);
-            let toggle_cb = Rc::clone(&callbacks.on_toggle_image_scale);
-            let save_cb = Rc::clone(&callbacks.on_save_image);
-            let img_id = summary.id;
-            let img_saved = copied_badge == Some("top-img-save-chip");
-            let fit_active = !image_actual_size;
-            let zoom_pct = (props.image_zoom_factor * 100.0).round() as u32;
-            let fit_label = if zh {
-                "适应窗口".to_owned()
-            } else {
-                crate::t!("preview.fit_scale").to_string()
-            };
-            let actual_label = if image_actual_size && zoom_pct != 100 {
-                format!("{zoom_pct}%")
-            } else {
-                crate::t!("preview.actual_scale").to_string()
-            };
-            let save_label = if img_saved {
-                format!("{} ✓", crate::t!("settings.saved"))
-            } else {
-                crate::t!("preview.save_png").to_string()
-            };
-            Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(spx(ui_scale, 4.0)))
-                    .child(
-                        div()
-                            .id("top-img-fit-chip")
-                            .debug_selector(|| "top-img-fit-chip".to_owned())
-                            .cursor_pointer()
-                            .px(px(spx(ui_scale, 7.5)))
-                            .py(px(spx(ui_scale, 3.0)))
-                            .rounded(px(spx(ui_scale, 6.0)))
-                            .bg(if fit_active {
-                                palette.accent_blue_soft
-                            } else {
-                                palette.bg_control_secondary
-                            })
-                            .hover(|s| s.opacity(0.86))
-                            .text_size(px(spx(ui_scale, 10.0)))
-                            .line_height(px(spx(ui_scale, 14.0)))
-                            .font_weight(if fit_active {
-                                ui_weight_bold()
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if fit_active {
-                                palette.accent_blue
-                            } else {
-                                palette.text_secondary
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, _, _| {
-                                reset_blind_drag_click_guard();
-                            })
-                            .on_click(move |_, _, cx| {
-                                if !was_blind_drag_consumed() {
-                                    set_fit_cb(false, cx);
-                                }
-                            })
-                            .child(fit_label),
-                    )
-                    .child(
-                        div()
-                            .id("top-img-scale-chip")
-                            .debug_selector(|| "top-img-scale-chip".to_owned())
-                            .cursor_pointer()
-                            .px(px(spx(ui_scale, 7.5)))
-                            .py(px(spx(ui_scale, 3.0)))
-                            .rounded(px(spx(ui_scale, 6.0)))
-                            .bg(if image_actual_size {
-                                palette.accent_blue_soft
-                            } else {
-                                palette.bg_control_secondary
-                            })
-                            .hover(|s| s.opacity(0.86))
-                            .text_size(px(spx(ui_scale, 10.0)))
-                            .line_height(px(spx(ui_scale, 14.0)))
-                            .font_weight(if image_actual_size {
-                                ui_weight_bold()
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if image_actual_size {
-                                palette.accent_blue
-                            } else {
-                                palette.text_secondary
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, _, _| {
-                                reset_blind_drag_click_guard();
-                            })
-                            .on_click({
-                                let set_actual_cb = Rc::clone(&callbacks.on_set_image_fit_mode);
-                                move |_, _, cx| {
-                                    if !was_blind_drag_consumed() {
-                                        if image_actual_size && zoom_pct != 100 {
-                                            set_actual_cb(true, cx);
-                                        } else {
-                                            toggle_cb(cx);
-                                        }
-                                    }
-                                }
-                            })
-                            .child(actual_label),
-                    )
-                    .child(render_top_utility_chip(
-                        "top-img-save-chip",
-                        save_label,
-                        img_saved,
-                        ui_scale,
-                        palette,
-                        move |cx| save_cb(img_id, cx),
-                    ))
-                    .into_any_element(),
-            )
-        }
+        ClipKind::Image => render_image_top_utility_chip(item, props, palette, callbacks),
         ClipKind::Text | ClipKind::RichText => {
             let mut text_chips: Vec<AnyElement> = Vec::new();
             if summary.has_derived_text() {
