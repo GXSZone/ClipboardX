@@ -200,6 +200,12 @@ fn persist_webdav_credentials_after_connection_test(
     Ok(true)
 }
 
+/// Optional busy banner and last-run summary rendered at the bottom of the sync card.
+struct SyncStatusElements {
+    banner: Option<AnyElement>,
+    last_summary: Option<AnyElement>,
+}
+
 impl SettingsView {
     pub(super) fn refresh_sync_locale_placeholders(
         &mut self,
@@ -554,7 +560,6 @@ impl SettingsView {
     ) -> AnyElement {
         let s = ui_scale;
         let busy = self.sync.in_progress;
-        let rt_toggle = Rc::clone(&self.runtime);
 
         let e2ee_badge = tone_badge(
             "Argon2id + XChaCha20",
@@ -566,84 +571,9 @@ impl SettingsView {
         )
         .into_any_element();
 
-        let banner_data = if busy {
-            let key = self
-                .sync
-                .busy_action
-                .unwrap_or(SyncBusyAction::SyncingBidirectional)
-                .status_locale_key();
-            Some((
-                crate::i18n::translate(key).into_owned(),
-                palette.accent_blue_soft,
-                palette.accent_blue,
-            ))
-        } else {
-            self.sync.status.as_ref().map(|(msg, is_err)| {
-                let (bg, fg) = if *is_err {
-                    (palette.accent_red_soft, palette.accent_red)
-                } else {
-                    (palette.accent_green_soft, palette.accent_green_ink)
-                };
-                (msg.clone(), bg, fg)
-            })
-        };
-
-        let rt_cadence = Rc::clone(&self.runtime);
-        let cadence_segments: Vec<(String, bool, SegmentClickHandler)> = WebDavSyncCadence::ALL
-            .iter()
-            .copied()
-            .map(|preset| {
-                let label = match preset {
-                    WebDavSyncCadence::OnDemand => crate::t!("sync.cadence_on_demand"),
-                    WebDavSyncCadence::PowerSaver => crate::t!("sync.cadence_power_saver"),
-                    WebDavSyncCadence::Realtime => crate::t!("sync.cadence_realtime"),
-                }
-                .into_owned();
-                let rt = Rc::clone(&rt_cadence);
-                let handler: SegmentClickHandler = Rc::new(cx.listener(move |_, _, _, cx| {
-                    rt.update_config(|c| c.local.webdav_sync_cadence = preset);
-                    rt.notify_sync_config_changed();
-                    cx.notify();
-                }));
-                (label, cfg.local.webdav_sync_cadence == preset, handler)
-            })
-            .collect();
-
-        let cadence_sub = match cfg.local.webdav_sync_cadence {
-            WebDavSyncCadence::OnDemand => crate::t!("sync.cadence_on_demand_sub"),
-            WebDavSyncCadence::PowerSaver => crate::t!("sync.cadence_power_saver_sub"),
-            WebDavSyncCadence::Realtime => crate::t!("sync.cadence_realtime_sub"),
-        }
-        .into_owned();
+        let cadence_card = self.render_sync_cadence_card(cfg, s, bold_weight, palette, cx);
 
         let rt_summon = Rc::clone(&self.runtime);
-        let cadence_card = bento_subcard(
-            SettingsTypography::CARD_PAD_Y,
-            12.0,
-            8.0,
-            LayoutSpec::SETTINGS_CARD_RADIUS,
-            s,
-            palette,
-        )
-        .id("sync-cadence-card")
-        .debug_selector(|| "sync-cadence-card".to_owned())
-        .child(title_subtitle_stack(
-            crate::t!("sync.cadence_label").into_owned(),
-            Some(cadence_sub),
-            SettingsTitleStyle::Card,
-            false,
-            s,
-            palette,
-        ))
-        .child(segmented_track_bar(
-            "sync-cadence-seg",
-            SegmentedTrackSpec::settings_full_width(s),
-            bold_weight,
-            cadence_segments,
-            palette,
-        ))
-        .into_any_element();
-
         let pull_on_summon_card = bento_switch_card(
             "sync-pull-on-summon-toggle",
             &crate::t!("sync.pull_on_summon_label"),
@@ -661,12 +591,7 @@ impl SettingsView {
             }),
         );
 
-        let last_sync_summary = self
-            .sync
-            .cached_last_status
-            .as_ref()
-            .map(format_last_sync_summary);
-
+        let status = self.build_sync_status_elements(busy, palette, s);
         let credentials_card = bento_subcard(
             SettingsTypography::CARD_PAD_Y,
             12.0,
@@ -677,59 +602,7 @@ impl SettingsView {
         )
         .id("settings-e2ee-webdav-sync-card")
         .debug_selector(|| "settings-e2ee-webdav-sync-card".to_owned())
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(spx(s, 10.0)))
-                .child(title_subtitle_stack(
-                    crate::t!("sync.card_title").into_owned(),
-                    Some(crate::t!("sync.card_sub").into_owned()),
-                    SettingsTitleStyle::Card,
-                    false,
-                    s,
-                    palette,
-                ))
-                .child(
-                    div()
-                        .id("sync-enable-toggle")
-                        .debug_selector(|| "sync-enable-toggle".to_owned())
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .py(px(spx(s, 2.0)))
-                        .flex()
-                        .items_center()
-                        .gap(px(spx(s, 7.0)))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            reset_blind_drag_click_guard();
-                            cx.stop_propagation();
-                        })
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            if !was_blind_drag_consumed() {
-                                rt_toggle.update_config(|c| {
-                                    c.local.webdav_sync_enabled = !c.local.webdav_sync_enabled;
-                                });
-                                rt_toggle.notify_sync_config_changed();
-                                cx.notify();
-                            }
-                        }))
-                        .child(
-                            div()
-                                .text_size(px(spx(s, SettingsTypography::CONTROL_LABEL_PX)))
-                                .line_height(px(spx(s, SettingsTypography::CONTROL_LABEL_LH)))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.text_secondary)
-                                .child(crate::t!("sync.enable_label").into_owned()),
-                        )
-                        .child(scaled_toggle_track(
-                            cfg.local.webdav_sync_enabled,
-                            s,
-                            palette,
-                        )),
-                ),
-        )
+        .child(self.render_sync_enable_header(cfg, s, palette, cx))
         .child(recessed_input_slot(
             "sync-endpoint-shield",
             &self.sync.endpoint_input,
@@ -786,101 +659,9 @@ impl SettingsView {
             s,
             palette,
         ))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(px(spx(s, 7.0)))
-                .child(card_action_btn(
-                    "sync-save-creds-btn",
-                    &crate::t!("sync.save_creds_btn"),
-                    27.0,
-                    10.0,
-                    SettingsTypography::CONTROL_LABEL_PX,
-                    palette.bg_control_secondary,
-                    palette.text_primary,
-                    FontWeight::MEDIUM,
-                    busy,
-                    true,
-                    s,
-                    cx.listener(|this, _, _, cx| this.save_sync_credentials_action(cx)),
-                ))
-                .child(card_action_btn(
-                    "sync-test-conn-btn",
-                    &crate::t!("sync.test_btn"),
-                    27.0,
-                    10.0,
-                    SettingsTypography::CONTROL_LABEL_PX,
-                    palette.bg_control_secondary,
-                    palette.text_primary,
-                    FontWeight::MEDIUM,
-                    busy,
-                    true,
-                    s,
-                    cx.listener(|this, _, _, cx| this.test_webdav_connection_action(cx)),
-                ))
-                .child(card_action_btn(
-                    "sync-run-now-btn",
-                    &crate::t!("sync.sync_now_btn"),
-                    27.0,
-                    10.0,
-                    SettingsTypography::CONTROL_LABEL_PX,
-                    palette.accent_blue,
-                    palette.accent_on_primary,
-                    bold_weight,
-                    busy,
-                    true,
-                    s,
-                    cx.listener(|this, _, _, cx| this.run_webdav_sync_now_action(cx)),
-                )),
-        )
-        .when_some(banner_data, |el, (msg, bg, fg)| {
-            el.child(
-                status_banner(msg, bg, fg, s, true)
-                    .id("sync-status-banner")
-                    .debug_selector(|| "sync-status-banner".to_owned())
-                    .font_weight(FontWeight::MEDIUM),
-            )
-        })
-        .when_some(last_sync_summary, |el, (summary_text, is_err)| {
-            let dot_color = if is_err {
-                palette.accent_red
-            } else {
-                palette.accent_green
-            };
-            el.child(
-                div()
-                    .id("sync-last-run-summary")
-                    .debug_selector(|| "sync-last-run-summary".to_owned())
-                    .w_full()
-                    .pt(px(spx(s, 2.0)))
-                    .flex()
-                    .items_center()
-                    .gap(px(spx(s, 6.0)))
-                    .child(
-                        div()
-                            .size(px(spx(s, 6.0)))
-                            .rounded_full()
-                            .bg(dot_color)
-                            .flex_shrink_0(),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(spx(s, SettingsTypography::CARD_SUBTITLE_PX)))
-                            .line_height(px(spx(s, SettingsTypography::CARD_SUBTITLE_LH)))
-                            .text_color(if is_err {
-                                palette.accent_red
-                            } else {
-                                palette.text_tertiary
-                            })
-                            .truncate()
-                            .child(summary_text),
-                    ),
-            )
-        })
+        .child(self.render_sync_action_buttons(busy, bold_weight, s, palette, cx))
+        .when_some(status.banner, |el, banner| el.child(banner))
+        .when_some(status.last_summary, |el, summary| el.child(summary))
         .into_any_element();
 
         div()
@@ -893,6 +674,276 @@ impl SettingsView {
             .child(cadence_card)
             .child(pull_on_summon_card)
             .into_any_element()
+    }
+
+    /// Renders the sync cadence selector subcard and its explanatory subtitle.
+    fn render_sync_cadence_card(
+        &self,
+        cfg: &AppConfig,
+        s: f32,
+        bold_weight: FontWeight,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let rt_cadence = Rc::clone(&self.runtime);
+        let cadence_segments: Vec<(String, bool, SegmentClickHandler)> = WebDavSyncCadence::ALL
+            .iter()
+            .copied()
+            .map(|preset| {
+                let label = match preset {
+                    WebDavSyncCadence::OnDemand => crate::t!("sync.cadence_on_demand"),
+                    WebDavSyncCadence::PowerSaver => crate::t!("sync.cadence_power_saver"),
+                    WebDavSyncCadence::Realtime => crate::t!("sync.cadence_realtime"),
+                }
+                .into_owned();
+                let rt = Rc::clone(&rt_cadence);
+                let handler: SegmentClickHandler = Rc::new(cx.listener(move |_, _, _, cx| {
+                    rt.update_config(|c| c.local.webdav_sync_cadence = preset);
+                    rt.notify_sync_config_changed();
+                    cx.notify();
+                }));
+                (label, cfg.local.webdav_sync_cadence == preset, handler)
+            })
+            .collect();
+
+        let cadence_sub = match cfg.local.webdav_sync_cadence {
+            WebDavSyncCadence::OnDemand => crate::t!("sync.cadence_on_demand_sub"),
+            WebDavSyncCadence::PowerSaver => crate::t!("sync.cadence_power_saver_sub"),
+            WebDavSyncCadence::Realtime => crate::t!("sync.cadence_realtime_sub"),
+        }
+        .into_owned();
+
+        bento_subcard(
+            SettingsTypography::CARD_PAD_Y,
+            12.0,
+            8.0,
+            LayoutSpec::SETTINGS_CARD_RADIUS,
+            s,
+            palette,
+        )
+        .id("sync-cadence-card")
+        .debug_selector(|| "sync-cadence-card".to_owned())
+        .child(title_subtitle_stack(
+            crate::t!("sync.cadence_label").into_owned(),
+            Some(cadence_sub),
+            SettingsTitleStyle::Card,
+            false,
+            s,
+            palette,
+        ))
+        .child(segmented_track_bar(
+            "sync-cadence-seg",
+            SegmentedTrackSpec::settings_full_width(s),
+            bold_weight,
+            cadence_segments,
+            palette,
+        ))
+        .into_any_element()
+    }
+
+    /// Renders the credentials card header with title, subtitle, and the enable toggle.
+    fn render_sync_enable_header(
+        &self,
+        cfg: &AppConfig,
+        s: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let rt_toggle = Rc::clone(&self.runtime);
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(spx(s, 10.0)))
+            .child(title_subtitle_stack(
+                crate::t!("sync.card_title").into_owned(),
+                Some(crate::t!("sync.card_sub").into_owned()),
+                SettingsTitleStyle::Card,
+                false,
+                s,
+                palette,
+            ))
+            .child(
+                div()
+                    .id("sync-enable-toggle")
+                    .debug_selector(|| "sync-enable-toggle".to_owned())
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .py(px(spx(s, 2.0)))
+                    .flex()
+                    .items_center()
+                    .gap(px(spx(s, 7.0)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        reset_blind_drag_click_guard();
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        if !was_blind_drag_consumed() {
+                            rt_toggle.update_config(|c| {
+                                c.local.webdav_sync_enabled = !c.local.webdav_sync_enabled;
+                            });
+                            rt_toggle.notify_sync_config_changed();
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(spx(s, SettingsTypography::CONTROL_LABEL_PX)))
+                            .line_height(px(spx(s, SettingsTypography::CONTROL_LABEL_LH)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.text_secondary)
+                            .child(crate::t!("sync.enable_label").into_owned()),
+                    )
+                    .child(scaled_toggle_track(
+                        cfg.local.webdav_sync_enabled,
+                        s,
+                        palette,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    /// Renders the save, test connection, and sync-now action button row.
+    fn render_sync_action_buttons(
+        &self,
+        busy: bool,
+        bold_weight: FontWeight,
+        s: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(spx(s, 7.0)))
+            .child(card_action_btn(
+                "sync-save-creds-btn",
+                &crate::t!("sync.save_creds_btn"),
+                27.0,
+                10.0,
+                SettingsTypography::CONTROL_LABEL_PX,
+                palette.bg_control_secondary,
+                palette.text_primary,
+                FontWeight::MEDIUM,
+                busy,
+                true,
+                s,
+                cx.listener(|this, _, _, cx| this.save_sync_credentials_action(cx)),
+            ))
+            .child(card_action_btn(
+                "sync-test-conn-btn",
+                &crate::t!("sync.test_btn"),
+                27.0,
+                10.0,
+                SettingsTypography::CONTROL_LABEL_PX,
+                palette.bg_control_secondary,
+                palette.text_primary,
+                FontWeight::MEDIUM,
+                busy,
+                true,
+                s,
+                cx.listener(|this, _, _, cx| this.test_webdav_connection_action(cx)),
+            ))
+            .child(card_action_btn(
+                "sync-run-now-btn",
+                &crate::t!("sync.sync_now_btn"),
+                27.0,
+                10.0,
+                SettingsTypography::CONTROL_LABEL_PX,
+                palette.accent_blue,
+                palette.accent_on_primary,
+                bold_weight,
+                busy,
+                true,
+                s,
+                cx.listener(|this, _, _, cx| this.run_webdav_sync_now_action(cx)),
+            ))
+            .into_any_element()
+    }
+
+    /// Builds the optional busy/status banner and last-run summary elements for the card.
+    fn build_sync_status_elements(
+        &self,
+        busy: bool,
+        palette: &ThemePalette,
+        s: f32,
+    ) -> SyncStatusElements {
+        let banner_data = if busy {
+            let key = self
+                .sync
+                .busy_action
+                .unwrap_or(SyncBusyAction::SyncingBidirectional)
+                .status_locale_key();
+            Some((
+                crate::i18n::translate(key).into_owned(),
+                palette.accent_blue_soft,
+                palette.accent_blue,
+            ))
+        } else {
+            self.sync.status.as_ref().map(|(msg, is_err)| {
+                let (bg, fg) = if *is_err {
+                    (palette.accent_red_soft, palette.accent_red)
+                } else {
+                    (palette.accent_green_soft, palette.accent_green_ink)
+                };
+                (msg.clone(), bg, fg)
+            })
+        };
+        let banner = banner_data.map(|(msg, bg, fg)| {
+            status_banner(msg, bg, fg, s, true)
+                .id("sync-status-banner")
+                .debug_selector(|| "sync-status-banner".to_owned())
+                .font_weight(FontWeight::MEDIUM)
+                .into_any_element()
+        });
+        let last_sync_summary = self
+            .sync
+            .cached_last_status
+            .as_ref()
+            .map(format_last_sync_summary);
+        let last_summary = last_sync_summary.map(|(summary_text, is_err)| {
+            let dot_color = if is_err {
+                palette.accent_red
+            } else {
+                palette.accent_green
+            };
+            div()
+                .id("sync-last-run-summary")
+                .debug_selector(|| "sync-last-run-summary".to_owned())
+                .w_full()
+                .pt(px(spx(s, 2.0)))
+                .flex()
+                .items_center()
+                .gap(px(spx(s, 6.0)))
+                .child(
+                    div()
+                        .size(px(spx(s, 6.0)))
+                        .rounded_full()
+                        .bg(dot_color)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(spx(s, SettingsTypography::CARD_SUBTITLE_PX)))
+                        .line_height(px(spx(s, SettingsTypography::CARD_SUBTITLE_LH)))
+                        .text_color(if is_err {
+                            palette.accent_red
+                        } else {
+                            palette.text_tertiary
+                        })
+                        .truncate()
+                        .child(summary_text),
+                )
+                .into_any_element()
+        });
+        SyncStatusElements {
+            banner,
+            last_summary,
+        }
     }
 
     #[cfg(test)]
