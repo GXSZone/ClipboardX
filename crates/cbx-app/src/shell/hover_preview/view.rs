@@ -804,222 +804,238 @@ impl HoverPreviewPopupView {
     ) -> AnyElement {
         let use_cmd = primary_modifier_is_command();
         match params.item.summary.kind {
-            ClipKind::Image => {
-                let (w, h) = params.image_orig_dims;
-                let palette = params.palette;
-                let weak_copy = cx.weak_entity();
+            ClipKind::Image => self.render_image_clip_body(params, use_cmd, cx),
+            ClipKind::Files => self.render_files_clip_body(params, use_cmd, cx),
+            ClipKind::Text | ClipKind::RichText => self.render_text_subtype_body(params, cx),
+        }
+    }
+
+    /// Renders the image preview body with its optional selectable OCR text pane.
+    fn render_image_clip_body(
+        &self,
+        params: HoverPreviewRenderParams<'_>,
+        use_cmd: bool,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let (w, h) = params.image_orig_dims;
+        let palette = params.palette;
+        let weak_copy = cx.weak_entity();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
                 div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h(px(88.0))
-                            .w_full()
-                            .rounded(px(9.0))
-                            .bg(palette.bg_surface)
-                            .p(px(6.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .overflow_hidden()
-                            .child(if let Some(decoded) = params.image {
-                                img(decoded.into_image_source())
-                                    .max_w_full()
-                                    .max_h_full()
-                                    .rounded(px(6.0))
-                                    .object_fit(ObjectFit::Contain)
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .font_family(mono_font_family())
-                                    .text_size(px(10.5))
-                                    .text_color(palette.text_muted)
-                                    .child(format!("PNG {w} × {h}"))
-                                    .into_any_element()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("hover-img-ocr-scroll")
-                            .w_full()
-                            .flex_1()
-                            .min_h(px(74.0))
-                            .rounded(px(9.0))
-                            .bg(palette.bg_surface)
-                            .px(px(9.0))
-                            .py(px(7.0))
-                            .overflow_hidden()
-                            .child(render_selectable_text_box(
-                                "hover-img-ocr-selectable",
-                                &self.selectable_text,
-                                SelectableTextSpec {
-                                    font_px: 10.5,
-                                    line_px: 15.5,
-                                    font_family: ui_font_family().into(),
-                                    text_color: palette.text_primary,
-                                    primary_modifier_is_command: use_cmd,
-                                },
-                                Rc::new(move |sel, cx| {
-                                    let _ = weak_copy.update(cx, |this, cx| {
-                                        this.copy_text_with_feedback("hov-copy-ocr", sel, cx);
-                                    });
-                                }),
-                            )),
-                    )
-                    .into_any_element()
-            }
-            ClipKind::Files => {
-                let palette = params.palette;
-                let has_ocr = !params.item.summary.ocr_text.trim().is_empty();
-                let mut list = div()
-                    .id("hover-files-scroll")
+                    .flex_1()
+                    .min_h(px(88.0))
                     .w_full()
-                    .when(has_ocr, |el| el.flex_shrink_0().max_h(px(116.0)))
-                    .when(!has_ocr, |el| el.size_full())
                     .rounded(px(9.0))
                     .bg(palette.bg_surface)
                     .p(px(6.0))
-                    .overflow_y_scroll()
                     .flex()
-                    .flex_col()
-                    .gap(px(4.0));
-                for (idx, (path, exists)) in params.prep.file_entries.iter().enumerate() {
-                    let exists = *exists;
-                    let row_id = SharedString::from(format!("hov-file-{idx}"));
-                    let row_id_click = row_id.clone();
-                    let is_copied = params.copied_key == Some(row_id.as_ref());
-                    let path_copy = path.clone();
-                    let path_reveal = path.clone();
-                    let system = Arc::clone(&self.runtime.platform.system);
-                    list = list.child(
-                        div()
-                            .id(row_id)
-                            .cursor_pointer()
-                            .w_full()
-                            .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .child(if let Some(decoded) = params.image {
+                        img(decoded.into_image_source())
+                            .max_w_full()
+                            .max_h_full()
                             .rounded(px(6.0))
-                            .bg(if is_copied {
-                                palette.accent_green_soft
+                            .object_fit(ObjectFit::Contain)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .font_family(mono_font_family())
+                            .text_size(px(10.5))
+                            .text_color(palette.text_muted)
+                            .child(format!("PNG {w} × {h}"))
+                            .into_any_element()
+                    }),
+            )
+            .child(
+                div()
+                    .id("hover-img-ocr-scroll")
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(74.0))
+                    .rounded(px(9.0))
+                    .bg(palette.bg_surface)
+                    .px(px(9.0))
+                    .py(px(7.0))
+                    .overflow_hidden()
+                    .child(render_selectable_text_box(
+                        "hover-img-ocr-selectable",
+                        &self.selectable_text,
+                        SelectableTextSpec {
+                            font_px: 10.5,
+                            line_px: 15.5,
+                            font_family: ui_font_family().into(),
+                            text_color: palette.text_primary,
+                            primary_modifier_is_command: use_cmd,
+                        },
+                        Rc::new(move |sel, cx| {
+                            let _ = weak_copy.update(cx, |this, cx| {
+                                this.copy_text_with_feedback("hov-copy-ocr", sel, cx);
+                            });
+                        }),
+                    )),
+            )
+            .into_any_element()
+    }
+
+    /// Renders the file list preview body with per-row copy/reveal actions and OCR pane.
+    fn render_files_clip_body(
+        &self,
+        params: HoverPreviewRenderParams<'_>,
+        use_cmd: bool,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let palette = params.palette;
+        let has_ocr = !params.item.summary.ocr_text.trim().is_empty();
+        let mut list = div()
+            .id("hover-files-scroll")
+            .w_full()
+            .when(has_ocr, |el| el.flex_shrink_0().max_h(px(116.0)))
+            .when(!has_ocr, |el| el.size_full())
+            .rounded(px(9.0))
+            .bg(palette.bg_surface)
+            .p(px(6.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(4.0));
+        for (idx, (path, exists)) in params.prep.file_entries.iter().enumerate() {
+            let exists = *exists;
+            let row_id = SharedString::from(format!("hov-file-{idx}"));
+            let row_id_click = row_id.clone();
+            let is_copied = params.copied_key == Some(row_id.as_ref());
+            let path_copy = path.clone();
+            let path_reveal = path.clone();
+            let system = Arc::clone(&self.runtime.platform.system);
+            list = list.child(
+                div()
+                    .id(row_id)
+                    .cursor_pointer()
+                    .w_full()
+                    .flex_shrink_0()
+                    .rounded(px(6.0))
+                    .bg(if is_copied {
+                        palette.accent_green_soft
+                    } else {
+                        palette.bg_control_secondary
+                    })
+                    .hover(|s| if is_copied { s } else { s.bg(palette.bg_hover) })
+                    .px(px(7.0))
+                    .py(px(4.5))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.copy_text_with_feedback(row_id_click.clone(), path_copy.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .size(px(5.5))
+                            .rounded(px(999.0))
+                            .flex_shrink_0()
+                            .bg(if exists {
+                                palette.accent_green
                             } else {
-                                palette.bg_control_secondary
-                            })
-                            .hover(|s| if is_copied { s } else { s.bg(palette.bg_hover) })
-                            .px(px(7.0))
-                            .py(px(4.5))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.copy_text_with_feedback(
-                                    row_id_click.clone(),
-                                    path_copy.clone(),
-                                    cx,
-                                );
-                            }))
-                            .child(div().size(px(5.5)).rounded(px(999.0)).flex_shrink_0().bg(
-                                if exists {
-                                    palette.accent_green
-                                } else {
-                                    palette.text_muted
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .font_family(mono_font_family())
-                                    .text_size(px(10.5))
-                                    .line_height(px(14.0))
-                                    .text_color(if exists {
-                                        palette.text_primary
-                                    } else {
-                                        palette.text_muted
-                                    })
-                                    .truncate()
-                                    .child(path.clone()),
-                            )
-                            .when(is_copied, |el| {
-                                el.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_size(px(9.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(palette.accent_green)
-                                        .child("✓"),
-                                )
-                            })
-                            .when(exists && !is_copied, |el| {
-                                el.child(
-                                    div()
-                                        .id(SharedString::from(format!("hov-reveal-{idx}")))
-                                        .cursor_pointer()
-                                        .flex_shrink_0()
-                                        .px(px(5.5))
-                                        .py(px(1.5))
-                                        .rounded(px(4.0))
-                                        .bg(palette.bg_surface)
-                                        .hover(|s| {
-                                            s.bg(palette.accent_blue_soft)
-                                                .text_color(palette.accent_blue)
-                                        })
-                                        .text_size(px(9.0))
-                                        .line_height(px(12.0))
-                                        .text_color(palette.text_secondary)
-                                        .on_click(move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            let _ = system.reveal_file_in_os(&path_reveal);
-                                        })
-                                        .child(t!("preview.reveal_file").into_owned()),
-                                )
+                                palette.text_muted
                             }),
-                    );
-                }
-                if has_ocr {
-                    let weak_copy = cx.weak_entity();
-                    div()
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .child(list)
-                        .child(
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(mono_font_family())
+                            .text_size(px(10.5))
+                            .line_height(px(14.0))
+                            .text_color(if exists {
+                                palette.text_primary
+                            } else {
+                                palette.text_muted
+                            })
+                            .truncate()
+                            .child(path.clone()),
+                    )
+                    .when(is_copied, |el| {
+                        el.child(
                             div()
-                                .id("hover-file-ocr-scroll")
-                                .flex_1()
-                                .min_h(px(72.0))
-                                .w_full()
-                                .rounded(px(9.0))
-                                .bg(palette.bg_surface)
-                                .px(px(9.0))
-                                .py(px(7.0))
-                                .overflow_hidden()
-                                .child(render_selectable_text_box(
-                                    "hover-file-ocr-selectable",
-                                    &self.selectable_text,
-                                    SelectableTextSpec {
-                                        font_px: 10.5,
-                                        line_px: 15.5,
-                                        font_family: ui_font_family().into(),
-                                        text_color: palette.text_primary,
-                                        primary_modifier_is_command: use_cmd,
-                                    },
-                                    Rc::new(move |sel, cx| {
-                                        let _ = weak_copy.update(cx, |this, cx| {
-                                            this.copy_text_with_feedback("hov-copy-ocr", sel, cx);
-                                        });
-                                    }),
-                                )),
+                                .flex_shrink_0()
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.accent_green)
+                                .child("✓"),
                         )
-                        .into_any_element()
-                } else {
-                    list.into_any_element()
-                }
-            }
-            ClipKind::Text | ClipKind::RichText => self.render_text_subtype_body(params, cx),
+                    })
+                    .when(exists && !is_copied, |el| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("hov-reveal-{idx}")))
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .px(px(5.5))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(palette.bg_surface)
+                                .hover(|s| {
+                                    s.bg(palette.accent_blue_soft)
+                                        .text_color(palette.accent_blue)
+                                })
+                                .text_size(px(9.0))
+                                .line_height(px(12.0))
+                                .text_color(palette.text_secondary)
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = system.reveal_file_in_os(&path_reveal);
+                                })
+                                .child(t!("preview.reveal_file").into_owned()),
+                        )
+                    }),
+            );
+        }
+        if has_ocr {
+            let weak_copy = cx.weak_entity();
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(list)
+                .child(
+                    div()
+                        .id("hover-file-ocr-scroll")
+                        .flex_1()
+                        .min_h(px(72.0))
+                        .w_full()
+                        .rounded(px(9.0))
+                        .bg(palette.bg_surface)
+                        .px(px(9.0))
+                        .py(px(7.0))
+                        .overflow_hidden()
+                        .child(render_selectable_text_box(
+                            "hover-file-ocr-selectable",
+                            &self.selectable_text,
+                            SelectableTextSpec {
+                                font_px: 10.5,
+                                line_px: 15.5,
+                                font_family: ui_font_family().into(),
+                                text_color: palette.text_primary,
+                                primary_modifier_is_command: use_cmd,
+                            },
+                            Rc::new(move |sel, cx| {
+                                let _ = weak_copy.update(cx, |this, cx| {
+                                    this.copy_text_with_feedback("hov-copy-ocr", sel, cx);
+                                });
+                            }),
+                        )),
+                )
+                .into_any_element()
+        } else {
+            list.into_any_element()
         }
     }
 }
