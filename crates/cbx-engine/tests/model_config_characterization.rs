@@ -548,3 +548,114 @@ fn characterization_capability_aware_defaults_for_command_platform() {
     let back: UpdateChannel = serde_json::from_str(&json).unwrap_or_default();
     assert_eq!(back, stable);
 }
+
+// ---------------------------------------------------------------------------
+// A-04: configuration evolution, explicit-value preservation and fail-closed reads
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a04_newer_config_with_future_fields_loads_and_preserves_every_explicit_user_value() -> TestResult
+{
+    let dir = TempDirGuard::new("cfg_evolution");
+    let cfg_path = dir.path().join("config.toml");
+    let win_path = dir.path().join(WINDOW_STATE_FILE_NAME);
+    let store = ConfigStore::with_window_state_path(cfg_path.clone(), win_path.clone());
+
+    // A config written by a future version carries unknown keys at top level and inside tables;
+    // reading it must keep every known explicit value and ignore only the unknown ones.
+    let future = r#"
+locale = "en-US"
+ui_scale_percent = 140
+future_top_level_flag = true
+future_top_level_table = { nested = 1 }
+toggle_hotkey = "Alt+Space"
+ignore_confidential_clipboard = false
+filter_sensitive_secrets = false
+[retention]
+max_items = 777
+future_retention_knob = "keep"
+"#;
+    std::fs::write(&cfg_path, future)?;
+    let loaded = store
+        .load_existing_readonly_for_os(OsKind::Windows)?
+        .ok_or("config must exist")?;
+    assert_eq!(loaded.portable.locale, Locale::EnUs);
+    assert_eq!(loaded.portable.ui_scale_percent, 140);
+    assert_eq!(loaded.portable.toggle_hotkey, "Alt+Space");
+    assert!(!loaded.portable.ignore_confidential_clipboard);
+    assert!(!loaded.portable.filter_sensitive_secrets);
+    assert_eq!(loaded.portable.retention.max_items, 777);
+    // Fields absent from the file still receive their defaults.
+    assert_eq!(
+        loaded.portable.retention.max_days,
+        AppConfig::default().portable.retention.max_days
+    );
+    // Read-only load never rewrites the future file (unknown keys stay on disk untouched).
+    assert_eq!(std::fs::read_to_string(&cfg_path)?, future);
+    Ok(())
+}
+
+#[test]
+fn a04_saving_preserves_explicit_non_default_values_roundtrip_and_never_serializes_window()
+-> TestResult {
+    let dir = TempDirGuard::new("cfg_roundtrip");
+    let cfg_path = dir.path().join("config.toml");
+    let win_path = dir.path().join(WINDOW_STATE_FILE_NAME);
+    let store = ConfigStore::with_window_state_path(cfg_path.clone(), win_path.clone());
+    let mut cfg = AppConfig::default_for_os(OsKind::Windows);
+    cfg.portable.locale = Locale::ZhCn;
+    cfg.portable.ui_scale_percent = 125;
+    cfg.portable.toggle_hotkey = "Ctrl+Shift+Space".to_string();
+    cfg.portable.retention.max_days = 7;
+    cfg.portable.retention.max_items = 321;
+    cfg.window.remembered_window_height = Some(512.0);
+    store.save(&cfg)?;
+    let raw = std::fs::read_to_string(&cfg_path)?;
+    assert!(!raw.contains("remembered_window_height"));
+    let reloaded = store.load_or_default_for_os(OsKind::Windows)?;
+    assert_eq!(reloaded.portable.locale, Locale::ZhCn);
+    assert_eq!(reloaded.portable.ui_scale_percent, 125);
+    assert_eq!(reloaded.portable.toggle_hotkey, "Ctrl+Shift+Space");
+    assert_eq!(reloaded.portable.retention.max_days, 7);
+    assert_eq!(reloaded.portable.retention.max_items, 321);
+    assert_eq!(reloaded.effective_window_height(), 512.0);
+    Ok(())
+}
+
+#[test]
+fn a04_readonly_config_fails_closed_without_touching_disk_while_corrupt_window_state_resets_with_backup()
+-> TestResult {
+    let dir = TempDirGuard::new("cfg_fail_closed");
+    let cfg_path = dir.path().join("config.toml");
+    let win_path = dir.path().join(WINDOW_STATE_FILE_NAME);
+    let store = ConfigStore::with_window_state_path(cfg_path.clone(), win_path.clone());
+    // Wrong type for a known config.toml field is rejected, never silently defaulted.
+    let wrong_type = "ui_scale_percent = \"not-a-number\"\n";
+    std::fs::write(&cfg_path, wrong_type)?;
+    let err = store
+        .load_existing_readonly_for_os(OsKind::Windows)
+        .err()
+        .ok_or("wrong-typed config must fail closed")?;
+    assert_eq!(err.code(), cbx_model::ErrorCode::Config);
+    assert_eq!(std::fs::read_to_string(&cfg_path)?, wrong_type);
+    assert!(!win_path.exists());
+    // Transient window geometry is isolated from config.toml: a corrupt window-state.toml is
+    // backed up and reset to defaults while config.toml stays byte-identical.
+    std::fs::write(&win_path, "remembered_window_height = \"tall\"\n")?;
+    let state = store.load_window_state()?;
+    assert_eq!(state, cbx_model::WindowGeometryState::default());
+    assert_eq!(std::fs::read_to_string(&cfg_path)?, wrong_type);
+    let backups = std::fs::read_dir(dir.path())?
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .contains("window-state.toml.corrupt.")
+        })
+        .count();
+    assert_eq!(
+        backups, 1,
+        "corrupt window-state must be backed up before reset"
+    );
+    Ok(())
+}

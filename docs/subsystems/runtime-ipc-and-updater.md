@@ -31,6 +31,7 @@
   - 配置重载仅在 `active_ocr_plugin` 变化时释放或刷新 OCR 暖进程；
   - [ConfigPersister](../../crates/cbx-app/src/runtime/config_persister.rs) 的 `pending_startup` 仅在配置落盘且 OS 开机自启同步均成功后清除；任一步失败时保留待办并在下次 flush 重试，错误经 `flush` 返回给调用方；支持单调世代刷新与内联落盘兜底。
   - [HostClient::sync_config_reloaded](../../crates/cbx-app/src/runtime/host_client.rs) 返回 `ConfigSyncError::{PersistFailed, AckUncertain}`：写盘失败时 [update_config](../../crates/cbx-app/src/runtime/mod.rs) 回滚内存到旧快照；写盘已成功但 daemon `ReloadConfig` ACK 超时/断连时保留与磁盘一致的新快照并弹出提示，不再单方面回滚内存造成 UI/磁盘/daemon 三方不一致。
+  - 配置演进与失败语义（[config.rs](../../crates/cbx-engine/src/config.rs)、[settings.rs](../../crates/cbx-model/src/settings.rs)）：`AppConfig` 各子结构 `#[serde(default)]`，缺失字段取默认值、未知字段被忽略（向前兼容）；`ConfigStore::load_existing_readonly_for_os` 对缺失文件返回 `Ok(None)` 且不落盘，对类型错误/语法损坏的 `config.toml` 返回 `ErrorCode::Config` 且不改写文件（Fail-Closed）；`load_or_default` 的损坏恢复先备份为 `config.toml.corrupt.<ts>.bak` 再重置默认；`window-state.toml` 与 `config.toml` 完全隔离，损坏时备份并重置窗口几何、不触碰 `config.toml`。`save` 只写 `config.toml`（窗口几何 `skip_serializing`），非默认窗口几何写入独立的 `window-state.toml`。
 
 ---
 
