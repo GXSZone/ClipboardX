@@ -315,8 +315,7 @@ impl CaptureDecisionEngine {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::KeyInjectionKind;
-    use cbx_platform_shared::HotkeyModifiers;
+    use cbx_platform_shared::{HotkeyModifiers, KeyInjectionKind};
 
     use crate::ffi::kbd_hook::{
         PBT_APMRESUMEAUTOMATIC_PARAM, PBT_APMRESUMESUSPEND_PARAM, VK_DELETE_U32,

@@ -243,7 +243,7 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
 
         let active_handle: Rc<std::cell::RefCell<Option<gpui_kit::AnyWindowHandle>>> =
             Rc::new(std::cell::RefCell::new(None));
-        let active_native: Rc<std::cell::Cell<Option<cbx_model::NativeWindowHandle>>> =
+        let active_native: Rc<std::cell::Cell<Option<cbx_platform_shared::NativeWindowHandle>>> =
             Rc::new(std::cell::Cell::new(None));
         let finish_once = Arc::new(AtomicBool::new(false));
         let finish: SmokeFinish = {
@@ -341,7 +341,7 @@ fn spawn_smoke_window_lifecycle(
     completed: &Arc<AtomicBool>,
     finish: &SmokeFinish,
     active_handle: &Rc<std::cell::RefCell<Option<gpui_kit::AnyWindowHandle>>>,
-    active_native: &Rc<std::cell::Cell<Option<cbx_model::NativeWindowHandle>>>,
+    active_native: &Rc<std::cell::Cell<Option<cbx_platform_shared::NativeWindowHandle>>>,
 ) {
     let finish_cycle = Rc::clone(finish);
     let active_for_cycle = Rc::clone(active_handle);

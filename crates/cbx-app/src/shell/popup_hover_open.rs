@@ -5,7 +5,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use cbx_model::{HoverPopupPlacement, NativeWindowHandle, ScreenRect, WindowRole};
+use cbx_model::{HoverPopupPlacement, ScreenRect, WindowRole};
+use cbx_platform_shared::NativeWindowHandle;
 use cbx_shell_fsm::{
     HoverPopupLayoutInput, compute_hover_card_screen_rect, estimate_hover_popup_on_left,
 };

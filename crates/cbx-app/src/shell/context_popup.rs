@@ -1107,7 +1107,7 @@ impl ShellController {
 
         let exact_card_slot: Rc<Cell<Option<HoverCardRect>>> = Rc::new(Cell::new(None));
         let exact_card_writer = Rc::clone(&exact_card_slot);
-        let opened_native_slot: Rc<Cell<Option<cbx_model::NativeWindowHandle>>> =
+        let opened_native_slot: Rc<Cell<Option<cbx_platform_shared::NativeWindowHandle>>> =
             Rc::new(Cell::new(None));
         let opened_native_writer = Rc::clone(&opened_native_slot);
         let placement_metrics = PopupPlacementMetrics {

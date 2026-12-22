@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use cbx_model::{NativeWindowHandle, ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole};
+use cbx_model::{ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole};
+
+use crate::window_identity::NativeWindowHandle;
 
 /// Optional extension for zero-tear atomic window reposition/resize transitions
 /// (for example Windows DWM cloaking and macOS/X11 freeze curtains).

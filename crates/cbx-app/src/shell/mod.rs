@@ -33,10 +33,10 @@ use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
 use cbx_model::{
-    AppConfig, ForegroundWindowToken, HotkeyEventKind, LayoutSpec, NativeWindowHandle, SettingsTab,
-    WindowRole,
+    AppConfig, ForegroundWindowToken, HotkeyEventKind, LayoutSpec, SettingsTab, WindowRole,
 };
 use cbx_platform::TriggerOutcome;
+use cbx_platform_shared::NativeWindowHandle;
 use cbx_shell_fsm::{
     ExternalContextHoverTracker, HoverAimTracker, IdleReclaimTier, MouseHoldTriggerFsm,
     PanelFocusMode, ShellInput, ShellMachine, TrayRetryState, estimate_display_scale_factor,

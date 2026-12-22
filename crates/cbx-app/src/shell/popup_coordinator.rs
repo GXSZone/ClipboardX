@@ -8,9 +8,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cbx_model::{
-    AppConfig, ClipItemId, ClipKind, HoverPopupPlacement, NativeWindowHandle, SmartSubtype,
-    TrayAction, WindowBlurBehavior, WindowRole,
+    AppConfig, ClipItemId, ClipKind, HoverPopupPlacement, SmartSubtype, TrayAction,
+    WindowBlurBehavior, WindowRole,
 };
+use cbx_platform_shared::NativeWindowHandle;
 use cbx_shell_fsm::{
     FullscreenCapsuleAction, HoverBridgeAction, HoverPopupLayoutInput, PanelFocusMode,
     evaluate_fullscreen_capsule_action, next_hover_bridge_action,

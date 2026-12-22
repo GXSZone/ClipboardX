@@ -5,9 +5,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cbx_model::{
-    ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement, NativeWindowHandle,
-    PlatformCapabilities, PlatformError, ScreenRect, WindowRole,
+    ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement, PlatformCapabilities,
+    PlatformError, ScreenRect, WindowRole,
 };
+
+use crate::window_identity::NativeWindowHandle;
 
 /// Default foreground verification timing budget before emitting synthetic paste keystrokes.
 #[derive(Debug, Clone, Copy)]

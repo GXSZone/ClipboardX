@@ -11,10 +11,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use cbx_model::{
-    AppConfig, HotkeyEventKind, HotkeyTriggerMode, MouseTriggerButton, NativeWindowHandle,
-    PassivePanelKeyEvent, PlatformError, QuickPasteHotkeyPrefix, SimulatedKey,
+    AppConfig, HotkeyEventKind, HotkeyTriggerMode, MouseTriggerButton, PassivePanelKeyEvent,
+    PlatformError, QuickPasteHotkeyPrefix, SimulatedKey,
 };
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+
+use crate::window_identity::NativeWindowHandle;
 pub use keymap::{
     CanonicalKey, HotkeyModifiers, MACOS_VK_ANSI_V, MACOS_VK_ESCAPE, MACOS_VK_RETURN,
     MACOS_VK_SPACE, MACOS_VK_TAB, ParsedHotkeySpec, PasteShortcut, XK_ALT_L, XK_ALT_R,

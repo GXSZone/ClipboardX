@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 
-use cbx_model::{KeyInjectionKind, PassivePanelKeyEvent, PlatformError, SimulatedKey};
+use cbx_model::{PassivePanelKeyEvent, PlatformError, SimulatedKey};
 use cbx_platform_shared::{
-    ChordKey, HeldModifierKeys, HookStreamModifierTracker, HotkeyModifiers,
+    ChordKey, HeldModifierKeys, HookStreamModifierTracker, HotkeyModifiers, KeyInjectionKind,
     PassiveOverlayWakeupCallback, PasteShortcut, plan_modifier_aware_paste_steps,
 };
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};

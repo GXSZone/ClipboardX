@@ -7,10 +7,10 @@ use std::sync::{Arc, OnceLock};
 use std::num::NonZeroUsize;
 
 use cbx_model::{
-    AppConfig, NativeWindowHandle, PlatformCapabilities, WindowBlurBehavior, WindowResizeEdge,
-    WindowRole, wayland_window_app_id,
+    AppConfig, PlatformCapabilities, WindowBlurBehavior, WindowResizeEdge, WindowRole,
 };
 pub use cbx_platform::PlatformBundle;
+use cbx_platform_shared::{NativeWindowHandle, wayland_window_app_id};
 use cbx_shell_fsm::{
     hover_popup_canvas_size_for, hover_popup_shadow_margin_for, is_panel_initially_focused_for,
     needs_window_active_poll_for, platform_meta_key_label_for, primary_shortcut_modifier_label_for,

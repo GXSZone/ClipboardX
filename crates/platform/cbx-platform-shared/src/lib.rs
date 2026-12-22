@@ -13,6 +13,7 @@ pub mod system;
 pub mod unc_path;
 pub mod window_focus;
 pub mod window_frame;
+pub mod window_identity;
 pub mod window_state;
 
 // Explicit root re-exports: every name below is intentionally part of the crate facade.
@@ -144,6 +145,7 @@ pub use window_focus::{
     FocusVerifyTiming, WindowFocusBackend, restore_and_verify_foreground, verify_foreground_active,
 };
 pub use window_frame::{AtomicCurtainOps, AtomicWindowTransitionGuard, WindowFrameBackend};
+pub use window_identity::{KeyInjectionKind, NativeWindowHandle, wayland_window_app_id};
 pub use window_state::{
     ResizeHandleLayout, WindowChromeMetrics, WindowRoleRegistry, compute_min_track_outer_size,
     compute_resize_handle_layout, expand_visual_bounds_by_shadow_margin, global_window_chrome,

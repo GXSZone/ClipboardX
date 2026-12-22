@@ -2,10 +2,10 @@
 //! pin-sticker windows, rounded-corner hit-test pass-through, capture exclusion, and zero-tear
 //! atomic transitions.
 
-use cbx_model::{AppConfig, BASE_DPI, NativeWindowHandle, WindowRole};
+use cbx_model::{AppConfig, BASE_DPI, WindowRole};
 #[cfg(target_os = "windows")]
 use cbx_model::{ScreenPoint, ScreenRect, WindowResizeEdge};
-use cbx_platform_shared::WindowFrameBackend;
+use cbx_platform_shared::{NativeWindowHandle, WindowFrameBackend};
 
 /// Computes the outer Win32 `(min_track, max_track)` sizes for `WM_GETMINMAXINFO`, ensuring
 /// `max_track` bounds the main panel to `AppConfig` ceilings scaled by `dpi` and never falls
@@ -81,12 +81,12 @@ pub const fn compute_win32_outer_frame_for_visual(
 mod frame {
     use crate::ffi::subclass_table::global_subclass_chain_table;
     use cbx_model::{
-        BASE_DPI, NativeWindowHandle, RoundedBox, ScreenPoint, ScreenRect, WindowResizeEdge,
-        WindowRole, clamp_origin_in_work_area,
+        BASE_DPI, RoundedBox, ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole,
+        clamp_origin_in_work_area,
     };
     use cbx_platform_shared::{
-        compute_min_track_outer_size, global_window_chrome, global_window_roles,
-        main_window_interactive_box,
+        NativeWindowHandle, compute_min_track_outer_size, global_window_chrome,
+        global_window_roles, main_window_interactive_box,
     };
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};

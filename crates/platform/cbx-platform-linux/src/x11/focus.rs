@@ -6,10 +6,10 @@
 //! tray popups via `cbx_platform_shared::{global_window_roles, global_window_chrome}`.
 
 use cbx_model::{
-    ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement, NativeWindowHandle,
-    PlatformError, ScreenRect, WindowRole,
+    ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement, PlatformError, ScreenRect,
+    WindowRole,
 };
-use cbx_platform_shared::WindowFocusBackend;
+use cbx_platform_shared::{NativeWindowHandle, WindowFocusBackend};
 use cbx_platform_shared::{global_window_chrome, global_window_roles};
 pub use cbx_platform_shared::{parse_net_workarea_quads, parse_wm_class_bytes};
 

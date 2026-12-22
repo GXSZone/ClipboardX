@@ -7,8 +7,8 @@
 //! operations degrade cleanly to `None`, `false`, or `Err(PlatformError::Unsupported)` without
 //! panicking or reporting false success.
 
-use cbx_model::{ActiveWindowInfo, BASE_DPI, NativeWindowHandle, WindowRole};
-use cbx_platform_shared::{WindowFocusBackend, WindowFrameBackend};
+use cbx_model::{ActiveWindowInfo, BASE_DPI, WindowRole};
+use cbx_platform_shared::{NativeWindowHandle, WindowFocusBackend, WindowFrameBackend};
 use cbx_platform_shared::{global_window_chrome, global_window_roles};
 
 /// Isolated pure-safe Linux native Wayland window framing backend.

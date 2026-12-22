@@ -5,10 +5,8 @@
 //! `_NET_WM_MOVERESIZE`, `XMapRaised`, `XUnmapWindow`, and `XMoveResizeWindow`, coordinating
 //! handles and chrome metrics through `cbx_platform_shared::{global_window_roles, global_window_chrome}`.
 
-use cbx_model::{
-    BASE_DPI, NativeWindowHandle, ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole,
-};
-use cbx_platform_shared::WindowFrameBackend;
+use cbx_model::{BASE_DPI, ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole};
+use cbx_platform_shared::{NativeWindowHandle, WindowFrameBackend};
 use cbx_platform_shared::{global_window_chrome, global_window_roles};
 pub use cbx_platform_shared::{parse_net_workarea_quads, x11_moveresize_direction};
 

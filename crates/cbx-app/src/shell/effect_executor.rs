@@ -24,9 +24,8 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cbx_model::{
-    HoverPopupPlacement, LayoutSpec, NativeWindowHandle, WindowPopupPosition, WindowRole,
-};
+use cbx_model::{HoverPopupPlacement, LayoutSpec, WindowPopupPosition, WindowRole};
+use cbx_platform_shared::NativeWindowHandle;
 use cbx_shell_fsm::{
     DOCK_MARGIN_LOGICAL, LogicalRect, ResolvedPopupPlacement, TargetMonitorInput,
     compute_drawer_expand_origin, compute_logical_hover_popup_rect, estimate_display_scale_factor,

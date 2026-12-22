@@ -6,8 +6,8 @@
 use cbx_model::ScreenRect;
 #[cfg(target_os = "windows")]
 use cbx_model::{ActiveWindowInfo, HoverPopupPlacement};
-use cbx_model::{ForegroundWindowToken, NativeWindowHandle, PlatformError, WindowRole};
-use cbx_platform_shared::WindowFocusBackend;
+use cbx_model::{ForegroundWindowToken, PlatformError, WindowRole};
+use cbx_platform_shared::{NativeWindowHandle, WindowFocusBackend};
 
 /// Windows native implementation of [`WindowFocusBackend`].
 #[derive(Debug, Default, Clone, Copy)]

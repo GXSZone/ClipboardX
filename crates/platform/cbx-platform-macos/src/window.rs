@@ -3,7 +3,9 @@
 
 use cbx_model::WindowResizeEdge;
 #[cfg(not(target_os = "macos"))]
-use cbx_model::{NativeWindowHandle, ScreenPoint, ScreenRect, WindowRole};
+use cbx_model::{ScreenPoint, ScreenRect, WindowRole};
+#[cfg(not(target_os = "macos"))]
+use cbx_platform_shared::NativeWindowHandle;
 #[cfg(any(not(target_os = "macos"), test))]
 use cbx_platform_shared::WindowFrameBackend;
 
@@ -332,10 +334,10 @@ mod macos_impl {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use cbx_model::{
-        BASE_DPI, CUSTOM_SHADOW_MARGIN_LOGICAL, NativeWindowHandle, ScreenPoint, ScreenRect,
-        WindowResizeEdge, WindowRole, clamp_origin_in_work_area,
+        BASE_DPI, CUSTOM_SHADOW_MARGIN_LOGICAL, ScreenPoint, ScreenRect, WindowResizeEdge,
+        WindowRole, clamp_origin_in_work_area,
     };
-    use cbx_platform_shared::WindowFrameBackend;
+    use cbx_platform_shared::{NativeWindowHandle, WindowFrameBackend};
     use cbx_platform_shared::{global_window_chrome, global_window_roles};
 
     use super::{

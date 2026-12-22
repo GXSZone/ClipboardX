@@ -1,15 +1,15 @@
 //! Windows physical key/mouse polling, atomic `SendInput` paste/key synthesis, table-driven
 //! `global-hotkey` registration, and single-track `WH_KEYBOARD_LL` pre-arm & passive key routing.
 
+#[cfg(target_os = "windows")]
+use cbx_model::PassivePanelKeyEvent;
 use cbx_model::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
-#[cfg(target_os = "windows")]
-use cbx_model::{NativeWindowHandle, PassivePanelKeyEvent};
-#[cfg(target_os = "windows")]
-use cbx_platform_shared::PassiveOverlayWakeupCallback;
 use cbx_platform_shared::{
     GlobalHotkeySlots, HotkeyCaptureSubscription, HotkeyRegistrationIssueCallback,
     HotkeySubscription, InputBackend, PasteShortcut,
 };
+#[cfg(target_os = "windows")]
+use cbx_platform_shared::{NativeWindowHandle, PassiveOverlayWakeupCallback};
 
 /// Cross-channel deduplication window (milliseconds) guarding against simultaneous `WH_KEYBOARD_LL`
 /// and `WM_HOTKEY` delivery of `TogglePanelPressed` on exotic keyboard drivers while still allowing

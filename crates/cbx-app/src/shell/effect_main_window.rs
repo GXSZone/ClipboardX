@@ -6,7 +6,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use cbx_model::NativeWindowHandle;
+use cbx_platform_shared::NativeWindowHandle;
 use gpui_kit::App;
 
 use crate::platform_bridge::{PlatformBundle, global_platform_bundle, static_capabilities};

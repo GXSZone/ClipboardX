@@ -7,10 +7,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cbx_model::{
-    AppConfig, LayoutSpec, NativeWindowHandle, PlatformCapabilities, WindowBlurBehavior,
-    WindowPopupPosition, WindowRole,
+    AppConfig, LayoutSpec, PlatformCapabilities, WindowBlurBehavior, WindowPopupPosition,
+    WindowRole,
 };
 use cbx_platform::PlatformBundle;
+use cbx_platform_shared::NativeWindowHandle;
 use cbx_shell_fsm::{
     PanelFocusMode, SearchFocusTrigger, ShellInput, initial_panel_focus_mode,
     resolve_visible_panel_topmost,

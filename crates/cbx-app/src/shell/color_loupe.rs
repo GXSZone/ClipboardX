@@ -737,7 +737,7 @@ impl ShellController {
         let view_slot: Rc<RefCell<Option<Entity<ColorLoupePopupView>>>> =
             Rc::new(RefCell::new(None));
         let view_slot_cap = Rc::clone(&view_slot);
-        let opened_native_slot: Rc<Cell<Option<cbx_model::NativeWindowHandle>>> =
+        let opened_native_slot: Rc<Cell<Option<cbx_platform_shared::NativeWindowHandle>>> =
             Rc::new(Cell::new(None));
         let opened_native_writer = Rc::clone(&opened_native_slot);
 

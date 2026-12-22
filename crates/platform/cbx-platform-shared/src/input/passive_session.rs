@@ -23,9 +23,8 @@
 
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
-use cbx_model::KeyInjectionKind;
-
 use crate::HotkeyModifiers;
+use crate::window_identity::KeyInjectionKind;
 
 /// Monotonic non-zero session token identifying one passive-overlay summon generation (`0` = none).
 pub type PassiveOverlayEpoch = u64;
