@@ -164,6 +164,26 @@ pub(super) struct EncryptedBatchPayload {
 /// [`SyncTransport`].
 pub struct E2eeSyncCoordinator;
 
+/// Explicit phase state machine for one cached E2EE synchronization cycle.
+///
+/// Transitions: `Prepare -> Network -> Commit -> Done`; `Network` may instead yield `Rescan`
+/// once when the remote repository epoch changed, which re-enters `Prepare` with watermarks reset
+/// and a bidirectional direction. A second `NeedsFullRescan` after the rescan is a hard error.
+enum SyncStage {
+    Prepare {
+        direction: SyncDirection,
+        reset_watermarks: bool,
+        after_rescan: bool,
+    },
+    Network {
+        direction: SyncDirection,
+        after_rescan: bool,
+    },
+    Rescan,
+    Commit(SyncCommitPlan),
+    Done,
+}
+
 impl E2eeSyncCoordinator {
     /// Executes one atomic push-then-pull E2EE synchronization cycle:
     /// 1. Bootstraps or validates `repo_meta.json` and verifies passphrase consistency via `key_check.cxs`.
@@ -203,6 +223,10 @@ impl E2eeSyncCoordinator {
     /// Executes one E2EE synchronization cycle using a caller-owned [`SyncRuntimeCache`] and
     /// explicit [`SyncDirection`] (`PushOnly`, `PullOnly`, or `Bidirectional`) for zero-Argon2id,
     /// 1-RTT steady-state performance.
+    ///
+    /// The cycle is driven by the explicit [`SyncStage`] state machine: a fast local snapshot
+    /// (Stage 1), an off-actor network push/pull (Stage 2), an optional one-shot rescan when the
+    /// remote repository epoch changed, and the atomic local commit (Stage 3).
     pub fn sync_once_cached(
         store: &HistoryStore,
         transport: &dyn SyncTransport,
@@ -212,35 +236,71 @@ impl E2eeSyncCoordinator {
         direction: SyncDirection,
         cache: &mut SyncRuntimeCache,
     ) -> Result<SyncRunReport, SyncError> {
-        let snapshot =
-            Self::prepare_local_snapshot_for_direction(store, device_name, false, direction)?;
-        let plan = match Self::execute_network_stage_cached(
-            &snapshot, transport, passphrase, now_ms, direction, cache,
-        )? {
-            SyncNetworkPhaseResult::ReadyToCommit(plan) => plan,
-            SyncNetworkPhaseResult::NeedsFullRescan => {
-                let reset_snapshot = Self::prepare_local_snapshot_for_direction(
-                    store,
-                    device_name,
-                    true,
-                    SyncDirection::Bidirectional,
-                )?;
-                match Self::execute_network_stage_cached(
-                    &reset_snapshot,
-                    transport,
-                    passphrase,
-                    now_ms,
-                    SyncDirection::Bidirectional,
-                    cache,
-                )? {
-                    SyncNetworkPhaseResult::ReadyToCommit(plan) => plan,
-                    SyncNetworkPhaseResult::NeedsFullRescan => {
-                        return Err(SyncError::Transport(
-                            "remote sync repository reset unexpectedly during rescan".to_owned(),
-                        ));
+        let mut stage = SyncStage::Prepare {
+            direction,
+            reset_watermarks: false,
+            after_rescan: false,
+        };
+        let mut snapshot: Option<LocalSyncSnapshot> = None;
+        let mut commit_plan: Option<SyncCommitPlan> = None;
+        loop {
+            stage = match stage {
+                SyncStage::Prepare {
+                    direction,
+                    reset_watermarks,
+                    after_rescan,
+                } => {
+                    snapshot = Some(Self::prepare_local_snapshot_for_direction(
+                        store,
+                        device_name,
+                        reset_watermarks,
+                        direction,
+                    )?);
+                    SyncStage::Network {
+                        direction,
+                        after_rescan,
                     }
                 }
-            }
+                SyncStage::Network {
+                    direction,
+                    after_rescan,
+                } => {
+                    let Some(prepared) = snapshot.as_ref() else {
+                        return Err(SyncError::Transport(
+                            "sync network stage started without a prepared local snapshot".into(),
+                        ));
+                    };
+                    match Self::execute_network_stage_cached(
+                        prepared, transport, passphrase, now_ms, direction, cache,
+                    )? {
+                        SyncNetworkPhaseResult::ReadyToCommit(plan) => SyncStage::Commit(plan),
+                        SyncNetworkPhaseResult::NeedsFullRescan if after_rescan => {
+                            return Err(SyncError::Transport(
+                                "remote sync repository reset unexpectedly during rescan".into(),
+                            ));
+                        }
+                        SyncNetworkPhaseResult::NeedsFullRescan => SyncStage::Rescan,
+                    }
+                }
+                SyncStage::Rescan => {
+                    snapshot = None;
+                    SyncStage::Prepare {
+                        direction: SyncDirection::Bidirectional,
+                        reset_watermarks: true,
+                        after_rescan: true,
+                    }
+                }
+                SyncStage::Commit(plan) => {
+                    commit_plan = Some(plan);
+                    SyncStage::Done
+                }
+                SyncStage::Done => break,
+            };
+        }
+        let Some(plan) = commit_plan else {
+            return Err(SyncError::Transport(
+                "sync stage machine finished without a commit plan".into(),
+            ));
         };
         Self::commit_remote_stage(store, plan, now_ms)
     }
