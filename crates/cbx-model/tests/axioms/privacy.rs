@@ -141,6 +141,7 @@ fn production_app_forbids_cas_thumb_bytes_as_sync_barrier() {
     let mut files = Vec::new();
     collect_rs_files(&root.join("crates/cbx-app/src"), &mut files);
     collect_rs_files(&root.join("crates/cbx-runtime/src"), &mut files);
+    collect_rs_files(&root.join("crates/cbx-daemon/src"), &mut files);
 
     for file in files {
         let rel = file
@@ -165,11 +166,12 @@ fn destructive_audit_invariants_lock_ipc_framing_archive_gates_relaunch_and_comp
 
     // 1. Dual-process daemon stdio IPC must NEVER call raw BufRead::read_line(&mut String).
     let mut daemon_files = Vec::new();
-    collect_rs_files(&root.join("crates/cbx-app/src/daemon"), &mut daemon_files);
+    collect_rs_files(&root.join("crates/cbx-daemon/src"), &mut daemon_files);
     collect_rs_files(
         &root.join("crates/cbx-runtime/src/daemon"),
         &mut daemon_files,
     );
+    daemon_files.push(root.join("crates/cbx-app/src/daemon_main.rs"));
     assert!(!daemon_files.is_empty());
     for file in daemon_files {
         let code = strip_rust_comments_and_strings(&fs::read_to_string(&file).unwrap_or_default());
@@ -262,11 +264,10 @@ fn destructive_audit_invariants_lock_ipc_framing_archive_gates_relaunch_and_comp
         "run_check_update_once must fail closed via load_existing_readonly_for_os without unwrap_or_default"
     );
     let launch_src =
-        fs::read_to_string(root.join("crates/cbx-app/src/daemon/launch.rs")).unwrap_or_default();
+        fs::read_to_string(root.join("crates/cbx-daemon/src/daemon/launch.rs")).unwrap_or_default();
     let launch_prod = strip_production_code(&launch_src);
     let relaunch_body =
-        extract_balanced_fn_body(&launch_prod, "pub(crate) fn relaunch_if_requested(")
-            .unwrap_or_default();
+        extract_balanced_fn_body(&launch_prod, "pub fn relaunch_if_requested(").unwrap_or_default();
     assert!(
         relaunch_body.contains("configure_external_child_command("),
         "relaunch_if_requested must sanitize inherited AppImage/bundle loader env via configure_external_child_command"

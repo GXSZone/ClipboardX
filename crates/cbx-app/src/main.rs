@@ -8,7 +8,6 @@
 #[global_allocator]
 static GLOBAL_ALLOCATOR: cbx_platform::PlatformAllocator = cbx_platform::platform_allocator();
 
-pub mod daemon;
 pub mod focus_driver;
 #[cfg(test)]
 mod headless_context_menu_tests;
@@ -42,20 +41,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use cbx_engine::{AppPaths, ConfigStore};
-use cbx_model::{CapturedClipboardEvent, ClipboardPayload, LayoutSpec, UpdateClient, WindowRole};
-use cbx_ui_primitives::{AppAssets, ensure_embedded_fonts_registered, init_gpui_kit_with_fonts};
-use cbx_updater::{GitHubUpdateClient, begin_startup_session, handle_updater_cli_args};
-use gpui_kit::{AppContext, Bounds, QuitMode, WindowBounds, WindowOptions, point, px, size};
-
-use crate::daemon::launch;
 use crate::platform_bridge::{
     apply_borderless_window_chrome, global_platform_bundle, mount_borderless_window_root,
     resolve_window_role_app_id, should_remember_window_on_launch, window_shadow_margin,
 };
 use crate::shell::{AppWorkspaceView, ShellController};
+use cbx_daemon::daemon;
+use cbx_daemon::daemon::launch;
+use cbx_engine::{AppPaths, ConfigStore};
+use cbx_model::{CapturedClipboardEvent, ClipboardPayload, LayoutSpec, UpdateClient, WindowRole};
 use cbx_runtime::logging;
 use cbx_runtime::runtime::AppRuntime;
+use cbx_ui_primitives::{AppAssets, ensure_embedded_fonts_registered, init_gpui_kit_with_fonts};
+use cbx_updater::{GitHubUpdateClient, begin_startup_session, handle_updater_cli_args};
+use gpui_kit::{AppContext, Bounds, QuitMode, WindowBounds, WindowOptions, point, px, size};
 
 fn run_check_update_once() -> ExitCode {
     let Ok(paths) = AppPaths::resolve_default() else {
@@ -553,7 +552,7 @@ fn run_ephemeral_ui_worker(worker_args: daemon::UiWorkerLaunchArgs) -> ExitCode 
 }
 
 fn main() -> ExitCode {
-    let Some(cli_args) = launch::startup_args() else {
+    let Some(cli_args) = launch::startup_args(env!("CARGO_BIN_NAME")) else {
         return ExitCode::SUCCESS;
     };
 

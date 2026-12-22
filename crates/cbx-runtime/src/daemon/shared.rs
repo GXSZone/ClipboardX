@@ -160,12 +160,10 @@ pub fn dir_size(dir: &Path) -> u64 {
     total
 }
 
-#[cfg(any(test, feature = "test-support"))]
 static RELAUNCH_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Serializes unit tests that mutate process-global `PENDING_RELAUNCH_TARGET` so default
-/// multi-threaded `cargo test` runs never race across `daemon::shared` and `daemon::launch`.
-#[cfg(any(test, feature = "test-support"))]
+/// multi-threaded `cargo test` runs never race across `daemon::shared` and `cbx-daemon` launch.
 pub fn relaunch_test_guard() -> std::sync::MutexGuard<'static, ()> {
     RELAUNCH_TEST_LOCK
         .lock()

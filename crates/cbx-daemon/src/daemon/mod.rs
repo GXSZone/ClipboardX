@@ -6,7 +6,7 @@ pub(crate) mod config_reload;
 pub mod host;
 mod host_loop;
 mod ipc_dispatch;
-pub(crate) mod launch;
+pub mod launch;
 pub(crate) mod worker_process;
 
 use std::path::{Path, PathBuf};
@@ -167,7 +167,7 @@ pub enum EarlyCliAction {
     Version,
 }
 
-pub(crate) fn has_flag(args: &[String], flag: &str) -> bool {
+pub fn has_flag(args: &[String], flag: &str) -> bool {
     cli_options(args).any(|(arg, _)| arg == flag)
 }
 

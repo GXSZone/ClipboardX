@@ -1,0 +1,27 @@
+[package]
+name = "cbx-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cbx-model.workspace = true
+cbx-platform.workspace = true
+cbx-platform-shared.workspace = true
+cbx-ocr = { workspace = true, default-features = false }
+cbx-updater = { workspace = true, default-features = false }
+cbx-engine = { workspace = true, default-features = false }
+cbx-shell-fsm.workspace = true
+cbx-ipc.workspace = true
+cbx-runtime = { workspace = true, default-features = false }
+arc-swap.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
