@@ -13,7 +13,6 @@ use cbx_model::{
 };
 use cbx_shell_fsm::{
     FullscreenCapsuleAction, HoverBridgeAction, HoverPopupLayoutInput, PanelFocusMode,
-    compute_hover_card_screen_rect, estimate_hover_popup_on_left,
     evaluate_fullscreen_capsule_action, next_hover_bridge_action,
 };
 use cbx_ui_primitives::is_blind_dragging;
@@ -33,17 +32,18 @@ use crate::platform_bridge::{
 use crate::runtime::UiEvent;
 use crate::shell::effect_executor::{
     MainWindowShowAction, bump_effect_gen, compute_initial_tray_menu_bounds,
-    compute_logical_popup_bounds, schedule_hover_popup_hide, schedule_main_window_placement,
-    schedule_pin_sticker_window_bind, schedule_transient_tray_popup_config,
+    schedule_hover_popup_hide, schedule_main_window_placement, schedule_pin_sticker_window_bind,
+    schedule_transient_tray_popup_config,
 };
 use crate::shell::hover_preview::{
-    HOVER_CARD_GAP, HOVER_POPUP_CANVAS_HEIGHT, HOVER_POPUP_CANVAS_WIDTH, HoverPreviewPopupView,
-    HoverPreviewSpec, compute_spec_geometry_for_scale, resolve_hover_zoom_steps_for_content,
+    HOVER_CARD_GAP, HOVER_POPUP_CANVAS_HEIGHT, HOVER_POPUP_CANVAS_WIDTH,
+    compute_spec_geometry_for_scale, resolve_hover_zoom_steps_for_content,
 };
 use crate::shell::pin_sticker::{
     PinStickerPayload, PinStickerView, compute_pin_base_size, decode_sticker_data_uri_image,
     next_cascade_offset, pin_window_total_size, scale_pin_base_size_for_ui_scale,
 };
+use crate::shell::popup_hover_open::HoverPreviewOpenCtx;
 use crate::shell::tray_menu::{TrayMenuCommand, TrayMenuView, tray_menu_scaled_size};
 use crate::shell::{
     FloatingStage, HOVER_OPEN_DEBOUNCE_MS, HOVER_SCRUB_COALESCE_MS, ShellController,
@@ -671,276 +671,26 @@ impl ShellController {
         let layout_input = HoverPopupLayoutInput::from(placement);
 
         let pad = hover_shadow * 2.0;
-        let total_w = canvas_w + pad;
-        let total_h = canvas_h + pad;
-
-        if let Some((handle, view)) = self.hover_preview_window.as_ref().cloned() {
-            let animate_entrance = !self.hover_preview_visible;
-            let on_left = if let Some(main_rect) = main_rect_opt {
-                estimate_hover_popup_on_left(main_rect, work_area_opt, layout_input)
-            } else {
-                main_bounds_opt
-                    .map(|mb| {
-                        compute_logical_popup_bounds(
-                            mb,
-                            req.row_visual_center_y,
-                            geom.card_w,
-                            total_w,
-                            total_h,
-                        )
-                        .1
-                    })
-                    .unwrap_or(true)
-            };
-            let spec = HoverPreviewSpec {
-                content: content.clone(),
-                geometry: geom,
-                opened_on_left: on_left,
-                anchor_row_center_y: row_center_y,
-            };
-            let ok = handle
-                .update(cx, |_, win, cx| {
-                    view.update(cx, |v, cx| v.update_spec(spec, animate_entrance, win, cx));
-                })
-                .is_ok();
-            if ok {
-                let now = Instant::now();
-                self.hover_preview_visible = true;
-                self.hover_preview_active_target = Some(req.target);
-                self.hover_preview_last_req = Some(req);
-                self.hover_preview_last_shown_at = Some(now);
-                self.hover_preview_aim_deferred = false;
-                if let Some(main_rect) = main_rect_opt {
-                    let (gen_cell, token) = bump_effect_gen(&self.hover_op_gen);
-                    let handle_async = handle;
-                    let view_async = view;
-                    let plat_async = Arc::clone(&platform);
-                    cx.spawn(async move |cx| {
-                        if gen_cell.get() != token {
-                            return;
-                        }
-                        let actual_on_left = plat_async
-                            .window_focus
-                            .position_hover_preview_popup(placement);
-                        if actual_on_left != on_left {
-                            let _ = handle_async.update(cx, |_, _, cx| {
-                                view_async
-                                    .update(cx, |v, cx| v.set_opened_on_left(actual_on_left, cx));
-                            });
-                        }
-                    })
-                    .detach();
-                    let card_rect = compute_hover_card_screen_rect(
-                        main_rect,
-                        work_area_opt,
-                        layout_input,
-                        on_left,
-                    );
-                    self.hover_aim.set_target_card(
-                        card_rect,
-                        platform.display.cursor_screen_pos(),
-                        now,
-                    );
-                }
-                return;
-            }
-            self.hover_preview_window = None;
-            self.hover_preview_visible = false;
-            self.unbind_hover_preview_handle();
-        }
-
-        if self.hover_preview_opening {
-            self.hover_preview_pending = Some((req, Instant::now()));
+        let ctx = HoverPreviewOpenCtx {
+            content,
+            geom,
+            placement,
+            layout_input,
+            row_center_y,
+            scale,
+            main_bounds_opt,
+            main_rect_opt,
+            work_area_opt,
+            canvas_w,
+            canvas_h,
+            hover_shadow,
+            total_w: canvas_w + pad,
+            total_h: canvas_h + pad,
+        };
+        if self.try_update_existing_hover_preview(req, &ctx, cx) {
             return;
         }
-        self.hover_preview_opening = true;
-
-        let (bounds, initial_on_left) =
-            if let Some((main_l, main_t, main_r, main_b)) = main_rect_opt {
-                let inv_scale = 1.0 / scale.max(0.5);
-                let fits_left = main_l as f32 * inv_scale - HOVER_CARD_GAP - geom.card_w >= 4.0;
-                let (vis_x, on_left) = if fits_left {
-                    (main_l as f32 * inv_scale - HOVER_CARD_GAP - canvas_w, true)
-                } else {
-                    (main_r as f32 * inv_scale + HOVER_CARD_GAP, false)
-                };
-                let anchor_y = row_center_y.clamp(main_t, main_b) as f32 * inv_scale;
-                let vis_y = (anchor_y - canvas_h * 0.5).max(4.0);
-                (
-                    WindowBounds::Windowed(Bounds::new(
-                        point(px(vis_x - hover_shadow), px(vis_y - hover_shadow)),
-                        size(px(total_w), px(total_h)),
-                    )),
-                    on_left,
-                )
-            } else if let Some(mb) = main_bounds_opt {
-                let (b, on_left) = compute_logical_popup_bounds(
-                    mb,
-                    req.row_visual_center_y,
-                    geom.card_w,
-                    total_w,
-                    total_h,
-                );
-                (WindowBounds::Windowed(b), on_left)
-            } else {
-                (
-                    WindowBounds::centered(None, size(px(total_w), px(total_h)), cx),
-                    true,
-                )
-            };
-
-        let compositor = cx.compositor_name();
-        let options = apply_borderless_window_chrome(
-            WindowOptions {
-                window_bounds: Some(bounds),
-                app_id: resolve_window_role_app_id(compositor, WindowRole::HoverPreview),
-                focus: false,
-                show: true,
-                kind: WindowKind::PopUp,
-                is_movable: false,
-                is_resizable: false,
-                is_minimizable: false,
-                inactive_frame_interval: None,
-                ..Default::default()
-            },
-            compositor,
-        );
-
-        let (gen_cell, open_token) = bump_effect_gen(&self.hover_op_gen);
-        let runtime = Rc::clone(&self.runtime);
-        let hover_op_gen = Rc::clone(&self.hover_op_gen);
-        let plat_register = Arc::clone(&platform);
-        let built_view_slot: Rc<RefCell<Option<Entity<HoverPreviewPopupView>>>> =
-            Rc::new(RefCell::new(None));
-        let built_view_capture = Rc::clone(&built_view_slot);
-        let opened_native_slot: Rc<Cell<Option<NativeWindowHandle>>> = Rc::new(Cell::new(None));
-        let opened_native_writer = Rc::clone(&opened_native_slot);
-        let initial_spec = HoverPreviewSpec {
-            content,
-            geometry: geom,
-            opened_on_left: initial_on_left,
-            anchor_row_center_y: row_center_y,
-        };
-        cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
-        let open_task = cx.open_window(options, move |window, cx| {
-            opened_native_writer.set(bind_gpui_popup_window_role(
-                &plat_register,
-                WindowRole::HoverPreview,
-                window,
-            ));
-            let view = cx.new(|cx| {
-                HoverPreviewPopupView::new(runtime, initial_spec, hover_op_gen, window, cx)
-            });
-            *built_view_capture.borrow_mut() = Some(view.clone());
-            mount_borderless_window_root(view, 12.0, window, cx)
-        });
-
-        let weak_ctrl = self.weak_self.clone();
-        cx.spawn(async move |cx| {
-            let opened = open_task.await;
-            let built_view = built_view_slot.borrow_mut().take();
-            let opened_native = opened_native_slot.get();
-            cx.update(|cx| {
-                let Some(ctrl) = weak_ctrl.upgrade() else {
-                    if let Ok(handle) = opened {
-                        let any: AnyWindowHandle = handle.into();
-                        let _ = any.update(cx, |_, window, _| {
-                            window.remove_window();
-                        });
-                    }
-                    if let Some(h) = opened_native {
-                        platform
-                            .window_focus
-                            .unbind_popup_window_role(WindowRole::HoverPreview, Some(h));
-                    }
-                    return;
-                };
-                let mut shell = ctrl.borrow_mut();
-                shell.hover_preview_opening = false;
-                if let (Ok(handle), Some(view)) = (opened, built_view) {
-                    let any_handle: AnyWindowHandle = handle.into();
-                    if gen_cell.get() != open_token
-                        || shell.main_window_hidden
-                        || shell.context_popup_window.is_some()
-                        || shell.context_popup_opening
-                        || shell.tray_menu_window.is_some()
-                    {
-                        let _ = any_handle.update(cx, |_, window, _| {
-                            window.remove_window();
-                        });
-                        if let Some(h) = opened_native {
-                            platform
-                                .window_focus
-                                .unbind_popup_window_role(WindowRole::HoverPreview, Some(h));
-                        }
-                        return;
-                    }
-                    if let Some(h) = opened_native {
-                        platform
-                            .window_focus
-                            .bind_popup_window_role(WindowRole::HoverPreview, h);
-                    }
-                    shell.hover_preview_native_handle = opened_native;
-                    let live_main_rect = platform.window_frame.main_window_visual_rect();
-                    let live_work_area = platform.display.main_window_monitor_work_area();
-                    let effective_on_left = if let Some(main_rect) = live_main_rect {
-                        let predicted_on_left =
-                            estimate_hover_popup_on_left(main_rect, live_work_area, layout_input);
-                        if predicted_on_left != initial_on_left {
-                            let _ = any_handle.update(cx, |_, _, cx| {
-                                view.update(cx, |v, cx| {
-                                    v.set_opened_on_left(predicted_on_left, cx)
-                                });
-                            });
-                        }
-                        let (pos_gen, pos_token) = bump_effect_gen(&shell.hover_op_gen);
-                        let handle_async = any_handle;
-                        let view_async = view.clone();
-                        let plat_async = Arc::clone(&platform);
-                        cx.spawn(async move |cx| {
-                            if pos_gen.get() != pos_token {
-                                return;
-                            }
-                            let actual_on_left = plat_async
-                                .window_focus
-                                .position_hover_preview_popup(placement);
-                            if actual_on_left != predicted_on_left {
-                                let _ = handle_async.update(cx, |_, _, cx| {
-                                    view_async.update(cx, |v, cx| {
-                                        v.set_opened_on_left(actual_on_left, cx)
-                                    });
-                                });
-                            }
-                        })
-                        .detach();
-                        predicted_on_left
-                    } else {
-                        initial_on_left
-                    };
-                    let now = Instant::now();
-                    shell.hover_preview_window = Some((any_handle, view));
-                    shell.hover_preview_visible = true;
-                    shell.hover_preview_active_target = Some(req.target);
-                    shell.hover_preview_last_req = Some(req);
-                    shell.hover_preview_last_shown_at = Some(now);
-                    shell.hover_preview_aim_deferred = false;
-                    if let Some(main_rect) = live_main_rect {
-                        let card_rect = compute_hover_card_screen_rect(
-                            main_rect,
-                            live_work_area,
-                            layout_input,
-                            effective_on_left,
-                        );
-                        shell.hover_aim.set_target_card(
-                            card_rect,
-                            platform.display.cursor_screen_pos(),
-                            now,
-                        );
-                    }
-                }
-            });
-        })
-        .detach();
+        self.open_hover_preview_window(req, ctx, cx);
     }
 
     pub(super) fn open_tray_menu(&mut self, anchor_x: i32, anchor_y: i32, cx: &mut App) {

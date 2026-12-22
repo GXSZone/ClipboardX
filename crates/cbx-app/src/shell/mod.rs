@@ -15,6 +15,7 @@ mod layout_transition;
 mod panel_open;
 pub mod pin_sticker;
 mod popup_coordinator;
+mod popup_hover_open;
 mod startup;
 mod sticker_view;
 mod transient_slot;
