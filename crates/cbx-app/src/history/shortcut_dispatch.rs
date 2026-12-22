@@ -3,8 +3,8 @@
 
 use std::time::Instant;
 
+use cbx_model::AutofillAction;
 use cbx_model::{ClipKind, ClipboardPayload, FilterTab, PinMoveDirection, ShortcutAction};
-use cbx_platform::AutofillAction;
 use cbx_shell_fsm::SearchFocusTrigger;
 use gpui_kit::{Context, Window};
 

@@ -1,4 +1,4 @@
-//! 14-crate workspace convergence, strict DAG edges, lean dependency hygiene,
+//! 15-crate workspace convergence, strict DAG edges, lean dependency hygiene,
 //! single focus/storage boundaries in `cbx-app`, and thin-daemon zero-UI/GPU isolation.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,7 +10,7 @@ use crate::{
 };
 
 #[test]
-fn workspace_converges_to_exact_14_crates_with_zero_legacy_crates() {
+fn workspace_converges_to_exact_15_crates_with_zero_legacy_crates() {
     let root = workspace_root();
     let members = parse_workspace_members(&root);
     let expected: BTreeSet<&str> = BTreeSet::from([
@@ -26,14 +26,15 @@ fn workspace_converges_to_exact_14_crates_with_zero_legacy_crates() {
         "crates/cbx-sync",
         "crates/cbx-engine",
         "crates/cbx-shell-fsm",
+        "crates/cbx-ipc",
         "crates/cbx-ui-primitives",
         "crates/cbx-app",
     ]);
     let actual: BTreeSet<&str> = members.iter().map(String::as_str).collect();
     assert_eq!(
         members.len(),
-        14,
-        "workspace must contain exactly 14 crates, found {}: {:?}",
+        15,
+        "workspace must contain exactly 15 crates, found {}: {:?}",
         members.len(),
         members
     );
@@ -74,7 +75,7 @@ fn workspace_converges_to_exact_14_crates_with_zero_legacy_crates() {
 }
 
 #[test]
-fn strict_14_crate_dag_and_zero_cross_os_platform_dependencies() {
+fn strict_15_crate_dag_and_zero_cross_os_platform_dependencies() {
     let root = workspace_root();
     let members = parse_workspace_members(&root);
     let mut manifests: BTreeMap<String, (String, CrateManifest)> = BTreeMap::new();
@@ -94,7 +95,7 @@ fn strict_14_crate_dag_and_zero_cross_os_platform_dependencies() {
     }
 
     let internal_names: BTreeSet<String> = manifests.keys().cloned().collect();
-    assert_eq!(internal_names.len(), 14);
+    assert_eq!(internal_names.len(), 15);
 
     let os_impl_names = BTreeSet::from([
         "cbx-platform-win".to_owned(),
@@ -152,7 +153,7 @@ fn strict_14_crate_dag_and_zero_cross_os_platform_dependencies() {
                 );
             }
             let allowed: BTreeSet<&str> = match name.as_str() {
-                "cbx-storage" | "cbx-ocr" | "cbx-shell-fsm" | "cbx-ui-primitives" => {
+                "cbx-storage" | "cbx-ocr" | "cbx-shell-fsm" | "cbx-ipc" | "cbx-ui-primitives" => {
                     BTreeSet::from(["cbx-model"])
                 }
                 "cbx-updater" => BTreeSet::from(["cbx-model", "cbx-platform-shared"]),
@@ -168,6 +169,7 @@ fn strict_14_crate_dag_and_zero_cross_os_platform_dependencies() {
                     "cbx-sync",
                     "cbx-engine",
                     "cbx-shell-fsm",
+                    "cbx-ipc",
                     "cbx-ui-primitives",
                 ]),
                 other => panic!("unexpected workspace crate `{other}`"),

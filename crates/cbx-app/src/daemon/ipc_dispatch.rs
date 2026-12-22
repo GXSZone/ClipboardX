@@ -21,17 +21,17 @@ use cbx_shell_fsm::SequentialPasteQueue;
 use super::capsule_host::NativeCapsuleHost;
 use super::config_reload::{DaemonReloadCtx, apply_daemon_config_reload};
 use super::host::{DaemonEvent, apply_daemon_paused, send_daemon_event, sync_daemon_tray_labels};
-use super::ipc::{
-    DaemonCommand, DaemonNotice, DaemonToWorkerMsg, WORKER_IPC_PROTOCOL_VERSION, WorkerToDaemonMsg,
-    ZeroizedString, build_transient_autofill_secret, decode_autofill_action, decode_dek_hex,
-    encode_dek_hex, worker_ready_matches_daemon,
-};
 use super::paste_worker::PasteExecutor;
 use super::shared::request_relaunch_on_exit;
 use super::state::{DaemonVaultDekCache, RetentionPruneTracker};
 use super::worker_process::ActiveUiWorker;
 use crate::host::background_workers::LazyOcrWorker;
 use crate::host::confidential_scrubber::ConfidentialClipboardScrubber;
+use cbx_ipc::ipc::{
+    DaemonCommand, DaemonNotice, DaemonToWorkerMsg, WORKER_IPC_PROTOCOL_VERSION, WorkerToDaemonMsg,
+    ZeroizedString, build_transient_autofill_secret, decode_autofill_action, decode_dek_hex,
+    encode_dek_hex, worker_ready_matches_daemon,
+};
 
 pub(super) struct WorkerDispatchCtx<'a, F> {
     pub(super) config_store: &'a ConfigStore,
@@ -350,8 +350,8 @@ fn handle_daemon_notice<F: FnOnce()>(
                 let degraded_copy = !plat.capabilities().auto_paste
                     && matches!(
                         action,
-                        cbx_platform::AutofillAction::FullSequence
-                            | cbx_platform::AutofillAction::PasswordOnly
+                        cbx_model::AutofillAction::FullSequence
+                            | cbx_model::AutofillAction::PasswordOnly
                     );
                 if let Err(err) = plat.autofill_secret(target, &secret, action, restore_clipboard) {
                     tracing::warn!(error = %err, "daemon vault autofill failed");

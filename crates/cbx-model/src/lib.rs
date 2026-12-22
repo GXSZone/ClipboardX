@@ -7,6 +7,7 @@
 //! multi-monitor display geometry, window roles,
 //! standardized domain errors, and cross-subsystem event contracts.
 
+pub mod autofill;
 pub mod base64;
 pub mod capabilities;
 pub mod cli_spec;
@@ -30,6 +31,7 @@ pub mod window_roles;
 pub mod workflow;
 
 // Explicit root re-exports: every name below is intentionally part of the crate facade.
+pub use autofill::AutofillAction;
 pub use base64::{
     decode_base64_bytes, decode_base64_strict, decode_base64_utf8, encode_base64_standard,
 };

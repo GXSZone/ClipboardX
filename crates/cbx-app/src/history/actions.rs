@@ -2,11 +2,11 @@
 
 use std::time::{Duration, Instant};
 
+use cbx_model::AutofillAction;
 use cbx_model::{
     ClipItemId, ClipKind, ClipboardPayload, FilterTab, HotkeyKeyDecision, ShortcutAction,
     resolve_panel_shortcut,
 };
-use cbx_platform::AutofillAction;
 use cbx_shell_fsm::SearchFocusTrigger;
 use cbx_ui_primitives::handle_hotkey_key_down;
 use gpui_kit::{App, Context, Focusable, Global, KeyBinding, KeyDownEvent, Window};

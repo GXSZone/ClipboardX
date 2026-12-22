@@ -4,23 +4,12 @@ use std::thread;
 use std::time::Duration;
 
 use cbx_model::{
-    ClipboardPayload, ClipboardSensitivity, ClipboardWriteBatch, ClipboardXError,
+    AutofillAction, ClipboardPayload, ClipboardSensitivity, ClipboardWriteBatch, ClipboardXError,
     ForegroundWindowToken, PlatformCapabilities, PlatformError, SimulatedKey, VaultEntry,
     VaultSecretDetail,
 };
 
 use super::gate::SelfWriteSuppressor;
-
-/// Credential injection mode triggered from the vault UI or shortcuts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AutofillAction {
-    /// Paste username -> Tab -> paste password (-> optional Enter).
-    FullSequence,
-    /// Paste only the username.
-    UsernameOnly,
-    /// Paste only the password (e.g. two-step login flows / `Shift+Enter`).
-    PasswordOnly,
-}
 
 /// Minimal host capability surface required to execute an account vault autofill sequence.
 pub trait AutofillTargetDriver {

@@ -4,11 +4,11 @@
 
 use std::rc::Rc;
 
+use cbx_model::AutofillAction;
 use cbx_model::{
     BadgeTone, LayoutSpec, TotpSnapshot, VaultCategory, VaultEntryId, VaultRowMeta,
     VaultUnlockPolicy, resolve_vault_monogram,
 };
-use cbx_platform::AutofillAction;
 use cbx_ui_primitives::{
     ActionDockTier, AppIcon, KitIcon, ThemePalette, action_dock_icon_btn, action_dock_primary_btn,
     action_dock_secondary_btn, app_icon, bento_subcard, input_shield, kit_icon, mono_font_family,

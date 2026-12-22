@@ -8,12 +8,12 @@ use std::sync::mpsc::{self, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::ipc::{
-    DaemonToWorkerMsg, IpcFrameRead, WorkerToDaemonMsg, encode_ipc_frame, read_next_ipc_frame,
-};
 use super::{
     ISOLATED_SECRET_CLI_FLAG, OPEN_SETTINGS_CLI_FLAG, UI_WORKER_CLI_FLAG,
     resolve_sibling_ui_binary, settings_tab_cli_token,
+};
+use cbx_ipc::ipc::{
+    DaemonToWorkerMsg, IpcFrameRead, WorkerToDaemonMsg, encode_ipc_frame, read_next_ipc_frame,
 };
 use cbx_model::SettingsTab;
 

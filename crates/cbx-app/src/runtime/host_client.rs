@@ -8,11 +8,12 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use cbx_engine::CoreEngineActor;
+use cbx_model::AutofillAction;
 use cbx_model::{
     ClipboardPayload, ClipboardWriteBatch, ForegroundWindowToken, PlatformError, SoundCue,
     VaultEntryId,
 };
-use cbx_platform::{AutofillAction, CaptureGate, PlatformBundle};
+use cbx_platform::{CaptureGate, PlatformBundle};
 
 use super::config_persister::{ConfigPersister, push_toast_to_slot};
 use super::maintenance_worker::{MaintenanceSignal, MaintenanceWorkerHandle};

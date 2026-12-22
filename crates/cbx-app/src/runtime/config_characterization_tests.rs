@@ -10,11 +10,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_engine::CoreEngineActor;
+use cbx_model::AutofillAction;
 use cbx_model::{
     AppConfig, AppPasteRule, ClipboardPayload, ClipboardWriteBatch, ForegroundWindowToken,
     HotkeyTriggerMode, Locale, PlatformError, VaultEntryId,
 };
-use cbx_platform::{AutofillAction, CaptureGate};
+use cbx_platform::CaptureGate;
 
 use super::ConfigPersister;
 use crate::daemon::paste_worker::PasteExecutor;

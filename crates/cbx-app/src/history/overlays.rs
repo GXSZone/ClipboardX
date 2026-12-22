@@ -4,11 +4,11 @@
 
 use std::rc::Rc;
 
+use cbx_model::AutofillAction;
 use cbx_model::{
     ClipItemId, ClipKind, DsRadius, DsType, PinMoveDirection, ShortcutAction, TextTransformKind,
     VaultEntryId, VaultRowMeta,
 };
-use cbx_platform::AutofillAction;
 use cbx_ui_primitives::{
     AppIcon, KeycapTone, KitIcon, ThemePalette, app_icon, enter_keycap_pill, inter_font_family,
     keycap_pill, kit_icon, reset_blind_drag_click_guard, spx, was_blind_drag_consumed,

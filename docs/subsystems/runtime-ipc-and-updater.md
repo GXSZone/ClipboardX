@@ -13,7 +13,7 @@
 
 ## 2. 双进程 IPC v2 与有界写线程
 
-- **帧边界与抗驱动噪声**：双进程 stdio 管道在 [ipc.rs](../../crates/cbx-app/src/daemon/ipc.rs) 中统一经 `read_next_ipc_frame` 按原始字节流扫描（上限 `MAX_IPC_FRAME_BYTES = 32 MiB`，退出前零化缓冲），忽略图形或输入法驱动向 `stdout` 混入的非 UTF-8 字节而不切断管道。
+- **帧边界与抗驱动噪声**：双进程 stdio 管道线协议由纯安全 `cbx-ipc` 包装载，[ipc.rs](../../crates/cbx-ipc/src/ipc.rs) 中统一经 `read_next_ipc_frame` 按原始字节流扫描（上限 `MAX_IPC_FRAME_BYTES = 32 MiB`，退出前零化缓冲），忽略图形或输入法驱动向 `stdout` 混入的非 UTF-8 字节而不切断管道。
 - **命令与通知类型隔离**：`WorkerToDaemonMsg` 在类型层拆分为强制回执的 `Command { req_id, command: DaemonCommand }`、被动查询 `QueryVaultDek { req_id }` 与单向 `Notice { notice: DaemonNotice }`（协议版本 `WORKER_IPC_PROTOCOL_VERSION = 2`）。
 - **单一分发与防陈旧执行**：[ipc_dispatch.rs](../../crates/cbx-app/src/daemon/ipc_dispatch.rs) 在 `!is_current` 时入口直接返回，已退休 worker 的滞后命令不再执行；所有 `DaemonCommand` 在唯一出口统一发送 `Ack`。
 - **非阻塞有界写通道**：[worker_bridge.rs](../../crates/cbx-app/src/daemon/worker_bridge.rs) 与 [worker_process.rs](../../crates/cbx-app/src/daemon/worker_process.rs) 使用有界写队列与专用 writer thread，UI 主线程与守护主循环不得在写锁内阻塞；逐帧 ACK 超时返回 `AckUncertain` 以便上层区分未送达与送达状态不确定；写帧等待超时同样按不确定处理（帧仍在队列中可能被刷出），`send_command` 继续等待关联 ACK 后才返回结果或 `AckUncertain`。

@@ -22,7 +22,7 @@ pub use audio_cue::{
     sound_cue_pcm_bytes, sound_cue_wav_bytes, try_acquire_global_audio_cue_slot,
 };
 pub use clipboard::{
-    AtomicClipboardTextSnapshot, AtomicTextResolution, AtomicTextSnapshotResult, AutofillAction,
+    AtomicClipboardTextSnapshot, AtomicTextResolution, AtomicTextSnapshotResult,
     AutofillTargetDriver, CANONICAL_HANDLED_CLIPBOARD_FORMATS, CLIPBOARD_LOCK_MAX_ATTEMPTS,
     CLIPBOARD_LOCK_RETRY_DELAY, CaptureGate, ClipboardBackend, ClipboardCaptureOutcome,
     ClipboardReadOutcome, ClipboardRestoreGuard, ClipboardSequenceTracker,

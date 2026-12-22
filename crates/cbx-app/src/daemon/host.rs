@@ -34,7 +34,6 @@ use cbx_updater::prune_stale_updates_dir;
 
 use super::capsule_host::NativeCapsuleHost;
 use super::host_loop::DaemonLoopCtx;
-use super::ipc::{DaemonNotice, DaemonToWorkerMsg, WorkerToDaemonMsg};
 use super::state::{
     DaemonUpdateCheckScheduler, DaemonVaultDekCache, RetentionPruneReason, RetentionPruneTracker,
     WorkerDispatchPlan, build_daemon_tray_labels, classify_worker_slot_state,
@@ -54,6 +53,7 @@ use crate::host::background_workers::{
 use crate::host::confidential_scrubber::ConfidentialClipboardScrubber;
 use crate::host::noop_history_updated_hook;
 use crate::host::storage_worker::{SyncCredentialsStore, spawn_isolated_engine_actor_with_cap};
+use cbx_ipc::ipc::{DaemonNotice, DaemonToWorkerMsg, WorkerToDaemonMsg};
 
 pub(super) const OTP_PURGE_INTERVAL: Duration = Duration::from_secs(5);
 pub(super) const VAULT_DEK_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
@@ -495,11 +495,11 @@ fn run_daemon_smoke_probe(
                             },
                     },
             }) if worker_id == smoke_worker_id
-                && super::ipc::worker_ready_matches_daemon(
+                && cbx_ipc::ipc::worker_ready_matches_daemon(
                     &app_version,
                     protocol_version,
                     env!("CARGO_PKG_VERSION"),
-                    super::ipc::WORKER_IPC_PROTOCOL_VERSION,
+                    cbx_ipc::ipc::WORKER_IPC_PROTOCOL_VERSION,
                 ) =>
             {
                 worker_ready = true;

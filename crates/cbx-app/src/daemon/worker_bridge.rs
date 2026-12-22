@@ -13,14 +13,14 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use cbx_model::AutofillAction;
 use cbx_model::{
     ClipboardPayload, ClipboardWriteBatch, ForegroundWindowToken, PlatformError, SettingsTab,
     VaultSecretDetail,
 };
-use cbx_platform::AutofillAction;
 use zeroize::Zeroizing;
 
-use super::ipc::{
+use cbx_ipc::ipc::{
     DaemonCommand, DaemonNotice, DaemonToWorkerMsg, IpcFrameRead, WorkerToDaemonMsg,
     ZeroizedString, decode_dek_hex, encode_autofill_action, encode_dek_hex, encode_ipc_frame,
     read_next_ipc_frame,
@@ -389,7 +389,7 @@ impl WorkerIpcClient {
     pub fn send_ready(&self) {
         let _ = self.send_notice(DaemonNotice::Ready {
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
-            protocol_version: super::ipc::WORKER_IPC_PROTOCOL_VERSION,
+            protocol_version: cbx_ipc::ipc::WORKER_IPC_PROTOCOL_VERSION,
         });
     }
 

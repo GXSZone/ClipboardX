@@ -633,7 +633,7 @@ fn counterexample_autofill_paste_and_key_tap_abort_if_target_changes_during_modi
         &full_bundle.suppressor,
         Some(ForegroundWindowToken(80)),
         &secret,
-        cbx_platform::AutofillAction::FullSequence,
+        cbx_model::AutofillAction::FullSequence,
         true,
     );
     assert!(

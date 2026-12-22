@@ -11,10 +11,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cbx_model::{
-    AppPasteFormatMode, AppPasteRule, ClipboardEventHandler, ClipboardPayload, ClipboardWatchMode,
-    ClipboardWriteBatch, ClipboardXError, DesktopCompanionBridgeStatus, ForegroundWindowToken,
-    OsKind, PlatformCapabilities, PlatformError, ScreenPixelGrid, SimulatedKey, VaultEntry,
-    VaultSecretDetail,
+    AppPasteFormatMode, AppPasteRule, AutofillAction, ClipboardEventHandler, ClipboardPayload,
+    ClipboardWatchMode, ClipboardWriteBatch, ClipboardXError, DesktopCompanionBridgeStatus,
+    ForegroundWindowToken, OsKind, PlatformCapabilities, PlatformError, ScreenPixelGrid,
+    SimulatedKey, VaultEntry, VaultSecretDetail,
 };
 pub use cbx_platform_shared::*;
 

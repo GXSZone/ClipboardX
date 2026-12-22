@@ -7,11 +7,11 @@ mod unlock_panel;
 
 use std::rc::Rc;
 
+use cbx_model::AutofillAction;
 use cbx_model::{
     LayoutSpec, TotpSnapshot, VaultCategory, VaultEntryDraft, VaultEntryId, VaultFilterTab,
     VaultRowMeta, VaultSecretDetail, VaultUnlockPolicy,
 };
-use cbx_platform::AutofillAction;
 use cbx_storage::generate_strong_password;
 use cbx_ui_primitives::{AppIcon, ThemePalette, app_icon, spx};
 use gpui_kit::component::input::{InputEvent, InputState};

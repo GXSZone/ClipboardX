@@ -13,8 +13,8 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use cbx_model::AutofillAction;
 use cbx_model::{ClipItemId, ClipKind, ClipSummary, LayoutSpec, ListItemStyle, SmartSubtype};
-use cbx_platform::AutofillAction;
 use cbx_ui_primitives::spx;
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, ListOffset, Pixels, Point, WeakEntity, div, list, px};

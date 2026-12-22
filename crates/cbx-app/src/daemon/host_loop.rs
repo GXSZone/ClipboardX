@@ -28,7 +28,6 @@ use super::host::{
     apply_daemon_paused, dispatch_or_spawn_worker, maybe_prune_retention, maybe_spawn_auto_sync,
     maybe_spawn_update_probe, spawn_next_ui_worker, sync_daemon_tray_labels, wire_tray_wakeup,
 };
-use super::ipc::{DaemonToWorkerMsg, WorkerToDaemonMsg};
 use super::ipc_dispatch::{WorkerDispatchCtx, dispatch_worker_message};
 use super::paste_worker::PasteExecutor;
 use super::state::{
@@ -40,6 +39,7 @@ use super::state::{
 use super::worker_process::ActiveUiWorker;
 use crate::host::background_workers::LazyOcrWorker;
 use crate::host::confidential_scrubber::ConfidentialClipboardScrubber;
+use cbx_ipc::ipc::{DaemonToWorkerMsg, WorkerToDaemonMsg};
 
 /// Shared handles and mutable loop state owned by [`super::host::run_thin_daemon`].
 pub(super) struct DaemonLoopCtx<'a, F> {

@@ -22,8 +22,7 @@ use cbx_model::{
 };
 
 pub use autofill::{
-    AutofillAction, AutofillTargetDriver, ClipboardRestoreGuard, execute_account_autofill,
-    execute_secret_autofill,
+    AutofillTargetDriver, ClipboardRestoreGuard, execute_account_autofill, execute_secret_autofill,
 };
 pub use corruption::{
     AtomicClipboardTextSnapshot, AtomicTextResolution, AtomicTextSnapshotResult,

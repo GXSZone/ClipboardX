@@ -43,6 +43,7 @@ cbx-updater = { workspace = true, default-features = false }
 cbx-sync = { workspace = true, optional = true }
 cbx-engine = { workspace = true, default-features = false }
 cbx-shell-fsm.workspace = true
+cbx-ipc.workspace = true
 cbx-ui-primitives = { workspace = true, optional = true }
 arc-swap.workspace = true
 crossbeam-channel.workspace = true

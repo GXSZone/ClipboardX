@@ -4,10 +4,10 @@
 
 use std::rc::Rc;
 
+use cbx_model::AutofillAction;
 use cbx_model::{
     AppConfig, BadgeTone, DsType, LayoutSpec, ListItemStyle, VaultFilterTab, VaultRowMeta,
 };
-use cbx_platform::AutofillAction;
 use cbx_ui_primitives::{
     AppIcon, KeycapTone, SeamlessRowGeometry, SegmentClickHandler, SegmentedTrackSpec,
     ThemePalette, app_icon, inter_font_family, is_blind_dragging, keycap_pill, micro_type_tag,

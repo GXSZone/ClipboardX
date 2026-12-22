@@ -5,11 +5,12 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use cbx_engine::CoreEngineActor;
+use cbx_model::AutofillAction;
 use cbx_model::{
     AppConfig, AppPasteFormatMode, ClipItemId, ClipboardPayload, ClipboardXError,
     ForegroundWindowToken, PasteActionMode, PlatformError, SoundCue, VaultEntryId,
 };
-use cbx_platform::{AutofillAction, PlatformBundle};
+use cbx_platform::PlatformBundle;
 
 pub(crate) use crate::daemon::paste_worker::PasteExecutor;
 pub(crate) use crate::host::quick_paste::{

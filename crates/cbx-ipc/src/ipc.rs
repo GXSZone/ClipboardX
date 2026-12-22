@@ -6,10 +6,9 @@ use std::io::{self, BufRead};
 use std::ops::Deref;
 
 use cbx_model::{
-    ClipboardPayload, ClipboardWriteBatch, ForegroundWindowToken, SettingsTab, VaultCategory,
-    VaultSecretDetail,
+    AutofillAction, ClipboardPayload, ClipboardWriteBatch, ForegroundWindowToken, SettingsTab,
+    VaultCategory, VaultSecretDetail,
 };
-use cbx_platform::AutofillAction;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -269,6 +268,18 @@ where
     R: BufRead,
     T: for<'de> Deserialize<'de>,
 {
+    read_next_ipc_frame_with_limit(reader, scratch, MAX_IPC_FRAME_BYTES)
+}
+
+fn read_next_ipc_frame_with_limit<R, T>(
+    reader: &mut R,
+    scratch: &mut Vec<u8>,
+    max_frame_bytes: usize,
+) -> io::Result<IpcFrameRead<T>>
+where
+    R: BufRead,
+    T: for<'de> Deserialize<'de>,
+{
     scratch.zeroize();
     scratch.clear();
     let mut oversized = false;
@@ -306,7 +317,7 @@ where
         if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
             let chunk = &available[..nl_pos];
             if !oversized {
-                if scratch.len().saturating_add(chunk.len()) <= MAX_IPC_FRAME_BYTES {
+                if scratch.len().saturating_add(chunk.len()) <= max_frame_bytes {
                     scratch.extend_from_slice(chunk);
                 } else {
                     oversized = true;
@@ -332,7 +343,7 @@ where
 
         let chunk_len = available.len();
         if !oversized {
-            if scratch.len().saturating_add(chunk_len) <= MAX_IPC_FRAME_BYTES {
+            if scratch.len().saturating_add(chunk_len) <= max_frame_bytes {
                 scratch.extend_from_slice(available);
             } else {
                 oversized = true;
@@ -632,5 +643,79 @@ mod tests {
             "0.8.23",
             WORKER_IPC_PROTOCOL_VERSION
         ));
+    }
+
+    #[test]
+    fn boundary_frame_limit_accepts_exact_limit_and_discards_oversized_without_losing_next_frame() {
+        assert_eq!(MAX_IPC_FRAME_BYTES, 32 * 1024 * 1024);
+
+        let msg = WorkerToDaemonMsg::Command {
+            req_id: 11,
+            command: DaemonCommand::SyncBarrier,
+        };
+        let encoded = encode_ipc_frame(&msg).unwrap_or_default();
+        let frame_len = encoded.len().saturating_sub(1);
+        assert!(frame_len > 0);
+
+        let mut exact_cursor = std::io::Cursor::new(encoded.as_bytes().to_vec());
+        let mut scratch = Vec::new();
+        assert_eq!(
+            read_next_ipc_frame_with_limit::<_, WorkerToDaemonMsg>(
+                &mut exact_cursor,
+                &mut scratch,
+                frame_len
+            )
+            .ok(),
+            Some(IpcFrameRead::Frame(msg.clone()))
+        );
+        assert!(scratch.is_empty());
+
+        let mut over_cursor = std::io::Cursor::new(encoded.as_bytes().to_vec());
+        assert_eq!(
+            read_next_ipc_frame_with_limit::<_, WorkerToDaemonMsg>(
+                &mut over_cursor,
+                &mut scratch,
+                frame_len.saturating_sub(1)
+            )
+            .ok(),
+            Some(IpcFrameRead::IgnoredNoise)
+        );
+        assert!(scratch.is_empty());
+
+        let mut wire = Vec::new();
+        wire.extend_from_slice(IPC_FRAME_PREFIX.as_bytes());
+        wire.extend_from_slice(&vec![b'x'; frame_len]);
+        wire.push(b'\n');
+        wire.extend_from_slice(encoded.as_bytes());
+
+        let mut cursor = std::io::Cursor::new(wire);
+        assert_eq!(
+            read_next_ipc_frame_with_limit::<_, WorkerToDaemonMsg>(
+                &mut cursor,
+                &mut scratch,
+                frame_len
+            )
+            .ok(),
+            Some(IpcFrameRead::IgnoredNoise)
+        );
+        assert_eq!(
+            read_next_ipc_frame_with_limit::<_, WorkerToDaemonMsg>(
+                &mut cursor,
+                &mut scratch,
+                frame_len
+            )
+            .ok(),
+            Some(IpcFrameRead::Frame(msg))
+        );
+        assert_eq!(
+            read_next_ipc_frame_with_limit::<_, WorkerToDaemonMsg>(
+                &mut cursor,
+                &mut scratch,
+                frame_len
+            )
+            .ok(),
+            Some(IpcFrameRead::Eof)
+        );
+        assert!(scratch.is_empty());
     }
 }

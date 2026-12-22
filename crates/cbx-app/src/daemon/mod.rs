@@ -5,7 +5,6 @@ pub(crate) mod capsule_host;
 pub(crate) mod config_reload;
 pub mod host;
 mod host_loop;
-pub mod ipc;
 mod ipc_dispatch;
 pub(crate) mod launch;
 pub(crate) mod paste_worker;

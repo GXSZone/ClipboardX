@@ -1,0 +1,6 @@
+# IPC v2 golden frames captured from the baseline line-delimited wire format.
+# Each value is the exact frame payload without the trailing LF terminator.
+daemon_to_worker_ack=CBX_IPC_V1:{"type":"ack","req_id":42,"ok":true,"error":null}
+worker_to_daemon_write_confidential_text=CBX_IPC_V1:{"type":"command","req_id":42,"command":{"cmd":"write_confidential_text","secret":"top-secret"}}
+worker_to_daemon_ready=CBX_IPC_V1:{"type":"notice","notice":{"notice":"ready","app_version":"0.8.23","protocol_version":2}}
+worker_to_daemon_relaunch_daemon=CBX_IPC_V1:{"type":"command","req_id":7,"command":{"cmd":"relaunch_daemon","target_exe":"/opt/ClipboardX.AppImage"}}

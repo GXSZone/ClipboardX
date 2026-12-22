@@ -17,13 +17,13 @@ use cbx_platform::{CaptureGate, HotkeySubscription, PlatformBundle, TrayControll
 
 use super::capsule_host::NativeCapsuleHost;
 use super::host::{DaemonEvent, register_daemon_hotkeys, wire_hotkey_wakeup, wire_tray_wakeup};
-use super::ipc::DaemonToWorkerMsg;
 use super::state::{
     DaemonVaultDekCache, RetentionPruneTracker, build_daemon_tray_labels,
     parse_required_hotkey_slot,
 };
 use super::worker_process::ActiveUiWorker;
 use crate::host::background_workers::LazyOcrWorker;
+use cbx_ipc::ipc::DaemonToWorkerMsg;
 
 pub(super) struct DaemonReloadCtx<'a> {
     pub(super) config_store: &'a ConfigStore,
