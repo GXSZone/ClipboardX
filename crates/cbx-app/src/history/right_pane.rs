@@ -5,15 +5,19 @@ use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_model::{
-    AppConfig, ClipboardPayload, FilterTab, TotpSnapshot, VaultEntryId, VaultUnlockPolicy,
-    evaluate_totp_at,
+    AppConfig, ClipItemId, ClipboardPayload, FilterTab, TotpSnapshot, VaultEntryId,
+    VaultUnlockPolicy, evaluate_totp_at,
 };
 use cbx_ui_primitives::{ThemePalette, selected_textarea_snippet, was_blind_drag_consumed};
 use gpui_kit::{AnyElement, Context, Window};
 use zeroize::Zeroizing;
 
 use crate::history::preview::media_file::{clamp_preview_image_pan, step_preview_image_zoom};
-use crate::history::preview::{PreviewCallbacks, PreviewRenderProps, render_preview_card};
+use crate::history::preview::{
+    AppAction, BoolAppAction, ClipWindowAction, FloatAppAction, PointAppAction, PreviewCallbacks,
+    PreviewRenderProps, SaveImageAction, SnippetCopyAction, StringAction, ToggleTopPinAction,
+    WindowAction, render_preview_card,
+};
 use crate::image_registry::CachedGpuImage;
 use crate::platform_bridge::supports_trusted_vault_keyring;
 use crate::runtime::UiEvent;
@@ -51,6 +55,46 @@ pub(crate) fn estimate_preview_image_viewport(
         240.0
     };
     (w, h)
+}
+
+/// Clipboard and URI/file callbacks for the history preview island.
+struct PreviewClipboardCallbacks {
+    on_copy: Rc<dyn Fn(ClipItemId, bool)>,
+    on_copy_snippet: SnippetCopyAction,
+    on_open_url: StringAction,
+    on_reveal_file: StringAction,
+}
+
+/// Image viewer zoom, fit-mode, save, and pan callbacks for the history preview island.
+struct PreviewImageCallbacks {
+    on_save_image: SaveImageAction,
+    on_toggle_image_scale: AppAction,
+    on_set_image_fit_mode: BoolAppAction,
+    on_wheel_image_zoom: FloatAppAction,
+    on_image_pan_start: PointAppAction,
+    on_image_pan_move: PointAppAction,
+    on_image_pan_end: AppAction,
+}
+
+/// OCR, favorite, pin, and timeline callbacks for the history preview island.
+struct PreviewClipOpCallbacks {
+    on_run_ocr: Rc<dyn Fn(ClipItemId)>,
+    on_toggle_pin: Rc<dyn Fn(ClipItemId)>,
+    on_toggle_top_pin: ToggleTopPinAction,
+    on_pin_to_screen: Rc<dyn Fn(ClipItemId)>,
+    on_jump_to_timeline: ClipWindowAction,
+}
+
+/// Edit, restore, external editor, cleanup, delete, and reveal callbacks for the preview island.
+struct PreviewEditCallbacks {
+    on_edit_alias: WindowAction,
+    on_edit_group: WindowAction,
+    on_edit_content: WindowAction,
+    on_restore_original: ClipWindowAction,
+    on_open_external_editor: Rc<dyn Fn(ClipItemId)>,
+    on_toggle_text_clean: AppAction,
+    on_delete: SaveImageAction,
+    on_toggle_reveal_sensitive: AppAction,
 }
 
 impl HistoryPanel {
@@ -311,20 +355,7 @@ impl HistoryPanel {
             return self.build_vault_right_pane(vault_unlocked, cfg, right_pane_width, palette, cx);
         }
 
-        let runtime_copy = Rc::clone(&self.runtime);
-        let on_req_copy = Rc::clone(&self.on_request);
-        let runtime_snippet = Rc::clone(&self.runtime);
-        let runtime_url = Rc::clone(&self.runtime);
-        let runtime_reveal = Rc::clone(&self.runtime);
-        let runtime_ocr = Rc::clone(&self.runtime);
-        let runtime_pin = Rc::clone(&self.runtime);
-        let weak_del = cx.weak_entity();
-        let weak_snippet = cx.weak_entity();
-        let weak_save_img = cx.weak_entity();
-        let weak_alias = cx.weak_entity();
-        let weak_group = cx.weak_entity();
-        let weak_scale = cx.weak_entity();
-
+        let callbacks = self.build_preview_callbacks(right_pane_width, cfg, cx);
         let group_name = self.selected_item.as_ref().and_then(|item| {
             item.summary.group_id.and_then(|gid| {
                 self.groups
@@ -334,7 +365,103 @@ impl HistoryPanel {
             })
         });
 
-        let callbacks = PreviewCallbacks {
+        let active_ocr_tag = self.runtime.active_ocr_short_name();
+        let ocr_running = self
+            .selected_item
+            .as_ref()
+            .is_some_and(|it| self.runtime.is_ocr_running(it.summary.id));
+
+        let selected_snippet = selected_textarea_snippet(&self.preview_textarea, cx);
+        let reveal_sensitive = self
+            .selected_item
+            .as_ref()
+            .is_some_and(|it| self.revealed_sensitive_id == Some(it.summary.id));
+        let show_jump_to_timeline = self
+            .selected_item
+            .as_ref()
+            .is_some_and(|it| self.can_jump_clip_to_timeline(it.summary.is_favorite));
+        let custom_bottom_dock =
+            self.render_right_pane_batch_dock(cfg.ui_scale_factor(), right_pane_width, palette, cx);
+        render_preview_card(
+            PreviewRenderProps {
+                item: self.selected_item.as_ref(),
+                prepared: self.prepared_preview.as_ref(),
+                has_items: !self.rows.is_empty(),
+                image_preview: cached_image,
+                image_actual_size: self.image_viewport.actual_size,
+                image_zoom_factor: self.image_viewport.zoom_factor,
+                image_pan: self.image_viewport.pan,
+                image_panning: self.image_viewport.is_panning(),
+                group_name,
+                copied_badge,
+                native_ocr_tag: &active_ocr_tag,
+                ocr_engine_available: self.runtime.has_available_ocr_engine(),
+                ocr_running,
+                search_query: &self.search_query,
+                ui_scale: cfg.ui_scale_factor(),
+                right_pane_width,
+                selectable_textarea: Some(&self.preview_textarea),
+                selected_snippet,
+                mask_sensitive: cfg.portable.mask_sensitive_preview,
+                reveal_sensitive,
+                show_jump_to_timeline,
+                custom_bottom_dock,
+            },
+            palette,
+            &callbacks,
+        )
+    }
+
+    /// Assembles all preview-island callbacks from focused per-concern builders.
+    fn build_preview_callbacks(
+        &self,
+        right_pane_width: f32,
+        cfg: &AppConfig,
+        cx: &mut Context<'_, Self>,
+    ) -> PreviewCallbacks {
+        let clipboard = self.build_preview_clipboard_callbacks(cx);
+        let image = self.build_preview_image_callbacks(right_pane_width, cfg, cx);
+        let clip_ops = self.build_preview_clip_op_callbacks(cx);
+        let edits = self.build_preview_edit_callbacks(cx);
+        PreviewCallbacks {
+            on_copy: clipboard.on_copy,
+            on_copy_snippet: clipboard.on_copy_snippet,
+            on_open_url: clipboard.on_open_url,
+            on_reveal_file: clipboard.on_reveal_file,
+            on_save_image: image.on_save_image,
+            on_toggle_image_scale: image.on_toggle_image_scale,
+            on_set_image_fit_mode: image.on_set_image_fit_mode,
+            on_wheel_image_zoom: image.on_wheel_image_zoom,
+            on_image_pan_start: image.on_image_pan_start,
+            on_image_pan_move: image.on_image_pan_move,
+            on_image_pan_end: image.on_image_pan_end,
+            on_run_ocr: clip_ops.on_run_ocr,
+            on_toggle_pin: clip_ops.on_toggle_pin,
+            on_toggle_top_pin: clip_ops.on_toggle_top_pin,
+            on_pin_to_screen: clip_ops.on_pin_to_screen,
+            on_jump_to_timeline: clip_ops.on_jump_to_timeline,
+            on_edit_alias: edits.on_edit_alias,
+            on_edit_group: edits.on_edit_group,
+            on_edit_content: edits.on_edit_content,
+            on_restore_original: edits.on_restore_original,
+            on_open_external_editor: edits.on_open_external_editor,
+            on_toggle_text_clean: edits.on_toggle_text_clean,
+            on_delete: edits.on_delete,
+            on_toggle_reveal_sensitive: edits.on_toggle_reveal_sensitive,
+        }
+    }
+
+    fn build_preview_clipboard_callbacks(
+        &self,
+        cx: &mut Context<'_, Self>,
+    ) -> PreviewClipboardCallbacks {
+        let runtime_copy = Rc::clone(&self.runtime);
+        let on_req_copy = Rc::clone(&self.on_request);
+        let runtime_snippet = Rc::clone(&self.runtime);
+        let runtime_url = Rc::clone(&self.runtime);
+        let runtime_reveal = Rc::clone(&self.runtime);
+        let weak_snippet = cx.weak_entity();
+        PreviewClipboardCallbacks {
             on_copy: Rc::new(move |id, plain| {
                 if was_blind_drag_consumed() {
                     return;
@@ -389,6 +516,18 @@ impl HistoryPanel {
                     tracing::warn!(error = %err, "reveal file in OS failed");
                 }
             }),
+        }
+    }
+
+    fn build_preview_image_callbacks(
+        &self,
+        right_pane_width: f32,
+        cfg: &AppConfig,
+        cx: &mut Context<'_, Self>,
+    ) -> PreviewImageCallbacks {
+        let weak_save_img = cx.weak_entity();
+        let weak_scale = cx.weak_entity();
+        PreviewImageCallbacks {
             on_save_image: Rc::new(move |id, cx| {
                 if was_blind_drag_consumed() {
                     return;
@@ -512,6 +651,18 @@ impl HistoryPanel {
                     });
                 }
             }),
+        }
+    }
+
+    fn build_preview_clip_op_callbacks(
+        &self,
+        cx: &mut Context<'_, Self>,
+    ) -> PreviewClipOpCallbacks {
+        let runtime_ocr = Rc::clone(&self.runtime);
+        let runtime_pin = Rc::clone(&self.runtime);
+        let weak_top_pin = cx.weak_entity();
+        let weak_jump = cx.weak_entity();
+        PreviewClipOpCallbacks {
             on_run_ocr: Rc::new(move |id| {
                 if was_blind_drag_consumed() {
                     return;
@@ -539,7 +690,6 @@ impl HistoryPanel {
                 }
             }),
             on_toggle_top_pin: Rc::new({
-                let weak_top_pin = cx.weak_entity();
                 move |id, currently_pinned, cx| {
                     if was_blind_drag_consumed() {
                         return;
@@ -559,7 +709,6 @@ impl HistoryPanel {
                 }
             }),
             on_jump_to_timeline: Rc::new({
-                let weak_jump = cx.weak_entity();
                 move |id, window, cx| {
                     if was_blind_drag_consumed() {
                         return;
@@ -569,6 +718,15 @@ impl HistoryPanel {
                     });
                 }
             }),
+        }
+    }
+
+    fn build_preview_edit_callbacks(&self, cx: &mut Context<'_, Self>) -> PreviewEditCallbacks {
+        let weak_alias = cx.weak_entity();
+        let weak_group = cx.weak_entity();
+        let weak_del = cx.weak_entity();
+        let weak_rev = cx.weak_entity();
+        PreviewEditCallbacks {
             on_edit_alias: Rc::new(move |window, cx| {
                 if was_blind_drag_consumed() {
                     return;
@@ -639,7 +797,6 @@ impl HistoryPanel {
                 });
             }),
             on_toggle_reveal_sensitive: Rc::new({
-                let weak_rev = cx.weak_entity();
                 move |cx| {
                     if was_blind_drag_consumed() {
                         return;
@@ -656,53 +813,7 @@ impl HistoryPanel {
                     });
                 }
             }),
-        };
-
-        let active_ocr_tag = self.runtime.active_ocr_short_name();
-        let ocr_running = self
-            .selected_item
-            .as_ref()
-            .is_some_and(|it| self.runtime.is_ocr_running(it.summary.id));
-
-        let selected_snippet = selected_textarea_snippet(&self.preview_textarea, cx);
-        let reveal_sensitive = self
-            .selected_item
-            .as_ref()
-            .is_some_and(|it| self.revealed_sensitive_id == Some(it.summary.id));
-        let show_jump_to_timeline = self
-            .selected_item
-            .as_ref()
-            .is_some_and(|it| self.can_jump_clip_to_timeline(it.summary.is_favorite));
-        let custom_bottom_dock =
-            self.render_right_pane_batch_dock(cfg.ui_scale_factor(), right_pane_width, palette, cx);
-        render_preview_card(
-            PreviewRenderProps {
-                item: self.selected_item.as_ref(),
-                prepared: self.prepared_preview.as_ref(),
-                has_items: !self.rows.is_empty(),
-                image_preview: cached_image,
-                image_actual_size: self.image_viewport.actual_size,
-                image_zoom_factor: self.image_viewport.zoom_factor,
-                image_pan: self.image_viewport.pan,
-                image_panning: self.image_viewport.is_panning(),
-                group_name,
-                copied_badge,
-                native_ocr_tag: &active_ocr_tag,
-                ocr_engine_available: self.runtime.has_available_ocr_engine(),
-                ocr_running,
-                search_query: &self.search_query,
-                ui_scale: cfg.ui_scale_factor(),
-                right_pane_width,
-                selectable_textarea: Some(&self.preview_textarea),
-                selected_snippet,
-                mask_sensitive: cfg.portable.mask_sensitive_preview,
-                reveal_sensitive,
-                show_jump_to_timeline,
-                custom_bottom_dock,
-            },
-            palette,
-            &callbacks,
-        )
+        }
     }
 
     fn dispatch_vault_action(
