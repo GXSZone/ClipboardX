@@ -58,7 +58,50 @@ impl HistoryPanel {
         }
         cx.notify();
     }
+}
 
+/// Precomputed per-open toolbox popover flags, badges, and localized labels.
+struct ToolboxPopoverState {
+    is_paused: bool,
+    recording: bool,
+    has_pending_queue: bool,
+    supports_color_picker: bool,
+    is_accounts: bool,
+    batch_active: bool,
+    group_active: bool,
+    has_update: bool,
+    slim_visual: bool,
+    pause_badge: String,
+    queue_badge: String,
+    group_badge: String,
+    settings_badge: &'static str,
+    status_dot_bg: Hsla,
+    status_fg: Hsla,
+    status_label: String,
+    pause_label: String,
+    queue_label: String,
+    batch_label: String,
+}
+
+/// Upper toolbox rows: header plus pause, queue, color picker, and LAN quick-drop entries.
+struct ToolboxTopRows {
+    header: AnyElement,
+    pause: AnyElement,
+    queue: AnyElement,
+    color_picker: Option<AnyElement>,
+    lan_drop: Option<AnyElement>,
+}
+
+/// Lower toolbox rows: sync, group, batch, separator, and preferences entries.
+struct ToolboxBottomRows {
+    sync_now: Option<AnyElement>,
+    group_filter: Option<AnyElement>,
+    batch_manage: Option<AnyElement>,
+    separator: AnyElement,
+    preferences: AnyElement,
+}
+
+impl HistoryPanel {
     /// Renders the anchored zero-border quick toolbox popover beneath the top toolbar.
     pub(super) fn render_toolbox_popover_overlay(
         &self,
@@ -70,9 +113,62 @@ impl HistoryPanel {
         if !self.toolbox_popover_open {
             return None;
         }
-
         let cfg = self.runtime.snapshot_config();
         let primary_is_cmd = primary_modifier_is_command();
+        let state = self.toolbox_popover_state(&cfg, primary_is_cmd, slim_visual, palette);
+        let icon_sz = spx(ui_scale, 13.0);
+        let top = self.render_toolbox_top_rows(&state, icon_sz, ui_scale, palette, cx);
+        let bottom = self.render_toolbox_bottom_rows(&state, icon_sz, ui_scale, palette, cx);
+
+        let card = div()
+            .id("history-toolbox-popover-card")
+            .debug_selector(|| "history-toolbox-popover-card".to_owned())
+            .occlude()
+            .absolute()
+            .top(px(spx(ui_scale, 40.0)))
+            .right(px(spx(ui_scale, 10.0)))
+            .w(px(spx(ui_scale, 204.0)))
+            .rounded(px(spx(ui_scale, DsRadius::PANEL)))
+            .bg(palette.bg_window)
+            .shadow(palette.popover_shadows())
+            .p(px(spx(ui_scale, 8.0)))
+            .flex()
+            .flex_col()
+            .gap(px(spx(ui_scale, 2.0)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(top.header)
+            .child(top.pause)
+            .child(top.queue)
+            .when_some(top.color_picker, |card, row| card.child(row))
+            .when_some(top.lan_drop, |card, row| card.child(row))
+            .when_some(bottom.sync_now, |card, row| card.child(row))
+            .when_some(bottom.group_filter, |card, row| card.child(row))
+            .when_some(bottom.batch_manage, |card, row| card.child(row))
+            .child(bottom.separator)
+            .child(bottom.preferences);
+
+        Some(dismissible_popover_backdrop(
+            "history-toolbox-popover-backdrop",
+            card,
+            cx.listener(|this, _, _, cx| {
+                this.toolbox_popover_open = false;
+                cx.notify();
+            }),
+            cx.listener(|this, _, _, cx| {
+                this.toolbox_popover_open = false;
+                cx.notify();
+            }),
+        ))
+    }
+
+    fn toolbox_popover_state(
+        &self,
+        cfg: &cbx_model::AppConfig,
+        primary_is_cmd: bool,
+        slim_visual: bool,
+        palette: &ThemePalette,
+    ) -> ToolboxPopoverState {
         let is_paused = self.runtime.is_paused();
         let q_snap = self.runtime.paste_queue_snapshot();
         let recording = q_snap.capture_recording;
@@ -123,136 +219,148 @@ impl HistoryPanel {
             crate::t!("toolbox.batch_manage").to_string()
         };
 
-        let icon_sz = spx(ui_scale, 13.0);
+        ToolboxPopoverState {
+            is_paused,
+            recording,
+            has_pending_queue,
+            supports_color_picker,
+            is_accounts,
+            batch_active,
+            group_active,
+            has_update,
+            slim_visual,
+            pause_badge,
+            queue_badge,
+            group_badge,
+            settings_badge,
+            status_dot_bg,
+            status_fg,
+            status_label,
+            pause_label,
+            queue_label,
+            batch_label,
+        }
+    }
 
-        let mut card = div()
-            .id("history-toolbox-popover-card")
-            .debug_selector(|| "history-toolbox-popover-card".to_owned())
-            .occlude()
-            .absolute()
-            .top(px(spx(ui_scale, 40.0)))
-            .right(px(spx(ui_scale, 10.0)))
-            .w(px(spx(ui_scale, 204.0)))
-            .rounded(px(spx(ui_scale, DsRadius::PANEL)))
-            .bg(palette.bg_window)
-            .shadow(palette.popover_shadows())
-            .p(px(spx(ui_scale, 8.0)))
+    fn render_toolbox_top_rows(
+        &self,
+        state: &ToolboxPopoverState,
+        icon_sz: f32,
+        ui_scale: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> ToolboxTopRows {
+        let header = div()
+            .w_full()
+            .pt(px(spx(ui_scale, 2.0)))
+            .pb(px(spx(ui_scale, 6.0)))
+            .px(px(spx(ui_scale, 6.0)))
             .flex()
-            .flex_col()
-            .gap(px(spx(ui_scale, 2.0)))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            // Header: title + live capture status cue
+            .items_center()
+            .justify_between()
             .child(
                 div()
-                    .w_full()
-                    .pt(px(spx(ui_scale, 2.0)))
-                    .pb(px(spx(ui_scale, 6.0)))
-                    .px(px(spx(ui_scale, 6.0)))
+                    .text_size(px(spx(ui_scale, DsType::CAPTION_PX)))
+                    .line_height(px(spx(ui_scale, DsType::CAPTION_LH)))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(palette.text_placeholder)
+                    .child(crate::t!("toolbox.title").to_string()),
+            )
+            .child(
+                div()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap(px(spx(ui_scale, 4.0)))
                     .child(
                         div()
-                            .text_size(px(spx(ui_scale, DsType::CAPTION_PX)))
-                            .line_height(px(spx(ui_scale, DsType::CAPTION_LH)))
-                            .font_weight(FontWeight::NORMAL)
-                            .text_color(palette.text_placeholder)
-                            .child(crate::t!("toolbox.title").to_string()),
+                            .size(px(spx(ui_scale, 6.0)))
+                            .rounded_full()
+                            .bg(state.status_dot_bg),
                     )
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(spx(ui_scale, 4.0)))
-                            .child(
-                                div()
-                                    .size(px(spx(ui_scale, 6.0)))
-                                    .rounded_full()
-                                    .bg(status_dot_bg),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(spx(ui_scale, DsType::MICRO_PX)))
-                                    .line_height(px(spx(ui_scale, DsType::MICRO_LH)))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(status_fg)
-                                    .child(status_label),
-                            ),
+                            .text_size(px(spx(ui_scale, DsType::MICRO_PX)))
+                            .line_height(px(spx(ui_scale, DsType::MICRO_LH)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(state.status_fg)
+                            .child(state.status_label.clone()),
                     ),
             )
-            // 1. Pause / resume monitoring
-            .child(toolbox_menu_row(
-                "toolbox-pause-btn",
-                app_icon(
-                    AppIcon::Clock,
-                    icon_sz,
-                    if is_paused {
-                        palette.accent_amber_ink
-                    } else {
-                        palette.text_secondary
-                    },
-                ),
-                pause_label,
-                is_paused.then_some(palette.accent_amber_soft),
-                if is_paused {
+            .into_any_element();
+
+        // 1. Pause / resume monitoring
+        let pause = toolbox_menu_row(
+            "toolbox-pause-btn",
+            app_icon(
+                AppIcon::Clock,
+                icon_sz,
+                if state.is_paused {
                     palette.accent_amber_ink
                 } else {
-                    palette.text_primary
+                    palette.text_secondary
                 },
-                (!pause_badge.is_empty()).then_some(pause_badge),
-                false,
-                ui_scale,
-                palette,
-                cx.listener(|this, _, _, cx| {
-                    let _ = this.runtime.toggle_pause();
-                    this.toolbox_popover_open = false;
-                    cx.notify();
-                }),
-            ))
-            // 2. Sequential paste queue recording
-            .child(toolbox_menu_row(
-                "topbar-queue-record-btn",
-                app_icon(
-                    AppIcon::Paste,
-                    icon_sz,
-                    if recording {
-                        palette.accent_amber_ink
-                    } else if has_pending_queue {
-                        palette.accent_blue_ink
-                    } else {
-                        palette.text_secondary
-                    },
-                ),
-                queue_label,
-                if recording {
-                    Some(palette.accent_amber_soft)
-                } else if has_pending_queue {
-                    Some(palette.accent_blue_soft)
-                } else {
-                    None
-                },
-                if recording {
+            ),
+            state.pause_label.clone(),
+            state.is_paused.then_some(palette.accent_amber_soft),
+            if state.is_paused {
+                palette.accent_amber_ink
+            } else {
+                palette.text_primary
+            },
+            (!state.pause_badge.is_empty()).then_some(state.pause_badge.clone()),
+            false,
+            ui_scale,
+            palette,
+            cx.listener(|this, _, _, cx| {
+                let _ = this.runtime.toggle_pause();
+                this.toolbox_popover_open = false;
+                cx.notify();
+            }),
+        );
+
+        // 2. Sequential paste queue recording
+        let queue = toolbox_menu_row(
+            "topbar-queue-record-btn",
+            app_icon(
+                AppIcon::Paste,
+                icon_sz,
+                if state.recording {
                     palette.accent_amber_ink
-                } else if has_pending_queue {
+                } else if state.has_pending_queue {
                     palette.accent_blue_ink
                 } else {
-                    palette.text_primary
+                    palette.text_secondary
                 },
-                (!queue_badge.is_empty()).then_some(queue_badge),
-                false,
-                ui_scale,
-                palette,
-                cx.listener(|this, _, _, cx| {
-                    let _ = this.runtime.toggle_sequential_queue_recording();
-                    this.toolbox_popover_open = false;
-                    cx.notify();
-                }),
-            ));
+            ),
+            state.queue_label.clone(),
+            if state.recording {
+                Some(palette.accent_amber_soft)
+            } else if state.has_pending_queue {
+                Some(palette.accent_blue_soft)
+            } else {
+                None
+            },
+            if state.recording {
+                palette.accent_amber_ink
+            } else if state.has_pending_queue {
+                palette.accent_blue_ink
+            } else {
+                palette.text_primary
+            },
+            (!state.queue_badge.is_empty()).then_some(state.queue_badge.clone()),
+            false,
+            ui_scale,
+            palette,
+            cx.listener(|this, _, _, cx| {
+                let _ = this.runtime.toggle_sequential_queue_recording();
+                this.toolbox_popover_open = false;
+                cx.notify();
+            }),
+        );
 
         // 3. Screen color picker magnifier (capability-gated)
-        if supports_color_picker && !is_accounts {
-            card = card.child(toolbox_menu_row(
+        let color_picker = if state.supports_color_picker && !state.is_accounts {
+            Some(toolbox_menu_row(
                 "topbar-color-picker-btn",
                 app_icon(AppIcon::Sparkles, icon_sz, palette.text_secondary),
                 crate::t!("toolbox.color_picker").to_string(),
@@ -269,13 +377,15 @@ impl HistoryPanel {
                     (this.on_request)(PanelRequest::StartScreenColorPick);
                     cx.notify();
                 }),
-            ));
-        }
+            ))
+        } else {
+            None
+        };
 
         // 4. LAN QR quick-drop
-        if !is_accounts {
+        let lan_drop = if !state.is_accounts {
             let lan_active = self.lan_drop.is_some();
-            card = card.child(toolbox_menu_row(
+            Some(toolbox_menu_row(
                 "topbar-lan-drop-btn",
                 app_icon(
                     AppIcon::External,
@@ -301,12 +411,31 @@ impl HistoryPanel {
                     this.toolbox_popover_open = false;
                     this.toggle_lan_drop_modal(window, cx);
                 }),
-            ));
-        }
+            ))
+        } else {
+            None
+        };
 
+        ToolboxTopRows {
+            header,
+            pause,
+            queue,
+            color_picker,
+            lan_drop,
+        }
+    }
+
+    fn render_toolbox_bottom_rows(
+        &self,
+        state: &ToolboxPopoverState,
+        icon_sz: f32,
+        ui_scale: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> ToolboxBottomRows {
         // 4b. E2EE WebDAV Sync Now (only rendered when WebDAV sync is enabled & configured)
         let sync_ui = self.runtime.webdav_sync_ui_snapshot();
-        if !is_accounts && sync_ui.enabled_and_configured {
+        let sync_now = if !state.is_accounts && sync_ui.enabled_and_configured {
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as i64)
@@ -338,7 +467,7 @@ impl HistoryPanel {
             } else {
                 palette.text_primary
             };
-            card = card.child(toolbox_menu_row(
+            Some(toolbox_menu_row(
                 "topbar-webdav-sync-toolbox-btn",
                 kit_icon(KitIcon::RefreshCw, icon_sz, icon_color),
                 crate::t!("sync.toolbox_sync_now").into_owned(),
@@ -353,30 +482,32 @@ impl HistoryPanel {
                     let _ = this.runtime.trigger_manual_webdav_sync(true);
                     cx.notify();
                 }),
-            ));
-        }
+            ))
+        } else {
+            None
+        };
 
         // 5. Group filter & management
-        if !is_accounts {
-            card = card.child(toolbox_menu_row(
+        let group_filter = if !state.is_accounts {
+            Some(toolbox_menu_row(
                 "filter-group-dropdown-btn",
                 kit_icon(
                     KitIcon::Folder,
                     icon_sz,
-                    if group_active {
+                    if state.group_active {
                         palette.accent_blue_ink
                     } else {
                         palette.text_secondary
                     },
                 ),
                 crate::t!("topbar.group_filter_title").to_string(),
-                group_active.then_some(palette.accent_blue_soft),
-                if group_active {
+                state.group_active.then_some(palette.accent_blue_soft),
+                if state.group_active {
                     palette.accent_blue_ink
                 } else {
                     palette.text_primary
                 },
-                Some(group_badge),
+                Some(state.group_badge.clone()),
                 false,
                 ui_scale,
                 palette,
@@ -384,25 +515,27 @@ impl HistoryPanel {
                     this.toolbox_popover_open = false;
                     this.toggle_group_popover(window, cx);
                 }),
-            ));
-        }
+            ))
+        } else {
+            None
+        };
 
         // 6. Batch multi-select management (dual-pane history mode)
-        if !slim_visual && !is_accounts {
-            card = card.child(toolbox_menu_row(
+        let batch_manage = if !state.slim_visual && !state.is_accounts {
+            Some(toolbox_menu_row(
                 "topbar-batch-manage-btn",
                 kit_icon(
                     KitIcon::Check,
                     icon_sz,
-                    if batch_active {
+                    if state.batch_active {
                         palette.accent_blue_ink
                     } else {
                         palette.text_secondary
                     },
                 ),
-                batch_label,
-                batch_active.then_some(palette.accent_blue_soft),
-                if batch_active {
+                state.batch_label.clone(),
+                state.batch_active.then_some(palette.accent_blue_soft),
+                if state.batch_active {
                     palette.accent_blue_ink
                 } else {
                     palette.text_primary
@@ -415,50 +548,45 @@ impl HistoryPanel {
                     this.toolbox_popover_open = false;
                     this.toggle_batch_manage_mode(cx);
                 }),
-            ));
-        }
+            ))
+        } else {
+            None
+        };
 
         // 1px subtle separator + Preferences entry (direct 1-step settings path in slim mode)
-        card = card
-            .child(
-                div()
-                    .w_full()
-                    .py(px(spx(ui_scale, 2.0)))
-                    .child(div().w_full().h(px(1.0)).bg(palette.divider_subtle)),
-            )
-            .child(toolbox_menu_row(
-                "toolbox-settings-btn",
-                app_icon(AppIcon::Settings, icon_sz, palette.text_secondary),
-                crate::t!("toolbox.preferences").to_string(),
-                None,
-                palette.text_primary,
-                Some(settings_badge.to_owned()),
-                has_update,
-                ui_scale,
-                palette,
-                cx.listener(|this, _, _, cx| {
-                    this.toolbox_popover_open = false;
-                    if this.runtime.update_status().has_actionable_update() {
-                        (this.on_request)(PanelRequest::OpenSettingsAbout);
-                    } else {
-                        (this.on_request)(PanelRequest::OpenSettings);
-                    }
-                    cx.notify();
-                }),
-            ));
+        let separator = div()
+            .w_full()
+            .py(px(spx(ui_scale, 2.0)))
+            .child(div().w_full().h(px(1.0)).bg(palette.divider_subtle))
+            .into_any_element();
+        let preferences = toolbox_menu_row(
+            "toolbox-settings-btn",
+            app_icon(AppIcon::Settings, icon_sz, palette.text_secondary),
+            crate::t!("toolbox.preferences").to_string(),
+            None,
+            palette.text_primary,
+            Some(state.settings_badge.to_owned()),
+            state.has_update,
+            ui_scale,
+            palette,
+            cx.listener(|this, _, _, cx| {
+                this.toolbox_popover_open = false;
+                if this.runtime.update_status().has_actionable_update() {
+                    (this.on_request)(PanelRequest::OpenSettingsAbout);
+                } else {
+                    (this.on_request)(PanelRequest::OpenSettings);
+                }
+                cx.notify();
+            }),
+        );
 
-        Some(dismissible_popover_backdrop(
-            "history-toolbox-popover-backdrop",
-            card,
-            cx.listener(|this, _, _, cx| {
-                this.toolbox_popover_open = false;
-                cx.notify();
-            }),
-            cx.listener(|this, _, _, cx| {
-                this.toolbox_popover_open = false;
-                cx.notify();
-            }),
-        ))
+        ToolboxBottomRows {
+            sync_now,
+            group_filter,
+            batch_manage,
+            separator,
+            preferences,
+        }
     }
 }
 
