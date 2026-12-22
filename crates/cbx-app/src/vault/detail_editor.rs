@@ -142,57 +142,7 @@ pub(super) fn render_entry_detail_card(
         palette,
     );
 
-    let show_totp = entry.has_totp || props.active_totp.is_some();
-    let totp_card = show_totp.then(|| {
-        let grouped_code = props
-            .active_totp
-            .map_or_else(|| "••• •••".to_owned(), |snap| snap.grouped.clone());
-        let totp_title = crate::t!("vault.totp_label").into_owned();
-        let mut totp_actions = Vec::with_capacity(2);
-        if let Some(snap) = props.active_totp {
-            totp_actions.push(
-                div()
-                    .flex_shrink_0()
-                    .h(px(spx(s, 24.0)))
-                    .px(px(spx(s, 8.0)))
-                    .rounded(px(spx(s, 8.0)))
-                    .bg(palette.accent_blue_soft)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(spx(s, 10.0)))
-                    .line_height(px(spx(s, 14.0)))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.accent_blue)
-                    .child(format!("{}s", snap.remaining_secs))
-                    .into_any_element(),
-            );
-        }
-        totp_actions.push(detail_subcard_action_btn(
-            "vault-copy-totp",
-            copy_label,
-            palette.text_secondary,
-            s,
-            palette,
-            move |w, cx| on_copy_totp(VaultAction::CopyTotp(entry_id), w, cx),
-        ));
-
-        render_detail_field_subcard(
-            &totp_title,
-            div()
-                .font_family(mono_font_family())
-                .text_size(px(spx(s, 12.5)))
-                .line_height(px(spx(s, 16.0)))
-                .font_weight(FontWeight::BOLD)
-                .text_color(palette.accent_blue)
-                .truncate()
-                .child(grouped_code)
-                .into_any_element(),
-            totp_actions,
-            s,
-            palette,
-        )
-    });
+    let totp_card = render_detail_totp_card(&props, copy_label, on_copy_totp, palette);
 
     let trimmed_note = entry.note.trim();
     let note_card = (!trimmed_note.is_empty()).then(|| {
@@ -261,6 +211,69 @@ pub(super) fn render_entry_detail_card(
             on_action,
         ))
         .into_any_element()
+}
+
+/// Renders the optional TOTP field subcard with countdown pill and copy action.
+fn render_detail_totp_card(
+    props: &DetailCardProps<'_>,
+    copy_label: String,
+    on_copy_totp: VaultActionHandler,
+    palette: &ThemePalette,
+) -> Option<AnyElement> {
+    let s = props.ui_scale;
+    let entry = props.entry;
+    let entry_id = entry.id;
+    let show_totp = entry.has_totp || props.active_totp.is_some();
+    show_totp.then(|| {
+        let grouped_code = props
+            .active_totp
+            .map_or_else(|| "••• •••".to_owned(), |snap| snap.grouped.clone());
+        let totp_title = crate::t!("vault.totp_label").into_owned();
+        let mut totp_actions = Vec::with_capacity(2);
+        if let Some(snap) = props.active_totp {
+            totp_actions.push(
+                div()
+                    .flex_shrink_0()
+                    .h(px(spx(s, 24.0)))
+                    .px(px(spx(s, 8.0)))
+                    .rounded(px(spx(s, 8.0)))
+                    .bg(palette.accent_blue_soft)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(spx(s, 10.0)))
+                    .line_height(px(spx(s, 14.0)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.accent_blue)
+                    .child(format!("{}s", snap.remaining_secs))
+                    .into_any_element(),
+            );
+        }
+        totp_actions.push(detail_subcard_action_btn(
+            "vault-copy-totp",
+            copy_label,
+            palette.text_secondary,
+            s,
+            palette,
+            move |w, cx| on_copy_totp(VaultAction::CopyTotp(entry_id), w, cx),
+        ));
+
+        render_detail_field_subcard(
+            &totp_title,
+            div()
+                .font_family(mono_font_family())
+                .text_size(px(spx(s, 12.5)))
+                .line_height(px(spx(s, 16.0)))
+                .font_weight(FontWeight::BOLD)
+                .text_color(palette.accent_blue)
+                .truncate()
+                .child(grouped_code)
+                .into_any_element(),
+            totp_actions,
+            s,
+            palette,
+        )
+    })
 }
 
 fn format_detail_subtitle(entry: &VaultRowMeta, policy: VaultUnlockPolicy, en: bool) -> String {
