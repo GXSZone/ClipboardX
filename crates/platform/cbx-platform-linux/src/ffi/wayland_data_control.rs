@@ -693,6 +693,98 @@ mod linux_imp {
         run_native_source_server_with(cmd_rx, wake_read, || WlWireClient::connect_and_bind().ok());
     }
 
+    /// Reads and dispatches compositor frames for the active native Wayland data source.
+    fn handle_native_source_client_readable(
+        client: &mut WlWireClient,
+        active_source_id: &mut u32,
+        active_mimes: &mut HashMap<String, Arc<[u8]>>,
+        live_source_ids: &mut BoundedLiveSourceTracker,
+    ) -> bool {
+        let mut disconnected = false;
+        match client.read_more_bytes(Duration::from_millis(0)) {
+            Ok(_) => loop {
+                let frame = match try_decode_wl_frame(&client.read_buf) {
+                    Ok(Some((frame, consumed))) => {
+                        client.read_buf.drain(..consumed);
+                        frame
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        disconnected = true;
+                        break;
+                    }
+                };
+                let fixed_ids = client.fixed_non_source_ids();
+                let known_source = frame.object_id == *active_source_id
+                    || live_source_ids.contains(frame.object_id);
+                if is_wayland_source_server_send_frame(
+                    frame.object_id,
+                    frame.opcode,
+                    known_source,
+                    &fixed_ids,
+                ) {
+                    // Always pop the SCM_RIGHTS fd for EVERY `send` event, even
+                    // for cancelled or recently destroyed sources, so `received_fds`
+                    // stays in strict 1:1 sync with wire frames and never leaks a
+                    // newer clipboard secret into an older peer's pipe.
+                    let fd_opt = client.take_received_fd();
+                    match classify_wayland_source_send(
+                        frame.object_id,
+                        *active_source_id,
+                        fd_opt.is_some(),
+                    ) {
+                        WaylandSourceSendDisposition::WriteActive => {
+                            let mut cur = WlPayloadCursor::new(&frame.payload);
+                            let mime = cur.take_string().unwrap_or_default();
+                            if let (Some(fd), Some(bytes)) = (fd_opt, active_mimes.get(&mime)) {
+                                serve_source_send_fd(fd, Arc::clone(bytes));
+                            }
+                        }
+                        WaylandSourceSendDisposition::DiscardStale
+                        | WaylandSourceSendDisposition::NoDescriptor => {
+                            drop(fd_opt);
+                        }
+                    }
+                } else if *active_source_id != 0
+                    && frame.object_id == *active_source_id
+                    && frame.opcode == DC_SOURCE_EVT_CANCELLED
+                {
+                    let _ =
+                        client.send_request(*active_source_id, DC_SOURCE_REQ_DESTROY, &[], None);
+                    *active_source_id = 0;
+                    active_mimes.clear();
+                } else if frame.object_id == WL_DISPLAY_ID
+                    && frame.opcode == WL_DISPLAY_EVT_DELETE_ID
+                {
+                    let mut cur = WlPayloadCursor::new(&frame.payload);
+                    if let Ok(deleted_id) = cur.take_u32() {
+                        live_source_ids.remove(deleted_id);
+                    }
+                } else if frame.object_id == client.device_id {
+                    let mut cur = WlPayloadCursor::new(&frame.payload);
+                    if matches!(
+                        frame.opcode,
+                        DC_DEVICE_EVT_SELECTION | DC_DEVICE_EVT_PRIMARY_SELECTION
+                    ) && let Ok(offer_id) = cur.take_u32()
+                        && offer_id != 0
+                    {
+                        client.destroy_offer(offer_id);
+                    } else if frame.opcode == DC_DEVICE_EVT_FINISHED {
+                        disconnected = true;
+                        break;
+                    }
+                } else if frame.object_id == WL_DISPLAY_ID && frame.opcode == WL_DISPLAY_EVT_ERROR {
+                    disconnected = true;
+                    break;
+                }
+            },
+            Err(_) => {
+                disconnected = true;
+            }
+        }
+        disconnected
+    }
+
     pub(super) fn run_native_source_server_with<F>(
         cmd_rx: mpsc::Receiver<SourceCommand>,
         wake_read: OwnedFd,
@@ -850,95 +942,12 @@ mod linux_imp {
             if nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
                 let mut disconnected = (pfds[1].revents & POLLIN) == 0;
                 if !disconnected && let Some(client) = client_opt.as_mut() {
-                    match client.read_more_bytes(Duration::from_millis(0)) {
-                        Ok(_) => loop {
-                            let frame = match try_decode_wl_frame(&client.read_buf) {
-                                Ok(Some((frame, consumed))) => {
-                                    client.read_buf.drain(..consumed);
-                                    frame
-                                }
-                                Ok(None) => break,
-                                Err(_) => {
-                                    disconnected = true;
-                                    break;
-                                }
-                            };
-                            let fixed_ids = client.fixed_non_source_ids();
-                            let known_source = frame.object_id == active_source_id
-                                || live_source_ids.contains(frame.object_id);
-                            if is_wayland_source_server_send_frame(
-                                frame.object_id,
-                                frame.opcode,
-                                known_source,
-                                &fixed_ids,
-                            ) {
-                                // Always pop the SCM_RIGHTS fd for EVERY `send` event, even
-                                // for cancelled or recently destroyed sources, so `received_fds`
-                                // stays in strict 1:1 sync with wire frames and never leaks a
-                                // newer clipboard secret into an older peer's pipe.
-                                let fd_opt = client.take_received_fd();
-                                match classify_wayland_source_send(
-                                    frame.object_id,
-                                    active_source_id,
-                                    fd_opt.is_some(),
-                                ) {
-                                    WaylandSourceSendDisposition::WriteActive => {
-                                        let mut cur = WlPayloadCursor::new(&frame.payload);
-                                        let mime = cur.take_string().unwrap_or_default();
-                                        if let (Some(fd), Some(bytes)) =
-                                            (fd_opt, active_mimes.get(&mime))
-                                        {
-                                            serve_source_send_fd(fd, Arc::clone(bytes));
-                                        }
-                                    }
-                                    WaylandSourceSendDisposition::DiscardStale
-                                    | WaylandSourceSendDisposition::NoDescriptor => {
-                                        drop(fd_opt);
-                                    }
-                                }
-                            } else if active_source_id != 0
-                                && frame.object_id == active_source_id
-                                && frame.opcode == DC_SOURCE_EVT_CANCELLED
-                            {
-                                let _ = client.send_request(
-                                    active_source_id,
-                                    DC_SOURCE_REQ_DESTROY,
-                                    &[],
-                                    None,
-                                );
-                                active_source_id = 0;
-                                active_mimes.clear();
-                            } else if frame.object_id == WL_DISPLAY_ID
-                                && frame.opcode == WL_DISPLAY_EVT_DELETE_ID
-                            {
-                                let mut cur = WlPayloadCursor::new(&frame.payload);
-                                if let Ok(deleted_id) = cur.take_u32() {
-                                    live_source_ids.remove(deleted_id);
-                                }
-                            } else if frame.object_id == client.device_id {
-                                let mut cur = WlPayloadCursor::new(&frame.payload);
-                                if matches!(
-                                    frame.opcode,
-                                    DC_DEVICE_EVT_SELECTION | DC_DEVICE_EVT_PRIMARY_SELECTION
-                                ) && let Ok(offer_id) = cur.take_u32()
-                                    && offer_id != 0
-                                {
-                                    client.destroy_offer(offer_id);
-                                } else if frame.opcode == DC_DEVICE_EVT_FINISHED {
-                                    disconnected = true;
-                                    break;
-                                }
-                            } else if frame.object_id == WL_DISPLAY_ID
-                                && frame.opcode == WL_DISPLAY_EVT_ERROR
-                            {
-                                disconnected = true;
-                                break;
-                            }
-                        },
-                        Err(_) => {
-                            disconnected = true;
-                        }
-                    }
+                    disconnected = handle_native_source_client_readable(
+                        client,
+                        &mut active_source_id,
+                        &mut active_mimes,
+                        &mut live_source_ids,
+                    );
                 }
                 if disconnected {
                     client_opt = None;
