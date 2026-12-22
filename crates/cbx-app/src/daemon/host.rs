@@ -310,6 +310,141 @@ pub(super) fn register_daemon_hotkeys(
     }
 }
 
+/// Spawns the detached one-shot update check subprocess when no UI worker is resident and the
+/// background update schedule is due.
+fn maybe_spawn_update_probe(
+    active_worker_idle: bool,
+    update_scheduler: &mut DaemonUpdateCheckScheduler,
+    now: Instant,
+    cfg: &AppConfig,
+    cli_data_dir: Option<&Path>,
+    event_tx: &Sender<DaemonEvent>,
+    platform: &Arc<PlatformBundle>,
+) {
+    let bg_update_enabled = cfg.local.background_auto_update;
+    if !active_worker_idle || !update_scheduler.should_trigger(now, bg_update_enabled) {
+        return;
+    }
+    update_scheduler.mark_started();
+    let data_dir_arg = cli_data_dir.map(Path::to_path_buf);
+    let tx = event_tx.clone();
+    let plat = Arc::clone(platform);
+    if let Err(err) = thread::Builder::new()
+        .name("clipboardx-daemon-update-probe".to_owned())
+        .spawn(move || {
+            let succeeded = std::env::current_exe().ok().is_some_and(|cur| {
+                let ui_bin = resolve_sibling_ui_binary(&cur);
+                let mut cmd = Command::new(ui_bin);
+                cmd.arg(CHECK_UPDATE_ONCE_CLI_FLAG);
+                if let Some(dir) = data_dir_arg.as_deref() {
+                    cmd.arg("--data-dir").arg(dir);
+                }
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                plat.system.configure_background_child_command(&mut cmd);
+                cmd.status().is_ok_and(|s| s.success())
+            });
+            send_daemon_event(&plat, &tx, DaemonEvent::UpdateCheckFinished { succeeded });
+        })
+    {
+        tracing::warn!(error = %err, "failed to spawn daemon update probe thread");
+        update_scheduler.mark_finished(now, false);
+    }
+}
+
+/// Spawns the detached one-shot WebDAV sync subprocess when the auto-sync schedule is due and no
+/// sync subprocess is already in flight.
+fn maybe_spawn_auto_sync(
+    auto_sync_scheduler: &mut AutoWebDavSyncScheduler,
+    now: Instant,
+    cfg: &AppConfig,
+    cli_data_dir: Option<&Path>,
+    event_tx: &Sender<DaemonEvent>,
+    platform: &Arc<PlatformBundle>,
+) {
+    let auto_sync_enabled = cfg.local.webdav_sync_enabled;
+    let auto_sync_endpoint_ok = !cfg.local.webdav_endpoint_url.trim().is_empty();
+    if auto_sync_scheduler.is_in_flight()
+        || !auto_sync_scheduler.should_trigger(now, auto_sync_enabled, auto_sync_endpoint_ok)
+    {
+        return;
+    }
+    let (trigger_kind, dir_kind) = auto_sync_scheduler.mark_started_plan();
+    let trigger_token = trigger_kind.cli_token();
+    let dir_token = dir_kind.cli_token();
+    let data_dir_arg = cli_data_dir.map(Path::to_path_buf);
+    let tx = event_tx.clone();
+    let plat = Arc::clone(platform);
+    if let Err(err) = thread::Builder::new()
+        .name("clipboardx-daemon-auto-sync".to_owned())
+        .spawn(move || {
+            let (succeeded, pulled_events, rate_limit_secs) = run_daemon_sync_once_subprocess(
+                &plat,
+                data_dir_arg.as_deref(),
+                trigger_token,
+                dir_token,
+            );
+            send_daemon_event(
+                &plat,
+                &tx,
+                DaemonEvent::AutoSyncFinished {
+                    succeeded,
+                    pulled_events,
+                    rate_limit_secs,
+                },
+            );
+        })
+    {
+        tracing::warn!(error = %err, "failed to spawn daemon auto-sync thread");
+        auto_sync_scheduler.mark_finished_with_backoff(
+            now,
+            false,
+            None,
+            cfg.local.webdav_sync_cadence,
+        );
+    }
+}
+
+/// Runs the due retention prune on the engine and reports the outcome to the prune tracker.
+fn maybe_prune_retention(
+    engine: &CoreEngineActor,
+    active_worker: &mut Option<ActiveUiWorker>,
+    retention_tracker: &mut RetentionPruneTracker,
+    now: Instant,
+    cfg: &AppConfig,
+    platform: &PlatformBundle,
+    paths: &AppPaths,
+) {
+    let max_items_enabled = cfg.portable.retention.max_items > 0;
+    if let Some(reason) = retention_tracker.due_reason(now, max_items_enabled) {
+        match engine.prune_retention() {
+            Ok(pruned) => {
+                retention_tracker.mark_completed(now, reason);
+                if pruned > 0
+                    && let Some(worker) = active_worker.as_mut()
+                {
+                    let _ = worker.send(&DaemonToWorkerMsg::HistoryUpdated);
+                }
+                if reason == RetentionPruneReason::PeriodicMaintenance || pruned > 0 {
+                    if reason == RetentionPruneReason::PeriodicMaintenance {
+                        let _ = prune_transient_disk_caches(&paths.data_dir, &paths.updates_dir);
+                    }
+                    if active_worker.is_none() {
+                        engine.checkpoint_wal_passive();
+                    }
+                    let _ = engine.shrink_memory();
+                    platform.system.trim_allocator_caches();
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, ?reason, "daemon retention prune failed; scheduling retry");
+                retention_tracker.mark_failed(now);
+            }
+        }
+    }
+}
+
 /// Exercises the `--daemon-smoke` self-check: writes one storage item, launches and
 /// tears down an ephemeral UI worker, prints the idle RSS marker, and returns success.
 fn run_daemon_smoke_probe(
@@ -1109,104 +1244,32 @@ pub fn run_thin_daemon(
             }
         }
         let cfg_for_jobs = shared_config.load();
-        let bg_update_enabled = cfg_for_jobs.local.background_auto_update;
-        if active_worker.is_none() && update_scheduler.should_trigger(now, bg_update_enabled) {
-            update_scheduler.mark_started();
-            let data_dir_arg = cli_data_dir.map(Path::to_path_buf);
-            let tx = event_tx.clone();
-            let plat = Arc::clone(&platform);
-            if let Err(err) = thread::Builder::new()
-                .name("clipboardx-daemon-update-probe".to_owned())
-                .spawn(move || {
-                    let succeeded = std::env::current_exe().ok().is_some_and(|cur| {
-                        let ui_bin = resolve_sibling_ui_binary(&cur);
-                        let mut cmd = Command::new(ui_bin);
-                        cmd.arg(CHECK_UPDATE_ONCE_CLI_FLAG);
-                        if let Some(dir) = data_dir_arg.as_deref() {
-                            cmd.arg("--data-dir").arg(dir);
-                        }
-                        cmd.stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null());
-                        plat.system.configure_background_child_command(&mut cmd);
-                        cmd.status().is_ok_and(|s| s.success())
-                    });
-                    send_daemon_event(&plat, &tx, DaemonEvent::UpdateCheckFinished { succeeded });
-                })
-            {
-                tracing::warn!(error = %err, "failed to spawn daemon update probe thread");
-                update_scheduler.mark_finished(now, false);
-            }
-        }
-        let auto_sync_enabled = cfg_for_jobs.local.webdav_sync_enabled;
-        let auto_sync_endpoint_ok = !cfg_for_jobs.local.webdav_endpoint_url.trim().is_empty();
-        if !auto_sync_scheduler.is_in_flight()
-            && auto_sync_scheduler.should_trigger(now, auto_sync_enabled, auto_sync_endpoint_ok)
-        {
-            let (trigger_kind, dir_kind) = auto_sync_scheduler.mark_started_plan();
-            let trigger_token = trigger_kind.cli_token();
-            let dir_token = dir_kind.cli_token();
-            let data_dir_arg = cli_data_dir.map(Path::to_path_buf);
-            let tx = event_tx.clone();
-            let plat = Arc::clone(&platform);
-            if let Err(err) = thread::Builder::new()
-                .name("clipboardx-daemon-auto-sync".to_owned())
-                .spawn(move || {
-                    let (succeeded, pulled_events, rate_limit_secs) =
-                        run_daemon_sync_once_subprocess(
-                            &plat,
-                            data_dir_arg.as_deref(),
-                            trigger_token,
-                            dir_token,
-                        );
-                    send_daemon_event(
-                        &plat,
-                        &tx,
-                        DaemonEvent::AutoSyncFinished {
-                            succeeded,
-                            pulled_events,
-                            rate_limit_secs,
-                        },
-                    );
-                })
-            {
-                tracing::warn!(error = %err, "failed to spawn daemon auto-sync thread");
-                auto_sync_scheduler.mark_finished_with_backoff(
-                    now,
-                    false,
-                    None,
-                    cfg_for_jobs.local.webdav_sync_cadence,
-                );
-            }
-        }
-        let max_items_enabled = shared_config.load().portable.retention.max_items > 0;
-        if let Some(reason) = retention_tracker.due_reason(now, max_items_enabled) {
-            match engine.prune_retention() {
-                Ok(pruned) => {
-                    retention_tracker.mark_completed(now, reason);
-                    if pruned > 0
-                        && let Some(worker) = active_worker.as_mut()
-                    {
-                        let _ = worker.send(&DaemonToWorkerMsg::HistoryUpdated);
-                    }
-                    if reason == RetentionPruneReason::PeriodicMaintenance || pruned > 0 {
-                        if reason == RetentionPruneReason::PeriodicMaintenance {
-                            let _ =
-                                prune_transient_disk_caches(&paths.data_dir, &paths.updates_dir);
-                        }
-                        if active_worker.is_none() {
-                            engine.checkpoint_wal_passive();
-                        }
-                        let _ = engine.shrink_memory();
-                        platform.system.trim_allocator_caches();
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, ?reason, "daemon retention prune failed; scheduling retry");
-                    retention_tracker.mark_failed(now);
-                }
-            }
-        }
+        maybe_spawn_update_probe(
+            active_worker.is_none(),
+            &mut update_scheduler,
+            now,
+            &cfg_for_jobs,
+            cli_data_dir,
+            &event_tx,
+            &platform,
+        );
+        maybe_spawn_auto_sync(
+            &mut auto_sync_scheduler,
+            now,
+            &cfg_for_jobs,
+            cli_data_dir,
+            &event_tx,
+            &platform,
+        );
+        maybe_prune_retention(
+            &engine,
+            &mut active_worker,
+            &mut retention_tracker,
+            now,
+            &shared_config.load(),
+            &platform,
+            &paths,
+        );
     }
 
     if let Some(mut worker) = active_worker.take() {
