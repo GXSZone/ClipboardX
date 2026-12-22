@@ -625,6 +625,40 @@ impl Render for ColorLoupePopupView {
     }
 }
 
+/// Builds borderless color loupe popup window options anchored at the visual screen rect.
+fn build_color_loupe_window_options(
+    vis_x: i32,
+    vis_y: i32,
+    scale_est: f32,
+    compositor: &str,
+) -> WindowOptions {
+    let pad_log = COLOR_LOUPE_SHADOW_MARGIN * 2.0;
+    let log_x = (vis_x as f32 / scale_est) - COLOR_LOUPE_SHADOW_MARGIN;
+    let log_y = (vis_y as f32 / scale_est) - COLOR_LOUPE_SHADOW_MARGIN;
+    let bounds = WindowBounds::Windowed(Bounds::new(
+        point(px(log_x), px(log_y)),
+        size(
+            px(COLOR_LOUPE_VISUAL_WIDTH + pad_log),
+            px(COLOR_LOUPE_VISUAL_HEIGHT + pad_log),
+        ),
+    ));
+
+    apply_borderless_window_chrome(
+        WindowOptions {
+            window_bounds: Some(bounds),
+            app_id: resolve_window_role_app_id(compositor, WindowRole::ColorLoupe),
+            focus: true,
+            show: true,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            ..Default::default()
+        },
+        compositor,
+    )
+}
+
 impl ShellController {
     pub(super) fn close_color_loupe_picker(&mut self, cx: &mut App) {
         self.release_transient_popup_slot(cbx_shell_fsm::TransientPopupSlotKind::ColorLoupe);
@@ -693,33 +727,8 @@ impl ShellController {
             work_area,
         );
 
-        let pad_log = COLOR_LOUPE_SHADOW_MARGIN * 2.0;
-        let log_x = (vis_x as f32 / scale_est) - COLOR_LOUPE_SHADOW_MARGIN;
-        let log_y = (vis_y as f32 / scale_est) - COLOR_LOUPE_SHADOW_MARGIN;
-        let bounds = WindowBounds::Windowed(Bounds::new(
-            point(px(log_x), px(log_y)),
-            size(
-                px(COLOR_LOUPE_VISUAL_WIDTH + pad_log),
-                px(COLOR_LOUPE_VISUAL_HEIGHT + pad_log),
-            ),
-        ));
-
         let compositor = cx.compositor_name();
-        let options = apply_borderless_window_chrome(
-            WindowOptions {
-                window_bounds: Some(bounds),
-                app_id: resolve_window_role_app_id(compositor, WindowRole::ColorLoupe),
-                focus: true,
-                show: true,
-                kind: WindowKind::PopUp,
-                is_movable: false,
-                is_resizable: false,
-                is_minimizable: false,
-                ..Default::default()
-            },
-            compositor,
-        );
-
+        let options = build_color_loupe_window_options(vis_x, vis_y, scale_est, compositor);
         let (loupe_gen, loupe_token) = bump_effect_gen(&self.color_loupe_gen);
         let runtime: Rc<dyn ColorLoupePort> = Rc::clone(&self.runtime) as Rc<dyn ColorLoupePort>;
         let tx = self.action_tx.clone();
