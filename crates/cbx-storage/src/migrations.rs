@@ -713,6 +713,12 @@ fn sanitize_migrated_preview(raw: &str) -> String {
 /// 3. Rebuilds `clip_items` without the obsolete `payload_inline` and `blob_ref` columns while
 ///    preserving `rowid`, FTS5 index, triggers, foreign keys, and partial covering indexes.
 fn migrate_history_v4(conn: &Connection, blobs: &dyn BlobStorePort) -> Result<(), StorageError> {
+    v4_backfill_formats(conn, blobs)?;
+    v4_restore_masked_previews(conn)?;
+    v4_rebuild_clip_items(conn)
+}
+
+fn v4_backfill_formats(conn: &Connection, blobs: &dyn BlobStorePort) -> Result<(), StorageError> {
     struct LegacyRow {
         id: i64,
         kind_raw: String,
@@ -728,21 +734,21 @@ fn migrate_history_v4(conn: &Connection, blobs: &dyn BlobStorePort) -> Result<()
         let mut stmt = conn
             .prepare(
                 "SELECT c.id, c.kind, c.payload_inline, c.blob_ref, c.byte_size, c.search_text
-                 FROM clip_items c
-                 WHERE c.lifecycle_state = 'active'
-                   AND (
-                       NOT EXISTS (SELECT 1 FROM item_formats f WHERE f.item_id = c.id)
-                       OR (
-                           c.kind = 'rich_text'
-                           AND c.blob_ref IS NOT NULL
-                           AND NOT EXISTS (
-                               SELECT 1 FROM item_formats f
-                               WHERE f.item_id = c.id
-                                 AND f.tier = 'canonical'
-                                 AND f.format_name IN ('text/html', 'text/rtf')
-                           )
+             FROM clip_items c
+             WHERE c.lifecycle_state = 'active'
+               AND (
+                   NOT EXISTS (SELECT 1 FROM item_formats f WHERE f.item_id = c.id)
+                   OR (
+                       c.kind = 'rich_text'
+                       AND c.blob_ref IS NOT NULL
+                       AND NOT EXISTS (
+                           SELECT 1 FROM item_formats f
+                           WHERE f.item_id = c.id
+                             AND f.tier = 'canonical'
+                             AND f.format_name IN ('text/html', 'text/rtf')
                        )
-                   )",
+                   )
+               )",
             )
             .map_err(|err| StorageError::database(format!("prepare v4 format backfill: {err}")))?;
         let rows = stmt
@@ -768,8 +774,8 @@ fn migrate_history_v4(conn: &Connection, blobs: &dyn BlobStorePort) -> Result<()
         let mut ins_fmt = conn
             .prepare(
                 "INSERT OR REPLACE INTO item_formats (
-                    item_id, tier, os_kind, format_name, inline_data, blob_hash, byte_size, sort_order
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                item_id, tier, os_kind, format_name, inline_data, blob_hash, byte_size, sort_order
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )
             .map_err(|err| StorageError::database(format!("prepare v4 format insert: {err}")))?;
         for row in backfill_rows {
@@ -803,17 +809,20 @@ fn migrate_history_v4(conn: &Connection, blobs: &dyn BlobStorePort) -> Result<()
             }
         }
     }
+    Ok(())
+}
 
+fn v4_restore_masked_previews(conn: &Connection) -> Result<(), StorageError> {
     // 2. One-time cleanup of legacy rows whose persisted `preview_text` was overwritten with
     //    static masked strings before display-time redaction was introduced.
     let masked_rows: Vec<(i64, String, String, String)> = {
         let mut stmt = conn
             .prepare(
                 "SELECT id, preview_text, search_text, meta_json
-                 FROM clip_items
-                 WHERE lifecycle_state = 'active'
-                   AND kind IN ('text', 'rich_text')
-                   AND meta_json LIKE '%\"masked_preview\"%'",
+             FROM clip_items
+             WHERE lifecycle_state = 'active'
+               AND kind IN ('text', 'rich_text')
+               AND meta_json LIKE '%\"masked_preview\"%'",
             )
             .map_err(|err| {
                 StorageError::database(format!("prepare v4 masked_preview scan: {err}"))
@@ -868,77 +877,78 @@ fn migrate_history_v4(conn: &Connection, blobs: &dyn BlobStorePort) -> Result<()
                 })?;
         }
     }
+    Ok(())
+}
 
-    // 3. Rebuild `clip_items` without `payload_inline` and `blob_ref`. `PRAGMA foreign_keys = OFF`
-    //    must execute outside any active transaction in SQLite.
+fn v4_rebuild_clip_items(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch("PRAGMA foreign_keys = OFF;")
         .map_err(|err| StorageError::database(format!("disable fk for v4 rebuild: {err}")))?;
 
     let rebuild_res = (|| -> Result<(), StorageError> {
         conn.execute_batch(
             r#"
-            BEGIN IMMEDIATE;
+        BEGIN IMMEDIATE;
 
-            DROP TRIGGER IF EXISTS clip_items_ai;
-            DROP TRIGGER IF EXISTS clip_items_ad;
-            DROP TRIGGER IF EXISTS clip_items_au;
-            DROP TRIGGER IF EXISTS clip_items_fav_lock_ai;
-            DROP TRIGGER IF EXISTS clip_items_fav_lock_au_lock;
-            DROP TRIGGER IF EXISTS clip_items_fav_lock_au_unlock;
+        DROP TRIGGER IF EXISTS clip_items_ai;
+        DROP TRIGGER IF EXISTS clip_items_ad;
+        DROP TRIGGER IF EXISTS clip_items_au;
+        DROP TRIGGER IF EXISTS clip_items_fav_lock_ai;
+        DROP TRIGGER IF EXISTS clip_items_fav_lock_au_lock;
+        DROP TRIGGER IF EXISTS clip_items_fav_lock_au_unlock;
 
-            DROP TABLE IF EXISTS clip_items_v4;
-            CREATE TABLE clip_items_v4 (
-                id               INTEGER PRIMARY KEY AUTOINCREMENT,
-                content_hash     TEXT NOT NULL UNIQUE,
-                kind             TEXT NOT NULL,
-                detected_subtype TEXT NOT NULL DEFAULT 'plain',
-                detected_lang    TEXT,
-                preview_text     TEXT NOT NULL,
-                search_text      TEXT NOT NULL,
-                pinyin_index     TEXT NOT NULL DEFAULT '',
-                ocr_text         TEXT NOT NULL DEFAULT '',
-                alias            TEXT NOT NULL DEFAULT '',
-                thumb_ref        TEXT,
-                meta_json        TEXT NOT NULL DEFAULT '{}',
-                source_app_name  TEXT,
-                source_app_id    TEXT,
-                is_pinned        INTEGER NOT NULL DEFAULT 0,
-                group_id         INTEGER REFERENCES groups(id) ON DELETE SET NULL,
-                use_count        INTEGER NOT NULL DEFAULT 1,
-                byte_size        INTEGER NOT NULL DEFAULT 0,
-                created_at       INTEGER NOT NULL,
-                updated_at       INTEGER NOT NULL,
-                pin_order        INTEGER,
-                paste_count      INTEGER NOT NULL DEFAULT 0,
-                last_pasted_at   INTEGER,
-                paste_apps_json  TEXT NOT NULL DEFAULT '{}',
-                sync_uuid        TEXT,
-                derived_text     TEXT,
-                lifecycle_state  TEXT NOT NULL DEFAULT 'active',
-                deleted_at       INTEGER,
-                hlc_clock        TEXT NOT NULL DEFAULT ''
-            );
+        DROP TABLE IF EXISTS clip_items_v4;
+        CREATE TABLE clip_items_v4 (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            content_hash     TEXT NOT NULL UNIQUE,
+            kind             TEXT NOT NULL,
+            detected_subtype TEXT NOT NULL DEFAULT 'plain',
+            detected_lang    TEXT,
+            preview_text     TEXT NOT NULL,
+            search_text      TEXT NOT NULL,
+            pinyin_index     TEXT NOT NULL DEFAULT '',
+            ocr_text         TEXT NOT NULL DEFAULT '',
+            alias            TEXT NOT NULL DEFAULT '',
+            thumb_ref        TEXT,
+            meta_json        TEXT NOT NULL DEFAULT '{}',
+            source_app_name  TEXT,
+            source_app_id    TEXT,
+            is_pinned        INTEGER NOT NULL DEFAULT 0,
+            group_id         INTEGER REFERENCES groups(id) ON DELETE SET NULL,
+            use_count        INTEGER NOT NULL DEFAULT 1,
+            byte_size        INTEGER NOT NULL DEFAULT 0,
+            created_at       INTEGER NOT NULL,
+            updated_at       INTEGER NOT NULL,
+            pin_order        INTEGER,
+            paste_count      INTEGER NOT NULL DEFAULT 0,
+            last_pasted_at   INTEGER,
+            paste_apps_json  TEXT NOT NULL DEFAULT '{}',
+            sync_uuid        TEXT,
+            derived_text     TEXT,
+            lifecycle_state  TEXT NOT NULL DEFAULT 'active',
+            deleted_at       INTEGER,
+            hlc_clock        TEXT NOT NULL DEFAULT ''
+        );
 
-            INSERT INTO clip_items_v4 (
-                id, content_hash, kind, detected_subtype, detected_lang,
-                preview_text, search_text, pinyin_index, ocr_text, alias,
-                thumb_ref, meta_json, source_app_name, source_app_id,
-                is_pinned, group_id, use_count, byte_size, created_at, updated_at,
-                pin_order, paste_count, last_pasted_at, paste_apps_json,
-                sync_uuid, derived_text, lifecycle_state, deleted_at, hlc_clock
-            )
-            SELECT
-                id, content_hash, kind, detected_subtype, detected_lang,
-                preview_text, search_text, pinyin_index, ocr_text, alias,
-                thumb_ref, meta_json, source_app_name, source_app_id,
-                is_pinned, group_id, use_count, byte_size, created_at, updated_at,
-                pin_order, paste_count, last_pasted_at, paste_apps_json,
-                sync_uuid, derived_text, lifecycle_state, deleted_at, hlc_clock
-            FROM clip_items;
+        INSERT INTO clip_items_v4 (
+            id, content_hash, kind, detected_subtype, detected_lang,
+            preview_text, search_text, pinyin_index, ocr_text, alias,
+            thumb_ref, meta_json, source_app_name, source_app_id,
+            is_pinned, group_id, use_count, byte_size, created_at, updated_at,
+            pin_order, paste_count, last_pasted_at, paste_apps_json,
+            sync_uuid, derived_text, lifecycle_state, deleted_at, hlc_clock
+        )
+        SELECT
+            id, content_hash, kind, detected_subtype, detected_lang,
+            preview_text, search_text, pinyin_index, ocr_text, alias,
+            thumb_ref, meta_json, source_app_name, source_app_id,
+            is_pinned, group_id, use_count, byte_size, created_at, updated_at,
+            pin_order, paste_count, last_pasted_at, paste_apps_json,
+            sync_uuid, derived_text, lifecycle_state, deleted_at, hlc_clock
+        FROM clip_items;
 
-            DROP TABLE clip_items;
-            ALTER TABLE clip_items_v4 RENAME TO clip_items;
-            "#,
+        DROP TABLE clip_items;
+        ALTER TABLE clip_items_v4 RENAME TO clip_items;
+        "#,
         )
         .map_err(|err| StorageError::database(format!("v4 clip_items rebuild failed: {err}")))?;
 
@@ -946,8 +956,8 @@ fn migrate_history_v4(conn: &Connection, blobs: &dyn BlobStorePort) -> Result<()
             .map_err(|err| StorageError::database(format!("v4 restore triggers failed: {err}")))?;
         conn.execute_batch(
             "INSERT INTO clip_items_fts(clip_items_fts) VALUES ('rebuild');
-             INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', '4');
-             COMMIT;",
+         INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', '4');
+         COMMIT;",
         )
         .map_err(|err| StorageError::database(format!("v4 commit failed: {err}")))?;
         Ok(())
