@@ -40,14 +40,14 @@
 | `crates/cbx-app/src/shell/capsule_morph.rs:515`、`:614` | `finish_shrink_to_capsule_idle` | `sync_native_shadow_region_scaled` | 同上 |
 | `crates/cbx-app/src/shell/capsule_morph.rs:1007` | `restore_full_panel` | `sync_native_shadow_region_scaled` | 同上 |
 | `crates/cbx-app/src/shell/capsule_morph.rs:1160`、`:1261` | 抽屉展开/设置切换同步分支 | `sync_native_shadow_region` | 与动画调度混在同一函数 |
-| `crates/cbx-app/src/shell/workspace_view.rs:923` | `render` | `sync_native_shadow_region_scaled` | **渲染函数内同步调用**，应优先迁出 |
-| `crates/cbx-app/src/shell/mod.rs:519` | 主窗口创建回调 `cx.open_window(..., |window, cx| ...)` | `sync_native_shadow_region`、`set_main_window_capture_protection` | 处于 GPUI 窗口构建回调中；需确认 `set_client_inset`/`configure_custom_shadow_window` 是否触发同步重排 |
-| `crates/cbx-app/src/shell/mod.rs:705` | `ensure_window` 内 `open_task` 闭包 | `sync_native_shadow_region` | 同上 |
-| `crates/cbx-app/src/shell/mod.rs:783` | 窗口 `update` 闭包（被动 overlay 求和） | `sync_native_shadow_region` | 在 `any_handle.update(cx, ...)` 回调内调用原生同步 |
-| `crates/cbx-app/src/shell/effect_executor.rs:310` | `sync_native_shadow_region(window, ..)` | `window.set_client_inset`、`set_client_corner_radii`、`sync_native_shadow_region_scaled` | 调用方需保证在延后上下文；该函数本身是同步的 |
-| `crates/cbx-app/src/platform_bridge.rs:342` | `start_sticker_window_drag` | `window.start_window_move()` | 仅 Wayland 路径；调用方需为事件/异步上下文 |
+| `crates/cbx-app/src/shell/workspace_render.rs:57`（`impl Render for AppWorkspaceView`，由 `workspace_view.rs` 拆分） | `render` | `sync_native_shadow_region_scaled` | **渲染函数内同步调用**，应优先迁出 |
+| `crates/cbx-app/src/shell/mod.rs:533` | 主窗口创建回调 `cx.open_window(..., |window, cx| ...)` | `sync_native_shadow_region`、`set_main_window_capture_protection` | 处于 GPUI 窗口构建回调中；需确认 `set_client_inset`/`configure_custom_shadow_window` 是否触发同步重排 |
+| `crates/cbx-app/src/shell/mod.rs:347` | `ensure_window` 内主窗口显隐同步分支 | `sync_native_shadow_region` | 同上 |
+| `crates/cbx-app/src/shell/mod.rs:611` | 窗口 `update` 闭包（被动 overlay 求和） | `sync_native_shadow_region` | 在 `any_handle.update(cx, ...)` 回调内调用原生同步 |
+| `crates/cbx-app/src/shell/effect_executor.rs:315` | `sync_native_shadow_region(window, ..)` | `window.set_client_inset`、`set_client_corner_radii`、`sync_native_shadow_region_scaled` | 调用方需保证在延后上下文；该函数本身是同步的 |
+| `crates/cbx-app/src/platform_bridge.rs:340` | `start_sticker_window_drag` | `window.start_window_move()` | 仅 Wayland 路径；调用方需为事件/异步上下文 |
 
-注：`sync_native_shadow_region_scaled` 最终调用 `WindowFrameBackend::configure_custom_shadow_window`；在 Windows 实现中该调用涉及 `SetWindowPos(SWP_FRAMECHANGED)` 类重排，属于规则 1 重点防范对象。表中行号以基线 `8c0eceb` 为准，重构移动代码后需同步更新。
+注：`sync_native_shadow_region_scaled` 最终调用 `WindowFrameBackend::configure_custom_shadow_window`；在 Windows 实现中该调用涉及 `SetWindowPos(SWP_FRAMECHANGED)` 类重排，属于规则 1 重点防范对象。表中行号以 Phase 4 结构收敛后（`refactor/phase0-baseline` @ `9c9c8b2`）的源码为准，重构移动代码后需同步更新。
 
 ---
 
