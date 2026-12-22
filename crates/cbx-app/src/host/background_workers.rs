@@ -16,8 +16,8 @@ use cbx_engine::{
     DEFAULT_IMAGE_STAGING_MAX_FILES, DEFAULT_IMAGE_STAGING_MIN_AGE_SECS, ImagePasteStaging,
 };
 use cbx_model::{
-    AppConfig, CapturedNativeFormat, ClipItemId, ClipKind, ClipboardPayload, HotkeyEventKind,
-    OcrProvider, SoundCue,
+    AppConfig, CapturedClipboardEvent, CapturedNativeFormat, ClipItemId, ClipKind,
+    ClipboardPayload, HotkeyEventKind, OcrProvider, SoundCue,
 };
 use cbx_ocr::OcrRuntimeRegistry;
 use cbx_platform::{
@@ -385,84 +385,22 @@ pub(crate) fn start_background_clipboard_watcher(
             let paste_queue = Arc::clone(&paste_queue);
             let on_queue_captured = on_queue_captured.clone();
             let on_history_updated = Arc::clone(&on_history_updated);
+            let ctx = ClipboardWatchEventCtx {
+                platform: platform_for_watch,
+                coalescer,
+                engine,
+                config,
+                paused,
+                ocr_registry,
+                ocr_worker,
+                ocr_in_flight,
+                writes_since_prune,
+                paste_queue,
+                on_queue_captured,
+                on_history_updated,
+            };
             Box::new(move |event| {
-                if paused.load(Ordering::Acquire) {
-                    return;
-                }
-                let fingerprint = payload_coalesce_fingerprint(&event.payload);
-                let captured_at_ms = event.captured_at_ms;
-                let source_app = event.source_app_name.clone();
-                // Side-effect-free duplicate check before persistence so a transient DB write
-                // failure never suppresses an immediate healthy retry of the same content.
-                if let Ok(mut guard) = coalescer.lock()
-                    && guard.is_duplicate(&fingerprint, captured_at_ms)
-                {
-                    return;
-                }
-                let cfg_snap = config.load();
-                if should_skip_captured_payload(&event.payload, &cfg_snap) {
-                    return;
-                }
-                let is_image_event = event.payload.kind() == ClipKind::Image;
-                let should_trim_capture =
-                    should_trim_allocator_after_capture(&event.payload, &event.native_formats);
-                match engine.ingest_event(event) {
-                    Ok(Some(id)) => {
-                        if let Ok(mut guard) = coalescer.lock() {
-                            guard.record_observed(
-                                &fingerprint,
-                                source_app.as_deref(),
-                                captured_at_ms,
-                            );
-                        }
-                        writes_since_prune.fetch_add(1, Ordering::Relaxed);
-                        let auto_enqueued = paste_queue
-                            .lock()
-                            .map(|mut q| q.on_captured_clip(id))
-                            .unwrap_or(false);
-                        if auto_enqueued {
-                            if let Some(cb) = on_queue_captured.as_ref() {
-                                cb(id);
-                            }
-                            on_history_updated();
-                        }
-                        if is_image_event
-                            && cfg_snap.portable.auto_ocr_native
-                            && ocr_registry.is_available_fast()
-                        {
-                            if let Ok(mut set) = ocr_in_flight.lock() {
-                                set.insert(id);
-                            }
-                            ocr_worker.enqueue(id);
-                        }
-                        if should_trim_capture {
-                            platform_for_watch.system.trim_allocator_caches();
-                        }
-                        if cfg_snap.portable.sound_on_copy {
-                            platform_for_watch
-                                .system
-                                .play_sound_cue(SoundCue::CopyCaptured);
-                        }
-                    }
-                    Ok(None) => {
-                        if let Ok(mut guard) = coalescer.lock() {
-                            guard.record_observed(
-                                &fingerprint,
-                                source_app.as_deref(),
-                                captured_at_ms,
-                            );
-                        }
-                        if should_trim_capture {
-                            platform_for_watch.system.trim_allocator_caches();
-                        }
-                    }
-                    Err(err) => {
-                        if should_trim_capture {
-                            platform_for_watch.system.trim_allocator_caches();
-                        }
-                        tracing::warn!(error = %err, "clipboard event ingestion failed");
-                    }
-                }
+                handle_captured_clipboard_event(&ctx, event);
             })
         }
     };
@@ -552,6 +490,108 @@ pub(crate) fn start_background_clipboard_watcher(
                 initially_active: false,
                 retry_supervisor_active,
             }
+        }
+    }
+}
+
+struct ClipboardWatchEventCtx {
+    platform: Arc<PlatformBundle>,
+    coalescer: Arc<Mutex<ClipboardCoalescer>>,
+    engine: CoreEngineActor,
+    config: Arc<ArcSwap<AppConfig>>,
+    paused: Arc<AtomicBool>,
+    ocr_registry: Arc<OcrRuntimeRegistry>,
+    ocr_worker: LazyOcrWorker,
+    ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
+    writes_since_prune: Arc<AtomicUsize>,
+    paste_queue: Arc<Mutex<SequentialPasteQueue>>,
+    on_queue_captured: Option<Arc<dyn Fn(ClipItemId) + Send + Sync>>,
+    on_history_updated: HistoryUpdatedHook,
+}
+
+/// Handles one captured clipboard event with coalescing, dedup, queueing, OCR, and allocator trim.
+fn handle_captured_clipboard_event(ctx: &ClipboardWatchEventCtx, event: CapturedClipboardEvent) {
+    let ClipboardWatchEventCtx {
+        platform: platform_for_watch,
+        coalescer,
+        engine,
+        config,
+        paused,
+        ocr_registry,
+        ocr_worker,
+        ocr_in_flight,
+        writes_since_prune,
+        paste_queue,
+        on_queue_captured,
+        on_history_updated,
+    } = ctx;
+    if paused.load(Ordering::Acquire) {
+        return;
+    }
+    let fingerprint = payload_coalesce_fingerprint(&event.payload);
+    let captured_at_ms = event.captured_at_ms;
+    let source_app = event.source_app_name.clone();
+    // Side-effect-free duplicate check before persistence so a transient DB write
+    // failure never suppresses an immediate healthy retry of the same content.
+    if let Ok(mut guard) = coalescer.lock()
+        && guard.is_duplicate(&fingerprint, captured_at_ms)
+    {
+        return;
+    }
+    let cfg_snap = config.load();
+    if should_skip_captured_payload(&event.payload, &cfg_snap) {
+        return;
+    }
+    let is_image_event = event.payload.kind() == ClipKind::Image;
+    let should_trim_capture =
+        should_trim_allocator_after_capture(&event.payload, &event.native_formats);
+    match engine.ingest_event(event) {
+        Ok(Some(id)) => {
+            if let Ok(mut guard) = coalescer.lock() {
+                guard.record_observed(&fingerprint, source_app.as_deref(), captured_at_ms);
+            }
+            writes_since_prune.fetch_add(1, Ordering::Relaxed);
+            let auto_enqueued = paste_queue
+                .lock()
+                .map(|mut q| q.on_captured_clip(id))
+                .unwrap_or(false);
+            if auto_enqueued {
+                if let Some(cb) = on_queue_captured.as_ref() {
+                    cb(id);
+                }
+                on_history_updated();
+            }
+            if is_image_event
+                && cfg_snap.portable.auto_ocr_native
+                && ocr_registry.is_available_fast()
+            {
+                if let Ok(mut set) = ocr_in_flight.lock() {
+                    set.insert(id);
+                }
+                ocr_worker.enqueue(id);
+            }
+            if should_trim_capture {
+                platform_for_watch.system.trim_allocator_caches();
+            }
+            if cfg_snap.portable.sound_on_copy {
+                platform_for_watch
+                    .system
+                    .play_sound_cue(SoundCue::CopyCaptured);
+            }
+        }
+        Ok(None) => {
+            if let Ok(mut guard) = coalescer.lock() {
+                guard.record_observed(&fingerprint, source_app.as_deref(), captured_at_ms);
+            }
+            if should_trim_capture {
+                platform_for_watch.system.trim_allocator_caches();
+            }
+        }
+        Err(err) => {
+            if should_trim_capture {
+                platform_for_watch.system.trim_allocator_caches();
+            }
+            tracing::warn!(error = %err, "clipboard event ingestion failed");
         }
     }
 }
