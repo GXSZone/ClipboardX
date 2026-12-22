@@ -989,6 +989,46 @@ fn counterexample_headless_reclicking_active_filter_tab_scrolls_history_and_vaul
     runtime.engine.shutdown();
 }
 
+fn verify_popover_duplicate_create_and_escape(
+    vcx: &mut VisualTestContext,
+    history: &gpui_kit::Entity<crate::history::HistoryPanel>,
+) {
+    use crate::history::group_popover::GroupPopoverMode;
+
+    // 2. Duplicate create surfaces an inline error, and first Esc exits only Creating while keeping
+    //    the popover open; second Esc dismisses the popover.
+    vcx.update(|window, cx| {
+        history.update(cx, |panel, cx| {
+            panel.test_begin_popover_group_create(window, cx);
+            panel.test_set_group_input_text("  Work  ", window, cx);
+            panel.test_commit_group_input(window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    redraw_headless(vcx);
+    let (open, mode, err) = vcx.read(|cx| history.read(cx).test_group_popover_state());
+    assert!(open);
+    assert_eq!(mode, GroupPopoverMode::Creating);
+    assert!(err.is_some());
+
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    redraw_headless(vcx);
+    let (open, mode, err) = vcx.read(|cx| history.read(cx).test_group_popover_state());
+    assert!(
+        open,
+        "first Esc must return to Browse without closing popover"
+    );
+    assert_eq!(mode, GroupPopoverMode::Browse);
+    assert!(err.is_none());
+
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    redraw_headless(vcx);
+    let (open, _, _) = vcx.read(|cx| history.read(cx).test_group_popover_state());
+    assert!(!open, "second Esc must close the popover");
+}
+
 #[gpui_kit::test]
 fn counterexample_headless_group_popover_supports_inline_create_rename_conflict_and_delete_confirm(
     cx: &mut TestAppContext,
@@ -1056,38 +1096,7 @@ fn counterexample_headless_group_popover_supports_inline_create_rename_conflict_
     assert_eq!(groups[0].name, "Work");
     let work_gid = groups[0].id;
 
-    // 2. Duplicate create surfaces an inline error, and first Esc exits only Creating while keeping
-    //    the popover open; second Esc dismisses the popover.
-    vcx.update(|window, cx| {
-        history.update(cx, |panel, cx| {
-            panel.test_begin_popover_group_create(window, cx);
-            panel.test_set_group_input_text("  Work  ", window, cx);
-            panel.test_commit_group_input(window, cx);
-        });
-        let _ = window.draw(cx);
-    });
-    redraw_headless(&mut vcx);
-    let (open, mode, err) = vcx.read(|cx| history.read(cx).test_group_popover_state());
-    assert!(open);
-    assert_eq!(mode, GroupPopoverMode::Creating);
-    assert!(err.is_some());
-
-    vcx.simulate_keystrokes("escape");
-    vcx.run_until_parked();
-    redraw_headless(&mut vcx);
-    let (open, mode, err) = vcx.read(|cx| history.read(cx).test_group_popover_state());
-    assert!(
-        open,
-        "first Esc must return to Browse without closing popover"
-    );
-    assert_eq!(mode, GroupPopoverMode::Browse);
-    assert!(err.is_none());
-
-    vcx.simulate_keystrokes("escape");
-    vcx.run_until_parked();
-    redraw_headless(&mut vcx);
-    let (open, _, _) = vcx.read(|cx| history.read(cx).test_group_popover_state());
-    assert!(!open, "second Esc must close the popover");
+    verify_popover_duplicate_create_and_escape(&mut vcx, &history);
 
     // 3. Seed a second group and an assigned clip, filter by Work, then test duplicate rename block
     //    and successful inline rename.

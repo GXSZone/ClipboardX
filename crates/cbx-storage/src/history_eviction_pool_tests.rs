@@ -177,6 +177,49 @@ fn counterexample_reingest_duplicate_and_progressive_merge_preserve_item_tags_an
     Ok(())
 }
 
+fn verify_immediate_purge_deletes_extra_blob(
+    store: &HistoryStore,
+    blobs: &Arc<dyn BlobStorePort>,
+    policy: &RetentionPolicy,
+    prune_at_ms: i64,
+) -> TestResult {
+    // Also verify immediate `purge_pending_eviction_now` deletes blobs without waiting 72h.
+    let extra_blob = blobs.put_uncompressed_bytes(b"immediate-purge-blob-payload")?;
+    let extra_id = store.clips().upsert_item(&NewClipRecord {
+        content_hash: sha256_hex(b"immediate-purge-item"),
+        kind: ClipKind::Text,
+        subtype: SmartSubtype::Plain,
+        detected_lang: None,
+        preview_text: "older purge target".to_owned(),
+        search_text: "older purge target".to_owned(),
+        pinyin_index: String::new(),
+        thumb_ref: None,
+        meta_json: "{}".to_owned(),
+        source_app_name: None,
+        source_app_id: None,
+        byte_size: 28,
+        timestamp_ms: 1_500,
+        formats: vec![NewFormatRecord::canonical_blob(
+            CANONICAL_MIME_TEXT_PLAIN,
+            extra_blob.clone(),
+            28,
+        )],
+    })?;
+    assert_eq!(store.retention().prune_retention(policy, prune_at_ms)?, 1);
+    assert!(store.clips().get_item(extra_id).is_err());
+    assert!(blobs.get_bytes(&extra_blob).is_ok());
+
+    assert_eq!(
+        store
+            .retention()
+            .purge_pending_eviction_now(prune_at_ms + 100)?,
+        1
+    );
+    assert_eq!(store.retention().pending_eviction_stats()?.item_count, 0);
+    assert!(blobs.get_bytes(&extra_blob).is_err());
+    Ok(())
+}
+
 #[test]
 fn two_stage_pending_eviction_preserves_multiformat_blobs_allows_lossless_restore_and_gcs_after_grace()
 -> TestResult {
@@ -348,45 +391,12 @@ fn two_stage_pending_eviction_preserves_multiformat_blobs_allows_lossless_restor
         assert_eq!(state, "tombstone");
     }
 
-    // Also verify immediate `purge_pending_eviction_now` deletes blobs without waiting 72h.
-    let extra_blob = blobs.put_uncompressed_bytes(b"immediate-purge-blob-payload")?;
-    let extra_id = store.clips().upsert_item(&NewClipRecord {
-        content_hash: sha256_hex(b"immediate-purge-item"),
-        kind: ClipKind::Text,
-        subtype: SmartSubtype::Plain,
-        detected_lang: None,
-        preview_text: "older purge target".to_owned(),
-        search_text: "older purge target".to_owned(),
-        pinyin_index: String::new(),
-        thumb_ref: None,
-        meta_json: "{}".to_owned(),
-        source_app_name: None,
-        source_app_id: None,
-        byte_size: 28,
-        timestamp_ms: 1_500,
-        formats: vec![NewFormatRecord::canonical_blob(
-            CANONICAL_MIME_TEXT_PLAIN,
-            extra_blob.clone(),
-            28,
-        )],
-    })?;
-    assert_eq!(
-        store
-            .retention()
-            .prune_retention(&policy, t1 + PENDING_EVICTION_GRACE_MS + 100)?,
-        1
-    );
-    assert!(store.clips().get_item(extra_id).is_err());
-    assert!(blobs.get_bytes(&extra_blob).is_ok());
-
-    assert_eq!(
-        store
-            .retention()
-            .purge_pending_eviction_now(t1 + PENDING_EVICTION_GRACE_MS + 200)?,
-        1
-    );
-    assert_eq!(store.retention().pending_eviction_stats()?.item_count, 0);
-    assert!(blobs.get_bytes(&extra_blob).is_err());
+    verify_immediate_purge_deletes_extra_blob(
+        &store,
+        &blobs,
+        &policy,
+        t1 + PENDING_EVICTION_GRACE_MS + 100,
+    )?;
 
     let _ = FilterTab::All;
     Ok(())
