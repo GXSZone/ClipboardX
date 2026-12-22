@@ -680,7 +680,6 @@ mod imp {
     ) -> NativeDragOutcome {
         let api = wire.api;
         let dpy = wire.dpy;
-        let root = wire.root;
         let src_win = wire.src_win;
         let loop_started = Instant::now();
 
@@ -711,52 +710,21 @@ mod imp {
             unsafe {
                 let _ = (api.next_event)(dpy, &mut ev);
             }
-            match ev.event_type {
-                MOTION_NOTIFY if state.drop_sent_at.is_none() => {
-                    state.last_event_time = ev.motion.time;
-                    wire.update_target_and_position(
-                        ev.motion.x_root,
-                        ev.motion.y_root,
-                        ev.motion.time,
-                        &mut state.current_target,
-                        &mut state.target_accepts,
-                    );
-                }
-                BUTTON_PRESS if state.drop_sent_at.is_none() && ev.button.button == 3 => {
-                    if let Some(active) = state.current_target {
-                        send_client_msg(
-                            api,
-                            dpy,
-                            active.dispatch_win,
-                            wire.atoms.leave,
-                            [ulong_to_clong(src_win), 0, 0, 0, 0],
+            // SAFETY: Reads fields of the X11 `XEvent` union only after `next_event` initialized it.
+            unsafe {
+                match ev.event_type {
+                    MOTION_NOTIFY if state.drop_sent_at.is_none() => {
+                        state.last_event_time = ev.motion.time;
+                        wire.update_target_and_position(
+                            ev.motion.x_root,
+                            ev.motion.y_root,
+                            ev.motion.time,
+                            &mut state.current_target,
+                            &mut state.target_accepts,
                         );
                     }
-                    state.outcome = NativeDragOutcome::Cancelled;
-                    break;
-                }
-                BUTTON_RELEASE if state.drop_sent_at.is_none() && ev.button.button == 1 => {
-                    let drop_ts = if ev.button.time != NONE {
-                        ev.button.time
-                    } else {
-                        state.last_event_time
-                    };
-                    // SAFETY: Releases the active XDND pointer grab.
-                    unsafe {
-                        let _ = (api.ungrab_pointer)(dpy, CURRENT_TIME);
-                    }
-                    cleanup.pointer_grabbed = false;
-                    if let Some(active) = state.current_target {
-                        if state.target_accepts {
-                            send_client_msg(
-                                api,
-                                dpy,
-                                active.dispatch_win,
-                                wire.atoms.drop,
-                                [ulong_to_clong(src_win), 0, ulong_to_clong(drop_ts), 0, 0],
-                            );
-                            state.drop_sent_at = Some(Instant::now());
-                        } else {
+                    BUTTON_PRESS if state.drop_sent_at.is_none() && ev.button.button == 3 => {
+                        if let Some(active) = state.current_target {
                             send_client_msg(
                                 api,
                                 dpy,
@@ -764,16 +732,59 @@ mod imp {
                                 wire.atoms.leave,
                                 [ulong_to_clong(src_win), 0, 0, 0, 0],
                             );
-                            break;
                         }
-                    } else {
+                        state.outcome = NativeDragOutcome::Cancelled;
                         break;
                     }
-                }
-                CLIENT_MESSAGE => {
-                    let msg_win = ulong_to_u64(clong_to_ulong(ev.client.data.l[0]));
-                    if ev.client.message_type == wire.atoms.status {
-                        if state.drop_sent_at.is_none()
+                    BUTTON_RELEASE if state.drop_sent_at.is_none() && ev.button.button == 1 => {
+                        let drop_ts = if ev.button.time != NONE {
+                            ev.button.time
+                        } else {
+                            state.last_event_time
+                        };
+                        // SAFETY: Releases the active XDND pointer grab.
+                        let _ = (api.ungrab_pointer)(dpy, CURRENT_TIME);
+                        cleanup.pointer_grabbed = false;
+                        if let Some(active) = state.current_target {
+                            if state.target_accepts {
+                                send_client_msg(
+                                    api,
+                                    dpy,
+                                    active.dispatch_win,
+                                    wire.atoms.drop,
+                                    [ulong_to_clong(src_win), 0, ulong_to_clong(drop_ts), 0, 0],
+                                );
+                                state.drop_sent_at = Some(Instant::now());
+                            } else {
+                                send_client_msg(
+                                    api,
+                                    dpy,
+                                    active.dispatch_win,
+                                    wire.atoms.leave,
+                                    [ulong_to_clong(src_win), 0, 0, 0, 0],
+                                );
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    CLIENT_MESSAGE => {
+                        let msg_win = ulong_to_u64(clong_to_ulong(ev.client.data.l[0]));
+                        if ev.client.message_type == wire.atoms.status {
+                            if state.drop_sent_at.is_none()
+                                && let Some(active) = state.current_target
+                                && xdnd_message_matches_target(
+                                    msg_win,
+                                    ulong_to_u64(active.target_win),
+                                    ulong_to_u64(active.dispatch_win),
+                                )
+                            {
+                                state.target_accepts =
+                                    parse_xdnd_status_accepts(clong_to_i64(ev.client.data.l[1]));
+                            }
+                        } else if ev.client.message_type == wire.atoms.finished
+                            && state.drop_sent_at.is_some()
                             && let Some(active) = state.current_target
                             && xdnd_message_matches_target(
                                 msg_win,
@@ -781,38 +792,27 @@ mod imp {
                                 ulong_to_u64(active.dispatch_win),
                             )
                         {
-                            state.target_accepts =
-                                parse_xdnd_status_accepts(clong_to_i64(ev.client.data.l[1]));
+                            state.outcome = if resolve_xdnd_finished_dropped(
+                                clong_to_i64(active.version),
+                                clong_to_i64(ev.client.data.l[1]),
+                                true,
+                            ) {
+                                NativeDragOutcome::Dropped
+                            } else {
+                                NativeDragOutcome::Cancelled
+                            };
+                            break;
                         }
-                    } else if ev.client.message_type == wire.atoms.finished
-                        && state.drop_sent_at.is_some()
-                        && let Some(active) = state.current_target
-                        && xdnd_message_matches_target(
-                            msg_win,
-                            ulong_to_u64(active.target_win),
-                            ulong_to_u64(active.dispatch_win),
-                        )
-                    {
-                        state.outcome = if resolve_xdnd_finished_dropped(
-                            clong_to_i64(active.version),
-                            clong_to_i64(ev.client.data.l[1]),
-                            true,
-                        ) {
-                            NativeDragOutcome::Dropped
-                        } else {
-                            NativeDragOutcome::Cancelled
-                        };
-                        break;
                     }
+                    SELECTION_REQUEST => {
+                        wire.handle_selection_request(
+                            ev.sel_req,
+                            payload,
+                            &mut state.selection_transfer_served,
+                        );
+                    }
+                    _ => {}
                 }
-                SELECTION_REQUEST => {
-                    wire.handle_selection_request(
-                        ev.sel_req,
-                        payload,
-                        &mut state.selection_transfer_served,
-                    );
-                }
-                _ => {}
             }
         }
         state.outcome

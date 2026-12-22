@@ -817,7 +817,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(matches!(
             res,
-            Err(OcrError::inference(ref msg)) if msg == "macOS Vision OCR timed out"
+            Err(OcrError::Inference(ref detail)) if detail.message() == "macOS Vision OCR timed out"
         ));
     }
 
