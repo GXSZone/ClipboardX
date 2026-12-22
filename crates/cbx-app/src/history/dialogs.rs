@@ -1202,80 +1202,88 @@ impl HistoryPanel {
                             .child(crate::t!("editor.shortcut_hint").to_string()),
                     ),
             )
+            .child(self.render_content_editor_actions(palette, ui_scale, cx))
+            .into_any_element()
+    }
+
+    fn render_content_editor_actions(
+        &self,
+        palette: &ThemePalette,
+        ui_scale: f32,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
             .child(
                 div()
-                    .w_full()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(spx(ui_scale, 6.0)))
-                            .child(modal_action_btn(
-                                "content-edit-cancel",
-                                crate::t!("vault.cancel_btn").to_string(),
-                                30.0,
-                                11.0,
-                                10.5,
-                                palette.bg_control_secondary,
-                                palette.text_secondary,
-                                FontWeight::MEDIUM,
-                                ui_scale,
-                                cx.listener(|this, _, win, cx| {
-                                    this.close_content_editor(win, cx);
-                                }),
-                            ))
-                            .child(modal_action_btn(
-                                "content-edit-save-new",
-                                crate::t!("preview.save_as_new").to_string(),
-                                30.0,
-                                11.0,
-                                10.5,
-                                palette.bg_control_secondary,
-                                palette.text_secondary,
-                                FontWeight::MEDIUM,
-                                ui_scale,
-                                cx.listener(|this, _, win, cx| {
-                                    this.save_content_edit(true, false, win, cx);
-                                }),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(spx(ui_scale, 6.0)))
-                            .child(modal_action_btn(
-                                "content-edit-save-in-place",
-                                crate::t!("editor.save_in_place").to_string(),
-                                30.0,
-                                12.0,
-                                10.5,
-                                palette.accent_blue_soft,
-                                palette.accent_blue,
-                                ui_weight_bold(),
-                                ui_scale,
-                                cx.listener(|this, _, win, cx| {
-                                    this.save_content_edit(false, false, win, cx);
-                                }),
-                            ))
-                            .child(modal_action_btn(
-                                "content-edit-save-paste",
-                                crate::t!("preview.save_and_paste").to_string(),
-                                30.0,
-                                13.0,
-                                11.0,
-                                palette.accent_blue,
-                                palette.accent_on_primary,
-                                ui_weight_bold(),
-                                ui_scale,
-                                cx.listener(|this, _, win, cx| {
-                                    this.save_content_edit(false, true, win, cx);
-                                }),
-                            )),
-                    ),
+                    .gap(px(spx(ui_scale, 6.0)))
+                    .child(modal_action_btn(
+                        "content-edit-cancel",
+                        crate::t!("vault.cancel_btn").to_string(),
+                        30.0,
+                        11.0,
+                        10.5,
+                        palette.bg_control_secondary,
+                        palette.text_secondary,
+                        FontWeight::MEDIUM,
+                        ui_scale,
+                        cx.listener(|this, _, win, cx| {
+                            this.close_content_editor(win, cx);
+                        }),
+                    ))
+                    .child(modal_action_btn(
+                        "content-edit-save-new",
+                        crate::t!("preview.save_as_new").to_string(),
+                        30.0,
+                        11.0,
+                        10.5,
+                        palette.bg_control_secondary,
+                        palette.text_secondary,
+                        FontWeight::MEDIUM,
+                        ui_scale,
+                        cx.listener(|this, _, win, cx| {
+                            this.save_content_edit(true, false, win, cx);
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(spx(ui_scale, 6.0)))
+                    .child(modal_action_btn(
+                        "content-edit-save-in-place",
+                        crate::t!("editor.save_in_place").to_string(),
+                        30.0,
+                        12.0,
+                        10.5,
+                        palette.accent_blue_soft,
+                        palette.accent_blue,
+                        ui_weight_bold(),
+                        ui_scale,
+                        cx.listener(|this, _, win, cx| {
+                            this.save_content_edit(false, false, win, cx);
+                        }),
+                    ))
+                    .child(modal_action_btn(
+                        "content-edit-save-paste",
+                        crate::t!("preview.save_and_paste").to_string(),
+                        30.0,
+                        13.0,
+                        11.0,
+                        palette.accent_blue,
+                        palette.accent_on_primary,
+                        ui_weight_bold(),
+                        ui_scale,
+                        cx.listener(|this, _, win, cx| {
+                            this.save_content_edit(false, true, win, cx);
+                        }),
+                    )),
             )
             .into_any_element()
     }
