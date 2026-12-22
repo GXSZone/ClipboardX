@@ -6,6 +6,9 @@ on:
     paths:
       - "crates/platform/**"
       - "crates/cbx-shell-fsm/**"
+      - "crates/cbx-ui-shell/**"
+      - "crates/cbx-runtime/**"
+      - "crates/cbx-daemon/**"
       - "crates/cbx-app/**"
       - "tools/linux-build/**"
       - "tools/linux-sandbox/**"

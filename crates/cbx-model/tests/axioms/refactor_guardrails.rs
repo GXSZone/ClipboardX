@@ -615,8 +615,9 @@ const UI_HOST_COUPLING_BASELINE: &[(&str, usize)] = &[
     ("crates/cbx-ui-shell/src/context_popup.rs", 2),
     ("crates/cbx-ui-shell/src/hover_preview/mod.rs", 2),
     ("crates/cbx-ui-shell/src/lib.rs", 1),
-    ("crates/cbx-ui-shell/src/startup.rs", 2),
     ("crates/cbx-ui-shell/src/pin_sticker.rs", 2),
+    ("crates/cbx-ui-shell/src/smoke.rs", 1),
+    ("crates/cbx-ui-shell/src/startup.rs", 2),
     ("crates/cbx-ui-shell/src/workspace_view.rs", 3),
 ];
 
@@ -664,29 +665,29 @@ fn ui_layers_forbid_new_rc_app_runtime_and_app_runtime_field_growth() {
 
 #[test]
 fn counterexample_host_coupling_ratchet_flags_new_and_raised_and_allows_reductions() {
-    let baseline: &[(&str, usize)] = &[("crates/cbx-app/src/shell/mod.rs", 3)];
+    let baseline: &[(&str, usize)] = &[("crates/cbx-ui-shell/src/lib.rs", 3)];
     assert!(
         host_coupling_violations(
-            &[("crates/cbx-app/src/shell/mod.rs".to_string(), 3)],
+            &[("crates/cbx-ui-shell/src/lib.rs".to_string(), 3)],
             baseline
         )
         .is_empty()
     );
     assert!(
         host_coupling_violations(
-            &[("crates/cbx-app/src/shell/mod.rs".to_string(), 0)],
+            &[("crates/cbx-ui-shell/src/lib.rs".to_string(), 0)],
             baseline
         )
         .is_empty()
     );
     let raised = host_coupling_violations(
-        &[("crates/cbx-app/src/shell/mod.rs".to_string(), 4)],
+        &[("crates/cbx-ui-shell/src/lib.rs".to_string(), 4)],
         baseline,
     );
     assert_eq!(raised.len(), 1);
     assert!(raised[0].contains("increased Rc<AppRuntime>"));
     let new_file = host_coupling_violations(
-        &[("crates/cbx-app/src/settings/new_panel.rs".to_string(), 1)],
+        &[("crates/cbx-ui-history/src/new_panel.rs".to_string(), 1)],
         baseline,
     );
     assert_eq!(new_file.len(), 1);

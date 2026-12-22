@@ -8,6 +8,7 @@
 
 - [cli_options](../../crates/cbx-engine/src/paths.rs) 由声明式 [ALL_CLI_OPTION_SPECS](../../crates/cbx-model/src/cli_spec.rs) 唯一驱动，跳过可执行文件名，独立的 `--data-dir`、`--open-settings`、`--paste-slot` 与 `--start-macos-update` 各绑定下一词（即使该词以连字符开头）；未绑定的 `--` 与内部更新器命令 `--install-macos-update` 结束后续选项解析。
 - 数据目录采用最后一个非空覆盖值。[模式识别](../../crates/cbx-daemon/src/daemon/mod.rs) 与 [重启参数构造](../../crates/cbx-daemon/src/daemon/launch.rs) 共用同一解析规则，主程序与守护进程入口保持一致。
+- **薄入口与模式归属**：`cbx-app` 仅保留 `src/main.rs` 与 `src/daemon_main.rs` 两个入口；GPUI 启动、早期 CLI 分发（`--ui-worker`/`--check-update-once`/`--sync-webdav-once`/伴生桥/`--daemon-smoke-test`/`--smoke-test`）与单实例/守护委托位于 [startup.rs](../../crates/cbx-ui-shell/src/startup.rs)，原生冒烟流程位于 [smoke.rs](../../crates/cbx-ui-shell/src/smoke.rs)，无头一次性更新/同步实现位于 [cli_ops.rs](../../crates/cbx-runtime/src/cli_ops.rs)。
 
 ---
 

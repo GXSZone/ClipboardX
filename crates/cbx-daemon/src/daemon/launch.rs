@@ -253,7 +253,7 @@ pub fn is_update_handoff_launch(args: &[String]) -> bool {
 }
 
 /// Handle immediate requests without acquiring the single-instance lock or initializing a GUI.
-pub fn startup_args(default_bin_name: &'static str) -> Option<Vec<String>> {
+pub fn startup_args(default_bin_name: &str) -> Option<Vec<String>> {
     cbx_runtime::daemon::shared::record_initial_launch_executable();
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--native-ocr-worker")) {
         run_native_ocr_worker_and_exit();

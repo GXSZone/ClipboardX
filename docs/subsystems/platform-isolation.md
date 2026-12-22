@@ -1,6 +1,6 @@
-# 14-Crate 三层同异分离与单点排障契约 (`docs/subsystems/platform-isolation.md`)
+# 22-Crate 三层同异分离与单点排障契约 (`docs/subsystems/platform-isolation.md`)
 
-> 本文档是 ClipboardX 14-Crate 三层同异分离架构的运行时契约与单点排障地图。
+> 本文档是 ClipboardX 22-Crate 三层同异分离架构的运行时契约与单点排障地图。
 > 变更本页描述的 Trait 边界、DAG 规则或门面接口时，须在同一提交同步更新本文档与 `crates/cbx-model/tests/architecture_axioms.rs`。
 
 ---
@@ -37,7 +37,7 @@
 5. **纯安全持久化、业务与桌面端层**
    - 存储与外围：`cbx-storage`（合并 SQLite + CAS Blob 持久化、统一 `PRAGMA journal_size_limit = 16 MiB` WAL 封顶、密码保险箱私有单点门禁 `VaultSessionGate`（严分主动操作续期与被动刷新不续期 + 后台定时主动擦除过期 DEK）与 Ditto 流式迁移）、`cbx-ocr`（含 `crates/cbx-ocr/src/archive_gate.rs` 解压前置 `7z l -slt` / `tar -tvf` 清单安全闸门拦截符号链接与炸弹）、`cbx-updater`（含 `ditto` 前置 ZIP 中央目录防穿越闸门、`dual_tar.rs` Linux `.tar.gz` 双二进制成对替换、`0o0777` 去特权位掩码、`prune_stale_updates_dir` 暂存自清理及 `UpdateApplyOutcome::SwappedPendingExitRelaunch` 延后锁释放重启契约）、`cbx-sync`（按需零常驻端口局域网扫码秒传 + 客户端 E2EE WebDAV 增量 `sync_oplog` 合并同步）、`cbx-ipc`（纯安全双进程 IPC v2 线协议 `DaemonCommand`/`DaemonNotice` 与 32 MiB 有界抗非 UTF-8 帧读取 `read_next_ipc_frame`）；
    - 引擎与状态机：`cbx-engine`（SoA `HotIndex` + 完整正则/拼音/FTS 混合检索 + 单写者 `CoreEngineActor` 发布 `ArcSwap<RenderSnapshot>` + `ConfigStore::load_existing_readonly_for_os` 零副作用只读配置门禁 + `storage_migration` 含 `.sync_credentials.enc` 数据集识别并自动清扫 `logs`/`updates` 等瞬态目录残留）、`cbx-shell-fsm`（纯函数 `ShellFsm` + `FocusStack` + 三态焦点模式 `PanelFocusMode`（`PassiveOverlay` / `ActiveInput` / `PinnedBystander`）+ 目标屏优先混合 DPI 物理几何求解器）；
-   - UI 与宿主：`cbx-ui-primitives`（瘦身 `gpui-kit 0.13.0`、精选本地 SVG、色阶缓存、统一 `UiScale`）、`cbx-ui-core`（跨视图契约、能力端口、单 `FocusDriver`、GPUI 平台桥与共享格式化）、`cbx-ui-vault`（保险箱视图状态与凭据面板）、`cbx-ui-history`（历史面板、预览与批量操作）、`cbx-ui-settings`（九页设置中心）、`cbx-ui-shell`（单 `EffectExecutor`、外壳协调、胶囊/托盘/悬停预览/贴纸、常驻隐藏主窗口复用与前置焦点归还、设置页三态 `CapabilityState` 门控与完整磁盘回收闭环、输入法 `is_composing()` 防误触）、`cbx-runtime`（`AppRuntime`、`worker_supervisor` 统一受管线程与静置自愈心跳、单 `storage_worker` 写者、分层 `GpuImageRegistry`、`--check-update-once` 零遥测 Fail-Closed、`DiskBoundedRollingLog` 全目录硬字节日志预算引擎）、`cbx-daemon`（零 GPU 守护宿主、消费 `cbx-ipc` 的 `ipc_dispatch` 分发层、锁释放后统一 Clean-Room 重启出口）、`cbx-app`（二进制入口与启动装配，零 `rusqlite`、零 `target_os`）。
+   - UI 与宿主：`cbx-ui-primitives`（瘦身 `gpui-kit 0.13.0`、精选本地 SVG、色阶缓存、统一 `UiScale`）、`cbx-ui-core`（跨视图契约、能力端口、单 `FocusDriver`、GPUI 平台桥与共享格式化）、`cbx-ui-vault`（保险箱视图状态与凭据面板）、`cbx-ui-history`（历史面板、预览与批量操作）、`cbx-ui-settings`（九页设置中心）、`cbx-ui-shell`（单 `EffectExecutor`、外壳协调、胶囊/托盘/悬停预览/贴纸、常驻隐藏主窗口复用与前置焦点归还、设置页三态 `CapabilityState` 门控与完整磁盘回收闭环、输入法 `is_composing()` 防误触，以及 `startup` 的 GPUI 启动/早期 CLI 分发与 `smoke` 原生冒烟流程）、`cbx-runtime`（`AppRuntime`、`worker_supervisor` 统一受管线程与静置自愈心跳、单 `storage_worker` 写者、分层 `GpuImageRegistry`、`gui` 门控 `cli_ops` 的 `--check-update-once`/`--sync-webdav-once`、`DiskBoundedRollingLog` 全目录硬字节日志预算引擎）、`cbx-daemon`（零 GPU 守护宿主、消费 `cbx-ipc` 的 `ipc_dispatch` 分发层、启动/重启 CLI 分类、锁释放后统一 Clean-Room 重启出口）、`cbx-app`（仅保留 `src/main.rs` 与 `src/daemon_main.rs` 薄入口，零业务实现、零 `rusqlite`、零 `target_os`）。
 
 ---
 
@@ -101,4 +101,4 @@
 
 ## 5. 自动化架构公理门禁
 
-由 `cargo test -p cbx-model --test architecture_axioms`（模块化拆分于 `crates/cbx-model/tests/axioms/{dag,platform,privacy,hygiene,design_system,docs_sync}.rs`）结合作用域感知词法状态机剥离注释、字符串字面量与仅限 `#[cfg(test)]` 的测试条目，自动校验全仓架构、卫生与文档同步不变量（涵盖 14-Crate DAG、全节路径 TOML 依赖与包别名审计、故障域零横向引用、`unsafe` 隔离含 `daemon_main.rs`、业务层零 `target_os`/`cfg(unix|windows)` 与零 `.is_wayland()`/`.is_x11()`/`OsKind::` 隐式分支、生产代码零 `cas_thumb_bytes()` 伪屏障、禁止 `cbx-app` 丢弃线程创建错误与 UI 关键写操作 `let _ =` 吞错、三端 PE/GLIBC 打包校验门禁、1,500 行高内聚上限，以及 `CHANGELOG.md` / Markdown 相对链接 / `LESSONS.md` 公理锚点 / 声明式 `CliSpec` 与官网双语 CLI 文档同步）。此外，`cbx-platform-shared` 通过可选扩展 Trait（`WinVTakeover`、`DaemonPump`、`NativeCapsuleFactory`、`AtomicCurtainOps`）与诚实默认实现隔离单平台专有能力，避免 Wayland 等受限后端重复空壳样板。
+由 `cargo test -p cbx-model --test architecture_axioms`（模块化拆分于 `crates/cbx-model/tests/axioms/{dag,platform,privacy,hygiene,design_system,docs_sync,refactor_guardrails}.rs`）结合作用域感知词法状态机剥离注释、字符串字面量与仅限 `#[cfg(test)]` 的测试条目，自动校验全仓架构、卫生与文档同步不变量（涵盖 22-Crate DAG、`cbx-app/src` 仅 `main.rs` + `daemon_main.rs` 薄入口、全节路径 TOML 依赖与包别名审计、故障域零横向引用、`unsafe` 隔离含 `daemon_main.rs`、业务层零 `target_os`/`cfg(unix|windows)` 与零 `.is_wayland()`/`.is_x11()`/`OsKind::` 隐式分支、生产代码零 `cas_thumb_bytes()` 伪屏障、禁止丢弃线程创建错误与 UI 关键写操作 `let _ =` 吞错、三端 PE/GLIBC 打包校验门禁、1,500 行高内聚上限，以及 `CHANGELOG.md` / Markdown 相对链接 / `LESSONS.md` 公理锚点 / 声明式 `CliSpec` 与官网双语 CLI 文档同步）。此外，`cbx-platform-shared` 通过可选扩展 Trait（`WinVTakeover`、`DaemonPump`、`NativeCapsuleFactory`、`AtomicCurtainOps`）与诚实默认实现隔离单平台专有能力，避免 Wayland 等受限后端重复空壳样板。

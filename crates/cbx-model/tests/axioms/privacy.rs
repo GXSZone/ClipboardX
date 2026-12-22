@@ -259,10 +259,11 @@ fn destructive_audit_invariants_lock_ipc_framing_archive_gates_relaunch_and_comp
     );
 
     // 5. --check-update-once fail-closed read-only config & Clean-Room post-lock-release relaunch.
-    let app_main = fs::read_to_string(root.join("crates/cbx-app/src/main.rs")).unwrap_or_default();
-    let app_main_prod = strip_production_code(&app_main);
+    let cli_ops =
+        fs::read_to_string(root.join("crates/cbx-runtime/src/cli_ops.rs")).unwrap_or_default();
+    let cli_ops_prod = strip_production_code(&cli_ops);
     let check_once_body =
-        extract_balanced_fn_body(&app_main_prod, "fn run_check_update_once(").unwrap_or_default();
+        extract_balanced_fn_body(&cli_ops_prod, "fn run_check_update_once(").unwrap_or_default();
     assert!(
         check_once_body.contains("load_existing_readonly_for_os(")
             && !check_once_body.contains("unwrap_or_default"),

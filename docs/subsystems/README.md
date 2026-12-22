@@ -9,7 +9,7 @@
 
 | 领域 / 子系统 | 职责与核心内容 | 文档路径 |
 | :--- | :--- | :--- |
-| **14-Crate 平台隔离与单点排障** | 三层同异分离、三端排障定位表、跨端剪贴板序列/隐私/macOS 重试不变量与公理门禁 | [platform-isolation.md](platform-isolation.md) |
+| **22-Crate 平台隔离与单点排障** | 三层同异分离、三端排障定位表、跨端剪贴板序列/隐私/macOS 重试不变量与公理门禁 | [platform-isolation.md](platform-isolation.md) |
 | **存储、检索与同步** | 置顶序号、热索引分页、冷搜索候选、CAS/保险箱/AEAD 边界与 WebDAV 同步及凭据保存契约 | [storage-and-sync.md](storage-and-sync.md) |
 | **运行时、双进程 IPC 与更新器** | 声明式 CLI、双进程 IPC v2 与有界写线程、受管线程自愈、自更新原子替换与 OCR 归档闸门 | [runtime-ipc-and-updater.md](runtime-ipc-and-updater.md) |
 | **窗口外壳、交互与预览** | 顺序粘贴队列、多屏几何与菜单宽限、分层预览缓存与动态脱敏、UI 无障碍及形式化模型检验 | [shell-and-interaction.md](shell-and-interaction.md) |

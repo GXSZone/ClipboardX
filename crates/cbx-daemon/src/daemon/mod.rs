@@ -188,7 +188,7 @@ pub fn is_start_minimized_requested(args: &[String], toggle_requested: bool) -> 
 }
 
 /// Extracts a clean executable basename from `args[0]`, falling back to `default_name`.
-pub fn cli_binary_display_name(args: &[String], default_name: &'static str) -> String {
+pub fn cli_binary_display_name(args: &[String], default_name: &str) -> String {
     args.first()
         .and_then(|raw| Path::new(raw).file_name())
         .and_then(|name| name.to_str())
