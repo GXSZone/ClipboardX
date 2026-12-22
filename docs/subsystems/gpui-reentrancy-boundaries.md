@@ -23,12 +23,12 @@
 
 | 位置 | API | 延后机制 |
 | :--- | :--- | :--- |
-| `crates/cbx-app/src/shell/effect_executor.rs` `schedule_main_window_placement` | `set_main_window_min_visual_size`、`sync_native_shadow_region_scaled`、`apply_main_window_visual_bounds`、`set_main_window_visible`、`set_main_window_topmost`、`set_main_window_capture_protection` 等 | `cx.spawn(async move ...)` + `bounds_gen`/`focus_gen` 令牌 |
-| `crates/cbx-app/src/shell/effect_executor.rs` `schedule_main_window_hide` | `set_main_window_visible(false)` | `cx.spawn` + 令牌，Wayland 回退 `window.remove_window()` |
-| `crates/cbx-app/src/shell/effect_executor.rs` `schedule_clamped_resize` / `spawn_atomic_drawer_expand` / `finish_shrink_to_panel` | `sync_native_shadow_region_scaled`、`apply_main_window_visual_bounds` | `cx.spawn` + `geom_gen` 令牌 |
-| `crates/cbx-app/src/shell/effect_executor.rs` `BlindDragTracker::on_mouse_move` | `move_main_window_visual_to`、`begin_native_window_drag`、`window.start_window_move` | `cx.spawn` + `move_gen` 令牌（`start_window_move` 仅 Wayland 路径） |
-| `crates/cbx-app/src/shell/layout_transition.rs`（`move_main_window_visual_to` 调用点） | `move_main_window_visual_to` | `cx.spawn` 异步动画帧 |
-| `crates/cbx-app/src/shell/workspace_view.rs` `finish_blind_drag` | `sync_native_shadow_region_scaled`、`apply_main_window_visual_bounds`、`move_main_window_visual_to` | `cx.spawn(async move ...)` + `geom_gen`/`move_gen` |
+| `crates/cbx-app/src/shell/effect_main_window.rs:113` `schedule_main_window_placement` | `set_main_window_min_visual_size`、`sync_native_shadow_region_scaled`、`apply_main_window_visual_bounds`、`set_main_window_visible`、`set_main_window_topmost`、`set_main_window_capture_protection` 等 | `cx.spawn(async move ...)` + `bounds_gen`/`focus_gen` 令牌 |
+| `crates/cbx-app/src/shell/effect_executor.rs:571` `schedule_main_window_hide` | `set_main_window_visible(false)` | `cx.spawn` + 令牌，Wayland 回退 `window.remove_window()` |
+| `crates/cbx-app/src/shell/effect_executor.rs:969` `schedule_clamped_resize`、`:1020` `spawn_atomic_drawer_expand`、`:866` `finish_shrink_to_panel` | `sync_native_shadow_region_scaled`、`apply_main_window_visual_bounds` | `cx.spawn` + `geom_gen` 令牌 |
+| `crates/cbx-app/src/shell/effect_blind_drag.rs:53` `BlindDragTracker::on_mouse_move` | `move_main_window_visual_to`、`begin_native_window_drag`、`window.start_window_move` | `cx.spawn` + `move_gen` 令牌（`start_window_move` 仅 Wayland 路径） |
+| `crates/cbx-app/src/shell/layout_transition.rs:362`（`move_main_window_visual_to` 调用点） | `move_main_window_visual_to` | `cx.spawn` 异步动画帧 |
+| `crates/cbx-app/src/shell/workspace_view.rs:778` `finish_blind_drag` | `sync_native_shadow_region_scaled`、`apply_main_window_visual_bounds`、`move_main_window_visual_to` | `cx.spawn(async move ...)` + `geom_gen`/`move_gen` |
 
 ### 2.2 待复核 / 潜在风险点（同步上下文中出现原生调用）
 
@@ -36,18 +36,18 @@
 
 | 位置 | 函数 | API | 说明 |
 | :--- | :--- | :--- | :--- |
-| `crates/cbx-app/src/shell/capsule_morph.rs:367`、`:395` | `prepare_silent_capsule_restore` | `sync_native_shadow_region_scaled` | 同步函数内调用；需确认调用方是否处于 GPUI 更新借用中 |
-| `crates/cbx-app/src/shell/capsule_morph.rs:515`、`:614` | `finish_shrink_to_capsule_idle` | `sync_native_shadow_region_scaled` | 同上 |
-| `crates/cbx-app/src/shell/capsule_morph.rs:1007` | `restore_full_panel` | `sync_native_shadow_region_scaled` | 同上 |
-| `crates/cbx-app/src/shell/capsule_morph.rs:1160`、`:1261` | 抽屉展开/设置切换同步分支 | `sync_native_shadow_region` | 与动画调度混在同一函数 |
-| `crates/cbx-app/src/shell/workspace_render.rs:57`（`impl Render for AppWorkspaceView`，由 `workspace_view.rs` 拆分） | `render` | `sync_native_shadow_region_scaled` | **渲染函数内同步调用**，应优先迁出 |
-| `crates/cbx-app/src/shell/mod.rs:533` | 主窗口创建回调 `cx.open_window(..., |window, cx| ...)` | `sync_native_shadow_region`、`set_main_window_capture_protection` | 处于 GPUI 窗口构建回调中；需确认 `set_client_inset`/`configure_custom_shadow_window` 是否触发同步重排 |
-| `crates/cbx-app/src/shell/mod.rs:347` | `ensure_window` 内主窗口显隐同步分支 | `sync_native_shadow_region` | 同上 |
-| `crates/cbx-app/src/shell/mod.rs:611` | 窗口 `update` 闭包（被动 overlay 求和） | `sync_native_shadow_region` | 在 `any_handle.update(cx, ...)` 回调内调用原生同步 |
+| `crates/cbx-app/src/shell/capsule_morph.rs:365`、`:393` | `prepare_silent_capsule_restore` | `sync_native_shadow_region_scaled` | 同步函数内调用；需确认调用方是否处于 GPUI 更新借用中 |
+| `crates/cbx-app/src/shell/capsule_morph.rs:481`、`:555` | `finish_shrink_to_capsule_idle` | `sync_native_shadow_region_scaled` | 同上 |
+| `crates/cbx-app/src/shell/capsule_morph.rs:874` | `restore_full_panel` | `sync_native_shadow_region_scaled` | 同上 |
+| `crates/cbx-app/src/shell/capsule_morph.rs:1027`、`:1128` | 设置切换同步分支 | `sync_native_shadow_region` | 与动画调度混在同一函数 |
+| `crates/cbx-app/src/shell/workspace_render.rs:190`（`impl Render for AppWorkspaceView`，由 `workspace_view.rs` 拆分） | `render` | `sync_native_shadow_region_scaled` | **渲染函数内同步调用**，应优先迁出 |
+| `crates/cbx-app/src/shell/panel_open.rs:450`、`:456` | 主窗口创建回调 `cx.open_window(..., |window, cx| ...)` | `sync_native_shadow_region`、`set_main_window_capture_protection` | 处于 GPUI 窗口构建回调中；需确认 `set_client_inset`/`configure_custom_shadow_window` 是否触发同步重排 |
+| `crates/cbx-app/src/shell/panel_open.rs:86`、`:234` | `ensure_window` → `present_existing_window` 主窗口显隐同步分支 | `sync_native_shadow_region` | 同上 |
+| `crates/cbx-app/src/shell/panel_open.rs:590` | `settle_opened_window` 窗口 `update` 闭包（被动 overlay 求和） | `sync_native_shadow_region` | 在 `any_handle.update(cx, ...)` 回调内调用原生同步 |
 | `crates/cbx-app/src/shell/effect_executor.rs:315` | `sync_native_shadow_region(window, ..)` | `window.set_client_inset`、`set_client_corner_radii`、`sync_native_shadow_region_scaled` | 调用方需保证在延后上下文；该函数本身是同步的 |
 | `crates/cbx-app/src/platform_bridge.rs:340` | `start_sticker_window_drag` | `window.start_window_move()` | 仅 Wayland 路径；调用方需为事件/异步上下文 |
 
-注：`sync_native_shadow_region_scaled` 最终调用 `WindowFrameBackend::configure_custom_shadow_window`；在 Windows 实现中该调用涉及 `SetWindowPos(SWP_FRAMECHANGED)` 类重排，属于规则 1 重点防范对象。表中行号以 Phase 4 结构收敛后（`refactor/phase0-baseline` @ `9c9c8b2`）的源码为准，重构移动代码后需同步更新。
+注：`sync_native_shadow_region_scaled` 最终调用 `WindowFrameBackend::configure_custom_shadow_window`；在 Windows 实现中该调用涉及 `SetWindowPos(SWP_FRAMECHANGED)` 类重排，属于规则 1 重点防范对象。表中行号以 Phase 4 结构收敛后的 `refactor/phase0-baseline` 源码为准，重构移动代码后需同步更新。
 
 ---
 
