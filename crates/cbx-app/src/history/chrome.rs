@@ -4,17 +4,16 @@
 #[path = "chrome_footer.rs"]
 mod chrome_footer;
 
-#[path = "chrome_topbar_status.rs"]
-mod chrome_topbar_status;
+#[path = "chrome_topbar.rs"]
+mod chrome_topbar;
 
 use std::rc::Rc;
 
 use cbx_model::{DsRadius, DsType, FilterTab, VaultUnlockPolicy};
 use cbx_ui_primitives::{
-    AppIcon, KitIcon, ThemePalette, app_icon, brand_app_icon, input_shield, inter_font_family,
-    is_blind_dragging, kit_icon, reset_blind_drag_click_guard, spx, was_blind_drag_consumed,
+    AppIcon, ThemePalette, app_icon, inter_font_family, is_blind_dragging,
+    reset_blind_drag_click_guard, spx, was_blind_drag_consumed,
 };
-use gpui_kit::component::input::Input;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, FontWeight, Hsla, MouseButton, SharedString, Window, div,
@@ -24,10 +23,7 @@ use gpui_kit::{
 use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
 use crate::runtime::UpdateStatus;
 
-use super::topbar_tooltips::{
-    TopbarIconButton, TopbarTooltipContext, TopbarTooltipSpec, attach_topbar_tooltip,
-    resolve_topbar_tooltip_spec,
-};
+use super::topbar_tooltips::{TopbarTooltipContext, TopbarTooltipSpec, attach_topbar_tooltip};
 use super::{HistoryPanel, PanelRequest};
 
 pub(super) struct PanelChromeCtx<'a> {
@@ -55,7 +51,6 @@ impl HistoryPanel {
         ctx: &PanelChromeCtx<'_>,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let palette = ctx.palette;
         let drawer_open = ctx.drawer_open;
         let in_transition = ctx.in_drawer_transition;
         let extra_opacity = ctx.extra_chrome_opacity;
@@ -64,30 +59,9 @@ impl HistoryPanel {
         let has_update_badge = ctx.has_update_badge;
 
         let bar_h = spx(ui_scale, 26.0);
-        let brand_sz = spx(ui_scale, 26.0);
         let ctrl_r = spx(ui_scale, DsRadius::CONTROL);
-        let search_pl = spx(ui_scale, 9.0);
-        let search_pr = spx(ui_scale, 8.0);
-        let search_gap = spx(ui_scale, 6.0);
-        let search_icon_sz = spx(ui_scale, 12.0);
-        let search_font_sz = spx(ui_scale, DsType::SUB_PX);
-        let search_line_h = spx(ui_scale, DsType::SUB_LH);
-        let icon_sz = spx(ui_scale, 13.0);
 
-        let has_query = !self.search_query.trim().is_empty();
-        let search_icon_fg = if has_query {
-            palette.accent_blue_ink
-        } else {
-            palette.text_placeholder
-        };
         let primary_is_cmd = primary_modifier_is_command();
-        let q_snap = self.runtime.paste_queue_snapshot();
-        let toolbox_has_active_tool = self.toolbox_popover_open
-            || q_snap.capture_recording
-            || q_snap.has_pending_items()
-            || self.active_group.is_some()
-            || self.is_dual_batch_mode()
-            || self.lan_drop.is_some();
 
         let tooltip_ctx = TopbarTooltipContext {
             window_pinned: self.window_pinned,
@@ -102,189 +76,23 @@ impl HistoryPanel {
             ui_scale,
         };
 
-        let pinned = self.window_pinned;
-        let brand_hovered = self.brand_pin_hovered;
-        let brand_pin_slot = attach_topbar_tooltip(
-            div()
-                .id("topbar-brand-pin-btn")
-                .debug_selector(|| "topbar-brand-pin-btn".to_owned())
-                .cursor_pointer()
-                .size(px(brand_sz))
-                .flex_shrink_0()
-                .rounded(px(ctrl_r))
-                .when(pinned, |el| {
-                    el.bg(palette.accent_blue).hover(|s| s.opacity(0.88))
-                })
-                .when(!pinned && brand_hovered, |el| {
-                    el.bg(palette.bg_recessed).hover(|s| s.bg(palette.bg_hover))
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                    if this.brand_pin_hovered != *hovered {
-                        this.brand_pin_hovered = *hovered;
-                        cx.notify();
-                    }
-                }))
-                .on_mouse_down(MouseButton::Left, |_, _, _| {
-                    reset_blind_drag_click_guard();
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if !was_blind_drag_consumed() {
-                        this.toggle_brand_window_pin(cx);
-                    }
-                }))
-                .child(if pinned {
-                    div()
-                        .debug_selector(|| "topbar-brand-pin-active-icon".to_owned())
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(kit_icon(
-                            KitIcon::Pin,
-                            spx(ui_scale, 13.0),
-                            palette.accent_on_primary,
-                        ))
-                        .into_any_element()
-                } else if brand_hovered {
-                    div()
-                        .debug_selector(|| "topbar-brand-pin-hover-icon".to_owned())
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(kit_icon(
-                            KitIcon::Pin,
-                            spx(ui_scale, 13.0),
-                            palette.text_secondary,
-                        ))
-                        .into_any_element()
-                } else {
-                    div()
-                        .debug_selector(|| "topbar-brand-logo-icon".to_owned())
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(brand_app_icon(brand_sz))
-                        .into_any_element()
-                }),
-            resolve_topbar_tooltip_spec(TopbarIconButton::BrandWindowPin, tooltip_ctx),
-            ui_scale,
-            palette,
-        );
+        let brand_pin_slot = self.render_brand_pin_slot(ctx, tooltip_ctx, cx);
 
-        let search_box = div()
-            .id("topbar-search-box")
-            .debug_selector(|| "topbar-search-box".to_owned())
-            .flex_1()
-            .min_w_0()
-            .h(px(bar_h))
-            .rounded(px(ctrl_r))
-            .bg(palette.bg_recessed)
-            .pl(px(search_pl))
-            .pr(px(search_pr))
-            .flex()
-            .items_center()
-            .gap(px(search_gap))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    (this.on_request)(PanelRequest::CloseExternalContextMenu);
-                    this.focus_for_trigger(
-                        cbx_shell_fsm::SearchFocusTrigger::ExplicitPointerClick,
-                        window,
-                        cx,
-                    );
-                }),
-            )
-            .child(app_icon(AppIcon::Search, search_icon_sz, search_icon_fg))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(search_font_sz))
-                    .line_height(px(search_line_h))
-                    .child(input_shield(
-                        "history-search-shield",
-                        Input::new(&self.search_input)
-                            .appearance(false)
-                            .bordered(false)
-                            .focus_bordered(false)
-                            .cleanable(true)
-                            .text_size(px(search_font_sz))
-                            .into_any_element(),
-                    )),
-            );
+        let search_box = self.render_topbar_search_box(ctx, cx);
 
-        let (tb_bg, tb_fg) = if toolbox_has_active_tool {
-            (palette.accent_blue_soft, palette.accent_blue_ink)
-        } else {
-            (palette.bg_recessed, palette.text_muted)
-        };
         let sync_ui = self.runtime.webdav_sync_ui_snapshot();
         let sync_has_error = sync_ui.enabled_and_configured
             && sync_ui
                 .last_status
                 .as_ref()
                 .is_some_and(|s| s.last_error.is_some());
-        let show_toolbox_dot = (slim_visual && (has_update_badge || sync_has_error))
-            || q_snap.capture_recording
-            || self.lan_drop.is_some();
-        let toolbox_icon = div()
-            .relative()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(app_icon(AppIcon::Sliders, icon_sz, tb_fg))
-            .when(show_toolbox_dot, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top(px(spx(ui_scale, -2.0)))
-                        .right(px(spx(ui_scale, -2.0)))
-                        .size(px(spx(ui_scale, 5.0)))
-                        .rounded_full()
-                        .bg(if slim_visual && sync_has_error {
-                            palette.accent_red
-                        } else if q_snap.capture_recording {
-                            palette.accent_amber
-                        } else {
-                            palette.accent_green
-                        }),
-                )
-            })
-            .into_any_element();
-
-        let toolbox_btn = recessed_topbar_btn(
-            "topbar-toolbox-btn",
+        let (toolbox_btn, compact_btn) = self.render_toolbox_and_compact_buttons(
+            ctx,
             btn_metrics,
-            tb_bg,
-            palette,
-            toolbox_icon,
-            resolve_topbar_tooltip_spec(TopbarIconButton::Toolbox, tooltip_ctx),
-            cx.listener(|this, _, _, cx| {
-                this.toggle_toolbox_popover(cx);
-            }),
-        );
-
-        let compact_btn = recessed_topbar_btn(
-            "btn-compact",
-            btn_metrics,
-            palette.bg_recessed,
-            palette,
-            app_icon(
-                if slim_visual {
-                    AppIcon::ExpandSidebar
-                } else {
-                    AppIcon::CollapseSidebar
-                },
-                icon_sz,
-                palette.text_muted,
-            ),
-            resolve_topbar_tooltip_spec(TopbarIconButton::CompactToggle, tooltip_ctx),
-            cx.listener(|this, _, window, cx| {
-                this.toggle_compact(window, cx);
-            }),
+            tooltip_ctx,
+            has_update_badge,
+            sync_has_error,
+            cx,
         );
 
         // Single-column slim top bar: Brand(26) + Search(flex_1) + [Toolbox][ExpandSidebar]
@@ -314,33 +122,8 @@ impl HistoryPanel {
         let status_left: AnyElement =
             self.render_top_left_status(ctx, &sync_ui, sync_has_error, cx);
 
-        let settings_btn = settings_topbar_icon_btn(
-            "btn-settings",
-            btn_metrics,
-            icon_sz,
-            has_update_badge,
-            palette,
-            resolve_topbar_tooltip_spec(TopbarIconButton::Settings, tooltip_ctx),
-            cx.listener(|this, _, _, _| {
-                if this.runtime.update_status().has_actionable_update() {
-                    (this.on_request)(PanelRequest::OpenSettingsAbout);
-                } else {
-                    (this.on_request)(PanelRequest::OpenSettings);
-                }
-            }),
-        );
-
-        let close_btn = recessed_topbar_btn(
-            "btn-close",
-            btn_metrics,
-            palette.bg_recessed,
-            palette,
-            app_icon(AppIcon::Close, icon_sz, palette.text_muted),
-            resolve_topbar_tooltip_spec(TopbarIconButton::ClosePanel, tooltip_ctx),
-            cx.listener(|this, _, _, cx| {
-                this.request_hide_window(cx);
-            }),
-        );
+        let (settings_btn, close_btn) =
+            self.render_right_tool_buttons(ctx, btn_metrics, tooltip_ctx, has_update_badge, cx);
 
         let dual_tools_4 = div()
             .flex_shrink_0()
