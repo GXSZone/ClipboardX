@@ -5,10 +5,11 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use cbx_model::{ScreenRect, TextTransformKind, WindowRole};
+use cbx_platform::PlatformBundle;
 use cbx_platform_shared::global_window_chrome;
 use cbx_shell_fsm::{
     ExternalContextHoverAction, ExternalContextMenuCloseInput, HoverCardRect, PanelFocusMode,
@@ -38,6 +39,10 @@ use crate::platform_bridge::{
 use crate::runtime::AppRuntime;
 use crate::shell::effect_executor::{bump_effect_gen, schedule_hover_popup_restore_main_focus};
 use crate::shell::{ShellAction, ShellController};
+
+mod placement;
+
+use self::placement::{PopupPlacementMetrics, resolve_external_popup_placement};
 
 /// Logical horizontal gap separating the anchor edge and the external context menu.
 pub const EXTERNAL_CONTEXT_PANEL_GAP: f32 = 6.0;
@@ -917,185 +922,29 @@ impl ShellController {
         );
 
         let (ctx_gen, ctx_token) = bump_effect_gen(&self.context_popup_gen);
-        let runtime = Rc::clone(&self.runtime);
-        let action_tx = self.action_tx.clone();
-        let resize_tx = self.action_tx.clone();
-        let dismiss_tx = self.action_tx.clone();
-        let wake_act = Rc::clone(&self.wake_drain);
-        let wake_resize = Rc::clone(&self.wake_drain);
-        let wake_dis = Rc::clone(&self.wake_drain);
-        let plat_register = Arc::clone(&platform);
-
-        let exact_card_slot: Rc<Cell<Option<HoverCardRect>>> = Rc::new(Cell::new(None));
-        let exact_card_writer = Rc::clone(&exact_card_slot);
-        let opened_native_slot: Rc<Cell<Option<cbx_model::NativeWindowHandle>>> =
-            Rc::new(Cell::new(None));
-        let opened_native_writer = Rc::clone(&opened_native_slot);
-
-        cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
-        let open_task = cx.open_window(options, move |window, cx| {
-            opened_native_writer.set(bind_gpui_popup_window_role(
-                &plat_register,
-                WindowRole::ContextPopup,
-                window,
-            ));
-            let scale = window.scale_factor().max(0.5);
-            let pw = (vis_w_log * scale).round() as i32;
-            let ph = (vis_h_log * scale).round() as i32;
-            let sw = (sub_w_log * scale).round() as i32;
-            let sh = (sub_h_log * scale).round() as i32;
-            let pm = (shadow_margin * scale).round() as i32;
-            let pg = (EXTERNAL_CONTEXT_PANEL_GAP * scale).round() as i32;
-            let psg = (sub_gap_log * scale).round() as i32;
-            let pe = (8.0 * scale).round() as i32;
-
-            let placement_anchor =
-                if let (Some(m_rect), Some(w_area)) = (main_rect_opt, work_area_opt) {
-                    let r_top = m_rect.1 + (row_top_logical_y * scale).round() as i32;
-                    let (vx, vy, on_left) =
-                        compute_external_context_menu_origin(m_rect, r_top, pw, ph, w_area, pg, pe);
-                    let fixed_canvas = use_fixed_dual_slot_canvas.then(|| {
-                        compute_cascading_submenu_layout(
-                            (vx, vy),
-                            (pw, ph),
-                            (sw, sh),
-                            w_area,
-                            psg,
-                            pe,
-                            on_left,
-                        )
-                    });
-                    let (place_x, place_y, place_w, place_h) = if let Some(fc) = fixed_canvas {
-                        global_window_chrome().set_transient_popup_hit_rects_phys(Some(
-                            fc.hit_rects(pw, ph, sw, sh, false),
-                        ));
-                        exact_card_writer.set(Some(fc.hover_card_rect(pw, ph, false, on_left)));
-                        (fc.window_x, fc.window_y, fc.window_w, fc.window_h)
-                    } else {
-                        global_window_chrome().set_transient_popup_hit_rects_phys(Some((
-                            (vx, vy, vx + pw, vy + ph),
-                            None,
-                        )));
-                        exact_card_writer.set(Some(HoverCardRect::from_i32(
-                            vx,
-                            vy,
-                            vx + pw,
-                            vy + ph,
-                            on_left,
-                        )));
-                        (vx, vy, pw, ph)
-                    };
-                    cx.spawn(async move |_| {
-                        let _ = global_platform_bundle()
-                            .window_focus
-                            .place_transient_popup_exact(
-                                place_x,
-                                place_y,
-                                place_w,
-                                place_h,
-                                pm,
-                                activate_popup,
-                                false,
-                            );
-                    })
-                    .detach();
-                    Some(PopupPlacementAnchor {
-                        main_origin_phys: (vx, vy),
-                        main_size_phys: (pw, ph),
-                        sub_size_phys: (sw, sh),
-                        scale,
-                        main_placed_on_left: on_left,
-                        work_area: w_area,
-                        activate_popup,
-                        fixed_canvas,
-                    })
-                } else {
-                    None
-                };
-
-            let view = cx.new(|cx| {
-                ExternalContextPopupView::new(
-                    runtime,
-                    built_menu,
-                    placement_anchor,
-                    Rc::new(move |act| {
-                        let _ = action_tx.send(ShellAction::ContextPopupAction(act));
-                        wake_act();
-                    }),
-                    Rc::new(move |card| {
-                        let _ = resize_tx.send(ShellAction::ContextPopupCardResized(card));
-                        wake_resize();
-                    }),
-                    Rc::new(move || {
-                        let _ = dismiss_tx.send(ShellAction::ContextPopupDismissed);
-                        wake_dis();
-                    }),
-                    window,
-                    cx,
-                )
-            });
-            mount_borderless_window_root(view, 12.0, window, cx)
-        });
-
-        let weak_ctrl = self.weak_self.clone();
-        cx.spawn(async move |cx| {
-            let opened = open_task.await;
-            let opened_native = opened_native_slot.get();
-            cx.update(|cx| {
-                let Some(ctrl) = weak_ctrl.upgrade() else {
-                    if let Ok(handle) = opened {
-                        let any: AnyWindowHandle = handle.into();
-                        let _ = any.update(cx, |_, window, _| window.remove_window());
-                    }
-                    if let Some(h) = opened_native {
-                        platform
-                            .window_focus
-                            .unbind_popup_window_role(WindowRole::ContextPopup, Some(h));
-                    }
-                    return;
-                };
-                let mut shell = ctrl.borrow_mut();
-                if ctx_gen.get() != ctx_token {
-                    if let Ok(handle) = opened {
-                        let any: AnyWindowHandle = handle.into();
-                        let _ = any.update(cx, |_, window, _| window.remove_window());
-                    }
-                    if let Some(h) = opened_native {
-                        platform
-                            .window_focus
-                            .unbind_popup_window_role(WindowRole::ContextPopup, Some(h));
-                    }
-                    return;
-                }
-                shell.context_popup_opening = false;
-                if let Ok(handle) = opened {
-                    let opened_now = Instant::now();
-                    if let Some(h) = opened_native {
-                        platform
-                            .window_focus
-                            .bind_popup_window_role(WindowRole::ContextPopup, h);
-                    }
-                    shell.context_popup_native_handle = opened_native;
-                    if let Some(exact_card) = exact_card_slot.get() {
-                        shell.context_hover_tracker.update_menu_card(
-                            exact_card,
-                            platform.display.cursor_screen_pos(),
-                            opened_now,
-                        );
-                    }
-                    shell.last_any_mouse_down = platform.input.is_any_mouse_button_down();
-                    shell.context_popup_window = Some((handle.into(), opened_now));
-                } else {
-                    if let Some(h) = opened_native {
-                        platform
-                            .window_focus
-                            .unbind_popup_window_role(WindowRole::ContextPopup, Some(h));
-                    }
-                    shell.close_external_context_menu(cx);
-                }
-            });
-        })
-        .detach();
+        self.launch_external_context_popup(
+            ExternalPopupLaunchInputs {
+                options,
+                built_menu,
+                vis_w_log,
+                vis_h_log,
+                sub_w_log,
+                sub_h_log,
+                sub_gap_log,
+                shadow_margin,
+                row_top_logical_y,
+                use_fixed_dual_slot_canvas,
+                main_rect_opt,
+                work_area_opt,
+                activate_popup,
+                ctx_gen,
+                ctx_token,
+                platform,
+                action_tx: self.action_tx.clone(),
+                wake_drain: Rc::clone(&self.wake_drain),
+            },
+            cx,
+        );
     }
 
     pub(super) fn poll_external_context_menu_focus(&mut self, cx: &mut App) {
@@ -1192,3 +1041,171 @@ impl ShellController {
 #[cfg(test)]
 #[path = "context_popup_tests.rs"]
 mod tests;
+
+/// Inputs needed to open the borderless external context popup and bind its async completion.
+struct ExternalPopupLaunchInputs {
+    options: WindowOptions,
+    built_menu: BuiltContextMenu,
+    vis_w_log: f32,
+    vis_h_log: f32,
+    sub_w_log: f32,
+    sub_h_log: f32,
+    sub_gap_log: f32,
+    shadow_margin: f32,
+    row_top_logical_y: f32,
+    use_fixed_dual_slot_canvas: bool,
+    main_rect_opt: Option<ScreenRect>,
+    work_area_opt: Option<ScreenRect>,
+    activate_popup: bool,
+    ctx_gen: Rc<Cell<u64>>,
+    ctx_token: u64,
+    platform: Arc<PlatformBundle>,
+    action_tx: mpsc::Sender<ShellAction>,
+    wake_drain: Rc<dyn Fn()>,
+}
+
+impl ShellController {
+    /// Opens the standalone external context menu window and wires its async open completion.
+    fn launch_external_context_popup(&self, input: ExternalPopupLaunchInputs, cx: &mut App) {
+        let runtime = Rc::clone(&self.runtime);
+        let weak_ctrl = self.weak_self.clone();
+        let ExternalPopupLaunchInputs {
+            options,
+            built_menu,
+            vis_w_log,
+            vis_h_log,
+            sub_w_log,
+            sub_h_log,
+            sub_gap_log,
+            shadow_margin,
+            row_top_logical_y,
+            use_fixed_dual_slot_canvas,
+            main_rect_opt,
+            work_area_opt,
+            activate_popup,
+            ctx_gen,
+            ctx_token,
+            platform,
+            action_tx,
+            wake_drain,
+        } = input;
+        let resize_tx = action_tx.clone();
+        let dismiss_tx = action_tx.clone();
+        let wake_act = Rc::clone(&wake_drain);
+        let wake_resize = Rc::clone(&wake_drain);
+        let wake_dis = Rc::clone(&wake_drain);
+        let plat_register = Arc::clone(&platform);
+
+        let exact_card_slot: Rc<Cell<Option<HoverCardRect>>> = Rc::new(Cell::new(None));
+        let exact_card_writer = Rc::clone(&exact_card_slot);
+        let opened_native_slot: Rc<Cell<Option<cbx_model::NativeWindowHandle>>> =
+            Rc::new(Cell::new(None));
+        let opened_native_writer = Rc::clone(&opened_native_slot);
+        let placement_metrics = PopupPlacementMetrics {
+            vis_w_log,
+            vis_h_log,
+            sub_w_log,
+            sub_h_log,
+            sub_gap_log,
+            shadow_margin,
+            row_top_logical_y,
+            use_fixed_dual_slot_canvas,
+            main_rect_opt,
+            work_area_opt,
+            activate_popup,
+        };
+
+        cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
+        let open_task = cx.open_window(options, move |window, cx| {
+            opened_native_writer.set(bind_gpui_popup_window_role(
+                &plat_register,
+                WindowRole::ContextPopup,
+                window,
+            ));
+            let placement_anchor =
+                resolve_external_popup_placement(window, cx, placement_metrics, &exact_card_writer);
+
+            let view = cx.new(|cx| {
+                ExternalContextPopupView::new(
+                    runtime,
+                    built_menu,
+                    placement_anchor,
+                    Rc::new(move |act| {
+                        let _ = action_tx.send(ShellAction::ContextPopupAction(act));
+                        wake_act();
+                    }),
+                    Rc::new(move |card| {
+                        let _ = resize_tx.send(ShellAction::ContextPopupCardResized(card));
+                        wake_resize();
+                    }),
+                    Rc::new(move || {
+                        let _ = dismiss_tx.send(ShellAction::ContextPopupDismissed);
+                        wake_dis();
+                    }),
+                    window,
+                    cx,
+                )
+            });
+            mount_borderless_window_root(view, 12.0, window, cx)
+        });
+
+        cx.spawn(async move |cx| {
+            let opened = open_task.await;
+            let opened_native = opened_native_slot.get();
+            cx.update(|cx| {
+                let Some(ctrl) = weak_ctrl.upgrade() else {
+                    if let Ok(handle) = opened {
+                        let any: AnyWindowHandle = handle.into();
+                        let _ = any.update(cx, |_, window, _| window.remove_window());
+                    }
+                    if let Some(h) = opened_native {
+                        platform
+                            .window_focus
+                            .unbind_popup_window_role(WindowRole::ContextPopup, Some(h));
+                    }
+                    return;
+                };
+                let mut shell = ctrl.borrow_mut();
+                if ctx_gen.get() != ctx_token {
+                    if let Ok(handle) = opened {
+                        let any: AnyWindowHandle = handle.into();
+                        let _ = any.update(cx, |_, window, _| window.remove_window());
+                    }
+                    if let Some(h) = opened_native {
+                        platform
+                            .window_focus
+                            .unbind_popup_window_role(WindowRole::ContextPopup, Some(h));
+                    }
+                    return;
+                }
+                shell.context_popup_opening = false;
+                if let Ok(handle) = opened {
+                    let opened_now = Instant::now();
+                    if let Some(h) = opened_native {
+                        platform
+                            .window_focus
+                            .bind_popup_window_role(WindowRole::ContextPopup, h);
+                    }
+                    shell.context_popup_native_handle = opened_native;
+                    if let Some(exact_card) = exact_card_slot.get() {
+                        shell.context_hover_tracker.update_menu_card(
+                            exact_card,
+                            platform.display.cursor_screen_pos(),
+                            opened_now,
+                        );
+                    }
+                    shell.last_any_mouse_down = platform.input.is_any_mouse_button_down();
+                    shell.context_popup_window = Some((handle.into(), opened_now));
+                } else {
+                    if let Some(h) = opened_native {
+                        platform
+                            .window_focus
+                            .unbind_popup_window_role(WindowRole::ContextPopup, Some(h));
+                    }
+                    shell.close_external_context_menu(cx);
+                }
+            });
+        })
+        .detach();
+    }
+}
