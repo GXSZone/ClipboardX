@@ -393,9 +393,54 @@ pub(crate) fn render_shared_text_clean_card(
                 .child(crate::t!("transform.panel_title").to_string()),
         );
 
+    let mode_toggle = render_clean_mode_toggle(props, palette, callbacks);
+    let [grp_basic, grp_symbol_path, grp_dev_naming] =
+        render_clean_transform_groups(props, compact_horizontal, ui_scale, palette, callbacks);
+    let live_preview_box = render_clean_live_preview_box(props, ui_scale, palette);
+
+    div()
+        .id("shared-text-clean-card")
+        .debug_selector(|| "shared-text-clean-card".to_owned())
+        .occlude()
+        .w(px(card_w))
+        .h(px(card_h))
+        .rounded(px(spx(ui_scale, DsRadius::PANEL)))
+        .bg(palette.bg_window)
+        .shadow(palette.popover_shadows())
+        .p(px(spx(ui_scale, TEXT_CLEAN_OUTER_PAD)))
+        .flex()
+        .flex_col()
+        .gap(px(spx(ui_scale, TEXT_CLEAN_SECTION_GAP)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .w_full()
+                .h(px(spx(ui_scale, TEXT_CLEAN_HEAD_H)))
+                .px(px(spx(ui_scale, 2.0)))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spx(ui_scale, 6.0)))
+                .child(left_header)
+                .child(mode_toggle),
+        )
+        .child(grp_basic)
+        .child(grp_symbol_path)
+        .child(grp_dev_naming)
+        .child(live_preview_box)
+}
+
+/// Renders the paste-vs-copy mode segmented toggle in the cleaning card header.
+fn render_clean_mode_toggle(
+    props: &SharedTextCleanProps<'_>,
+    palette: &ThemePalette,
+    callbacks: &SharedTextCleanCallbacks,
+) -> AnyElement {
+    let ui_scale = props.ui_scale;
     let on_mode_paste = Rc::clone(&callbacks.on_toggle_copy_only);
     let on_mode_copy = Rc::clone(&callbacks.on_toggle_copy_only);
-    let mode_toggle = div()
+    div()
         .id("clean-mode-toggle")
         .flex_shrink_0()
         .h(px(spx(ui_scale, TEXT_CLEAN_HEAD_H)))
@@ -488,8 +533,18 @@ pub(crate) fn render_shared_text_clean_card(
                     }
                 })
                 .child(crate::t!("transform.mode_copy").to_string()),
-        );
+        )
+        .into_any_element()
+}
 
+/// Renders the basic, symbol/path, and developer naming chip groups.
+fn render_clean_transform_groups(
+    props: &SharedTextCleanProps<'_>,
+    compact_horizontal: bool,
+    ui_scale: f32,
+    palette: &ThemePalette,
+    callbacks: &SharedTextCleanCallbacks,
+) -> [AnyElement; 3] {
     let symbol_row_top = &TextTransformKind::SYMBOL_AND_PATH[..3];
     let symbol_row_bottom = &TextTransformKind::SYMBOL_AND_PATH[3..];
 
@@ -548,6 +603,15 @@ pub(crate) fn render_shared_text_clean_card(
         palette,
     );
 
+    [grp_basic, grp_symbol_path, grp_dev_naming].map(IntoElement::into_any_element)
+}
+
+/// Renders the live preview box with hovered-action title, mode hint, and transformed line.
+fn render_clean_live_preview_box(
+    props: &SharedTextCleanProps<'_>,
+    ui_scale: f32,
+    palette: &ThemePalette,
+) -> AnyElement {
     let preview_title = match props.hovered_kind {
         Some(kind) => crate::t!(
             "transform.live_preview_active",
@@ -563,7 +627,7 @@ pub(crate) fn render_shared_text_clean_card(
     };
     let preview_line = compute_live_preview_line(props.source_text, props.hovered_kind);
 
-    let live_preview_box = div()
+    div()
         .id("clean-live-preview-box")
         .w_full()
         .h(px(spx(ui_scale, TEXT_CLEAN_PREVIEW_H)))
@@ -615,39 +679,8 @@ pub(crate) fn render_shared_text_clean_card(
                 .text_color(palette.text_primary)
                 .truncate()
                 .child(preview_line),
-        );
-
-    div()
-        .id("shared-text-clean-card")
-        .debug_selector(|| "shared-text-clean-card".to_owned())
-        .occlude()
-        .w(px(card_w))
-        .h(px(card_h))
-        .rounded(px(spx(ui_scale, DsRadius::PANEL)))
-        .bg(palette.bg_window)
-        .shadow(palette.popover_shadows())
-        .p(px(spx(ui_scale, TEXT_CLEAN_OUTER_PAD)))
-        .flex()
-        .flex_col()
-        .gap(px(spx(ui_scale, TEXT_CLEAN_SECTION_GAP)))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .child(
-            div()
-                .w_full()
-                .h(px(spx(ui_scale, TEXT_CLEAN_HEAD_H)))
-                .px(px(spx(ui_scale, 2.0)))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(spx(ui_scale, 6.0)))
-                .child(left_header)
-                .child(mode_toggle),
         )
-        .child(grp_basic)
-        .child(grp_symbol_path)
-        .child(grp_dev_naming)
-        .child(live_preview_box)
+        .into_any_element()
 }
 
 impl HistoryPanel {
