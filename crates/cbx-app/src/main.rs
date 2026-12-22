@@ -208,16 +208,7 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
         }
     };
 
-    let smoke_event = CapturedClipboardEvent {
-        payload: ClipboardPayload::Text {
-            plain: "ClipboardX smoke check".to_owned(),
-        },
-        native_formats: Vec::new(),
-        source_app_name: Some("SmokeTest".to_owned()),
-        source_app_id: None,
-        source_window_title: None,
-        captured_at_ms: 1_700_000_000_000,
-    };
+    let smoke_event = smoke_test_event();
     if let Err(err) = runtime.engine.ingest_event(smoke_event) {
         completed.store(true, Ordering::Release);
         runtime.shutdown_gracefully();
@@ -250,33 +241,12 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
             runtime.ignore_next_copy();
         }
 
-        let make_smoke_options = |compositor: &str| {
-            apply_borderless_window_chrome(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        point(px(32.0), px(32.0)),
-                        size(px(680.0), px(420.0)),
-                    ))),
-                    app_id: resolve_window_role_app_id(compositor, WindowRole::Main),
-                    focus: false,
-                    show: true,
-                    kind: crate::platform_bridge::main_panel_window_kind(),
-                    is_movable: false,
-                    is_resizable: false,
-                    is_minimizable: false,
-                    ..Default::default()
-                },
-                compositor,
-            )
-        };
-
-        let compositor = cx.compositor_name().to_owned();
         let active_handle: Rc<std::cell::RefCell<Option<gpui_kit::AnyWindowHandle>>> =
             Rc::new(std::cell::RefCell::new(None));
         let active_native: Rc<std::cell::Cell<Option<cbx_model::NativeWindowHandle>>> =
             Rc::new(std::cell::Cell::new(None));
         let finish_once = Arc::new(AtomicBool::new(false));
-        let finish = {
+        let finish: SmokeFinish = {
             let finish_once = Arc::clone(&finish_once);
             let ok_flag = Arc::clone(&ok_in_app);
             let completed = Arc::clone(&completed_in_app);
@@ -307,150 +277,14 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
 
         // Exercise both resident window hide/show reuse and full close -> async DestroyWindow -> reopen
         // lifecycles on live native windows.
-        let finish_cycle = Rc::clone(&finish);
-        let active_for_cycle = Rc::clone(&active_handle);
-        let native_for_cycle = Rc::clone(&active_native);
-        let rt_for_cycle = Rc::clone(&runtime);
-        let completed_fail = Arc::clone(&completed_in_app);
-        cx.spawn(async move |cx| {
-            let rt_first = Rc::clone(&rt_for_cycle);
-            let native_first = Rc::clone(&native_for_cycle);
-            let first_task = cx.update(|cx| {
-                ensure_embedded_fonts_registered(cx);
-                cx.open_window(make_smoke_options(&compositor), move |window, cx| {
-                    native_first.set(crate::platform_bridge::bind_gpui_frame_window_role(
-                        &rt_first.platform,
-                        WindowRole::Main,
-                        window,
-                    ));
-                    let scale = window.scale_factor().max(0.5);
-                    rt_first
-                        .platform
-                        .window_frame
-                        .configure_custom_shadow_window(
-                            (window_shadow_margin() * scale).round() as i32,
-                            (LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
-                        );
-                    let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt_first, window, cx));
-                    mount_borderless_window_root(view, LayoutSpec::WINDOW_RADIUS, window, cx)
-                })
-            });
-
-            let Ok(first_handle) = first_task.await else {
-                completed_fail.store(true, Ordering::Release);
-                cx.update(|cx| {
-                    rt_for_cycle.shutdown_gracefully();
-                    rt_for_cycle.engine.shutdown();
-                    cx.quit();
-                });
-                return;
-            };
-            *active_for_cycle.borrow_mut() = Some(first_handle.into());
-            let _ = rt_for_cycle
-                .platform
-                .window_frame
-                .apply_main_window_visual_bounds(48, 48, 680, 420, None);
-
-            cx.background_executor()
-                .timer(Duration::from_millis(80))
-                .await;
-            if rt_for_cycle
-                .platform
-                .window_frame
-                .set_main_window_visible(false)
-            {
-                cx.background_executor()
-                    .timer(Duration::from_millis(60))
-                    .await;
-                let _ = rt_for_cycle
-                    .platform
-                    .window_frame
-                    .set_main_window_visible(true);
-            }
-
-            cx.background_executor()
-                .timer(Duration::from_millis(80))
-                .await;
-            cx.update(|cx| {
-                if let Some(handle) = active_for_cycle.borrow_mut().take() {
-                    let _ = handle.update(cx, |_, window, _| {
-                        window.remove_window();
-                    });
-                }
-                if let Some(expected) = native_for_cycle.take() {
-                    rt_for_cycle
-                        .platform
-                        .window_frame
-                        .unbind_window_role(WindowRole::Main, Some(expected));
-                }
-            });
-
-            cx.background_executor()
-                .timer(Duration::from_millis(160))
-                .await;
-
-            // Exercise the live OS allocator and working-set reclaim paths (macOS
-            // `std::alloc::System` `malloc_zone_pressure_relief(NULL, 0)`, Linux `/proc/self/smaps`
-            // `MADV_DONTNEED`/`MADV_PAGEOUT`, and Windows `mi_collect` + `K32EmptyWorkingSet`)
-            // before reopening a second native window so any RELRO/GOT/ABI/heap corruption fails CI
-            // immediately.
-            rt_for_cycle.reclaim_storage_memory();
-            rt_for_cycle.platform.system.trim_allocator_caches();
-            rt_for_cycle.platform.system.trim_process_working_set();
-
-            let second_task = cx.update(|cx| {
-                let rt_second = Rc::clone(&rt_for_cycle);
-                let native_second = Rc::clone(&native_for_cycle);
-                let comp = cx.compositor_name().to_owned();
-                cx.open_window(make_smoke_options(&comp), move |window, cx| {
-                    native_second.set(crate::platform_bridge::bind_gpui_frame_window_role(
-                        &rt_second.platform,
-                        WindowRole::Main,
-                        window,
-                    ));
-                    let scale = window.scale_factor().max(0.5);
-                    rt_second
-                        .platform
-                        .window_frame
-                        .configure_custom_shadow_window(
-                            (window_shadow_margin() * scale).round() as i32,
-                            (LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
-                        );
-                    let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt_second, window, cx));
-                    mount_borderless_window_root(view, LayoutSpec::WINDOW_RADIUS, window, cx)
-                })
-            });
-
-            match second_task.await {
-                Ok(second_handle) => {
-                    let any_second: gpui_kit::AnyWindowHandle = second_handle.into();
-                    *active_for_cycle.borrow_mut() = Some(any_second);
-                    let finish_on_second = Rc::clone(&finish_cycle);
-                    cx.update(|cx| {
-                        let _ = any_second.update(cx, |_, window, _| {
-                            window.refresh();
-                            window.on_next_frame(move |_, cx| {
-                                finish_on_second(cx);
-                            });
-                        });
-                    });
-                }
-                Err(_) => {
-                    cx.update(|cx| {
-                        finish_cycle(cx);
-                    });
-                    return;
-                }
-            }
-
-            cx.background_executor()
-                .timer(Duration::from_millis(700))
-                .await;
-            cx.update(|cx| {
-                finish_cycle(cx);
-            });
-        })
-        .detach();
+        spawn_smoke_window_lifecycle(
+            cx,
+            &runtime,
+            &completed_in_app,
+            &finish,
+            &active_handle,
+            &active_native,
+        );
     });
 
     completed.store(true, Ordering::Release);
@@ -464,6 +298,196 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
         );
         ExitCode::FAILURE
     }
+}
+
+fn smoke_test_event() -> CapturedClipboardEvent {
+    CapturedClipboardEvent {
+        payload: ClipboardPayload::Text {
+            plain: "ClipboardX smoke check".to_owned(),
+        },
+        native_formats: Vec::new(),
+        source_app_name: Some("SmokeTest".to_owned()),
+        source_app_id: None,
+        source_window_title: None,
+        captured_at_ms: 1_700_000_000_000,
+    }
+}
+
+fn smoke_window_options(compositor: &str) -> WindowOptions {
+    apply_borderless_window_chrome(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(32.0), px(32.0)),
+                size(px(680.0), px(420.0)),
+            ))),
+            app_id: resolve_window_role_app_id(compositor, WindowRole::Main),
+            focus: false,
+            show: true,
+            kind: crate::platform_bridge::main_panel_window_kind(),
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            ..Default::default()
+        },
+        compositor,
+    )
+}
+
+type SmokeFinish = Rc<dyn Fn(&mut gpui_kit::App)>;
+
+fn spawn_smoke_window_lifecycle(
+    cx: &mut gpui_kit::App,
+    runtime: &Rc<AppRuntime>,
+    completed: &Arc<AtomicBool>,
+    finish: &SmokeFinish,
+    active_handle: &Rc<std::cell::RefCell<Option<gpui_kit::AnyWindowHandle>>>,
+    active_native: &Rc<std::cell::Cell<Option<cbx_model::NativeWindowHandle>>>,
+) {
+    let finish_cycle = Rc::clone(finish);
+    let active_for_cycle = Rc::clone(active_handle);
+    let native_for_cycle = Rc::clone(active_native);
+    let rt_for_cycle = Rc::clone(runtime);
+    let completed_fail = Arc::clone(completed);
+    let compositor = cx.compositor_name().to_owned();
+    cx.spawn(async move |cx| {
+        let rt_first = Rc::clone(&rt_for_cycle);
+        let native_first = Rc::clone(&native_for_cycle);
+        let first_task = cx.update(|cx| {
+            ensure_embedded_fonts_registered(cx);
+            cx.open_window(smoke_window_options(&compositor), move |window, cx| {
+                native_first.set(crate::platform_bridge::bind_gpui_frame_window_role(
+                    &rt_first.platform,
+                    WindowRole::Main,
+                    window,
+                ));
+                let scale = window.scale_factor().max(0.5);
+                rt_first
+                    .platform
+                    .window_frame
+                    .configure_custom_shadow_window(
+                        (window_shadow_margin() * scale).round() as i32,
+                        (LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
+                    );
+                let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt_first, window, cx));
+                mount_borderless_window_root(view, LayoutSpec::WINDOW_RADIUS, window, cx)
+            })
+        });
+
+        let Ok(first_handle) = first_task.await else {
+            completed_fail.store(true, Ordering::Release);
+            cx.update(|cx| {
+                rt_for_cycle.shutdown_gracefully();
+                rt_for_cycle.engine.shutdown();
+                cx.quit();
+            });
+            return;
+        };
+        *active_for_cycle.borrow_mut() = Some(first_handle.into());
+        let _ = rt_for_cycle
+            .platform
+            .window_frame
+            .apply_main_window_visual_bounds(48, 48, 680, 420, None);
+
+        cx.background_executor()
+            .timer(Duration::from_millis(80))
+            .await;
+        if rt_for_cycle
+            .platform
+            .window_frame
+            .set_main_window_visible(false)
+        {
+            cx.background_executor()
+                .timer(Duration::from_millis(60))
+                .await;
+            let _ = rt_for_cycle
+                .platform
+                .window_frame
+                .set_main_window_visible(true);
+        }
+
+        cx.background_executor()
+            .timer(Duration::from_millis(80))
+            .await;
+        cx.update(|cx| {
+            if let Some(handle) = active_for_cycle.borrow_mut().take() {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+            }
+            if let Some(expected) = native_for_cycle.take() {
+                rt_for_cycle
+                    .platform
+                    .window_frame
+                    .unbind_window_role(WindowRole::Main, Some(expected));
+            }
+        });
+
+        cx.background_executor()
+            .timer(Duration::from_millis(160))
+            .await;
+
+        // Exercise the live OS allocator and working-set reclaim paths (macOS
+        // `std::alloc::System` `malloc_zone_pressure_relief(NULL, 0)`, Linux `/proc/self/smaps`
+        // `MADV_DONTNEED`/`MADV_PAGEOUT`, and Windows `mi_collect` + `K32EmptyWorkingSet`)
+        // before reopening a second native window so any RELRO/GOT/ABI/heap corruption fails CI
+        // immediately.
+        rt_for_cycle.reclaim_storage_memory();
+        rt_for_cycle.platform.system.trim_allocator_caches();
+        rt_for_cycle.platform.system.trim_process_working_set();
+
+        let second_task = cx.update(|cx| {
+            let rt_second = Rc::clone(&rt_for_cycle);
+            let native_second = Rc::clone(&native_for_cycle);
+            let comp = cx.compositor_name().to_owned();
+            cx.open_window(smoke_window_options(&comp), move |window, cx| {
+                native_second.set(crate::platform_bridge::bind_gpui_frame_window_role(
+                    &rt_second.platform,
+                    WindowRole::Main,
+                    window,
+                ));
+                let scale = window.scale_factor().max(0.5);
+                rt_second
+                    .platform
+                    .window_frame
+                    .configure_custom_shadow_window(
+                        (window_shadow_margin() * scale).round() as i32,
+                        (LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
+                    );
+                let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt_second, window, cx));
+                mount_borderless_window_root(view, LayoutSpec::WINDOW_RADIUS, window, cx)
+            })
+        });
+
+        match second_task.await {
+            Ok(second_handle) => {
+                let any_second: gpui_kit::AnyWindowHandle = second_handle.into();
+                *active_for_cycle.borrow_mut() = Some(any_second);
+                let finish_on_second = Rc::clone(&finish_cycle);
+                cx.update(|cx| {
+                    let _ = any_second.update(cx, |_, window, _| {
+                        window.refresh();
+                        window.on_next_frame(move |_, cx| {
+                            finish_on_second(cx);
+                        });
+                    });
+                });
+            }
+            Err(_) => {
+                cx.update(|cx| {
+                    finish_cycle(cx);
+                });
+                return;
+            }
+        }
+
+        cx.background_executor()
+            .timer(Duration::from_millis(700))
+            .await;
+        cx.update(|cx| {
+            finish_cycle(cx);
+        });
+    })
+    .detach();
 }
 
 fn should_preinit_logging_for_cli(args: &[String]) -> bool {
