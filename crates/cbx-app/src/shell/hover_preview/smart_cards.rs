@@ -4,14 +4,14 @@
 
 use std::rc::Rc;
 
-use cbx_model::{SmartSubtype, VaultRowMeta};
+use cbx_model::{ClipItem, SmartSubtype, VaultRowMeta};
 use cbx_ui_primitives::{
     SelectableTextSpec, ThemePalette, contrasting_fg_for_hex, inter_font_family, mono_font_family,
     parse_hex_str_hsla, render_selectable_text_box, spx, ui_font_family,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, MouseButton, MouseDownEvent, ObjectFit, SharedString,
+    AnyElement, Context, Div, FontWeight, MouseButton, MouseDownEvent, ObjectFit, SharedString,
     StyledText, div, hsla, img, px,
 };
 
@@ -40,227 +40,15 @@ impl HoverPreviewPopupView {
             ..
         } = params;
         let use_cmd = primary_modifier_is_command();
-        let is_zh = current_locale().to_ascii_lowercase().starts_with("zh");
         let ui_s = self.effective_ui_scale();
 
         match item.summary.subtype {
             SmartSubtype::Color => self.render_color_subtype_body(prep, copied_key, palette, cx),
 
-            SmartSubtype::Url => {
-                let raw_url = item.full_text.trim();
-                let parsed = prep
-                    .url_parts
-                    .clone()
-                    .unwrap_or_else(|| parse_url_parts(raw_url));
-                let is_https = parsed.scheme.eq_ignore_ascii_case("https");
-                let cleaned_tracking = prep.url_clean != raw_url;
+            SmartSubtype::Url => self.render_url_subtype_body(item, prep, copied_key, palette, cx),
 
-                let mut param_rows = div().w_full().flex().flex_col().gap(px(3.5));
-                for (idx, (k, v)) in parsed.params.iter().enumerate() {
-                    let key_id = SharedString::from(format!("hov-url-p-{idx}"));
-                    let key_click = key_id.clone();
-                    let is_copied = copied_key == Some(key_id.as_ref());
-                    let v_copy = v.clone();
-                    let is_tracking = k.starts_with("utm_")
-                        || matches!(
-                            k.to_ascii_lowercase().as_str(),
-                            "fbclid" | "gclid" | "spm" | "ref" | "igshid"
-                        );
-                    param_rows = param_rows.child(
-                        div()
-                            .id(key_id)
-                            .cursor_pointer()
-                            .w_full()
-                            .flex_shrink_0()
-                            .rounded(px(7.0))
-                            .bg(if is_copied {
-                                palette.accent_green_soft
-                            } else {
-                                palette.bg_surface
-                            })
-                            .hover(|s| {
-                                if is_copied {
-                                    s
-                                } else {
-                                    s.bg(palette.bg_control_secondary)
-                                }
-                            })
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.copy_text_with_feedback(key_click.clone(), v_copy.clone(), cx);
-                            }))
-                            .child(
-                                div()
-                                    .font_family(mono_font_family())
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(if is_tracking {
-                                        palette.accent_amber
-                                    } else {
-                                        palette.accent_blue
-                                    })
-                                    .child(k.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .font_family(mono_font_family())
-                                    .text_size(px(10.0))
-                                    .text_color(if is_copied {
-                                        palette.accent_green
-                                    } else {
-                                        palette.text_primary
-                                    })
-                                    .truncate()
-                                    .text_right()
-                                    .child(if is_copied {
-                                        format!("{} ✓", t!("preview.copied"))
-                                    } else {
-                                        v.clone()
-                                    }),
-                            ),
-                    );
-                }
+            SmartSubtype::Jwt => self.render_jwt_subtype_body(prep, palette),
 
-                let scheme_badge = if is_https {
-                    (
-                        if is_zh { "协议 HTTPS" } else { "HTTPS" }.to_owned(),
-                        palette.accent_green_soft,
-                        palette.accent_green_ink,
-                    )
-                } else {
-                    (
-                        format!(
-                            "{} {}",
-                            if is_zh { "协议" } else { "Scheme" },
-                            parsed.scheme.to_uppercase()
-                        ),
-                        palette.accent_amber_soft,
-                        palette.accent_amber_ink,
-                    )
-                };
-
-                div()
-                    .id("hover-url-scroll")
-                    .debug_selector(|| "hover-url-scroll".to_owned())
-                    .size_full()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap(px(7.0))
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex_shrink_0()
-                            .rounded(px(9.0))
-                            .bg(palette.bg_control_secondary)
-                            .px(px(10.0))
-                            .py(px(8.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .font_family(mono_font_family())
-                                    .text_size(px(11.0))
-                                    .line_height(px(15.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(palette.accent_blue)
-                                    .truncate()
-                                    .child(if parsed.host.is_empty() {
-                                        prep.url_truncated.clone()
-                                    } else {
-                                        parsed.host
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("hover-url-full-text")
-                                    .debug_selector(|| "hover-url-full-text".to_owned())
-                                    .w_full()
-                                    .min_w_0()
-                                    .font_family(mono_font_family())
-                                    .text_size(px(9.5))
-                                    .line_height(px(13.5))
-                                    .text_color(palette.text_secondary)
-                                    .whitespace_normal()
-                                    .child(prep.url_truncated.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .px(px(7.0))
-                                    .py(px(2.5))
-                                    .rounded(px(5.0))
-                                    .bg(scheme_badge.1)
-                                    .text_size(px(9.0))
-                                    .line_height(px(13.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(scheme_badge.2)
-                                    .child(scheme_badge.0),
-                            )
-                            .when(cleaned_tracking, |el| {
-                                el.child(
-                                    div()
-                                        .px(px(7.0))
-                                        .py(px(2.5))
-                                        .rounded(px(5.0))
-                                        .bg(palette.accent_blue_soft)
-                                        .text_size(px(9.0))
-                                        .line_height(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(palette.accent_blue)
-                                        .child(if is_zh {
-                                            "参数已净化"
-                                        } else {
-                                            "Tracking stripped"
-                                        }),
-                                )
-                            }),
-                    )
-                    .when(!parsed.params.is_empty(), |el| el.child(param_rows))
-                    .into_any_element()
-            }
-            SmartSubtype::Jwt => {
-                let Some(decoded) = prep.jwt_parts.as_ref() else {
-                    return div().into_any_element();
-                };
-                let _ = decoded;
-                let payload_vis = prep.jwt_payload_vis.clone();
-                let payload_hl = tokens_to_highlights(&prep.jwt_payload_tokens, palette);
-
-                div()
-                    .id("hover-jwt-scroll")
-                    .size_full()
-                    .rounded(px(9.0))
-                    .bg(palette.bg_control_secondary)
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .overflow_y_scroll()
-                    .font_family(mono_font_family())
-                    .text_size(px(10.0))
-                    .line_height(px(15.0))
-                    .text_color(palette.text_primary)
-                    .child(StyledText::new(payload_vis).with_highlights(payload_hl))
-                    .into_any_element()
-            }
             SmartSubtype::Timestamp => {
                 let info = prep.timestamp_formats.clone().unwrap_or_else(|| {
                     format_unix_timestamp_with_offset(
@@ -685,6 +473,248 @@ impl HoverPreviewPopupView {
             );
         }
         grid.into_any_element()
+    }
+
+    fn render_url_subtype_body(
+        &self,
+        item: &ClipItem,
+        prep: &PreparedPreview,
+        copied_key: Option<&str>,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let is_zh = current_locale().to_ascii_lowercase().starts_with("zh");
+
+        let raw_url = item.full_text.trim();
+        let parsed = prep
+            .url_parts
+            .clone()
+            .unwrap_or_else(|| parse_url_parts(raw_url));
+        let is_https = parsed.scheme.eq_ignore_ascii_case("https");
+        let cleaned_tracking = prep.url_clean != raw_url;
+
+        let param_rows = self.render_url_param_rows(&parsed.params, copied_key, palette, cx);
+
+        let scheme_badge = if is_https {
+            (
+                if is_zh { "协议 HTTPS" } else { "HTTPS" }.to_owned(),
+                palette.accent_green_soft,
+                palette.accent_green_ink,
+            )
+        } else {
+            (
+                format!(
+                    "{} {}",
+                    if is_zh { "协议" } else { "Scheme" },
+                    parsed.scheme.to_uppercase()
+                ),
+                palette.accent_amber_soft,
+                palette.accent_amber_ink,
+            )
+        };
+
+        div()
+            .id("hover-url-scroll")
+            .debug_selector(|| "hover-url-scroll".to_owned())
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(7.0))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .rounded(px(9.0))
+                    .bg(palette.bg_control_secondary)
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .font_family(mono_font_family())
+                            .text_size(px(11.0))
+                            .line_height(px(15.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(palette.accent_blue)
+                            .truncate()
+                            .child(if parsed.host.is_empty() {
+                                prep.url_truncated.clone()
+                            } else {
+                                parsed.host
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("hover-url-full-text")
+                            .debug_selector(|| "hover-url-full-text".to_owned())
+                            .w_full()
+                            .min_w_0()
+                            .font_family(mono_font_family())
+                            .text_size(px(9.5))
+                            .line_height(px(13.5))
+                            .text_color(palette.text_secondary)
+                            .whitespace_normal()
+                            .child(prep.url_truncated.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(2.5))
+                            .rounded(px(5.0))
+                            .bg(scheme_badge.1)
+                            .text_size(px(9.0))
+                            .line_height(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(scheme_badge.2)
+                            .child(scheme_badge.0),
+                    )
+                    .when(cleaned_tracking, |el| {
+                        el.child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(2.5))
+                                .rounded(px(5.0))
+                                .bg(palette.accent_blue_soft)
+                                .text_size(px(9.0))
+                                .line_height(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(palette.accent_blue)
+                                .child(if is_zh {
+                                    "参数已净化"
+                                } else {
+                                    "Tracking stripped"
+                                }),
+                        )
+                    }),
+            )
+            .when(!parsed.params.is_empty(), |el| el.child(param_rows))
+            .into_any_element()
+    }
+
+    fn render_url_param_rows(
+        &self,
+        params: &[(String, String)],
+        copied_key: Option<&str>,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let mut param_rows = div().w_full().flex().flex_col().gap(px(3.5));
+        for (idx, (k, v)) in params.iter().enumerate() {
+            let key_id = SharedString::from(format!("hov-url-p-{idx}"));
+            let key_click = key_id.clone();
+            let is_copied = copied_key == Some(key_id.as_ref());
+            let v_copy = v.clone();
+            let is_tracking = k.starts_with("utm_")
+                || matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "fbclid" | "gclid" | "spm" | "ref" | "igshid"
+                );
+            param_rows = param_rows.child(
+                div()
+                    .id(key_id)
+                    .cursor_pointer()
+                    .w_full()
+                    .flex_shrink_0()
+                    .rounded(px(7.0))
+                    .bg(if is_copied {
+                        palette.accent_green_soft
+                    } else {
+                        palette.bg_surface
+                    })
+                    .hover(|s| {
+                        if is_copied {
+                            s
+                        } else {
+                            s.bg(palette.bg_control_secondary)
+                        }
+                    })
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.copy_text_with_feedback(key_click.clone(), v_copy.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .font_family(mono_font_family())
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(if is_tracking {
+                                palette.accent_amber
+                            } else {
+                                palette.accent_blue
+                            })
+                            .child(k.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(mono_font_family())
+                            .text_size(px(10.0))
+                            .text_color(if is_copied {
+                                palette.accent_green
+                            } else {
+                                palette.text_primary
+                            })
+                            .truncate()
+                            .text_right()
+                            .child(if is_copied {
+                                format!("{} ✓", t!("preview.copied"))
+                            } else {
+                                v.clone()
+                            }),
+                    ),
+            );
+        }
+
+        param_rows
+    }
+
+    fn render_jwt_subtype_body(
+        &self,
+        prep: &PreparedPreview,
+        palette: &ThemePalette,
+    ) -> AnyElement {
+        let Some(decoded) = prep.jwt_parts.as_ref() else {
+            return div().into_any_element();
+        };
+        let _ = decoded;
+        let payload_vis = prep.jwt_payload_vis.clone();
+        let payload_hl = tokens_to_highlights(&prep.jwt_payload_tokens, palette);
+
+        div()
+            .id("hover-jwt-scroll")
+            .size_full()
+            .rounded(px(9.0))
+            .bg(palette.bg_control_secondary)
+            .px(px(10.0))
+            .py(px(8.0))
+            .overflow_y_scroll()
+            .font_family(mono_font_family())
+            .text_size(px(10.0))
+            .line_height(px(15.0))
+            .text_color(palette.text_primary)
+            .child(StyledText::new(payload_vis).with_highlights(payload_hl))
+            .into_any_element()
     }
 
     pub(super) fn render_vault_hover_card(
