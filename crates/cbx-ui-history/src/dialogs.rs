@@ -805,16 +805,7 @@ impl HistoryPanel {
         let line_count = current_val.lines().count().max(1);
         let char_count = current_val.chars().count();
         let editing_id = self.content_editing_id;
-        let has_derived = editing_id.is_some_and(|eid| {
-            self.selected_item
-                .as_ref()
-                .filter(|it| it.summary.id == eid)
-                .is_some_and(|it| it.summary.has_derived_text())
-                || self
-                    .rows
-                    .iter()
-                    .any(|r| matches!(r, RowEntry::Clip(s) if s.id == eid && s.has_derived_text()))
-        });
+        let has_derived = self.content_editor_has_derived(editing_id);
         let (kind_badge, badge_bg, badge_fg) = self
             .selected_item
             .as_ref()
@@ -997,6 +988,19 @@ impl HistoryPanel {
             )
             .child(self.render_content_editor_actions(palette, ui_scale, cx))
             .into_any_element()
+    }
+
+    fn content_editor_has_derived(&self, editing_id: Option<ClipItemId>) -> bool {
+        editing_id.is_some_and(|eid| {
+            self.selected_item
+                .as_ref()
+                .filter(|it| it.summary.id == eid)
+                .is_some_and(|it| it.summary.has_derived_text())
+                || self
+                    .rows
+                    .iter()
+                    .any(|r| matches!(r, RowEntry::Clip(s) if s.id == eid && s.has_derived_text()))
+        })
     }
 
     fn render_content_editor_actions(

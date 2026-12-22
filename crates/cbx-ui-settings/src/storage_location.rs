@@ -254,8 +254,6 @@ impl SettingsView {
         let rt_copy = Rc::clone(&self.runtime);
         let rt_open = Rc::clone(&self.runtime);
 
-        let (badge_label, badge_bg, badge_fg) = localized_source_badge(source, palette);
-        let subtitle = localized_source_subtitle(source);
         let can_customize = !source.is_externally_locked();
         let can_restore_default = source.is_custom_pointer();
 
@@ -269,51 +267,7 @@ impl SettingsView {
         )
         .id("settings-data-dir-card")
         .debug_selector(|| "settings-data-dir-card".to_owned())
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_start()
-                .justify_between()
-                .gap(px(spx(s, 8.0)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(spx(s, SettingsTypography::TITLE_SUBTITLE_GAP)))
-                        .child(
-                            div()
-                                .font_family(mono_font_family())
-                                .text_size(px(spx(s, 11.0)))
-                                .line_height(px(spx(s, 15.5)))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.text_primary)
-                                .truncate()
-                                .child(data_dir_str),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(spx(s, SettingsTypography::CARD_SUBTITLE_PX)))
-                                .line_height(px(spx(s, SettingsTypography::CARD_SUBTITLE_LH)))
-                                .text_color(palette.text_tertiary)
-                                .child(subtitle),
-                        ),
-                )
-                .child(
-                    tone_badge(
-                        badge_label,
-                        badge_bg,
-                        badge_fg,
-                        SettingsTypography::BADGE_PX,
-                        FontWeight::MEDIUM,
-                        s,
-                    )
-                    .id("settings-data-dir-source-badge")
-                    .debug_selector(|| "settings-data-dir-source-badge".to_owned()),
-                ),
-        )
+        .child(self.render_data_dir_card_header(source, data_dir_str, s, palette))
         .child(
             div()
                 .w_full()
@@ -438,6 +392,61 @@ impl SettingsView {
                 )),
         )
         .into_any_element()
+    }
+
+    fn render_data_dir_card_header(
+        &self,
+        source: DataDirSource,
+        data_dir_str: String,
+        s: f32,
+        palette: &ThemePalette,
+    ) -> AnyElement {
+        let (badge_label, badge_bg, badge_fg) = localized_source_badge(source, palette);
+        let subtitle = localized_source_subtitle(source);
+        div()
+            .w_full()
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap(px(spx(s, 8.0)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(spx(s, SettingsTypography::TITLE_SUBTITLE_GAP)))
+                    .child(
+                        div()
+                            .font_family(mono_font_family())
+                            .text_size(px(spx(s, 11.0)))
+                            .line_height(px(spx(s, 15.5)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.text_primary)
+                            .truncate()
+                            .child(data_dir_str),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(spx(s, SettingsTypography::CARD_SUBTITLE_PX)))
+                            .line_height(px(spx(s, SettingsTypography::CARD_SUBTITLE_LH)))
+                            .text_color(palette.text_tertiary)
+                            .child(subtitle),
+                    ),
+            )
+            .child(
+                tone_badge(
+                    badge_label,
+                    badge_bg,
+                    badge_fg,
+                    SettingsTypography::BADGE_PX,
+                    FontWeight::MEDIUM,
+                    s,
+                )
+                .id("settings-data-dir-source-badge")
+                .debug_selector(|| "settings-data-dir-source-badge".to_owned()),
+            )
+            .into_any_element()
     }
 }
 
