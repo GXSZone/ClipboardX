@@ -212,17 +212,99 @@ impl HistoryPanel {
         let state = self.color_picker.as_ref()?;
         let grid = &state.grid;
         let center_color = grid.center_color().unwrap_or_default();
-        let center_hsla = rgb_to_hsla(center_color);
-        let center_contrast = reticle_contrast_color(center_color);
-        let hex_str = center_color.to_hex_uppercase();
-        let rgb_str = center_color.to_rgb_css();
-        let coords_str = crate::t!(
-            "color_picker.coords_label",
-            x = grid.center_x,
-            y = grid.center_y
-        )
-        .to_string();
 
+        let grid_rows = self.render_color_picker_grid(grid, center_color, ui_scale, palette, cx);
+        let info_panel = self.render_color_picker_info_panel(grid, ui_scale, palette, cx);
+
+        let card = div()
+            .id("screen-color-picker-modal")
+            .debug_selector(|| "screen-color-picker-modal".to_owned())
+            .occlude()
+            .w(px(spx(ui_scale, 386.0)))
+            .max_w_full()
+            .rounded(px(spx(ui_scale, 14.0)))
+            .bg(palette.bg_window)
+            .shadow(palette.modal_menu_shadows())
+            .py(px(spx(ui_scale, 14.0)))
+            .px(px(spx(ui_scale, 16.0)))
+            .flex()
+            .flex_col()
+            .gap(px(spx(ui_scale, 10.0)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(spx(ui_scale, 8.0)))
+                    .child(
+                        div()
+                            .text_size(px(spx(ui_scale, 13.0)))
+                            .line_height(px(spx(ui_scale, 18.0)))
+                            .font_weight(ui_weight_bold())
+                            .text_color(palette.text_primary)
+                            .child(crate::t!("color_picker.title").to_string()),
+                    )
+                    .child(settings_close_button(
+                        "color-picker-close-btn",
+                        ui_scale,
+                        false,
+                        palette,
+                        cx.listener(|this, _, win, cx| {
+                            this.close_color_picker(win, cx);
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_stretch()
+                    .gap(px(spx(ui_scale, 10.0)))
+                    .child(grid_rows)
+                    .child(info_panel),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(spx(ui_scale, 9.5)))
+                    .line_height(px(spx(ui_scale, 13.5)))
+                    .text_color(palette.text_muted)
+                    .child(crate::t!("color_picker.hint").to_string()),
+            )
+            .child(self.render_color_picker_footer_actions(ui_scale, palette, cx));
+
+        Some(
+            div()
+                .id("screen-color-picker-backdrop")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .px(px(spx(ui_scale, 12.0)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, win, cx| {
+                        this.close_color_picker(win, cx);
+                    }),
+                )
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    /// Renders the clickable `(2r+1)x(2r+1)` pixel sample grid with center reticle marker.
+    fn render_color_picker_grid(
+        &self,
+        grid: &ScreenPixelGrid,
+        center_color: RgbColor,
+        ui_scale: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
         let radius_i = grid.radius as i32;
         let cell_px = spx(ui_scale, 17.0);
         let cell_gap = spx(ui_scale, 1.5);
@@ -293,8 +375,30 @@ impl HistoryPanel {
             }
             grid_rows = grid_rows.child(row_el);
         }
+        grid_rows.into_any_element()
+    }
 
-        let info_panel = div()
+    /// Renders the live swatch, hex/RGB/coordinate readouts, and refresh button side panel.
+    fn render_color_picker_info_panel(
+        &self,
+        grid: &ScreenPixelGrid,
+        ui_scale: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let center_color = grid.center_color().unwrap_or_default();
+        let center_hsla = rgb_to_hsla(center_color);
+        let center_contrast = reticle_contrast_color(center_color);
+        let hex_str = center_color.to_hex_uppercase();
+        let rgb_str = center_color.to_rgb_css();
+        let coords_str = crate::t!(
+            "color_picker.coords_label",
+            x = grid.center_x,
+            y = grid.center_y
+        )
+        .to_string();
+
+        div()
             .flex_1()
             .min_w_0()
             .rounded(px(spx(ui_scale, 10.0)))
@@ -321,7 +425,7 @@ impl HistoryPanel {
                             .line_height(px(spx(ui_scale, 17.0)))
                             .font_weight(FontWeight::BOLD)
                             .text_color(center_contrast)
-                            .child(hex_str.clone()),
+                            .child(hex_str),
                     ),
             )
             .child(
@@ -376,147 +480,78 @@ impl HistoryPanel {
                         }
                     }))
                     .child(crate::t!("color_picker.refresh_btn").to_string()),
-            );
+            )
+            .into_any_element()
+    }
 
-        let card = div()
-            .id("screen-color-picker-modal")
-            .debug_selector(|| "screen-color-picker-modal".to_owned())
-            .occlude()
-            .w(px(spx(ui_scale, 386.0)))
-            .max_w_full()
-            .rounded(px(spx(ui_scale, 14.0)))
-            .bg(palette.bg_window)
-            .shadow(palette.modal_menu_shadows())
-            .py(px(spx(ui_scale, 14.0)))
-            .px(px(spx(ui_scale, 16.0)))
+    /// Renders the cancel and sample/commit footer action buttons row.
+    fn render_color_picker_footer_actions(
+        &self,
+        ui_scale: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        div()
+            .w_full()
             .flex()
-            .flex_col()
-            .gap(px(spx(ui_scale, 10.0)))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .items_center()
+            .justify_end()
+            .gap(px(spx(ui_scale, 7.0)))
             .child(
                 div()
-                    .w_full()
+                    .id("color-picker-cancel-btn")
+                    .debug_selector(|| "color-picker-cancel-btn".to_owned())
+                    .cursor_pointer()
+                    .h(px(spx(ui_scale, 27.0)))
+                    .px(px(spx(ui_scale, 12.0)))
+                    .rounded(px(spx(ui_scale, 8.0)))
+                    .bg(palette.bg_surface)
+                    .hover(|s| s.bg(palette.bg_hover))
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap(px(spx(ui_scale, 8.0)))
-                    .child(
-                        div()
-                            .text_size(px(spx(ui_scale, 13.0)))
-                            .line_height(px(spx(ui_scale, 18.0)))
-                            .font_weight(ui_weight_bold())
-                            .text_color(palette.text_primary)
-                            .child(crate::t!("color_picker.title").to_string()),
-                    )
-                    .child(settings_close_button(
-                        "color-picker-close-btn",
-                        ui_scale,
-                        false,
-                        palette,
-                        cx.listener(|this, _, win, cx| {
+                    .justify_center()
+                    .text_size(px(spx(ui_scale, 10.5)))
+                    .line_height(px(spx(ui_scale, 14.0)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.text_secondary)
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                        reset_blind_drag_click_guard();
+                    })
+                    .on_click(cx.listener(|this, _, win, cx| {
+                        if !was_blind_drag_consumed() {
                             this.close_color_picker(win, cx);
-                        }),
-                    )),
+                        }
+                    }))
+                    .child(crate::t!("color_picker.cancel_btn").to_string()),
             )
             .child(
                 div()
-                    .w_full()
-                    .flex()
-                    .items_stretch()
-                    .gap(px(spx(ui_scale, 10.0)))
-                    .child(grid_rows)
-                    .child(info_panel),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .text_size(px(spx(ui_scale, 9.5)))
-                    .line_height(px(spx(ui_scale, 13.5)))
-                    .text_color(palette.text_muted)
-                    .child(crate::t!("color_picker.hint").to_string()),
-            )
-            .child(
-                div()
-                    .w_full()
+                    .id("color-picker-commit-btn")
+                    .debug_selector(|| "color-picker-commit-btn".to_owned())
+                    .cursor_pointer()
+                    .h(px(spx(ui_scale, 27.0)))
+                    .px(px(spx(ui_scale, 13.0)))
+                    .rounded(px(spx(ui_scale, 8.0)))
+                    .bg(palette.accent_blue)
+                    .hover(|s| s.opacity(0.92))
                     .flex()
                     .items_center()
-                    .justify_end()
-                    .gap(px(spx(ui_scale, 7.0)))
-                    .child(
-                        div()
-                            .id("color-picker-cancel-btn")
-                            .debug_selector(|| "color-picker-cancel-btn".to_owned())
-                            .cursor_pointer()
-                            .h(px(spx(ui_scale, 27.0)))
-                            .px(px(spx(ui_scale, 12.0)))
-                            .rounded(px(spx(ui_scale, 8.0)))
-                            .bg(palette.bg_surface)
-                            .hover(|s| s.bg(palette.bg_hover))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(spx(ui_scale, 10.5)))
-                            .line_height(px(spx(ui_scale, 14.0)))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.text_secondary)
-                            .on_mouse_down(MouseButton::Left, |_, _, _| {
-                                reset_blind_drag_click_guard();
-                            })
-                            .on_click(cx.listener(|this, _, win, cx| {
-                                if !was_blind_drag_consumed() {
-                                    this.close_color_picker(win, cx);
-                                }
-                            }))
-                            .child(crate::t!("color_picker.cancel_btn").to_string()),
-                    )
-                    .child(
-                        div()
-                            .id("color-picker-commit-btn")
-                            .debug_selector(|| "color-picker-commit-btn".to_owned())
-                            .cursor_pointer()
-                            .h(px(spx(ui_scale, 27.0)))
-                            .px(px(spx(ui_scale, 13.0)))
-                            .rounded(px(spx(ui_scale, 8.0)))
-                            .bg(palette.accent_blue)
-                            .hover(|s| s.opacity(0.92))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(spx(ui_scale, 10.5)))
-                            .line_height(px(spx(ui_scale, 14.0)))
-                            .font_weight(ui_weight_bold())
-                            .text_color(palette.accent_on_primary)
-                            .on_mouse_down(MouseButton::Left, |_, _, _| {
-                                reset_blind_drag_click_guard();
-                            })
-                            .on_click(cx.listener(|this, _, win, cx| {
-                                if !was_blind_drag_consumed() {
-                                    this.commit_active_color_picker(win, cx);
-                                }
-                            }))
-                            .child(crate::t!("color_picker.sample_btn").to_string()),
-                    ),
-            );
-
-        Some(
-            div()
-                .id("screen-color-picker-backdrop")
-                .occlude()
-                .absolute()
-                .inset_0()
-                .px(px(spx(ui_scale, 12.0)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, win, cx| {
-                        this.close_color_picker(win, cx);
-                    }),
-                )
-                .child(card)
-                .into_any_element(),
-        )
+                    .justify_center()
+                    .text_size(px(spx(ui_scale, 10.5)))
+                    .line_height(px(spx(ui_scale, 14.0)))
+                    .font_weight(ui_weight_bold())
+                    .text_color(palette.accent_on_primary)
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                        reset_blind_drag_click_guard();
+                    })
+                    .on_click(cx.listener(|this, _, win, cx| {
+                        if !was_blind_drag_consumed() {
+                            this.commit_active_color_picker(win, cx);
+                        }
+                    }))
+                    .child(crate::t!("color_picker.sample_btn").to_string()),
+            )
+            .into_any_element()
     }
 
     #[cfg(test)]
