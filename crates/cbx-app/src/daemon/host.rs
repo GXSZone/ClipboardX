@@ -11,7 +11,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,27 +21,24 @@ use cbx_engine::{AppPaths, ConfigStore, CoreEngineActor, EngineWakeup};
 use cbx_model::AutoWebDavSyncScheduler;
 use cbx_model::{
     AppConfig, ClipItemId, ClipboardXError, HotkeyEventKind, SettingsTab, SingleInstanceWakeup,
-    TrayAction,
 };
 use cbx_ocr::{ChildCommandConfigurator, OcrRuntimeRegistry};
 use cbx_platform::{
     CaptureGate, HotkeySubscription, PlatformBundle, SelfWriteSuppressor, TrayController,
-    clear_stale_single_instance_wakeup, poll_single_instance_wakeup,
+    clear_stale_single_instance_wakeup,
 };
 use cbx_platform_shared::ShutdownFlushHook;
 use cbx_shell_fsm::SequentialPasteQueue;
 use cbx_updater::prune_stale_updates_dir;
 
-use super::capsule_host::{CapsuleHostAction, NativeCapsuleHost};
+use super::capsule_host::NativeCapsuleHost;
+use super::host_loop::DaemonLoopCtx;
 use super::ipc::{DaemonNotice, DaemonToWorkerMsg, WorkerToDaemonMsg};
-use super::ipc_dispatch::{WorkerDispatchCtx, dispatch_worker_message};
 use super::state::{
-    DAEMON_MIN_IDLE_WAIT, DaemonIdleWaitInputs, DaemonUpdateCheckScheduler, DaemonVaultDekCache,
-    RetentionPruneReason, RetentionPruneTracker, WORKER_RETIRE_KILL_GRACE, WorkerDispatchPlan,
-    build_daemon_tray_labels, classify_worker_slot_state, compute_daemon_idle_wait,
-    compute_main_thread_daemon_pump_timeout, decide_worker_dispatch, reap_retiring_workers,
-    resolve_worker_env_overrides, run_daemon_sync_once_subprocess, should_poll_wakeup_signal_file,
-    should_retry_without_gpu_affinity, terminate_all_retiring_workers,
+    DaemonUpdateCheckScheduler, DaemonVaultDekCache, RetentionPruneReason, RetentionPruneTracker,
+    WorkerDispatchPlan, build_daemon_tray_labels, classify_worker_slot_state,
+    decide_worker_dispatch, resolve_worker_env_overrides, run_daemon_sync_once_subprocess,
+    terminate_all_retiring_workers,
 };
 use super::worker_process::{
     ActiveUiWorker, UiWorkerSpawnRequest, shutdown_worker_gracefully, spawn_ui_worker_process,
@@ -57,8 +54,8 @@ use crate::host::confidential_scrubber::ConfidentialClipboardScrubber;
 use crate::host::noop_history_updated_hook;
 use crate::host::storage_worker::spawn_isolated_engine_actor_with_cap;
 
-const OTP_PURGE_INTERVAL: Duration = Duration::from_secs(5);
-const VAULT_DEK_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
+pub(super) const OTP_PURGE_INTERVAL: Duration = Duration::from_secs(5);
+pub(super) const VAULT_DEK_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
 
 pub(super) enum DaemonEvent {
     WakeupSignal(SingleInstanceWakeup),
@@ -84,11 +81,11 @@ pub(super) enum DaemonEvent {
     ShutdownSignal,
 }
 
-struct WorkerSpawnContext<'a> {
-    platform: &'a PlatformBundle,
-    cli_data_dir: Option<&'a Path>,
-    event_tx: &'a Sender<DaemonEvent>,
-    gpu_affinity_disabled: bool,
+pub(super) struct WorkerSpawnContext<'a> {
+    pub(super) platform: &'a PlatformBundle,
+    pub(super) cli_data_dir: Option<&'a Path>,
+    pub(super) event_tx: &'a Sender<DaemonEvent>,
+    pub(super) gpu_affinity_disabled: bool,
 }
 
 pub(super) fn sync_daemon_tray_labels(
@@ -131,7 +128,7 @@ pub(super) fn send_daemon_event(
     platform.desktop.wake_resident_daemon_event_pump();
 }
 
-fn spawn_next_ui_worker(
+pub(super) fn spawn_next_ui_worker(
     next_worker_id: &mut u64,
     spawn_ctx: &WorkerSpawnContext<'_>,
     initial_settings_tab: Option<SettingsTab>,
@@ -165,7 +162,7 @@ fn spawn_next_ui_worker(
     spawned
 }
 
-fn dispatch_or_spawn_worker(
+pub(super) fn dispatch_or_spawn_worker(
     active_worker: &mut Option<ActiveUiWorker>,
     retiring_workers: &mut Vec<(Child, Instant)>,
     next_worker_id: &mut u64,
@@ -312,7 +309,7 @@ pub(super) fn register_daemon_hotkeys(
 
 /// Spawns the detached one-shot update check subprocess when no UI worker is resident and the
 /// background update schedule is due.
-fn maybe_spawn_update_probe(
+pub(super) fn maybe_spawn_update_probe(
     active_worker_idle: bool,
     update_scheduler: &mut DaemonUpdateCheckScheduler,
     now: Instant,
@@ -355,7 +352,7 @@ fn maybe_spawn_update_probe(
 
 /// Spawns the detached one-shot WebDAV sync subprocess when the auto-sync schedule is due and no
 /// sync subprocess is already in flight.
-fn maybe_spawn_auto_sync(
+pub(super) fn maybe_spawn_auto_sync(
     auto_sync_scheduler: &mut AutoWebDavSyncScheduler,
     now: Instant,
     cfg: &AppConfig,
@@ -407,7 +404,7 @@ fn maybe_spawn_auto_sync(
 }
 
 /// Runs the due retention prune on the engine and reports the outcome to the prune tracker.
-fn maybe_prune_retention(
+pub(super) fn maybe_prune_retention(
     engine: &CoreEngineActor,
     active_worker: &mut Option<ActiveUiWorker>,
     retention_tracker: &mut RetentionPruneTracker,
@@ -765,511 +762,63 @@ pub fn run_thin_daemon(
     let mut running = true;
     let mut last_seen_revision = engine.snapshot_handle().load().revision;
 
-    while running {
-        reap_retiring_workers(
-            &mut retiring_workers,
-            Instant::now(),
-            WORKER_RETIRE_KILL_GRACE,
-        );
-        let mut pending_events: Vec<DaemonEvent> = Vec::new();
-        if caps.daemon_requires_main_thread_event_pump() {
-            let cfg_now = shared_config.load();
-            let pump_timeout = compute_main_thread_daemon_pump_timeout(
-                capsule_host.needs_fast_poll(&cfg_now),
-                capsule_host.is_visible(&cfg_now, &caps),
-                active_worker.is_some() || !retiring_workers.is_empty(),
-            );
-            platform.desktop.pump_resident_daemon_events(pump_timeout);
-            while let Ok(ev) = event_rx.try_recv() {
-                pending_events.push(ev);
-            }
-        } else {
-            let loop_now = Instant::now();
-            let cfg_now = shared_config.load();
-            let mut idle_wait = compute_daemon_idle_wait(DaemonIdleWaitInputs {
-                has_native_wakeup_listener,
-                tray_push_driven,
-                hotkey_push_driven,
-                capsule_needs_fast_poll: capsule_host.needs_fast_poll(&cfg_now),
-                next_maintenance_in: retention_tracker
-                    .next_due_in(loop_now, cfg_now.portable.retention.max_items > 0),
-                next_otp_sweep_in: (cfg_now.portable.auto_expire_otp_seconds > 0
-                    && otp_sweep_armed)
-                    .then(|| {
-                        OTP_PURGE_INTERVAL
-                            .saturating_sub(loop_now.saturating_duration_since(last_otp_sweep))
-                    }),
-                next_vault_sweep_in: vault_dek_cache.is_populated().then(|| {
-                    VAULT_DEK_SWEEP_INTERVAL
-                        .saturating_sub(loop_now.saturating_duration_since(last_vault_sweep))
-                }),
-                next_scrubber_in: confidential_scrubber.time_until_due(loop_now),
-            });
-            if !retiring_workers.is_empty() {
-                idle_wait = idle_wait.min(Duration::from_millis(500));
-            }
-            if cfg_now.portable.show_tray_icon
-                && tray.is_none()
-                && platform.desktop.has_tray_session_bus()
-            {
-                const TRAY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
-                let retry_in = TRAY_RETRY_INTERVAL
-                    .saturating_sub(loop_now.saturating_duration_since(last_tray_retry));
-                idle_wait = idle_wait.min(retry_in);
-            }
-            if let Some(sync_in) = auto_sync_scheduler.next_due_in(
-                loop_now,
-                cfg_now.local.webdav_sync_enabled,
-                !cfg_now.local.webdav_endpoint_url.trim().is_empty(),
-            ) {
-                idle_wait = idle_wait.min(sync_in.max(DAEMON_MIN_IDLE_WAIT));
-            }
-            match event_rx.recv_timeout(idle_wait) {
-                Ok(ev) => {
-                    pending_events.push(ev);
-                    while let Ok(more) = event_rx.try_recv() {
-                        pending_events.push(more);
-                    }
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-        }
-
-        for ev in pending_events {
-            match ev {
-                DaemonEvent::PollSubsystems => {}
-                DaemonEvent::WakeupSignal(sig) => {
-                    let msg = match sig {
-                        SingleInstanceWakeup::Toggle => DaemonToWorkerMsg::TogglePanel,
-                        SingleInstanceWakeup::Wake => DaemonToWorkerMsg::ShowPanel,
-                        SingleInstanceWakeup::PasteSlot(slot) => {
-                            let cfg_now = shared_config.load();
-                            if let Err(err) =
-                                crate::host::quick_paste::execute_headless_quick_paste_slot(
-                                    &engine,
-                                    &platform,
-                                    &paste_executor,
-                                    &cfg_now,
-                                    &paths.paste_staging_dir,
-                                    slot,
-                                    None,
-                                    || {
-                                        let _ = event_tx.send(DaemonEvent::HistoryMutated);
-                                    },
-                                )
-                            {
-                                tracing::warn!(
-                                    slot,
-                                    error = %err,
-                                    "daemon CLI quick-paste slot failed"
-                                );
-                            }
-                            continue;
-                        }
-                    };
-                    let spawn_ctx = WorkerSpawnContext {
-                        platform: &platform,
-                        cli_data_dir,
-                        event_tx: &event_tx,
-                        gpu_affinity_disabled,
-                    };
-                    if dispatch_or_spawn_worker(
-                        &mut active_worker,
-                        &mut retiring_workers,
-                        &mut next_worker_id,
-                        &spawn_ctx,
-                        &msg,
-                        None,
-                    ) {
-                        auto_sync_scheduler
-                            .request_summon_pull_for_cfg(Instant::now(), &shared_config.load());
-                    }
-                }
-                DaemonEvent::HistoryMutated => {
-                    let cfg_now = shared_config.load();
-                    otp_sweep_armed = cfg_now.portable.auto_expire_otp_seconds > 0;
-                    let cur_revision = engine.snapshot_handle().load().revision;
-                    if cur_revision != last_seen_revision {
-                        last_seen_revision = cur_revision;
-                        auto_sync_scheduler
-                            .note_local_mutation(Instant::now(), cfg_now.local.webdav_sync_cadence);
-                    }
-                    if let Some(worker) = active_worker.as_mut()
-                        && !worker.exiting
-                    {
-                        let _ = worker.send(&DaemonToWorkerMsg::HistoryUpdated);
-                    } else {
-                        capsule_host.on_history_captured();
-                    }
-                }
-                DaemonEvent::QueueClipCaptured(id) => {
-                    if let Some(worker) = active_worker.as_mut()
-                        && !worker.exiting
-                    {
-                        let _ =
-                            worker.send(&DaemonToWorkerMsg::QueueClipCaptured { item_id: id.0 });
-                    }
-                }
-                DaemonEvent::HotkeyIssueReported(message) => {
-                    last_hotkey_issue = message.clone();
-                    if let Some(worker) = active_worker.as_mut()
-                        && !worker.exiting
-                    {
-                        let _ = worker.send(&DaemonToWorkerMsg::HotkeyIssue { message });
-                    }
-                }
-                DaemonEvent::WorkerExited { worker_id } => {
-                    if active_worker.as_ref().is_some_and(|w| w.id == worker_id) {
-                        let mut retry_settings_tab = None;
-                        let mut should_retry = false;
-                        if let Some(mut worker) = active_worker.take() {
-                            // Never block the daemon event loop in `child.wait()`; if the child
-                            // closed stdout while still running, move it to `retiring_workers`
-                            // for bounded non-blocking reaping.
-                            if !matches!(worker.child.try_wait(), Ok(Some(_))) {
-                                retiring_workers.push((worker.child, Instant::now()));
-                            }
-                            if should_retry_without_gpu_affinity(
-                                worker.ready,
-                                worker.used_gpu_affinity_overrides,
-                                gpu_affinity_disabled,
-                            ) {
-                                tracing::warn!(
-                                    worker_id,
-                                    "UI worker exited before Ready with GPU affinity overrides; retrying with default environment"
-                                );
-                                gpu_affinity_disabled = true;
-                                retry_settings_tab = worker.initial_settings_tab;
-                                should_retry = true;
-                            }
-                        }
-                        if should_retry {
-                            let spawn_ctx = WorkerSpawnContext {
-                                platform: &platform,
-                                cli_data_dir,
-                                event_tx: &event_tx,
-                                gpu_affinity_disabled,
-                            };
-                            active_worker = spawn_next_ui_worker(
-                                &mut next_worker_id,
-                                &spawn_ctx,
-                                retry_settings_tab,
-                            );
-                        } else {
-                            platform.window_focus.set_companion_ui_pid(None);
-                            let cfg_now = shared_config.load();
-                            capsule_host.on_worker_exited(&platform, &cfg_now, &caps);
-                            let _ = engine.shrink_memory();
-                            platform.system.trim_process_working_set();
-                        }
-                    }
-                }
-                DaemonEvent::UpdateCheckFinished { succeeded } => {
-                    update_scheduler.mark_finished(Instant::now(), succeeded);
-                }
-                DaemonEvent::AutoSyncFinished {
-                    succeeded,
-                    pulled_events,
-                    rate_limit_secs,
-                } => {
-                    let cadence = shared_config.load().local.webdav_sync_cadence;
-                    auto_sync_scheduler.mark_finished_with_backoff(
-                        Instant::now(),
-                        succeeded,
-                        rate_limit_secs,
-                        cadence,
-                    );
-                    if pulled_events > 0 {
-                        let _ = engine.reload_from_storage();
-                        last_seen_revision = engine.snapshot_handle().load().revision;
-                        if let Some(worker) = active_worker.as_mut() {
-                            let _ = worker.send(&DaemonToWorkerMsg::HistoryUpdated);
-                        }
-                    }
-                }
-                DaemonEvent::ShutdownSignal => {
-                    running = false;
-                }
-                DaemonEvent::WorkerMessage { worker_id, msg } => {
-                    let is_current = active_worker.as_ref().is_some_and(|w| w.id == worker_id);
-                    let mut dispatch_ctx = WorkerDispatchCtx {
-                        config_store: &config_store,
-                        shared_config: &shared_config,
-                        caps: &caps,
-                        paths: &paths,
-                        platform: &platform,
-                        gate: &gate,
-                        paused: &paused,
-                        engine: &engine,
-                        ocr_worker: &ocr_worker,
-                        ocr_registry: &ocr_registry,
-                        paste_executor: &paste_executor,
-                        confidential_scrubber: &confidential_scrubber,
-                        paste_queue: &paste_queue,
-                        vault_dek_cache: &mut vault_dek_cache,
-                        retention_tracker: &mut retention_tracker,
-                        otp_sweep_armed: &mut otp_sweep_armed,
-                        auto_sync_scheduler: &mut auto_sync_scheduler,
-                        hotkey_sub: &mut hotkey_sub,
-                        hotkey_push_driven: &mut hotkey_push_driven,
-                        last_hotkey_issue: &mut last_hotkey_issue,
-                        tray: &mut tray,
-                        tray_push_driven: &mut tray_push_driven,
-                        capsule_host: &mut capsule_host,
-                        active_worker: &mut active_worker,
-                        pending_startup_ready: &mut pending_startup_ready,
-                        event_tx: &event_tx,
-                        running: &mut running,
-                    };
-                    dispatch_worker_message(&mut dispatch_ctx, is_current, msg);
-                }
-            }
-        }
-
-        // Drain OS tray actions, global hotkeys, and (only when no native wakeup socket is active)
-        // fallback file wakeup signals.
-        while let Some(action) = tray.as_ref().and_then(|t| t.poll_action()) {
-            match action {
-                TrayAction::ShowOrHide => {
-                    let _ = event_tx.send(DaemonEvent::WakeupSignal(SingleInstanceWakeup::Toggle));
-                }
-                TrayAction::TogglePause => {
-                    let next = !paused.load(Ordering::Acquire);
-                    apply_daemon_paused(
-                        &platform,
-                        &gate,
-                        &paused,
-                        &tray,
-                        active_worker.as_mut(),
-                        next,
-                    );
-                    let cfg_now = shared_config.load();
-                    capsule_host.set_paused(next, &platform, &cfg_now, &caps);
-                }
-                TrayAction::IgnoreNextCopy => {
-                    gate.ignore_next_once();
-                    let armed = gate.is_ignore_next_once_armed();
-                    sync_daemon_tray_labels(&tray, paused.load(Ordering::Acquire), armed);
-                    if let Some(worker) = active_worker.as_mut() {
-                        let _ = worker.send(&DaemonToWorkerMsg::IgnoreNextCopyChanged { armed });
-                    }
-                }
-                TrayAction::OpenSettings => {
-                    let tab = Some(SettingsTab::GeneralPaste);
-                    let spawn_ctx = WorkerSpawnContext {
-                        platform: &platform,
-                        cli_data_dir,
-                        event_tx: &event_tx,
-                        gpu_affinity_disabled,
-                    };
-                    dispatch_or_spawn_worker(
-                        &mut active_worker,
-                        &mut retiring_workers,
-                        &mut next_worker_id,
-                        &spawn_ctx,
-                        &DaemonToWorkerMsg::OpenSettings { tab },
-                        tab,
-                    );
-                }
-                TrayAction::OpenMenu { .. } => {
-                    let _ = event_tx.send(DaemonEvent::WakeupSignal(SingleInstanceWakeup::Wake));
-                }
-                TrayAction::Quit => {
-                    running = false;
-                }
-            }
-        }
-
-        if tray.is_none()
-            && shared_config.load().portable.show_tray_icon
-            && last_tray_retry.elapsed() >= Duration::from_secs(5)
-            && platform.desktop.has_tray_session_bus()
-        {
-            last_tray_retry = Instant::now();
-            let labels = build_daemon_tray_labels(
-                paused.load(Ordering::Acquire),
-                gate.is_ignore_next_once_armed(),
-            );
-            if let Ok(new_tray) = platform.desktop.create_tray(&labels) {
-                tray = Some(new_tray);
-                tray_push_driven = wire_tray_wakeup(&tray, &platform, &event_tx);
-            }
-        }
-
-        while let Some(hk) = hotkey_sub.as_ref().and_then(|s| s.poll_event()) {
-            match hk {
-                HotkeyEventKind::TogglePanelPressed => {
-                    let _ = event_tx.send(DaemonEvent::WakeupSignal(SingleInstanceWakeup::Toggle));
-                }
-                HotkeyEventKind::TogglePausePressed => {
-                    let next = !paused.load(Ordering::Acquire);
-                    apply_daemon_paused(
-                        &platform,
-                        &gate,
-                        &paused,
-                        &tray,
-                        active_worker.as_mut(),
-                        next,
-                    );
-                    let cfg_now = shared_config.load();
-                    capsule_host.set_paused(next, &platform, &cfg_now, &caps);
-                }
-                HotkeyEventKind::ToggleCompactPressed => {
-                    if let Some(worker) = active_worker.as_mut()
-                        && !worker.exiting
-                    {
-                        let _ = worker.send(&DaemonToWorkerMsg::ToggleCompact);
-                    }
-                }
-                HotkeyEventKind::TogglePanelReleased => {
-                    if let Some(worker) = active_worker.as_mut()
-                        && !worker.exiting
-                    {
-                        let _ = worker.send(&DaemonToWorkerMsg::TogglePanelReleased);
-                    }
-                }
-                HotkeyEventKind::AdvancePasteQueuePressed => {
-                    if let Some(worker) = active_worker.as_mut()
-                        && !worker.exiting
-                    {
-                        let _ = worker.send(&DaemonToWorkerMsg::AdvancePasteQueue);
-                    }
-                }
-                HotkeyEventKind::QuickPasteSlot(slot) => {
-                    let cfg_now = shared_config.load();
-                    if let Err(err) = crate::host::quick_paste::execute_headless_quick_paste_slot(
-                        &engine,
-                        &platform,
-                        &paste_executor,
-                        &cfg_now,
-                        &paths.paste_staging_dir,
-                        slot,
-                        None,
-                        || {
-                            let _ = event_tx.send(DaemonEvent::HistoryMutated);
-                        },
-                    ) {
-                        tracing::warn!(
-                            slot,
-                            error = %err,
-                            "daemon global quick-paste slot failed"
-                        );
-                    }
-                }
-            }
-        }
-
-        {
-            let cfg_now = shared_config.load();
-            for action in capsule_host.poll_tick(&platform, &cfg_now, &caps) {
-                match action {
-                    CapsuleHostAction::SummonPanel => {
-                        let spawn_ctx = WorkerSpawnContext {
-                            platform: &platform,
-                            cli_data_dir,
-                            event_tx: &event_tx,
-                            gpu_affinity_disabled,
-                        };
-                        if dispatch_or_spawn_worker(
-                            &mut active_worker,
-                            &mut retiring_workers,
-                            &mut next_worker_id,
-                            &spawn_ctx,
-                            &DaemonToWorkerMsg::ShowPanel,
-                            None,
-                        ) {
-                            auto_sync_scheduler
-                                .request_summon_pull_for_cfg(Instant::now(), &shared_config.load());
-                        }
-                    }
-                    CapsuleHostAction::PersistOrigin { x, y } => {
-                        let mut window = config_store
-                            .load_window_state()
-                            .unwrap_or_else(|_| shared_config.load().window.clone());
-                        if window.remembered_capsule_origin != Some((x, y)) {
-                            window.remembered_capsule_origin = Some((x, y));
-                            let mut updated = (**shared_config.load()).clone();
-                            updated.window = window.clone();
-                            shared_config.store(Arc::new(updated));
-                            if let Err(err) = config_store.save_window_state(&window) {
-                                tracing::warn!(
-                                    error = %err,
-                                    "failed to persist dragged native capsule origin"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if should_poll_wakeup_signal_file(has_native_wakeup_listener)
-            && let Some(sig) = poll_single_instance_wakeup(&paths.data_dir)
-        {
-            let _ = event_tx.send(DaemonEvent::WakeupSignal(sig));
-        }
-
-        let _ = confidential_scrubber.poll_and_scrub_due(&platform);
-
-        let newly_written = writes_since_prune.swap(0, Ordering::AcqRel);
-        if newly_written > 0 {
-            retention_tracker.record_writes(newly_written);
-            auto_sync_scheduler.note_local_mutation(
-                Instant::now(),
-                shared_config.load().local.webdav_sync_cadence,
-            );
-        }
-
-        let now = Instant::now();
-        if vault_dek_cache.is_populated()
-            && now.saturating_duration_since(last_vault_sweep) >= VAULT_DEK_SWEEP_INTERVAL
-        {
-            last_vault_sweep = now;
-            let cfg = shared_config.load();
-            if vault_dek_cache.expire_if_due(&cfg)
-                && let Some(worker) = active_worker.as_mut()
-            {
-                let _ = worker.send(&DaemonToWorkerMsg::VaultLocked);
-            }
-        }
-        if otp_sweep_armed && now.saturating_duration_since(last_otp_sweep) >= OTP_PURGE_INTERVAL {
-            last_otp_sweep = now;
-            let otp_ttl = shared_config.load().portable.auto_expire_otp_seconds;
-            if otp_ttl > 0 {
-                let _ = engine.purge_expired_otp();
-                otp_sweep_armed = engine.has_active_otp_items().unwrap_or(true);
-            } else {
-                otp_sweep_armed = false;
-            }
-        }
-        let cfg_for_jobs = shared_config.load();
-        maybe_spawn_update_probe(
-            active_worker.is_none(),
-            &mut update_scheduler,
-            now,
-            &cfg_for_jobs,
+    {
+        let mut loop_ctx = DaemonLoopCtx {
+            paths: &paths,
             cli_data_dir,
-            &event_tx,
-            &platform,
-        );
-        maybe_spawn_auto_sync(
-            &mut auto_sync_scheduler,
-            now,
-            &cfg_for_jobs,
-            cli_data_dir,
-            &event_tx,
-            &platform,
-        );
-        maybe_prune_retention(
-            &engine,
-            &mut active_worker,
-            &mut retention_tracker,
-            now,
-            &shared_config.load(),
-            &platform,
-            &paths,
-        );
+            platform: &platform,
+            caps: &caps,
+            config_store: &config_store,
+            shared_config: &shared_config,
+            paused: &paused,
+            gate: &gate,
+            engine: &engine,
+            paste_executor: &paste_executor,
+            confidential_scrubber: &confidential_scrubber,
+            paste_queue: &paste_queue,
+            ocr_worker: &ocr_worker,
+            ocr_registry: &ocr_registry,
+            event_tx: &event_tx,
+            writes_since_prune: &writes_since_prune,
+            has_native_wakeup_listener,
+            active_worker: &mut active_worker,
+            retiring_workers: &mut retiring_workers,
+            next_worker_id: &mut next_worker_id,
+            gpu_affinity_disabled: &mut gpu_affinity_disabled,
+            capsule_host: &mut capsule_host,
+            hotkey_sub: &mut hotkey_sub,
+            hotkey_push_driven: &mut hotkey_push_driven,
+            last_hotkey_issue: &mut last_hotkey_issue,
+            tray: &mut tray,
+            tray_push_driven: &mut tray_push_driven,
+            vault_dek_cache: &mut vault_dek_cache,
+            retention_tracker: &mut retention_tracker,
+            update_scheduler: &mut update_scheduler,
+            auto_sync_scheduler: &mut auto_sync_scheduler,
+            otp_sweep_armed: &mut otp_sweep_armed,
+            last_otp_sweep: &mut last_otp_sweep,
+            last_vault_sweep: &mut last_vault_sweep,
+            last_tray_retry: &mut last_tray_retry,
+            last_seen_revision: &mut last_seen_revision,
+            running: &mut running,
+            pending_startup_ready: &mut pending_startup_ready,
+        };
+        while loop_ctx.is_running() {
+            let Some(pending_events) = loop_ctx.wait_for_events(&event_rx) else {
+                break;
+            };
+            for ev in pending_events {
+                loop_ctx.handle_event(ev);
+            }
+            loop_ctx.drain_tray_actions();
+            loop_ctx.maybe_retry_tray();
+            loop_ctx.drain_hotkey_events();
+            loop_ctx.poll_capsule_actions();
+            loop_ctx.poll_wakeup_and_scrub();
+            loop_ctx.record_writes_and_mutations();
+            loop_ctx.sweep_secrets();
+            loop_ctx.run_scheduled_jobs();
+        }
     }
 
     if let Some(mut worker) = active_worker.take() {
