@@ -518,16 +518,12 @@ impl ExternalContextPopupView {
             cx.stop_propagation();
         }
     }
-}
 
-impl Render for ExternalContextPopupView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let cfg = self.runtime.snapshot_config();
-        let ui_scale = cfg.ui_scale_factor();
-        let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
-        let (main_w, main_h) = external_context_menu_visual_size(&self.menu, ui_scale);
-        let gap_log = spx(ui_scale, CASCADING_SUBMENU_GAP);
-
+    /// Builds context-menu action dispatch and clean-submenu hover callbacks for the popup view.
+    fn build_context_popup_callbacks(
+        &self,
+        cx: &mut Context<'_, Self>,
+    ) -> (ContextActionDispatch, CleanSubmenuHoverCb) {
         let on_select = Rc::clone(&self.on_select);
         let weak_click = cx.weak_entity();
         let dispatch: ContextActionDispatch = Rc::new(move |action, win, cx| {
@@ -551,6 +547,19 @@ impl Render for ExternalContextPopupView {
                 }
             });
         });
+        (dispatch, on_clean_submenu_hover)
+    }
+}
+
+impl Render for ExternalContextPopupView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let cfg = self.runtime.snapshot_config();
+        let ui_scale = cfg.ui_scale_factor();
+        let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
+        let (main_w, main_h) = external_context_menu_visual_size(&self.menu, ui_scale);
+        let gap_log = spx(ui_scale, CASCADING_SUBMENU_GAP);
+
+        let (dispatch, on_clean_submenu_hover) = self.build_context_popup_callbacks(cx);
 
         let fixed_canvas_anchor = self
             .placement
