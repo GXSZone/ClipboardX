@@ -50,6 +50,13 @@ struct MaterializedRemoteClip {
     formats: Vec<NewFormatRecord>,
 }
 
+/// Shared identifiers for applying one remote clip envelope inside a transaction.
+struct RemoteClipApplyCtx<'a> {
+    sync_uuid: &'a str,
+    canonical_remote_hlc: &'a str,
+    now_ms: i64,
+}
+
 impl SyncOplogRepo<'_> {
     /// Applies an incoming remote [`SyncBatchEvent`] causally and idempotently without writing
     /// echo entries back into `sync_oplog`:
@@ -92,6 +99,11 @@ impl SyncOplogRepo<'_> {
                 "non-tombstone sync event {sync_uuid} missing clip envelope"
             ))
         })?;
+        let ctx = RemoteClipApplyCtx {
+            sync_uuid,
+            canonical_remote_hlc: &canonical_remote_hlc,
+            now_ms,
+        };
 
         let (applied, orphaned_blobs, committed_blobs) = {
             let mut conn = self.lock_conn()?;
@@ -123,256 +135,13 @@ impl SyncOplogRepo<'_> {
             let materialized = self.prepare_remote_clip_formats(clip)?;
 
             if let Some(existing) = target {
-                let mut stale_blobs = BTreeSet::new();
-                let mut old_pin = existing.pin_order;
-                if existing.content_hash != clip.content_hash
-                    && let Some(conflict) = find_local_item_by_hash_tx(&tx, &clip.content_hash)?
-                    && conflict.id != existing.id
-                {
-                    if let Some(removed) = conflict.pin_order {
-                        shift_pin_neighbors(&tx, Some(removed), None)?;
-                        old_pin = old_pin.map(|slot| slot - i64::from(slot > removed));
-                    }
-                    for h in tombstone_item_silent_tx(
-                        &tx,
-                        conflict.id,
-                        &conflict.sync_uuid,
-                        &canonical_remote_hlc,
-                        now_ms,
-                    )? {
-                        stale_blobs.insert(h);
-                    }
-                    let placeholder_hash =
-                        format!("tombstone:{}:{}", conflict.id, conflict.sync_uuid);
-                    tx.execute(
-                        "UPDATE clip_items SET content_hash = ?1 WHERE id = ?2",
-                        params![placeholder_hash, conflict.id],
-                    )
-                    .map_err(|err| {
-                        StorageError::database(format!(
-                            "relabel superseded conflict content_hash: {err}"
-                        ))
-                    })?;
-                    if !conflict.sync_uuid.is_empty() && conflict.sync_uuid != sync_uuid {
-                        let supersede_hlc = self.next_hlc_sortable(now_ms);
-                        let payload = json!({
-                            "reason": "superseded_by_hash_conflict",
-                            "winner_uuid": sync_uuid,
-                        })
-                        .to_string();
-                        append_sync_oplog_tx(
-                            &tx,
-                            &conflict.sync_uuid,
-                            SyncOpKind::Tombstone,
-                            &supersede_hlc,
-                            &payload,
-                            now_ms,
-                        )?;
-                    }
-                }
-
-                let superseded_uuid = (!existing.sync_uuid.is_empty()
-                    && existing.sync_uuid != sync_uuid)
-                    .then(|| existing.sync_uuid.clone());
-
-                let group_id = resolve_or_create_group_tx(&tx, clip.group_name.as_deref(), now_ms)?;
-                let next_pin = shift_pin_neighbors(&tx, old_pin, clip.pin_order)?;
-                let was_tombstone = existing.lifecycle == ClipLifecycleState::Tombstone;
-                let content_changed = was_tombstone || existing.content_hash != clip.content_hash;
-
-                if content_changed {
-                    for h in collect_item_format_blob_hashes_tx(&tx, existing.id)? {
-                        stale_blobs.insert(h);
-                    }
-                    let effective_remote_meta = crate::history_sync_export::reconcile_meta_json_otp(
-                        &sanitize_meta_json_for_sync(&clip.meta_json),
-                        clip.derived_text
-                            .as_deref()
-                            .or(Some(clip.search_text.as_str())),
-                    );
-                    tx.execute(
-                        "UPDATE clip_items
-                         SET sync_uuid = ?1,
-                             content_hash = ?2,
-                             kind = ?3,
-                             detected_subtype = ?4,
-                             detected_lang = ?5,
-                             preview_text = ?6,
-                             search_text = ?7,
-                             pinyin_index = ?8,
-                             ocr_text = ?9,
-                             alias = ?10,
-                             derived_text = ?11,
-                             thumb_ref = ?12,
-                             meta_json = ?13,
-                             is_pinned = ?14,
-                             pin_order = ?15,
-                             group_id = ?16,
-                             byte_size = ?17,
-                             created_at = ?18,
-                             updated_at = ?19,
-                             lifecycle_state = 'active',
-                             deleted_at = NULL,
-                             hlc_clock = ?20
-                         WHERE id = ?21",
-                        params![
-                            sync_uuid,
-                            clip.content_hash,
-                            clip.kind.as_str(),
-                            clip.subtype.as_str(),
-                            clip.detected_lang,
-                            clip.preview_text,
-                            clip.search_text,
-                            clip.pinyin_index,
-                            clip.ocr_text,
-                            clip.alias,
-                            clip.derived_text,
-                            materialized.thumb_ref,
-                            effective_remote_meta,
-                            i64::from(clip.is_favorite),
-                            next_pin,
-                            group_id,
-                            materialized.byte_size as i64,
-                            clip.created_at,
-                            clip.updated_at,
-                            canonical_remote_hlc,
-                            existing.id,
-                        ],
-                    )
-                    .map_err(|err| {
-                        StorageError::database(format!("update remote content row: {err}"))
-                    })?;
-                    replace_item_formats_tx(&tx, existing.id, &materialized.formats)?;
-                } else {
-                    let merged_ocr = if clip.ocr_text.is_empty() {
-                        existing.ocr_text.as_str()
-                    } else {
-                        clip.ocr_text.as_str()
-                    };
-                    let merged_meta = crate::history_sync_export::reconcile_meta_json_otp(
-                        &existing.meta_json,
-                        clip.derived_text
-                            .as_deref()
-                            .or(Some(clip.search_text.as_str())),
-                    );
-                    tx.execute(
-                        "UPDATE clip_items
-                         SET sync_uuid = ?1,
-                             ocr_text = ?2,
-                             alias = ?3,
-                             derived_text = ?4,
-                             meta_json = ?5,
-                             is_pinned = ?6,
-                             pin_order = ?7,
-                             group_id = ?8,
-                             updated_at = ?9,
-                             lifecycle_state = 'active',
-                             deleted_at = NULL,
-                             hlc_clock = ?10
-                         WHERE id = ?11",
-                        params![
-                            sync_uuid,
-                            merged_ocr,
-                            clip.alias,
-                            clip.derived_text,
-                            merged_meta,
-                            i64::from(clip.is_favorite),
-                            next_pin,
-                            group_id,
-                            clip.updated_at,
-                            canonical_remote_hlc,
-                            existing.id,
-                        ],
-                    )
-                    .map_err(|err| {
-                        StorageError::database(format!("update remote metadata row: {err}"))
-                    })?;
-                    merge_missing_item_formats_tx(&tx, existing.id, &materialized.formats)?;
-                }
-
-                replace_item_tags_silent_tx(&tx, existing.id, &clip.tags, now_ms)?;
-
-                if let Some(old_uuid) = superseded_uuid {
-                    // Broadcast a tombstone for the superseded duplicate UUID so third peers
-                    // never resurrect a later-deleted item through the retired UUID.
-                    let supersede_hlc = self.next_hlc_sortable(now_ms);
-                    let payload = json!({
-                        "reason": "superseded_by_hash_merge",
-                        "winner_uuid": sync_uuid,
-                    })
-                    .to_string();
-                    append_sync_oplog_tx(
-                        &tx,
-                        &old_uuid,
-                        SyncOpKind::Tombstone,
-                        &supersede_hlc,
-                        &payload,
-                        now_ms,
-                    )?;
-                }
-
-                tx.commit().map_err(|err| {
-                    StorageError::database(format!("commit remote update tx: {err}"))
-                })?;
-                let committed = collect_materialized_blob_hashes(&materialized);
-                (true, stale_blobs, committed)
+                let (stale_blobs, committed_blobs) =
+                    self.apply_remote_clip_update_tx(tx, existing, clip, &materialized, &ctx)?;
+                (true, stale_blobs, committed_blobs)
             } else {
-                let group_id = resolve_or_create_group_tx(&tx, clip.group_name.as_deref(), now_ms)?;
-                tx.execute(
-                    "INSERT INTO clip_items (
-                        content_hash, kind, detected_subtype, detected_lang,
-                        preview_text, search_text, pinyin_index, ocr_text, alias,
-                        derived_text, thumb_ref, meta_json,
-                        source_app_name, source_app_id, is_pinned, pin_order, group_id,
-                        use_count, byte_size, created_at, updated_at,
-                        sync_uuid, lifecycle_state, hlc_clock
-                    ) VALUES (
-                        ?1, ?2, ?3, ?4,
-                        ?5, ?6, ?7, ?8, ?9,
-                        ?10, ?11, ?12,
-                        NULL, NULL, ?13, ?14, ?15,
-                        1, ?16, ?17, ?18,
-                        ?19, 'active', ?20
-                    )",
-                    params![
-                        clip.content_hash,
-                        clip.kind.as_str(),
-                        clip.subtype.as_str(),
-                        clip.detected_lang,
-                        clip.preview_text,
-                        clip.search_text,
-                        clip.pinyin_index,
-                        clip.ocr_text,
-                        clip.alias,
-                        clip.derived_text,
-                        materialized.thumb_ref,
-                        crate::history_sync_export::reconcile_meta_json_otp(
-                            &sanitize_meta_json_for_sync(&clip.meta_json),
-                            clip.derived_text
-                                .as_deref()
-                                .or(Some(clip.search_text.as_str())),
-                        ),
-                        i64::from(clip.is_favorite),
-                        shift_pin_neighbors(&tx, None, clip.pin_order)?,
-                        group_id,
-                        materialized.byte_size as i64,
-                        clip.created_at,
-                        clip.updated_at,
-                        sync_uuid,
-                        canonical_remote_hlc,
-                    ],
-                )
-                .map_err(|err| StorageError::database(format!("insert remote clip row: {err}")))?;
-
-                let item_id = tx.last_insert_rowid();
-                replace_item_formats_tx(&tx, item_id, &materialized.formats)?;
-                replace_item_tags_silent_tx(&tx, item_id, &clip.tags, now_ms)?;
-
-                tx.commit().map_err(|err| {
-                    StorageError::database(format!("commit remote insert tx: {err}"))
-                })?;
-                let committed = collect_materialized_blob_hashes(&materialized);
-                (true, BTreeSet::new(), committed)
+                let committed_blobs =
+                    self.apply_remote_clip_insert_tx(tx, clip, &materialized, &ctx)?;
+                (true, BTreeSet::new(), committed_blobs)
             }
         };
 
@@ -386,6 +155,290 @@ impl SyncOplogRepo<'_> {
             self.gc_blob_if_unreferenced(&hash)?;
         }
         Ok(applied)
+    }
+
+    /// Applies a remote clip event onto an existing local row inside `tx`, superseding any
+    /// conflicting local hash row and committing the transaction before returning stale blobs.
+    fn apply_remote_clip_update_tx(
+        &self,
+        tx: Transaction<'_>,
+        existing: LocalMatchRow,
+        clip: &SyncClipEnvelope,
+        materialized: &MaterializedRemoteClip,
+        ctx: &RemoteClipApplyCtx<'_>,
+    ) -> Result<(BTreeSet<String>, Vec<String>), StorageError> {
+        let mut stale_blobs = BTreeSet::new();
+        let mut old_pin = existing.pin_order;
+        self.resolve_remote_hash_conflict_tx(
+            &tx,
+            &existing,
+            clip,
+            ctx,
+            &mut old_pin,
+            &mut stale_blobs,
+        )?;
+
+        let superseded_uuid = (!existing.sync_uuid.is_empty()
+            && existing.sync_uuid != ctx.sync_uuid)
+            .then(|| existing.sync_uuid.clone());
+
+        let group_id = resolve_or_create_group_tx(&tx, clip.group_name.as_deref(), ctx.now_ms)?;
+        let next_pin = shift_pin_neighbors(&tx, old_pin, clip.pin_order)?;
+        let was_tombstone = existing.lifecycle == ClipLifecycleState::Tombstone;
+        let content_changed = was_tombstone || existing.content_hash != clip.content_hash;
+
+        if content_changed {
+            for h in collect_item_format_blob_hashes_tx(&tx, existing.id)? {
+                stale_blobs.insert(h);
+            }
+            let effective_remote_meta = crate::history_sync_export::reconcile_meta_json_otp(
+                &sanitize_meta_json_for_sync(&clip.meta_json),
+                clip.derived_text
+                    .as_deref()
+                    .or(Some(clip.search_text.as_str())),
+            );
+            tx.execute(
+                "UPDATE clip_items
+                 SET sync_uuid = ?1,
+                     content_hash = ?2,
+                     kind = ?3,
+                     detected_subtype = ?4,
+                     detected_lang = ?5,
+                     preview_text = ?6,
+                     search_text = ?7,
+                     pinyin_index = ?8,
+                     ocr_text = ?9,
+                     alias = ?10,
+                     derived_text = ?11,
+                     thumb_ref = ?12,
+                     meta_json = ?13,
+                     is_pinned = ?14,
+                     pin_order = ?15,
+                     group_id = ?16,
+                     byte_size = ?17,
+                     created_at = ?18,
+                     updated_at = ?19,
+                     lifecycle_state = 'active',
+                     deleted_at = NULL,
+                     hlc_clock = ?20
+                 WHERE id = ?21",
+                params![
+                    ctx.sync_uuid,
+                    clip.content_hash,
+                    clip.kind.as_str(),
+                    clip.subtype.as_str(),
+                    clip.detected_lang,
+                    clip.preview_text,
+                    clip.search_text,
+                    clip.pinyin_index,
+                    clip.ocr_text,
+                    clip.alias,
+                    clip.derived_text,
+                    materialized.thumb_ref,
+                    effective_remote_meta,
+                    i64::from(clip.is_favorite),
+                    next_pin,
+                    group_id,
+                    materialized.byte_size as i64,
+                    clip.created_at,
+                    clip.updated_at,
+                    ctx.canonical_remote_hlc,
+                    existing.id,
+                ],
+            )
+            .map_err(|err| StorageError::database(format!("update remote content row: {err}")))?;
+            replace_item_formats_tx(&tx, existing.id, &materialized.formats)?;
+        } else {
+            let merged_ocr = if clip.ocr_text.is_empty() {
+                existing.ocr_text.as_str()
+            } else {
+                clip.ocr_text.as_str()
+            };
+            let merged_meta = crate::history_sync_export::reconcile_meta_json_otp(
+                &existing.meta_json,
+                clip.derived_text
+                    .as_deref()
+                    .or(Some(clip.search_text.as_str())),
+            );
+            tx.execute(
+                "UPDATE clip_items
+                 SET sync_uuid = ?1,
+                     ocr_text = ?2,
+                     alias = ?3,
+                     derived_text = ?4,
+                     meta_json = ?5,
+                     is_pinned = ?6,
+                     pin_order = ?7,
+                     group_id = ?8,
+                     updated_at = ?9,
+                     lifecycle_state = 'active',
+                     deleted_at = NULL,
+                     hlc_clock = ?10
+                 WHERE id = ?11",
+                params![
+                    ctx.sync_uuid,
+                    merged_ocr,
+                    clip.alias,
+                    clip.derived_text,
+                    merged_meta,
+                    i64::from(clip.is_favorite),
+                    next_pin,
+                    group_id,
+                    clip.updated_at,
+                    ctx.canonical_remote_hlc,
+                    existing.id,
+                ],
+            )
+            .map_err(|err| StorageError::database(format!("update remote metadata row: {err}")))?;
+            merge_missing_item_formats_tx(&tx, existing.id, &materialized.formats)?;
+        }
+
+        replace_item_tags_silent_tx(&tx, existing.id, &clip.tags, ctx.now_ms)?;
+
+        if let Some(old_uuid) = superseded_uuid {
+            // Broadcast a tombstone for the superseded duplicate UUID so third peers
+            // never resurrect a later-deleted item through the retired UUID.
+            let supersede_hlc = self.next_hlc_sortable(ctx.now_ms);
+            let payload = json!({
+                "reason": "superseded_by_hash_merge",
+                "winner_uuid": ctx.sync_uuid,
+            })
+            .to_string();
+            append_sync_oplog_tx(
+                &tx,
+                &old_uuid,
+                SyncOpKind::Tombstone,
+                &supersede_hlc,
+                &payload,
+                ctx.now_ms,
+            )?;
+        }
+
+        tx.commit()
+            .map_err(|err| StorageError::database(format!("commit remote update tx: {err}")))?;
+        let committed = collect_materialized_blob_hashes(materialized);
+        Ok((stale_blobs, committed))
+    }
+
+    /// Summarily tombstones a conflicting local row with a different sync UUID that owns the
+    /// same content hash as the incoming remote clip.
+    fn resolve_remote_hash_conflict_tx(
+        &self,
+        tx: &Transaction<'_>,
+        existing: &LocalMatchRow,
+        clip: &SyncClipEnvelope,
+        ctx: &RemoteClipApplyCtx<'_>,
+        old_pin: &mut Option<i64>,
+        stale_blobs: &mut BTreeSet<String>,
+    ) -> Result<(), StorageError> {
+        if existing.content_hash != clip.content_hash
+            && let Some(conflict) = find_local_item_by_hash_tx(tx, &clip.content_hash)?
+            && conflict.id != existing.id
+        {
+            if let Some(removed) = conflict.pin_order {
+                shift_pin_neighbors(tx, Some(removed), None)?;
+                let current = *old_pin;
+                *old_pin = current.map(|slot| slot - i64::from(slot > removed));
+            }
+            for h in tombstone_item_silent_tx(
+                tx,
+                conflict.id,
+                &conflict.sync_uuid,
+                ctx.canonical_remote_hlc,
+                ctx.now_ms,
+            )? {
+                stale_blobs.insert(h);
+            }
+            let placeholder_hash = format!("tombstone:{}:{}", conflict.id, conflict.sync_uuid);
+            tx.execute(
+                "UPDATE clip_items SET content_hash = ?1 WHERE id = ?2",
+                params![placeholder_hash, conflict.id],
+            )
+            .map_err(|err| {
+                StorageError::database(format!("relabel superseded conflict content_hash: {err}"))
+            })?;
+            if !conflict.sync_uuid.is_empty() && conflict.sync_uuid != ctx.sync_uuid {
+                let supersede_hlc = self.next_hlc_sortable(ctx.now_ms);
+                let payload = json!({
+                    "reason": "superseded_by_hash_conflict",
+                    "winner_uuid": ctx.sync_uuid,
+                })
+                .to_string();
+                append_sync_oplog_tx(
+                    tx,
+                    &conflict.sync_uuid,
+                    SyncOpKind::Tombstone,
+                    &supersede_hlc,
+                    &payload,
+                    ctx.now_ms,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Inserts a brand-new remote clip row (with formats and tags) inside `tx` and commits it.
+    fn apply_remote_clip_insert_tx(
+        &self,
+        tx: Transaction<'_>,
+        clip: &SyncClipEnvelope,
+        materialized: &MaterializedRemoteClip,
+        ctx: &RemoteClipApplyCtx<'_>,
+    ) -> Result<Vec<String>, StorageError> {
+        let group_id = resolve_or_create_group_tx(&tx, clip.group_name.as_deref(), ctx.now_ms)?;
+        tx.execute(
+            "INSERT INTO clip_items (
+                content_hash, kind, detected_subtype, detected_lang,
+                preview_text, search_text, pinyin_index, ocr_text, alias,
+                derived_text, thumb_ref, meta_json,
+                source_app_name, source_app_id, is_pinned, pin_order, group_id,
+                use_count, byte_size, created_at, updated_at,
+                sync_uuid, lifecycle_state, hlc_clock
+            ) VALUES (
+                ?1, ?2, ?3, ?4,
+                ?5, ?6, ?7, ?8, ?9,
+                ?10, ?11, ?12,
+                NULL, NULL, ?13, ?14, ?15,
+                1, ?16, ?17, ?18,
+                ?19, 'active', ?20
+            )",
+            params![
+                clip.content_hash,
+                clip.kind.as_str(),
+                clip.subtype.as_str(),
+                clip.detected_lang,
+                clip.preview_text,
+                clip.search_text,
+                clip.pinyin_index,
+                clip.ocr_text,
+                clip.alias,
+                clip.derived_text,
+                materialized.thumb_ref,
+                crate::history_sync_export::reconcile_meta_json_otp(
+                    &sanitize_meta_json_for_sync(&clip.meta_json),
+                    clip.derived_text
+                        .as_deref()
+                        .or(Some(clip.search_text.as_str())),
+                ),
+                i64::from(clip.is_favorite),
+                shift_pin_neighbors(&tx, None, clip.pin_order)?,
+                group_id,
+                materialized.byte_size as i64,
+                clip.created_at,
+                clip.updated_at,
+                ctx.sync_uuid,
+                ctx.canonical_remote_hlc,
+            ],
+        )
+        .map_err(|err| StorageError::database(format!("insert remote clip row: {err}")))?;
+
+        let item_id = tx.last_insert_rowid();
+        replace_item_formats_tx(&tx, item_id, &materialized.formats)?;
+        replace_item_tags_silent_tx(&tx, item_id, &clip.tags, ctx.now_ms)?;
+
+        tx.commit()
+            .map_err(|err| StorageError::database(format!("commit remote insert tx: {err}")))?;
+        Ok(collect_materialized_blob_hashes(materialized))
     }
 
     fn apply_remote_tombstone(
