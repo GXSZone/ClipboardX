@@ -677,13 +677,55 @@ impl PinStickerView {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let is_zh = current_locale().to_ascii_lowercase().starts_with("zh");
         let summary = &self.payload.item.summary;
         let is_code_like = matches!(
             summary.subtype,
             SmartSubtype::Code | SmartSubtype::Json | SmartSubtype::Jwt
         );
         let is_mono_subtype = is_code_like || summary.subtype == SmartSubtype::Url;
+
+        let header = self.render_note_sticker_header(w, palette, cx);
+        let (font_px, line_px) = compute_note_typography(self.scale);
+        let well = self.render_note_sticker_well(
+            is_code_like,
+            is_mono_subtype,
+            (font_px, line_px),
+            palette,
+            cx,
+        );
+
+        div()
+            .id("pin-note-body")
+            .w(px(w))
+            .h(px(h))
+            .rounded(px(PIN_CARD_RADIUS))
+            .overflow_hidden()
+            .bg(palette.bg_window)
+            .pt(px(PIN_NOTE_CARD_PAD_TOP))
+            .px(px(PIN_NOTE_CARD_PAD_X))
+            .pb(px(PIN_NOTE_CARD_PAD_BOTTOM))
+            .flex()
+            .flex_col()
+            .gap(px(PIN_NOTE_GAP))
+            .child(header)
+            .child(well)
+            .child(self.render_footer_toolbar("pin-note", false, palette, cx))
+            .into_any_element()
+    }
+
+    /// Renders the note sticker header badge and copy/close action buttons.
+    fn render_note_sticker_header(
+        &self,
+        w: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let is_zh = current_locale().to_ascii_lowercase().starts_with("zh");
+        let summary = &self.payload.item.summary;
+        let is_code_like = matches!(
+            summary.subtype,
+            SmartSubtype::Code | SmartSubtype::Json | SmartSubtype::Jwt
+        );
 
         let default_badge = if !summary.alias.trim().is_empty() {
             summary.alias.trim().to_owned()
@@ -721,7 +763,6 @@ impl PinStickerView {
             (default_badge, palette.accent_blue_soft, palette.accent_blue)
         };
 
-        let (font_px, line_px) = compute_note_typography(self.scale);
         let has_selection = selected_textarea_snippet(&self.note_textarea, cx).is_some();
         let copy_text = if has_selection {
             t!("pin.copy_selected")
@@ -773,7 +814,7 @@ impl PinStickerView {
                 cx.listener(|this, _, win, cx| this.close_self(win, cx)),
             ));
 
-        let header = div()
+        div()
             .w_full()
             .h(px(PIN_NOTE_HEADER_H))
             .flex_shrink_0()
@@ -782,15 +823,28 @@ impl PinStickerView {
             .justify_between()
             .gap(px(6.0))
             .child(badge_el)
-            .child(actions);
+            .child(actions)
+            .into_any_element()
+    }
 
+    /// Renders the scrollable note body well: file list, highlighted code, or selectable text.
+    fn render_note_sticker_well(
+        &self,
+        is_code_like: bool,
+        is_mono_subtype: bool,
+        font_metrics: (f32, f32),
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let summary = &self.payload.item.summary;
+        let (font_px, line_px) = font_metrics;
         let show_highlighted_code = summary.kind != ClipKind::Files
             && is_code_like
             && !self.code_selecting
             && !self.payload.prepared.code_visible.is_empty()
             && !self.payload.prepared.code_tokens.is_empty();
 
-        let well: AnyElement = if summary.kind == ClipKind::Files {
+        if summary.kind == ClipKind::Files {
             let entries =
                 self.payload
                     .prepared
@@ -905,25 +959,7 @@ impl PinStickerView {
                 .overflow_hidden()
                 .child(body_el)
                 .into_any_element()
-        };
-
-        div()
-            .id("pin-note-body")
-            .w(px(w))
-            .h(px(h))
-            .rounded(px(PIN_CARD_RADIUS))
-            .overflow_hidden()
-            .bg(palette.bg_window)
-            .pt(px(PIN_NOTE_CARD_PAD_TOP))
-            .px(px(PIN_NOTE_CARD_PAD_X))
-            .pb(px(PIN_NOTE_CARD_PAD_BOTTOM))
-            .flex()
-            .flex_col()
-            .gap(px(PIN_NOTE_GAP))
-            .child(header)
-            .child(well)
-            .child(self.render_footer_toolbar("pin-note", false, palette, cx))
-            .into_any_element()
+        }
     }
 }
 
