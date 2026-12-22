@@ -37,6 +37,17 @@ pub(super) struct HoverPreviewRenderParams<'a> {
     pub(super) palette: &'a ThemePalette,
 }
 
+/// Display strings and badge metadata for the structured hover preview card header row.
+struct HoverStructuredHeaderInfo {
+    kind_label: String,
+    dot_color: Hsla,
+    source: String,
+    metric: String,
+    time_str: String,
+    has_alias: bool,
+    alias_trimmed: String,
+}
+
 impl HoverPreviewPopupView {
     pub(super) fn render_card_interior(
         &mut self,
@@ -152,69 +163,9 @@ impl HoverPreviewPopupView {
         let has_alias = !alias_trimmed.is_empty();
         let time_str = format_relative_time(summary.updated_at_ms);
 
-        let (kind_label, dot_color) = match summary.kind {
-            ClipKind::Image => (t!("filter.image").into_owned(), palette.accent_purple),
-            ClipKind::Files => (t!("filter.files").into_owned(), palette.text_secondary),
-            ClipKind::Text | ClipKind::RichText => match summary.subtype {
-                SmartSubtype::Color => (t!("filter.color").into_owned(), palette.accent_blue),
-                SmartSubtype::Url => ("URL".to_owned(), palette.accent_blue),
-                SmartSubtype::Jwt => ("JWT".to_owned(), palette.accent_amber),
-                SmartSubtype::Json => ("JSON".to_owned(), palette.accent_green),
-                SmartSubtype::Code => (
-                    summary
-                        .detected_lang
-                        .as_deref()
-                        .unwrap_or("CODE")
-                        .to_uppercase(),
-                    palette.accent_purple,
-                ),
-                SmartSubtype::Timestamp => ("TIMESTAMP".to_owned(), palette.accent_amber),
-                SmartSubtype::Base64 => ("BASE64".to_owned(), palette.accent_purple),
-                SmartSubtype::Plain => {
-                    if summary.kind == ClipKind::RichText {
-                        ("RTF".to_owned(), palette.accent_blue)
-                    } else {
-                        (t!("filter.text").into_owned(), palette.accent_blue)
-                    }
-                }
-            },
-        };
-
+        let (kind_label, dot_color) = Self::hover_clip_kind_label(item, palette);
         let is_zh = current_locale().to_ascii_lowercase().starts_with("zh");
-        let metric = match summary.kind {
-            ClipKind::Image => {
-                let (w, h) = image_orig_dims;
-                if w > 0 && h > 0 {
-                    format!("{w}×{h}")
-                } else {
-                    format_bytes(summary.byte_size)
-                }
-            }
-            ClipKind::Files => {
-                if is_zh {
-                    format!("{} 项", prep.file_entries.len())
-                } else {
-                    format!("{} items", prep.file_entries.len())
-                }
-            }
-            ClipKind::Text | ClipKind::RichText => match summary.subtype {
-                SmartSubtype::Color => String::new(),
-                SmartSubtype::Json | SmartSubtype::Code => {
-                    if is_zh {
-                        format!("{} 行 · {} ch", prep.code_total_lines, prep.char_count)
-                    } else {
-                        format!("{} ln · {} ch", prep.code_total_lines, prep.char_count)
-                    }
-                }
-                _ => {
-                    if is_zh {
-                        format!("{} 行 · {} ch", prep.line_count, prep.char_count)
-                    } else {
-                        format!("{} ln · {} ch", prep.line_count, prep.char_count)
-                    }
-                }
-            },
-        };
+        let metric = Self::hover_clip_metric(item, prep, image_orig_dims, is_zh);
 
         let ui_s = self.effective_ui_scale();
         let zoom_pill = self.render_zoom_reset_pill(ui_s, palette, cx);
@@ -230,35 +181,7 @@ impl HoverPreviewPopupView {
             },
             cx,
         );
-        let hover_semantic_badge: Option<(String, String, Hsla, Hsla)> =
-            if let Some(cron) = prep.semantic.cron.as_ref() {
-                Some((
-                    t!("preview.semantic_cron").into_owned(),
-                    if is_zh {
-                        cron.zh_cn.clone()
-                    } else {
-                        cron.en_us.clone()
-                    },
-                    palette.accent_blue_soft,
-                    palette.accent_blue,
-                ))
-            } else if let Some(sens) = prep.semantic.sensitive.as_ref() {
-                Some((
-                    t!("preview.semantic_sensitive_badge").into_owned(),
-                    sens.label.clone(),
-                    palette.accent_amber_soft,
-                    palette.accent_amber,
-                ))
-            } else {
-                prep.semantic.otp_code.as_ref().map(|otp| {
-                    (
-                        t!("preview.semantic_otp_badge").into_owned(),
-                        otp.clone(),
-                        palette.accent_amber_soft,
-                        palette.accent_amber,
-                    )
-                })
-            };
+        let hover_semantic_badge = Self::hover_semantic_badge(prep, is_zh, palette);
 
         let mask_sensitive = self
             .runtime
@@ -272,6 +195,24 @@ impl HoverPreviewPopupView {
             .flatten()
             .map(str::to_owned);
 
+        let header_info = HoverStructuredHeaderInfo {
+            kind_label,
+            dot_color,
+            source: source.to_owned(),
+            metric,
+            time_str,
+            has_alias,
+            alias_trimmed: alias_trimmed.to_owned(),
+        };
+        let header_row = self.render_structured_header_row(
+            ui_s,
+            palette,
+            &header_info,
+            zoom_pill,
+            header_action,
+            cx,
+        );
+
         div()
             .size_full()
             .rounded(px(self.spec.geometry.card_radius))
@@ -284,79 +225,7 @@ impl HoverPreviewPopupView {
             .flex_col()
             .gap(px(spx(ui_s, 8.0)))
             .overflow_hidden()
-            .child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(spx(ui_s, 6.0)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                            if ev.click_count >= 2 {
-                                cx.stop_propagation();
-                                this.reset_zoom(window, cx);
-                            }
-                        }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(spx(ui_s, 5.0)))
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .size(px(spx(ui_s, 6.5)))
-                                    .rounded(px(999.0))
-                                    .flex_shrink_0()
-                                    .bg(dot_color),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(spx(ui_s, 11.0)))
-                                    .line_height(px(spx(ui_s, 14.0)))
-                                    .font_weight(if has_alias {
-                                        ui_weight_bold()
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(palette.text_primary)
-                                    .truncate()
-                                    .child(if has_alias {
-                                        alias_trimmed.to_owned()
-                                    } else {
-                                        kind_label
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(spx(ui_s, 10.0)))
-                                    .line_height(px(spx(ui_s, 13.0)))
-                                    .text_color(palette.text_muted)
-                                    .truncate()
-                                    .child(if metric.is_empty() {
-                                        format!("· {source} · {time_str}")
-                                    } else {
-                                        format!("· {source} · {metric}")
-                                    }),
-                            ),
-                    )
-                    .when(zoom_pill.is_some() || header_action.is_some(), |el| {
-                        el.child(
-                            div()
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(spx(ui_s, 4.0)))
-                                .when_some(zoom_pill, |d, pill| d.child(pill))
-                                .when_some(header_action, |d, chip| d.child(chip)),
-                        )
-                    }),
-            )
+            .child(header_row)
             .when_some(hover_source_title, |el, title| {
                 el.child(
                     div()
@@ -441,6 +310,202 @@ impl HoverPreviewPopupView {
                     .overflow_hidden()
                     .child(body),
             )
+            .into_any_element()
+    }
+
+    /// Dispatches the kind badge text and indicator dot color for a structured hover card.
+    fn hover_clip_kind_label(item: &ClipItem, palette: &ThemePalette) -> (String, Hsla) {
+        let summary = &item.summary;
+        match summary.kind {
+            ClipKind::Image => (t!("filter.image").into_owned(), palette.accent_purple),
+            ClipKind::Files => (t!("filter.files").into_owned(), palette.text_secondary),
+            ClipKind::Text | ClipKind::RichText => match summary.subtype {
+                SmartSubtype::Color => (t!("filter.color").into_owned(), palette.accent_blue),
+                SmartSubtype::Url => ("URL".to_owned(), palette.accent_blue),
+                SmartSubtype::Jwt => ("JWT".to_owned(), palette.accent_amber),
+                SmartSubtype::Json => ("JSON".to_owned(), palette.accent_green),
+                SmartSubtype::Code => (
+                    summary
+                        .detected_lang
+                        .as_deref()
+                        .unwrap_or("CODE")
+                        .to_uppercase(),
+                    palette.accent_purple,
+                ),
+                SmartSubtype::Timestamp => ("TIMESTAMP".to_owned(), palette.accent_amber),
+                SmartSubtype::Base64 => ("BASE64".to_owned(), palette.accent_purple),
+                SmartSubtype::Plain => {
+                    if summary.kind == ClipKind::RichText {
+                        ("RTF".to_owned(), palette.accent_blue)
+                    } else {
+                        (t!("filter.text").into_owned(), palette.accent_blue)
+                    }
+                }
+            },
+        }
+    }
+
+    /// Formats the per-kind metric label (`WxH`, item count, or line/char stats) for the header.
+    fn hover_clip_metric(
+        item: &ClipItem,
+        prep: &PreparedPreview,
+        image_orig_dims: (u32, u32),
+        is_zh: bool,
+    ) -> String {
+        let summary = &item.summary;
+        match summary.kind {
+            ClipKind::Image => {
+                let (w, h) = image_orig_dims;
+                if w > 0 && h > 0 {
+                    format!("{w}×{h}")
+                } else {
+                    format_bytes(summary.byte_size)
+                }
+            }
+            ClipKind::Files => {
+                if is_zh {
+                    format!("{} 项", prep.file_entries.len())
+                } else {
+                    format!("{} items", prep.file_entries.len())
+                }
+            }
+            ClipKind::Text | ClipKind::RichText => match summary.subtype {
+                SmartSubtype::Color => String::new(),
+                SmartSubtype::Json | SmartSubtype::Code => {
+                    if is_zh {
+                        format!("{} 行 · {} ch", prep.code_total_lines, prep.char_count)
+                    } else {
+                        format!("{} ln · {} ch", prep.code_total_lines, prep.char_count)
+                    }
+                }
+                _ => {
+                    if is_zh {
+                        format!("{} 行 · {} ch", prep.line_count, prep.char_count)
+                    } else {
+                        format!("{} ln · {} ch", prep.line_count, prep.char_count)
+                    }
+                }
+            },
+        }
+    }
+
+    /// Picks the highest-priority hover semantic badge (cron, sensitive, or OTP) if present.
+    fn hover_semantic_badge(
+        prep: &PreparedPreview,
+        is_zh: bool,
+        palette: &ThemePalette,
+    ) -> Option<(String, String, Hsla, Hsla)> {
+        if let Some(cron) = prep.semantic.cron.as_ref() {
+            Some((
+                t!("preview.semantic_cron").into_owned(),
+                if is_zh {
+                    cron.zh_cn.clone()
+                } else {
+                    cron.en_us.clone()
+                },
+                palette.accent_blue_soft,
+                palette.accent_blue,
+            ))
+        } else if let Some(sens) = prep.semantic.sensitive.as_ref() {
+            Some((
+                t!("preview.semantic_sensitive_badge").into_owned(),
+                sens.label.clone(),
+                palette.accent_amber_soft,
+                palette.accent_amber,
+            ))
+        } else {
+            prep.semantic.otp_code.as_ref().map(|otp| {
+                (
+                    t!("preview.semantic_otp_badge").into_owned(),
+                    otp.clone(),
+                    palette.accent_amber_soft,
+                    palette.accent_amber,
+                )
+            })
+        }
+    }
+
+    /// Renders the top header row with kind dot, alias/kind title, source/metric meta, and chips.
+    fn render_structured_header_row(
+        &self,
+        ui_s: f32,
+        palette: &ThemePalette,
+        info: &HoverStructuredHeaderInfo,
+        zoom_pill: Option<AnyElement>,
+        header_action: Option<AnyElement>,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(spx(ui_s, 6.0)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    if ev.click_count >= 2 {
+                        cx.stop_propagation();
+                        this.reset_zoom(window, cx);
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(spx(ui_s, 5.0)))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .size(px(spx(ui_s, 6.5)))
+                            .rounded(px(999.0))
+                            .flex_shrink_0()
+                            .bg(info.dot_color),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(spx(ui_s, 11.0)))
+                            .line_height(px(spx(ui_s, 14.0)))
+                            .font_weight(if info.has_alias {
+                                ui_weight_bold()
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(palette.text_primary)
+                            .truncate()
+                            .child(if info.has_alias {
+                                info.alias_trimmed.clone()
+                            } else {
+                                info.kind_label.clone()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(spx(ui_s, 10.0)))
+                            .line_height(px(spx(ui_s, 13.0)))
+                            .text_color(palette.text_muted)
+                            .truncate()
+                            .child(if info.metric.is_empty() {
+                                format!("· {} · {}", info.source, info.time_str)
+                            } else {
+                                format!("· {} · {}", info.source, info.metric)
+                            }),
+                    ),
+            )
+            .when(zoom_pill.is_some() || header_action.is_some(), |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(spx(ui_s, 4.0)))
+                        .when_some(zoom_pill, |d, pill| d.child(pill))
+                        .when_some(header_action, |d, chip| d.child(chip)),
+                )
+            })
             .into_any_element()
     }
 
