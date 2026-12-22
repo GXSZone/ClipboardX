@@ -188,6 +188,74 @@ mod linux_imp {
         u32::try_from(val.clone()).ok()
     }
 
+    fn ensure_remote_desktop_version_supported(rd_proxy: &Proxy<'_>) -> Result<(), PlatformError> {
+        let version: u32 = rd_proxy.get_property("version").map_err(|err| {
+            PlatformError::unsupported(format!(
+                "XDG Desktop Portal RemoteDesktop unavailable on this compositor: {err}"
+            ))
+        })?;
+        if version < 2 {
+            return Err(PlatformError::unsupported(format!(
+                "XDG Desktop Portal RemoteDesktop v{version} lacks ConnectToEIS support (requires v2+)"
+            )));
+        }
+        Ok(())
+    }
+
+    fn finish_remote_desktop_session(
+        conn: &Connection,
+        rd_proxy: &Proxy<'_>,
+        session_path: &str,
+        session_obj: zbus::zvariant::ObjectPath<'_>,
+        token_path: Option<std::path::PathBuf>,
+        start_results: &HashMap<String, OwnedValue>,
+    ) -> Result<EisKeyboardSession<std::os::unix::net::UnixStream>, PlatformError> {
+        let granted_devices = extract_u32_result(start_results, "devices").unwrap_or(0);
+        if (granted_devices & REMOTE_DESKTOP_DEVICE_KEYBOARD) == 0 {
+            close_portal_object_best_effort(conn, session_path, PORTAL_SESSION_IFACE);
+            return Err(PlatformError::input_simulation(
+                "Wayland RemoteDesktop session did not grant keyboard emulation permission"
+                    .to_owned(),
+            ));
+        }
+
+        if let (Some(path), Some(new_token)) = (
+            token_path.as_deref(),
+            extract_string_result(start_results, "restore_token"),
+        ) {
+            let _ = super::write_portal_restore_token_at(path, &new_token);
+        }
+
+        let eis_opts: HashMap<&str, Value<'_>> = HashMap::new();
+        let zbus_fd = match rd_proxy
+            .call::<_, _, zbus::zvariant::OwnedFd>("ConnectToEIS", &(session_obj, eis_opts))
+        {
+            Ok(fd) => fd,
+            Err(err) => {
+                close_portal_object_best_effort(conn, session_path, PORTAL_SESSION_IFACE);
+                return Err(PlatformError::unsupported(format!(
+                    "RemoteDesktop ConnectToEIS failed: {err}"
+                )));
+            }
+        };
+
+        let std_fd = std::os::fd::OwnedFd::from(zbus_fd);
+        let stream = std::os::unix::net::UnixStream::from(std_fd);
+        let _ = stream.set_read_timeout(Some(EIS_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(EIS_IO_TIMEOUT));
+
+        let eis = match EisKeyboardSession::connect_and_bind_unix(stream) {
+            Ok(session) => session,
+            Err(err) => {
+                close_portal_object_best_effort(conn, session_path, PORTAL_SESSION_IFACE);
+                return Err(PlatformError::input_simulation(format!(
+                    "EIS keyboard session handshake failed: {err}"
+                )));
+            }
+        };
+        Ok(eis)
+    }
+
     fn establish_remote_desktop_eis(
         allow_saved_token: bool,
     ) -> Result<CachedRemoteDesktopEis, PlatformError> {
@@ -215,16 +283,7 @@ mod linux_imp {
         )
         .map_err(|err| PlatformError::unsupported(format!("RemoteDesktop proxy failed: {err}")))?;
 
-        let version: u32 = rd_proxy.get_property("version").map_err(|err| {
-            PlatformError::unsupported(format!(
-                "XDG Desktop Portal RemoteDesktop unavailable on this compositor: {err}"
-            ))
-        })?;
-        if version < 2 {
-            return Err(PlatformError::unsupported(format!(
-                "XDG Desktop Portal RemoteDesktop v{version} lacks ConnectToEIS support (requires v2+)"
-            )));
-        }
+        ensure_remote_desktop_version_supported(&rd_proxy)?;
 
         let stop_never = AtomicBool::new(false);
         let mut sig_iter =
@@ -273,13 +332,13 @@ mod linux_imp {
         };
 
         let token_path = super::default_portal_restore_token_path();
-        let saved_token = if allow_saved_token {
-            token_path
-                .as_deref()
-                .and_then(super::read_portal_restore_token_at)
-        } else {
-            None
-        };
+        let saved_token = allow_saved_token
+            .then(|| {
+                token_path
+                    .as_deref()
+                    .and_then(super::read_portal_restore_token_at)
+            })
+            .flatten();
 
         let select_token = next_portal_token("rd_select");
         let mut select_opts: HashMap<&str, Value<'_>> = HashMap::new();
@@ -376,49 +435,14 @@ mod linux_imp {
         };
         drop(sig_iter);
 
-        let granted_devices = extract_u32_result(&start_results, "devices").unwrap_or(0);
-        if (granted_devices & REMOTE_DESKTOP_DEVICE_KEYBOARD) == 0 {
-            close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-            return Err(PlatformError::input_simulation(
-                "Wayland RemoteDesktop session did not grant keyboard emulation permission"
-                    .to_owned(),
-            ));
-        }
-
-        if let (Some(path), Some(new_token)) = (
-            token_path.as_deref(),
-            extract_string_result(&start_results, "restore_token"),
-        ) {
-            let _ = super::write_portal_restore_token_at(path, &new_token);
-        }
-
-        let eis_opts: HashMap<&str, Value<'_>> = HashMap::new();
-        let zbus_fd = match rd_proxy
-            .call::<_, _, zbus::zvariant::OwnedFd>("ConnectToEIS", &(session_obj, eis_opts))
-        {
-            Ok(fd) => fd,
-            Err(err) => {
-                close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-                return Err(PlatformError::unsupported(format!(
-                    "RemoteDesktop ConnectToEIS failed: {err}"
-                )));
-            }
-        };
-
-        let std_fd = std::os::fd::OwnedFd::from(zbus_fd);
-        let stream = std::os::unix::net::UnixStream::from(std_fd);
-        let _ = stream.set_read_timeout(Some(EIS_IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(EIS_IO_TIMEOUT));
-
-        let eis = match EisKeyboardSession::connect_and_bind_unix(stream) {
-            Ok(session) => session,
-            Err(err) => {
-                close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-                return Err(PlatformError::input_simulation(format!(
-                    "EIS keyboard session handshake failed: {err}"
-                )));
-            }
-        };
+        let eis = finish_remote_desktop_session(
+            &conn,
+            &rd_proxy,
+            session_path.as_str(),
+            session_obj,
+            token_path,
+            &start_results,
+        )?;
 
         Ok(CachedRemoteDesktopEis {
             conn,
