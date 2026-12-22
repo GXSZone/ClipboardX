@@ -488,6 +488,128 @@ fn headless_url_preview_wraps_long_unbroken_links_without_overflow_or_clipping_a
     runtime.engine.shutdown();
 }
 
+fn verify_summon_passive_hover_and_search(
+    vcx: &mut VisualTestContext,
+    history: &gpui_kit::Entity<crate::history::HistoryPanel>,
+    workspace: &gpui_kit::Entity<AppWorkspaceView>,
+    seeded_ids: &[cbx_model::ClipItemId],
+) {
+    // Passive hover delivered under a stationary cursor right after summon must not hijack index 0.
+    let now = std::time::Instant::now();
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_simulate_pointer_move((40.0, 200.0));
+            h.test_simulate_row_hover(6, true, now, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_index()),
+        Some(0),
+        "stationary pointer hover immediately after summon must not steal selection from row 0"
+    );
+
+    // Active search query is preserved on summon while still resetting scroll and selection to row 0.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_set_search_query("alpha-query", cx);
+            h.test_select_clip_by_id(seeded_ids[5], cx);
+            h.test_scroll_to_item(4, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_selected_clip_id()),
+        Some(seeded_ids[5])
+    );
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| ws.reset_history_for_panel_summon(cx));
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_search_query().to_owned()),
+        "alpha-query",
+        "panel summon must keep an active search query intact"
+    );
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_index()),
+        Some(0),
+        "panel summon with active search query must select the top matching row"
+    );
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_selected_clip_id()),
+        Some(seeded_ids[30]),
+        "top matching alpha-query clip should be selected on summon"
+    );
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_logical_scroll_top_item()),
+        0
+    );
+}
+
+fn verify_summon_protections_during_batch_and_edit(
+    vcx: &mut VisualTestContext,
+    history: &gpui_kit::Entity<crate::history::HistoryPanel>,
+    workspace: &gpui_kit::Entity<AppWorkspaceView>,
+    old_clip_id: cbx_model::ClipItemId,
+) {
+    // Reverse invariant 2: batch multi-select mode protects selection and scroll from summon reset.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_set_search_query("", cx);
+            h.test_select_clip_by_id(old_clip_id, cx);
+            h.test_scroll_to_item(12, cx);
+            let _ = h.test_select_all_visible_clips(cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(vcx.read(|cx| history.read(cx).test_is_batch_manage_mode()));
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| ws.reset_history_for_panel_summon(cx));
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_selected_clip_id()),
+        Some(old_clip_id),
+        "batch multi-select mode must not lose current selection on summon"
+    );
+    assert!(
+        vcx.read(|cx| history.read(cx).test_logical_scroll_top_item()) >= 10,
+        "batch multi-select mode must not reset scroll viewport on summon"
+    );
+
+    // Reverse invariant 3: active inline content editing also protects selection and scroll.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_exit_batch_manage_mode(cx);
+            h.test_select_clip_by_id(old_clip_id, cx);
+            h.test_scroll_to_item(12, cx);
+            h.test_begin_content_edit(window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| ws.reset_history_for_panel_summon(cx));
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_selected_clip_id()),
+        Some(old_clip_id),
+        "inline content editing must not lose current selection on summon"
+    );
+    assert!(
+        vcx.read(|cx| history.read(cx).test_logical_scroll_top_item()) >= 10,
+        "inline content editing must not reset scroll viewport on summon"
+    );
+}
+
 #[gpui_kit::test]
 fn counterexample_panel_summon_resets_scroll_selection_and_fetch_limit_to_top(
     cx: &mut TestAppContext,
@@ -636,113 +758,8 @@ fn counterexample_panel_summon_resets_scroll_selection_and_fetch_limit_to_top(
         "panel summon must collapse expanded pagination back to initial fetch limit"
     );
 
-    // Passive hover delivered under a stationary cursor right after summon must not hijack index 0.
-    let now = std::time::Instant::now();
-    vcx.update(|window, cx| {
-        history.update(cx, |h, cx| {
-            h.test_simulate_pointer_move((40.0, 200.0));
-            h.test_simulate_row_hover(6, true, now, cx);
-        });
-        let _ = window.draw(cx);
-    });
-    vcx.run_until_parked();
-    assert_eq!(
-        vcx.read(|cx| history.read(cx).test_active_index()),
-        Some(0),
-        "stationary pointer hover immediately after summon must not steal selection from row 0"
-    );
-
-    // Active search query is preserved on summon while still resetting scroll and selection to row 0.
-    vcx.update(|window, cx| {
-        history.update(cx, |h, cx| {
-            h.test_set_search_query("alpha-query", cx);
-            h.test_select_clip_by_id(seeded_ids[5], cx);
-            h.test_scroll_to_item(4, cx);
-        });
-        let _ = window.draw(cx);
-    });
-    vcx.run_until_parked();
-    assert_eq!(
-        vcx.read(|cx| history.read(cx).test_selected_clip_id()),
-        Some(seeded_ids[5])
-    );
-    vcx.update(|window, cx| {
-        workspace.update(cx, |ws, cx| ws.reset_history_for_panel_summon(cx));
-        let _ = window.draw(cx);
-    });
-    vcx.run_until_parked();
-    assert_eq!(
-        vcx.read(|cx| history.read(cx).test_search_query().to_owned()),
-        "alpha-query",
-        "panel summon must keep an active search query intact"
-    );
-    assert_eq!(
-        vcx.read(|cx| history.read(cx).test_active_index()),
-        Some(0),
-        "panel summon with active search query must select the top matching row"
-    );
-    assert_eq!(
-        vcx.read(|cx| history.read(cx).test_selected_clip_id()),
-        Some(seeded_ids[30]),
-        "top matching alpha-query clip should be selected on summon"
-    );
-    assert_eq!(
-        vcx.read(|cx| history.read(cx).test_logical_scroll_top_item()),
-        0
-    );
-
-    // Reverse invariant 2: batch multi-select mode protects selection and scroll from summon reset.
-    vcx.update(|window, cx| {
-        history.update(cx, |h, cx| {
-            h.test_set_search_query("", cx);
-            h.test_select_clip_by_id(old_clip_id, cx);
-            h.test_scroll_to_item(12, cx);
-            let _ = h.test_select_all_visible_clips(cx);
-        });
-        let _ = window.draw(cx);
-    });
-    vcx.run_until_parked();
-    assert!(vcx.read(|cx| history.read(cx).test_is_batch_manage_mode()));
-    vcx.update(|window, cx| {
-        workspace.update(cx, |ws, cx| ws.reset_history_for_panel_summon(cx));
-        let _ = window.draw(cx);
-    });
-    vcx.run_until_parked();
-    assert_eq!(
-        vcx.read(|cx| history.read(cx).test_selected_clip_id()),
-        Some(old_clip_id),
-        "batch multi-select mode must not lose current selection on summon"
-    );
-    assert!(
-        vcx.read(|cx| history.read(cx).test_logical_scroll_top_item()) >= 10,
-        "batch multi-select mode must not reset scroll viewport on summon"
-    );
-
-    // Reverse invariant 3: active inline content editing also protects selection and scroll.
-    vcx.update(|window, cx| {
-        history.update(cx, |h, cx| {
-            h.test_exit_batch_manage_mode(cx);
-            h.test_select_clip_by_id(old_clip_id, cx);
-            h.test_scroll_to_item(12, cx);
-            h.test_begin_content_edit(window, cx);
-        });
-        let _ = window.draw(cx);
-    });
-    vcx.run_until_parked();
-    vcx.update(|window, cx| {
-        workspace.update(cx, |ws, cx| ws.reset_history_for_panel_summon(cx));
-        let _ = window.draw(cx);
-    });
-    vcx.run_until_parked();
-    assert_eq!(
-        vcx.read(|cx| history.read(cx).test_selected_clip_id()),
-        Some(old_clip_id),
-        "inline content editing must not lose current selection on summon"
-    );
-    assert!(
-        vcx.read(|cx| history.read(cx).test_logical_scroll_top_item()) >= 10,
-        "inline content editing must not reset scroll viewport on summon"
-    );
+    verify_summon_passive_hover_and_search(&mut vcx, &history, &workspace, &seeded_ids);
+    verify_summon_protections_during_batch_and_edit(&mut vcx, &history, &workspace, old_clip_id);
 
     if let Some(prev) = prior_clip {
         let _ = runtime.platform.write_clipboard(&prev);

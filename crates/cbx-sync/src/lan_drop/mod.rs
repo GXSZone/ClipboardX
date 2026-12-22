@@ -646,7 +646,7 @@ mod tests {
         let addr = server.local_addr();
         let token = server.token().to_owned();
 
-        let bad_json = "{broken";
+        let bad_json = "not-json";
         let bad_json_req = format!(
             "POST /d/{token}/text HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_json}",
             bad_json.len()
