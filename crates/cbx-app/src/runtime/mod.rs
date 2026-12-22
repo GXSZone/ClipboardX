@@ -9,6 +9,7 @@ pub(crate) mod external_editor;
 pub(crate) mod host_client;
 mod maintenance_worker;
 mod ocr_download_worker;
+mod ocr_methods;
 pub(crate) mod paste_executor;
 mod paste_queue_runtime;
 pub(crate) mod services;
