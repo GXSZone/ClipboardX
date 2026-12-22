@@ -446,7 +446,6 @@ const FILE_SIZE_RATCHET_BASELINE: &[(&str, usize)] = &[
     ("crates/cbx-sync/src/engine.rs", 1495),
     ("crates/cbx-app/src/shell/effect_executor.rs", 1491),
     ("crates/platform/cbx-platform-macos/src/window.rs", 1474),
-    ("crates/cbx-app/src/history/chrome.rs", 1469),
     ("crates/platform/cbx-platform-win/src/input.rs", 1467),
     ("crates/cbx-app/src/shell/mod.rs", 1451),
     ("crates/cbx-app/src/history/list_view.rs", 1458),
