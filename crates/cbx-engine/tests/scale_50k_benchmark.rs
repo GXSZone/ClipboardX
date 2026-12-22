@@ -231,44 +231,39 @@ fn build_seed_row(id: i64) -> SeedRowSpec {
     }
 }
 
-#[test]
-fn scale_50k_multiformat_hydration_five_dim_search_parity_and_protected_eviction_gate() -> TestResult
-{
-    let dir = TempDirGuard::new("gate_50k")?;
-    let db_path = dir.path().join("history.db");
-    let (service, vault) = open_services(dir.path())?;
-    let store = &service;
-    let group_id = store.taxonomy().create_group("CoreInfra", 500)?;
-
+fn seed_50k_multiformat_rows(
+    db_path: &std::path::Path,
+    group_id: cbx_model::GroupId,
+) -> TestResult {
     // Batch-populate 50,000 multi-format rows inside one explicit SQLite transaction so FTS5
     // triggers, `item_formats`, `favorite_locks` triggers, and `item_tags` populate atomically.
     {
-        let mut raw_conn = Connection::open(&db_path)?;
+        let mut raw_conn = Connection::open(db_path)?;
         raw_conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;",
-        )?;
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;",
+    )?;
         let tx = raw_conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         {
             let mut ins_clip = tx.prepare(
                 "INSERT INTO clip_items (
-                    id, content_hash, kind, detected_subtype, detected_lang,
-                    preview_text, search_text, pinyin_index, ocr_text, alias,
-                    meta_json, source_app_name,
-                    is_pinned, pin_order, group_id, use_count, byte_size,
-                    created_at, updated_at, sync_uuid, lifecycle_state, hlc_clock
-                ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5,
-                    ?6, ?7, ?8, '', '',
-                    '{}', 'BenchEditor',
-                    ?9, ?10, ?11, 1, ?12,
-                    ?13, ?13, ?14, 'active', ?15
-                )",
+                id, content_hash, kind, detected_subtype, detected_lang,
+                preview_text, search_text, pinyin_index, ocr_text, alias,
+                meta_json, source_app_name,
+                is_pinned, pin_order, group_id, use_count, byte_size,
+                created_at, updated_at, sync_uuid, lifecycle_state, hlc_clock
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, '', '',
+                '{}', 'BenchEditor',
+                ?9, ?10, ?11, 1, ?12,
+                ?13, ?13, ?14, 'active', ?15
+            )",
             )?;
             let mut ins_fmt = tx.prepare(
                 "INSERT INTO item_formats (
-                    item_id, tier, os_kind, format_name, inline_data, blob_hash, byte_size, sort_order
-                ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)",
+                item_id, tier, os_kind, format_name, inline_data, blob_hash, byte_size, sort_order
+            ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)",
             )?;
 
             for id in 1..=TOTAL_BENCHMARK_ITEMS {
@@ -346,7 +341,10 @@ fn scale_50k_multiformat_hydration_five_dim_search_parity_and_protected_eviction
 
         tx.commit()?;
     }
+    Ok(())
+}
 
+fn attach_benchmark_tag_fixtures(store: &cbx_storage::HistoryStore) -> TestResult {
     // Attach `#tags` on both earliest cold-range IDs (`15, 19, 23, 27`) and a hot-window ID (`49_500`).
     store.taxonomy().set_item_tags(
         ClipItemId(15),
@@ -375,6 +373,95 @@ fn scale_50k_multiformat_hydration_five_dim_search_parity_and_protected_eviction
     )?;
 
     assert_eq!(store.clips().total_count()?, TOTAL_BENCHMARK_ITEMS as u64);
+    Ok(())
+}
+
+fn verify_hot_index_query_parity(
+    engine: &mut CoreEngine,
+    full_mirror: &HotIndex,
+    store: &cbx_storage::HistoryStore,
+) -> TestResult {
+    let fixed_ctx = SearchContext {
+        active_app: Some("BenchEditor"),
+        now_ms: 2_000_000,
+    };
+
+    // Dimension (a..e) queries exercised over HotIndex latency budget + full-mirror vs SQLite parity:
+    let parity_queries: &[(&str, &[i64])] = &[
+        // (1) Ordinary keyword + `u64` bitmask acceleration (hits both hot 49_100 and cold 120).
+        ("quantum_cas_sentinel", &[49_100, 120]),
+        // (2) Pinyin initials recall (hot 49_200 and cold 130).
+        ("kptlxjtb", &[49_200]),
+        ("dddllycz", &[130]),
+        // (3) Subsequence fuzzy recall with zero contiguous FTS/LIKE hit (hot 49_300 and cold 140).
+        ("hypvecqtz", &[49_300]),
+        ("zygmklprf", &[140]),
+        // (4) Bounded `/regex/` evaluation across both hot and cold partitions.
+        ("/fn\\s+dispatch_kernel_[0-9]{4}\\(/", &[49_400, 150]),
+        // (5) Multi-tag `AND/OR` filtering (`tag:alpha tag:beta|gamma` & `#` case-insensitive form).
+        ("tag:alpha tag:beta|gamma", &[49_500, 19, 15]),
+        ("tag:#Alpha tag:BETA|gamma", &[49_500, 19, 15]),
+    ];
+
+    for &(q, expected_ids) in parity_queries {
+        // Measure resident `HotIndex` (`~5,006` entries) latency budget.
+        let hot_t0 = Instant::now();
+        let _resident_hits = engine
+            .hot_index()
+            .query(FilterTab::All, None, q, true, fixed_ctx, 50);
+        let hot_elapsed = hot_t0.elapsed();
+        assert!(
+            hot_elapsed < HOT_QUERY_BUDGET,
+            "HotIndex query `{q}` exceeded {:?} budget: {:?}",
+            HOT_QUERY_BUDGET,
+            hot_elapsed
+        );
+
+        let oracle_hits = full_mirror.query(FilterTab::All, None, q, true, fixed_ctx, 50);
+        let sqlite_hits = cbx_engine::query_summaries_with_search_context(
+            store,
+            FilterTab::All,
+            None,
+            q,
+            true,
+            fixed_ctx,
+            50,
+        )?;
+        let hybrid_hits =
+            engine.query_summaries_hybrid(FilterTab::All, None, q, fixed_ctx.active_app, 50)?;
+
+        let oracle_ids: Vec<i64> = oracle_hits.iter().map(|s| s.id.0).collect();
+        let sqlite_ids: Vec<i64> = sqlite_hits.iter().map(|s| s.id.0).collect();
+        let hybrid_ids: Vec<i64> = hybrid_hits.iter().map(|s| s.id.0).collect();
+
+        assert_eq!(
+            oracle_ids, expected_ids,
+            "50k full-mirror HotIndex unexpected IDs for query `{q}`"
+        );
+        assert_eq!(
+            sqlite_ids, oracle_ids,
+            "ClipboardService SQLite query diverged from 50k full-mirror HotIndex for query `{q}`"
+        );
+        assert_eq!(
+            hybrid_ids, oracle_ids,
+            "CoreEngine hybrid query diverged from 50k full-mirror HotIndex for query `{q}`"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn scale_50k_multiformat_hydration_five_dim_search_parity_and_protected_eviction_gate() -> TestResult
+{
+    let dir = TempDirGuard::new("gate_50k")?;
+    let db_path = dir.path().join("history.db");
+    let (service, vault) = open_services(dir.path())?;
+    let store = &service;
+    let group_id = store.taxonomy().create_group("CoreInfra", 500)?;
+
+    seed_50k_multiformat_rows(&db_path, group_id)?;
+
+    attach_benchmark_tag_fixtures(store)?;
 
     // 1. Measure `CoreEngine` + `HotIndex` (`DEFAULT_HOT_INDEX_SOFT_CAP = 5,000`) cold startup hydration.
     let config = AppConfig::default();
@@ -426,72 +513,7 @@ fn scale_50k_multiformat_hydration_five_dim_search_parity_and_protected_eviction
     );
     assert!(full_mirror.is_complete_mirror());
 
-    let fixed_ctx = SearchContext {
-        active_app: Some("BenchEditor"),
-        now_ms: 2_000_000,
-    };
-
-    // Dimension (a..e) queries exercised over HotIndex latency budget + full-mirror vs SQLite parity:
-    let parity_queries: &[(&str, &[i64])] = &[
-        // (1) Ordinary keyword + `u64` bitmask acceleration (hits both hot 49_100 and cold 120).
-        ("quantum_cas_sentinel", &[49_100, 120]),
-        // (2) Pinyin initials recall (hot 49_200 and cold 130).
-        ("kptlxjtb", &[49_200]),
-        ("dddllycz", &[130]),
-        // (3) Subsequence fuzzy recall with zero contiguous FTS/LIKE hit (hot 49_300 and cold 140).
-        ("hypvecqtz", &[49_300]),
-        ("zygmklprf", &[140]),
-        // (4) Bounded `/regex/` evaluation across both hot and cold partitions.
-        ("/fn\\s+dispatch_kernel_[0-9]{4}\\(/", &[49_400, 150]),
-        // (5) Multi-tag `AND/OR` filtering (`tag:alpha tag:beta|gamma` & `#` case-insensitive form).
-        ("tag:alpha tag:beta|gamma", &[49_500, 19, 15]),
-        ("tag:#Alpha tag:BETA|gamma", &[49_500, 19, 15]),
-    ];
-
-    for &(q, expected_ids) in parity_queries {
-        // Measure resident `HotIndex` (`~5,006` entries) latency budget.
-        let hot_t0 = Instant::now();
-        let _resident_hits = engine
-            .hot_index()
-            .query(FilterTab::All, None, q, true, fixed_ctx, 50);
-        let hot_elapsed = hot_t0.elapsed();
-        assert!(
-            hot_elapsed < HOT_QUERY_BUDGET,
-            "HotIndex query `{q}` exceeded {:?} budget: {:?}",
-            HOT_QUERY_BUDGET,
-            hot_elapsed
-        );
-
-        let oracle_hits = full_mirror.query(FilterTab::All, None, q, true, fixed_ctx, 50);
-        let sqlite_hits = cbx_engine::query_summaries_with_search_context(
-            &service,
-            FilterTab::All,
-            None,
-            q,
-            true,
-            fixed_ctx,
-            50,
-        )?;
-        let hybrid_hits =
-            engine.query_summaries_hybrid(FilterTab::All, None, q, fixed_ctx.active_app, 50)?;
-
-        let oracle_ids: Vec<i64> = oracle_hits.iter().map(|s| s.id.0).collect();
-        let sqlite_ids: Vec<i64> = sqlite_hits.iter().map(|s| s.id.0).collect();
-        let hybrid_ids: Vec<i64> = hybrid_hits.iter().map(|s| s.id.0).collect();
-
-        assert_eq!(
-            oracle_ids, expected_ids,
-            "50k full-mirror HotIndex unexpected IDs for query `{q}`"
-        );
-        assert_eq!(
-            sqlite_ids, oracle_ids,
-            "ClipboardService SQLite query diverged from 50k full-mirror HotIndex for query `{q}`"
-        );
-        assert_eq!(
-            hybrid_ids, oracle_ids,
-            "CoreEngine hybrid query diverged from 50k full-mirror HotIndex for query `{q}`"
-        );
-    }
+    verify_hot_index_query_parity(&mut engine, &full_mirror, store)?;
 
     // 3. Enforce `prune_retention` down to `max_items = 4,000`: every early `#tag`, favorite,
     //    top-pinned, and grouped item must survive with zero loss while the pending-eviction pool

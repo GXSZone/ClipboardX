@@ -375,26 +375,19 @@ fn generate_test_png(width: u32, height: u32) -> Result<Vec<u8>, Box<dyn std::er
     Ok(cursor.into_inner())
 }
 
-fn verify_full_dual_device_scenario(
-    transport_a: &dyn SyncTransport,
-    transport_b: &dyn SyncTransport,
-    inspect_remote_files: impl FnOnce() -> Result<BTreeMap<String, Vec<u8>>, Box<dyn std::error::Error>>,
-) -> TestResult {
-    let dir_win_a = TempDirGuard::new("win_device_a")?;
-    let dir_mac_b = TempDirGuard::new("mac_device_b")?;
-    let store_a = open_device_store(&dir_win_a)?;
-    let store_b = open_device_store(&dir_mac_b)?;
+struct SeededDeviceAMedia {
+    id_rich_a: cbx_model::ClipItemId,
+    id_img_a: cbx_model::ClipItemId,
+    rich_plain: &'static str,
+    rich_html: &'static str,
+    rich_rtf: &'static str,
+    png_bytes: Vec<u8>,
+}
 
-    // Device A (Windows) and Device B (macOS) maintain distinct local AppConfig hotkeys & window coords.
-    let mut cfg_win_a = AppConfig::default_for_os(OsKind::Windows);
-    cfg_win_a.window.remembered_window_origin = Some((180, 420));
-    let mut cfg_mac_b = AppConfig::default_for_os(OsKind::MacOs);
-    cfg_mac_b.window.remembered_window_origin = Some((1240, 88));
-    assert_eq!(cfg_win_a.portable.toggle_hotkey, "Alt+V");
-    assert_eq!(cfg_mac_b.portable.toggle_hotkey, "Cmd+Shift+V");
-
-    let e2ee_pass = b"zero-trust-multi-device-passphrase-2026";
-
+fn seed_device_a_media(
+    store_a: &HistoryStore,
+    cfg_win_a: &AppConfig,
+) -> Result<SeededDeviceAMedia, Box<dyn std::error::Error>> {
     // 1. Device A creates a RichText clip with HTML + RTF + Windows NativeRaw format + #tags + group.
     let rich_plain = "SECRET_SYNC_RICHTEXT_MARKER_9981";
     let rich_html = "<div class=\"rich\"><b>SECRET_SYNC_RICHTEXT_MARKER_9981</b></div>";
@@ -485,15 +478,17 @@ fn verify_full_dual_device_scenario(
     store_a
         .taxonomy()
         .set_item_tags(id_img_a, &["#screenshot".to_owned()], 11_050)?;
+    Ok(SeededDeviceAMedia {
+        id_rich_a,
+        id_img_a,
+        rich_plain,
+        rich_html,
+        rich_rtf,
+        png_bytes,
+    })
+}
 
-    // 3. Push from Device A (2 clips + 1 causal group-create event).
-    let push_report = E2eeSyncCoordinator::sync_once(&store_a, transport_a, e2ee_pass, 12_000)?;
-    assert_eq!(push_report.pushed_events, 3);
-    assert_eq!(push_report.pushed_blobs, 1);
-    assert_eq!(push_report.pulled_events, 0);
-
-    // 4. Audit 100% of raw bytes stored on the remote server: ZERO plaintext substrings!
-    let remote_files = inspect_remote_files()?;
+fn verify_remote_ciphertext_has_no_plaintext(remote_files: &BTreeMap<String, Vec<u8>>) {
     assert!(remote_files.len() >= 5);
     let forbidden_plaintexts: &[&[u8]] = &[
         b"SECRET_SYNC_RICHTEXT_MARKER_9981",
@@ -507,7 +502,7 @@ fn verify_full_dual_device_scenario(
         b"Alt+V",
         b"\x89PNG\r\n\x1A\n",
     ];
-    for (rel_path, raw_bytes) in &remote_files {
+    for (rel_path, raw_bytes) in remote_files {
         if !rel_path.ends_with("repo_meta.json") {
             assert!(
                 raw_bytes.starts_with(E2EE_ENVELOPE_MAGIC),
@@ -522,10 +517,18 @@ fn verify_full_dual_device_scenario(
             );
         }
     }
+}
 
+fn verify_wrong_passphrase_and_device_b_pull(
+    store_a: &HistoryStore,
+    transport_a: &dyn SyncTransport,
+    store_b: &HistoryStore,
+    transport_b: &dyn SyncTransport,
+    e2ee_pass: &[u8],
+) -> TestResult {
     // Wrong passphrase on Device B MUST fail key_check.cxs before writing anything.
     let wrong_pass_res =
-        E2eeSyncCoordinator::sync_once(&store_b, transport_b, b"wrong-passphrase-attempt", 12_500);
+        E2eeSyncCoordinator::sync_once(store_b, transport_b, b"wrong-passphrase-attempt", 12_500);
     assert!(matches!(
         wrong_pass_res,
         Err(SyncError::InvalidPassphrase(_))
@@ -533,7 +536,7 @@ fn verify_full_dual_device_scenario(
     assert_eq!(store_b.clips().total_count()?, 0);
 
     // 5. Pull on macOS Device B with authentic passphrase.
-    let pull_report = E2eeSyncCoordinator::sync_once(&store_b, transport_b, e2ee_pass, 13_000)?;
+    let pull_report = E2eeSyncCoordinator::sync_once(store_b, transport_b, e2ee_pass, 13_000)?;
     assert_eq!(pull_report.pulled_events, 3);
     assert_eq!(pull_report.pulled_blobs, 1);
     assert_eq!(pull_report.pushed_events, 0);
@@ -548,14 +551,26 @@ fn verify_full_dual_device_scenario(
 
     // Repeat sync on both devices is 100% idempotent (`0` pushed, `0` pulled).
     assert_eq!(
-        E2eeSyncCoordinator::sync_once(&store_b, transport_b, e2ee_pass, 13_100)?,
+        E2eeSyncCoordinator::sync_once(store_b, transport_b, e2ee_pass, 13_100)?,
         SyncRunReport::default()
     );
     assert_eq!(
-        E2eeSyncCoordinator::sync_once(&store_a, transport_a, e2ee_pass, 13_200)?,
+        E2eeSyncCoordinator::sync_once(store_a, transport_a, e2ee_pass, 13_200)?,
         SyncRunReport::default()
     );
+    Ok(())
+}
 
+struct DeviceBSummaryIds {
+    img_id: cbx_model::ClipItemId,
+    rich_id: cbx_model::ClipItemId,
+}
+
+fn verify_device_b_synced_payloads(
+    store_b: &HistoryStore,
+    cfg_mac_b: &AppConfig,
+    seeded: &SeededDeviceAMedia,
+) -> Result<DeviceBSummaryIds, Box<dyn std::error::Error>> {
     // 6. Verify RichText, PNG Image pixels, tags, group, and zero Windows NativeRaw/hotkey leak on Device B.
     let summaries_b = store_b
         .clips()
@@ -578,7 +593,7 @@ fn verify_full_dual_device_scenario(
             height,
         } => {
             assert_eq!((width, height), (28, 20));
-            assert_eq!(synced_png, png_bytes);
+            assert_eq!(synced_png, seeded.png_bytes);
         }
         other => return Err(format!("expected synced Image payload, got {other:?}").into()),
     }
@@ -608,12 +623,60 @@ fn verify_full_dual_device_scenario(
     assert!(rich_batch_b.native_formats.is_empty());
     match rich_batch_b.primary {
         ClipboardPayload::RichText { plain, html, rtf } => {
-            assert_eq!(plain, rich_plain);
-            assert_eq!(html.as_deref(), Some(rich_html));
-            assert_eq!(rtf.as_deref(), Some(rich_rtf));
+            assert_eq!(plain, seeded.rich_plain);
+            assert_eq!(html.as_deref(), Some(seeded.rich_html));
+            assert_eq!(rtf.as_deref(), Some(seeded.rich_rtf));
         }
         other => return Err(format!("expected synced RichText payload, got {other:?}").into()),
     }
+    Ok(DeviceBSummaryIds {
+        img_id: img_sum_b.id,
+        rich_id: rich_sum_b.id,
+    })
+}
+
+fn verify_full_dual_device_scenario(
+    transport_a: &dyn SyncTransport,
+    transport_b: &dyn SyncTransport,
+    inspect_remote_files: impl FnOnce() -> Result<BTreeMap<String, Vec<u8>>, Box<dyn std::error::Error>>,
+) -> TestResult {
+    let dir_win_a = TempDirGuard::new("win_device_a")?;
+    let dir_mac_b = TempDirGuard::new("mac_device_b")?;
+    let store_a = open_device_store(&dir_win_a)?;
+    let store_b = open_device_store(&dir_mac_b)?;
+
+    // Device A (Windows) and Device B (macOS) maintain distinct local AppConfig hotkeys & window coords.
+    let mut cfg_win_a = AppConfig::default_for_os(OsKind::Windows);
+    cfg_win_a.window.remembered_window_origin = Some((180, 420));
+    let mut cfg_mac_b = AppConfig::default_for_os(OsKind::MacOs);
+    cfg_mac_b.window.remembered_window_origin = Some((1240, 88));
+    assert_eq!(cfg_win_a.portable.toggle_hotkey, "Alt+V");
+    assert_eq!(cfg_mac_b.portable.toggle_hotkey, "Cmd+Shift+V");
+
+    let e2ee_pass = b"zero-trust-multi-device-passphrase-2026";
+
+    let seeded = seed_device_a_media(&store_a, &cfg_win_a)?;
+    let id_rich_a = seeded.id_rich_a;
+    let id_img_a = seeded.id_img_a;
+
+    // 3. Push from Device A (2 clips + 1 causal group-create event).
+    let push_report = E2eeSyncCoordinator::sync_once(&store_a, transport_a, e2ee_pass, 12_000)?;
+    assert_eq!(push_report.pushed_events, 3);
+    assert_eq!(push_report.pushed_blobs, 1);
+    assert_eq!(push_report.pulled_events, 0);
+
+    let remote_files = inspect_remote_files()?;
+    verify_remote_ciphertext_has_no_plaintext(&remote_files);
+
+    verify_wrong_passphrase_and_device_b_pull(
+        &store_a,
+        transport_a,
+        &store_b,
+        transport_b,
+        e2ee_pass,
+    )?;
+
+    let b_ids = verify_device_b_synced_payloads(&store_b, &cfg_mac_b, &seeded)?;
 
     // 7. Concurrent edits on the same `sync_uuid`: Device B's higher HLC timestamp MUST win deterministically.
     store_a
@@ -625,12 +688,12 @@ fn verify_full_dual_device_scenario(
 
     // Advance Device B's HLC clock to a strictly newer wall timestamp (`30_000`) and edit concurrently.
     store_b.clips().set_derived_text(
-        rich_sum_b.id,
+        b_ids.rich_id,
         Some("newer winning derived from B"),
         30_000,
     )?;
     store_b.taxonomy().set_item_tags(
-        rich_sum_b.id,
+        b_ids.rich_id,
         &["#winner_b".to_owned(), "#converged".to_owned()],
         30_050,
     )?;
@@ -641,7 +704,7 @@ fn verify_full_dual_device_scenario(
     let _ = E2eeSyncCoordinator::sync_once(&store_a, transport_a, e2ee_pass, 30_200)?;
 
     let item_a_after = store_a.clips().get_item(id_rich_a)?;
-    let item_b_after = store_b.clips().get_item(rich_sum_b.id)?;
+    let item_b_after = store_b.clips().get_item(b_ids.rich_id)?;
     assert_eq!(
         item_a_after.summary.derived_text.as_deref(),
         Some("newer winning derived from B")
@@ -662,7 +725,7 @@ fn verify_full_dual_device_scenario(
         .set_item_tags(id_img_a, &["#stale_offline_edit".to_owned()], 35_000)?;
     // Force a later HLC timestamp for Device B's deletion via advancing local HLC at `50_000`.
     let _ = store_b.hlc_clock().tick_local(50_000);
-    store_b.clips().delete_item(img_sum_b.id)?;
+    store_b.clips().delete_item(b_ids.img_id)?;
 
     // B pushes the tombstone (`HLC >= 50_000`), A syncs (pushes stale `35_000` edit + pulls `50_000` tombstone),
     // B syncs (pulls A's stale `35_000` edit and rejects resurrection!).
@@ -677,7 +740,7 @@ fn verify_full_dual_device_scenario(
     assert_eq!(store_a.clips().total_count()?, 1);
     assert_eq!(store_b.clips().total_count()?, 1);
     assert!(store_a.clips().get_item(id_img_a).is_err());
-    assert!(store_b.clips().get_item(img_sum_b.id).is_err());
+    assert!(store_b.clips().get_item(b_ids.img_id).is_err());
 
     Ok(())
 }

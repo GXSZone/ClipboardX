@@ -815,26 +815,7 @@ fn workspace_headless_general_settings_and_lossless_derived_edit_restore_cycle(
     runtime.engine.shutdown();
 }
 
-#[gpui_kit::test]
-fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut TestAppContext) {
-    let _serial_guard = acquire_headless_ui_test_lock();
-    let dir = IsolatedTestDir::new("sequential_queue_and_rules");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
-    runtime.update_config(|c| {
-        c.portable.paste_mode = PasteActionMode::CopyOnly;
-    });
-
-    ingest_text(&runtime, "cell-alpha", "Excel", 1_700_000_101_000);
-    ingest_text(&runtime, "cell-beta", "Excel", 1_700_000_102_000);
-    ingest_text(
-        &runtime,
-        "parseHTTPResponseURL",
-        "VSCode",
-        1_700_000_103_000,
-    );
-
+fn assert_offline_text_transforms() {
     // 1. Verify all 13 offline text cleaning & developer case transforms deterministically.
     assert_eq!(
         apply_text_transform("  hi \n ", TextTransformKind::Trim),
@@ -891,41 +872,20 @@ fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut
         ),
         "PARSE_HTTP_RESPONSE_URL"
     );
+}
 
-    cx.update(gpui_kit::init);
-    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
-        Rc::new(RefCell::new(None));
-    let ws_capture = Rc::clone(&ws_slot);
-    let rt = Rc::clone(&runtime);
-    let handle = cx.open_window(size(px(820.0), px(920.0)), move |window, cx| {
-        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
-        *ws_capture.borrow_mut() = Some(view.clone());
-        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
-    });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
-
-    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
-    vcx.update(|window, cx| {
-        let _ = window.draw(cx);
-    });
-    vcx.run_until_parked();
-
-    let history = vcx.read(|cx| workspace.read(cx).test_history());
-    assert!(vcx.debug_bounds("topbar-toolbox-btn").is_some());
-    click_debug_selector(&mut vcx, "topbar-toolbox-btn", Modifiers::none());
-    redraw_headless(&mut vcx);
-    assert!(vcx.debug_bounds("topbar-queue-record-btn").is_some());
-    click_debug_selector(&mut vcx, "topbar-toolbox-btn", Modifiers::none());
-    redraw_headless(&mut vcx);
-
+fn verify_external_context_clean_submenu(
+    vcx: &mut VisualTestContext,
+    cx: &mut TestAppContext,
+    runtime: &Rc<AppRuntime>,
+    history: &gpui_kit::Entity<crate::history::HistoryPanel>,
+) {
     // 2. Render the real standalone external context-menu popup for the first text clip, drill down
     //    in-place into the shared 14-action text cleaning card, and verify every chip + back return.
     let built_menu = vcx.read(|cx| history.read(cx).build_context_menu_for_row(0));
     assert!(built_menu.is_some());
     if let Some(menu) = built_menu {
-        let rt_popup = Rc::clone(&runtime);
+        let rt_popup = Rc::clone(runtime);
         let popup_handle = cx.open_window(size(px(560.0), px(360.0)), move |window, cx| {
             let view = cx.new(|cx| {
                 crate::shell::context_popup::ExternalContextPopupView::new(
@@ -1013,18 +973,14 @@ fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut
         assert!(popup_vcx.debug_bounds("shared-text-clean-card").is_none());
         assert!(popup_vcx.debug_bounds("ctx-paste").is_some());
     }
+}
 
-    // Dismiss context menu, multi-select all 3 clips, and verify `[Queue Paste]` button in floating card.
-    vcx.update(|window, cx| {
-        history.update(cx, |h, cx| {
-            let _ = h.dismiss_transient_popovers(cx);
-            assert_eq!(h.test_select_all_visible_clips(cx), 3);
-        });
-        let _ = window.draw(cx);
-    });
-    vcx.run_until_parked();
-    assert!(vcx.debug_bounds("multi-enqueue-sequential-btn").is_some());
-
+fn verify_sequential_queue_banner_and_capsule(
+    vcx: &mut VisualTestContext,
+    workspace: &gpui_kit::Entity<AppWorkspaceView>,
+    runtime: &Rc<AppRuntime>,
+    history: &gpui_kit::Entity<crate::history::HistoryPanel>,
+) {
     // 3. Load sequential paste queue, verify history banner + standby capsule badge (`1/3` -> `2/3` -> clear).
     let clip_ids: Vec<_> = runtime
         .render_snapshot()
@@ -1069,7 +1025,13 @@ fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut
     assert!(runtime.paste_queue_snapshot().capture_recording);
     assert!(!runtime.toggle_sequential_queue_recording());
     assert!(!runtime.paste_queue_snapshot().is_active());
+}
 
+fn verify_app_paste_rules_ui(
+    vcx: &mut VisualTestContext,
+    workspace: &gpui_kit::Entity<AppWorkspaceView>,
+    runtime: &Rc<AppRuntime>,
+) {
     // Restore full panel and open Settings -> General & Paste to test Per-App Paste Rules UI.
     vcx.update(|window, cx| {
         workspace.update(cx, |ws, cx| {
@@ -1145,7 +1107,13 @@ fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut
         false,
         true,
     ));
+}
 
+fn verify_hotkey_and_mouse_trigger_settings(
+    vcx: &mut VisualTestContext,
+    workspace: &gpui_kit::Entity<AppWorkspaceView>,
+    runtime: &Rc<AppRuntime>,
+) {
     // 5. Switch to Settings -> Hotkeys: verify 4th queue-advance slot & mouse hold trigger controls.
     vcx.update(|window, cx| {
         workspace.update(cx, |ws, cx| {
@@ -1171,6 +1139,75 @@ fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut
             .mouse_trigger_button
             .is_enabled()
     );
+}
+
+#[gpui_kit::test]
+fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut TestAppContext) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("sequential_queue_and_rules");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    runtime.update_config(|c| {
+        c.portable.paste_mode = PasteActionMode::CopyOnly;
+    });
+
+    ingest_text(&runtime, "cell-alpha", "Excel", 1_700_000_101_000);
+    ingest_text(&runtime, "cell-beta", "Excel", 1_700_000_102_000);
+    ingest_text(
+        &runtime,
+        "parseHTTPResponseURL",
+        "VSCode",
+        1_700_000_103_000,
+    );
+
+    assert_offline_text_transforms();
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(820.0), px(920.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+    assert!(vcx.debug_bounds("topbar-toolbox-btn").is_some());
+    click_debug_selector(&mut vcx, "topbar-toolbox-btn", Modifiers::none());
+    redraw_headless(&mut vcx);
+    assert!(vcx.debug_bounds("topbar-queue-record-btn").is_some());
+    click_debug_selector(&mut vcx, "topbar-toolbox-btn", Modifiers::none());
+    redraw_headless(&mut vcx);
+
+    verify_external_context_clean_submenu(&mut vcx, cx, &runtime, &history);
+
+    // Dismiss context menu, multi-select all 3 clips, and verify `[Queue Paste]` button in floating card.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            let _ = h.dismiss_transient_popovers(cx);
+            assert_eq!(h.test_select_all_visible_clips(cx), 3);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("multi-enqueue-sequential-btn").is_some());
+
+    verify_sequential_queue_banner_and_capsule(&mut vcx, &workspace, &runtime, &history);
+
+    verify_app_paste_rules_ui(&mut vcx, &workspace, &runtime);
+    verify_hotkey_and_mouse_trigger_settings(&mut vcx, &workspace, &runtime);
 
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();

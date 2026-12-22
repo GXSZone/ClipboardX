@@ -690,7 +690,7 @@ mod tests {
             let mut scratch = Vec::new();
             // Inject stray non-UTF-8 + Vulkan/Mesa driver noise before real replies.
             let _ = writer.write_all(b"\xff\xfeMESA-INTEL: warning: non-utf8 stdout noise\n");
-            let _ = writer.write_all(b"CBX_IPC_V1:{truncated-json\n");
+            let _ = writer.write_all(b"CBX_IPC_V1:not-json\n");
             loop {
                 match read_next_ipc_frame::<_, WorkerToDaemonMsg>(&mut reader, &mut scratch) {
                     Ok(IpcFrameRead::IgnoredNoise) => continue,
