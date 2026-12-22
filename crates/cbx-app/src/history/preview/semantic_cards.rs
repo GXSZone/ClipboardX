@@ -491,43 +491,8 @@ pub(super) fn render_semantic_insights_strip(
         .gap(px(spx(ui_scale, 6.0)));
 
     if show_cron && let Some(cron) = semantic.cron.as_ref() {
-        let desc = if is_zh { &cron.zh_cn } else { &cron.en_us };
-        strip = strip.child(
-            div()
-                .w_full()
-                .rounded(px(spx(ui_scale, 8.0)))
-                .bg(palette.bg_subcard)
-                .px(px(spx(ui_scale, 9.0)))
-                .py(px(spx(ui_scale, 6.0)))
-                .flex()
-                .items_center()
-                .gap(px(spx(ui_scale, 7.0)))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(spx(ui_scale, 6.0)))
-                        .py(px(spx(ui_scale, 1.5)))
-                        .rounded(px(spx(ui_scale, 4.0)))
-                        .bg(palette.accent_blue_soft)
-                        .text_size(px(spx(ui_scale, 9.0)))
-                        .line_height(px(spx(ui_scale, 12.0)))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(palette.accent_blue)
-                        .child(crate::t!("preview.semantic_cron").to_string()),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(spx(ui_scale, 10.5)))
-                        .line_height(px(spx(ui_scale, 14.0)))
-                        .text_color(palette.text_primary)
-                        .truncate()
-                        .child(desc.clone()),
-                ),
-        );
+        strip = strip.child(render_insight_cron_pill(cron, is_zh, ui_scale, palette));
     }
-
     if show_tracking_url
         && let Some(clean_url) = semantic
             .cleaned_url
@@ -535,215 +500,303 @@ pub(super) fn render_semantic_insights_strip(
             .filter(|_| !semantic.stripped_tracking_params.is_empty())
     {
         let clean_copied = copied_badge == Some("semantic-copy-clean-url");
-        let on_copy = Rc::clone(&callbacks.on_copy_snippet);
-        let url_val = clean_url.clone();
-        let count = semantic.stripped_tracking_params.len();
-        strip = strip.child(
+        strip = strip.child(render_insight_clean_url_pill(
+            clean_url,
+            semantic.stripped_tracking_params.len(),
+            clean_copied,
+            ui_scale,
+            palette,
+            callbacks,
+        ));
+    }
+    if show_otp && let Some(otp) = semantic.otp_code.as_ref() {
+        let otp_copied = copied_badge == Some("semantic-copy-otp");
+        strip = strip.child(render_insight_otp_pill(
+            otp, otp_copied, ui_scale, palette, callbacks,
+        ));
+    }
+    if show_sensitive && let Some(sensitive) = semantic.sensitive.as_ref() {
+        strip = strip.child(render_insight_sensitive_pill(
+            sensitive,
+            mask_sensitive,
+            reveal_sensitive,
+            ui_scale,
+            palette,
+            callbacks,
+        ));
+    }
+
+    Some(strip.into_any_element())
+}
+
+/// Renders the cron schedule description insight pill.
+fn render_insight_cron_pill(
+    cron: &CronDescription,
+    is_zh: bool,
+    ui_scale: f32,
+    palette: &ThemePalette,
+) -> AnyElement {
+    let desc = if is_zh { &cron.zh_cn } else { &cron.en_us };
+    div()
+        .w_full()
+        .rounded(px(spx(ui_scale, 8.0)))
+        .bg(palette.bg_subcard)
+        .px(px(spx(ui_scale, 9.0)))
+        .py(px(spx(ui_scale, 6.0)))
+        .flex()
+        .items_center()
+        .gap(px(spx(ui_scale, 7.0)))
+        .child(
             div()
-                .w_full()
-                .rounded(px(spx(ui_scale, 8.0)))
-                .bg(palette.bg_subcard)
-                .px(px(spx(ui_scale, 9.0)))
-                .py(px(spx(ui_scale, 6.0)))
+                .flex_shrink_0()
+                .px(px(spx(ui_scale, 6.0)))
+                .py(px(spx(ui_scale, 1.5)))
+                .rounded(px(spx(ui_scale, 4.0)))
+                .bg(palette.accent_blue_soft)
+                .text_size(px(spx(ui_scale, 9.0)))
+                .line_height(px(spx(ui_scale, 12.0)))
+                .font_weight(FontWeight::BOLD)
+                .text_color(palette.accent_blue)
+                .child(crate::t!("preview.semantic_cron").to_string()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(spx(ui_scale, 10.5)))
+                .line_height(px(spx(ui_scale, 14.0)))
+                .text_color(palette.text_primary)
+                .truncate()
+                .child(desc.clone()),
+        )
+        .into_any_element()
+}
+
+/// Renders the tracking-parameter-stripped clean URL insight pill with copy action.
+fn render_insight_clean_url_pill(
+    clean_url: &str,
+    stripped_count: usize,
+    clean_copied: bool,
+    ui_scale: f32,
+    palette: &ThemePalette,
+    callbacks: &PreviewCallbacks,
+) -> AnyElement {
+    let on_copy = Rc::clone(&callbacks.on_copy_snippet);
+    let url_val = clean_url.to_owned();
+    div()
+        .w_full()
+        .rounded(px(spx(ui_scale, 8.0)))
+        .bg(palette.bg_subcard)
+        .px(px(spx(ui_scale, 9.0)))
+        .py(px(spx(ui_scale, 6.0)))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(spx(ui_scale, 8.0)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(spx(ui_scale, 10.0)))
+                .line_height(px(spx(ui_scale, 13.5)))
+                .text_color(palette.accent_green_ink)
+                .truncate()
+                .child(
+                    crate::t!("preview.semantic_tracking_stripped", count = stripped_count)
+                        .to_string(),
+                ),
+        )
+        .child(
+            div()
+                .id("semantic-copy-clean-url")
+                .cursor_pointer()
+                .flex_shrink_0()
+                .px(px(spx(ui_scale, 8.0)))
+                .py(px(spx(ui_scale, 2.5)))
+                .rounded(px(spx(ui_scale, 5.0)))
+                .bg(if clean_copied {
+                    palette.accent_green_soft
+                } else {
+                    palette.accent_blue_soft
+                })
+                .text_size(px(spx(ui_scale, 9.5)))
+                .line_height(px(spx(ui_scale, 13.0)))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if clean_copied {
+                    palette.accent_green_ink
+                } else {
+                    palette.accent_blue
+                })
+                .on_click(move |_, _, cx| {
+                    on_copy(
+                        SharedString::from("semantic-copy-clean-url"),
+                        url_val.clone(),
+                        cx,
+                    );
+                })
+                .child(if clean_copied {
+                    format!("{} ✓", crate::t!("preview.copied"))
+                } else {
+                    crate::t!("preview.semantic_clean_url").to_string()
+                }),
+        )
+        .into_any_element()
+}
+
+/// Renders the detected one-time password insight pill with copy action.
+fn render_insight_otp_pill(
+    otp: &str,
+    otp_copied: bool,
+    ui_scale: f32,
+    palette: &ThemePalette,
+    callbacks: &PreviewCallbacks,
+) -> AnyElement {
+    let on_copy = Rc::clone(&callbacks.on_copy_snippet);
+    let otp_val = otp.to_owned();
+    div()
+        .w_full()
+        .rounded(px(spx(ui_scale, 8.0)))
+        .bg(palette.bg_subcard)
+        .px(px(spx(ui_scale, 9.0)))
+        .py(px(spx(ui_scale, 6.0)))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(spx(ui_scale, 8.0)))
+        .child(
+            div()
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(px(spx(ui_scale, 8.0)))
+                .gap(px(spx(ui_scale, 7.0)))
+                .child(
+                    div()
+                        .px(px(spx(ui_scale, 6.0)))
+                        .py(px(spx(ui_scale, 1.5)))
+                        .rounded(px(spx(ui_scale, 4.0)))
+                        .bg(palette.accent_amber_soft)
+                        .text_size(px(spx(ui_scale, 9.0)))
+                        .line_height(px(spx(ui_scale, 12.0)))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(palette.accent_amber_ink)
+                        .child(crate::t!("preview.semantic_otp_badge").to_string()),
+                )
+                .child(
+                    div()
+                        .font_family(mono_font_family())
+                        .text_size(px(spx(ui_scale, 12.0)))
+                        .line_height(px(spx(ui_scale, 15.0)))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(palette.text_primary)
+                        .child(otp.to_owned()),
+                ),
+        )
+        .child(
+            div()
+                .id("semantic-copy-otp")
+                .cursor_pointer()
+                .flex_shrink_0()
+                .px(px(spx(ui_scale, 8.0)))
+                .py(px(spx(ui_scale, 2.5)))
+                .rounded(px(spx(ui_scale, 5.0)))
+                .bg(if otp_copied {
+                    palette.accent_green_soft
+                } else {
+                    palette.bg_control_secondary
+                })
+                .text_size(px(spx(ui_scale, 9.5)))
+                .line_height(px(spx(ui_scale, 13.0)))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if otp_copied {
+                    palette.accent_green_ink
+                } else {
+                    palette.text_secondary
+                })
+                .on_click(move |_, _, cx| {
+                    on_copy(SharedString::from("semantic-copy-otp"), otp_val.clone(), cx);
+                })
+                .child(if otp_copied {
+                    format!("{} ✓", crate::t!("preview.copied"))
+                } else {
+                    crate::t!("preview.semantic_copy_otp").to_string()
+                }),
+        )
+        .into_any_element()
+}
+
+/// Renders the masked sensitive credential insight pill with optional reveal toggle.
+fn render_insight_sensitive_pill(
+    sensitive: &SensitiveMatch,
+    mask_sensitive: bool,
+    reveal_sensitive: bool,
+    ui_scale: f32,
+    palette: &ThemePalette,
+    callbacks: &PreviewCallbacks,
+) -> AnyElement {
+    let on_toggle = Rc::clone(&callbacks.on_toggle_reveal_sensitive);
+    div()
+        .w_full()
+        .rounded(px(spx(ui_scale, 8.0)))
+        .bg(palette.bg_subcard)
+        .px(px(spx(ui_scale, 9.0)))
+        .py(px(spx(ui_scale, 6.0)))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(spx(ui_scale, 8.0)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(spx(ui_scale, 6.0)))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(spx(ui_scale, 6.0)))
+                        .py(px(spx(ui_scale, 1.5)))
+                        .rounded(px(spx(ui_scale, 4.0)))
+                        .bg(palette.accent_red_soft)
+                        .text_size(px(spx(ui_scale, 9.0)))
+                        .line_height(px(spx(ui_scale, 12.0)))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(palette.accent_red)
+                        .child(crate::t!("preview.semantic_sensitive_badge").to_string()),
+                )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .text_size(px(spx(ui_scale, 10.0)))
                         .line_height(px(spx(ui_scale, 13.5)))
-                        .text_color(palette.accent_green_ink)
+                        .text_color(palette.text_secondary)
                         .truncate()
-                        .child(
-                            crate::t!("preview.semantic_tracking_stripped", count = count)
-                                .to_string(),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("semantic-copy-clean-url")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .px(px(spx(ui_scale, 8.0)))
-                        .py(px(spx(ui_scale, 2.5)))
-                        .rounded(px(spx(ui_scale, 5.0)))
-                        .bg(if clean_copied {
-                            palette.accent_green_soft
-                        } else {
-                            palette.accent_blue_soft
-                        })
-                        .text_size(px(spx(ui_scale, 9.5)))
-                        .line_height(px(spx(ui_scale, 13.0)))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if clean_copied {
-                            palette.accent_green_ink
-                        } else {
-                            palette.accent_blue
-                        })
-                        .on_click(move |_, _, cx| {
-                            on_copy(
-                                SharedString::from("semantic-copy-clean-url"),
-                                url_val.clone(),
-                                cx,
-                            );
-                        })
-                        .child(if clean_copied {
-                            format!("{} ✓", crate::t!("preview.copied"))
-                        } else {
-                            crate::t!("preview.semantic_clean_url").to_string()
-                        }),
+                        .child(sensitive.label.clone()),
                 ),
-        );
-    }
-
-    if show_otp && let Some(otp) = semantic.otp_code.as_ref() {
-        let otp_copied = copied_badge == Some("semantic-copy-otp");
-        let on_copy = Rc::clone(&callbacks.on_copy_snippet);
-        let otp_val = otp.clone();
-        strip = strip.child(
-            div()
-                .w_full()
-                .rounded(px(spx(ui_scale, 8.0)))
-                .bg(palette.bg_subcard)
-                .px(px(spx(ui_scale, 9.0)))
-                .py(px(spx(ui_scale, 6.0)))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(spx(ui_scale, 8.0)))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(spx(ui_scale, 7.0)))
-                        .child(
-                            div()
-                                .px(px(spx(ui_scale, 6.0)))
-                                .py(px(spx(ui_scale, 1.5)))
-                                .rounded(px(spx(ui_scale, 4.0)))
-                                .bg(palette.accent_amber_soft)
-                                .text_size(px(spx(ui_scale, 9.0)))
-                                .line_height(px(spx(ui_scale, 12.0)))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(palette.accent_amber_ink)
-                                .child(crate::t!("preview.semantic_otp_badge").to_string()),
-                        )
-                        .child(
-                            div()
-                                .font_family(mono_font_family())
-                                .text_size(px(spx(ui_scale, 12.0)))
-                                .line_height(px(spx(ui_scale, 15.0)))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(palette.text_primary)
-                                .child(otp.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("semantic-copy-otp")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .px(px(spx(ui_scale, 8.0)))
-                        .py(px(spx(ui_scale, 2.5)))
-                        .rounded(px(spx(ui_scale, 5.0)))
-                        .bg(if otp_copied {
-                            palette.accent_green_soft
-                        } else {
-                            palette.bg_control_secondary
-                        })
-                        .text_size(px(spx(ui_scale, 9.5)))
-                        .line_height(px(spx(ui_scale, 13.0)))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if otp_copied {
-                            palette.accent_green_ink
-                        } else {
-                            palette.text_secondary
-                        })
-                        .on_click(move |_, _, cx| {
-                            on_copy(SharedString::from("semantic-copy-otp"), otp_val.clone(), cx);
-                        })
-                        .child(if otp_copied {
-                            format!("{} ✓", crate::t!("preview.copied"))
-                        } else {
-                            crate::t!("preview.semantic_copy_otp").to_string()
-                        }),
-                ),
-        );
-    }
-
-    if show_sensitive && let Some(sensitive) = semantic.sensitive.as_ref() {
-        let on_toggle = Rc::clone(&callbacks.on_toggle_reveal_sensitive);
-        strip = strip.child(
-            div()
-                .w_full()
-                .rounded(px(spx(ui_scale, 8.0)))
-                .bg(palette.bg_subcard)
-                .px(px(spx(ui_scale, 9.0)))
-                .py(px(spx(ui_scale, 6.0)))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(spx(ui_scale, 8.0)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(spx(ui_scale, 6.0)))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(spx(ui_scale, 6.0)))
-                                .py(px(spx(ui_scale, 1.5)))
-                                .rounded(px(spx(ui_scale, 4.0)))
-                                .bg(palette.accent_red_soft)
-                                .text_size(px(spx(ui_scale, 9.0)))
-                                .line_height(px(spx(ui_scale, 12.0)))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(palette.accent_red)
-                                .child(crate::t!("preview.semantic_sensitive_badge").to_string()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(spx(ui_scale, 10.0)))
-                                .line_height(px(spx(ui_scale, 13.5)))
-                                .text_color(palette.text_secondary)
-                                .truncate()
-                                .child(sensitive.label.clone()),
-                        ),
-                )
-                .when(mask_sensitive, |row| {
-                    row.child(
-                        div()
-                            .id("semantic-toggle-reveal")
-                            .cursor_pointer()
-                            .flex_shrink_0()
-                            .px(px(spx(ui_scale, 8.0)))
-                            .py(px(spx(ui_scale, 2.5)))
-                            .rounded(px(spx(ui_scale, 5.0)))
-                            .bg(palette.bg_control_secondary)
-                            .text_size(px(spx(ui_scale, 9.5)))
-                            .line_height(px(spx(ui_scale, 13.0)))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.text_secondary)
-                            .on_click(move |_, _, cx| on_toggle(cx))
-                            .child(if reveal_sensitive {
-                                crate::t!("preview.semantic_hide").to_string()
-                            } else {
-                                crate::t!("preview.semantic_reveal").to_string()
-                            }),
-                    )
-                }),
-        );
-    }
-
-    Some(strip.into_any_element())
+        )
+        .when(mask_sensitive, |row| {
+            row.child(
+                div()
+                    .id("semantic-toggle-reveal")
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .px(px(spx(ui_scale, 8.0)))
+                    .py(px(spx(ui_scale, 2.5)))
+                    .rounded(px(spx(ui_scale, 5.0)))
+                    .bg(palette.bg_control_secondary)
+                    .text_size(px(spx(ui_scale, 9.5)))
+                    .line_height(px(spx(ui_scale, 13.0)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.text_secondary)
+                    .on_click(move |_, _, cx| on_toggle(cx))
+                    .child(if reveal_sensitive {
+                        crate::t!("preview.semantic_hide").to_string()
+                    } else {
+                        crate::t!("preview.semantic_reveal").to_string()
+                    }),
+            )
+        })
+        .into_any_element()
 }
 
 /// Renders the masked sensitive credential shield body with one-click reveal toggle.
