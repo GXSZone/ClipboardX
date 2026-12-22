@@ -449,6 +449,66 @@ mod linux_imp {
         is_portal_clipboard_opt_in_enabled(env_val.as_deref(), has_saved_token)
     }
 
+    fn create_portal_clipboard_session(
+        conn: &Connection,
+        rd_proxy: &Proxy<'_>,
+        sig_iter: &mut MessageIterator,
+        stop_never: &AtomicBool,
+    ) -> Result<String, PlatformError> {
+        let create_token = next_portal_token("cbx_clip_create");
+        let session_token = next_portal_token("cbx_clip_sess");
+        let mut create_opts: HashMap<&str, Value<'_>> = HashMap::new();
+        create_opts.insert("handle_token", Value::from(create_token.as_str()));
+        create_opts.insert("session_handle_token", Value::from(session_token.as_str()));
+
+        let create_req_path = rd_proxy
+            .call::<_, _, OwnedObjectPath>("CreateSession", &(create_opts,))
+            .map_err(|err| {
+                PlatformError::clipboard(format!("Portal Clipboard CreateSession failed: {err}"))
+            })?;
+
+        let session_path = match wait_for_portal_response(
+            conn,
+            sig_iter,
+            create_req_path.as_str(),
+            stop_never,
+            CREATE_SESSION_TIMEOUT,
+        ) {
+            Ok((0, results)) => extract_session_handle(&results).ok_or_else(|| {
+                PlatformError::clipboard(
+                    "Portal Clipboard CreateSession returned empty session_handle".to_owned(),
+                )
+            })?,
+            Ok((code, _)) => {
+                return Err(PlatformError::clipboard(format!(
+                    "Portal Clipboard CreateSession rejected (code {code})"
+                )));
+            }
+            Err(err) => return Err(PlatformError::clipboard(err)),
+        };
+        Ok(session_path)
+    }
+
+    fn subscribe_portal_clipboard_signals(
+        conn: &Connection,
+        session_path: &str,
+    ) -> Result<MessageIterator, PlatformError> {
+        let clip_rule = zbus::MatchRule::builder()
+            .msg_type(MessageType::Signal)
+            .interface(PORTAL_CLIPBOARD_IFACE)
+            .and_then(|b| b.sender(PORTAL_DEST))
+            .and_then(|b| b.path(PORTAL_OBJECT_PATH))
+            .map(|b| b.build())
+            .map_err(|err| {
+                close_portal_object_best_effort(conn, session_path, PORTAL_SESSION_IFACE);
+                PlatformError::clipboard(format!("Portal Clipboard match rule failed: {err}"))
+            })?;
+        MessageIterator::for_match_rule(clip_rule, conn, Some(64)).map_err(|err| {
+            close_portal_object_best_effort(conn, session_path, PORTAL_SESSION_IFACE);
+            PlatformError::clipboard(format!("Portal Clipboard signal stream failed: {err}"))
+        })
+    }
+
     fn establish_portal_clipboard_session(
         allow_saved_token: bool,
     ) -> Result<(Arc<ActivePortalClipboardSession>, MessageIterator), PlatformError> {
@@ -495,37 +555,8 @@ mod linux_imp {
                 ))
             })?;
 
-        let create_token = next_portal_token("cbx_clip_create");
-        let session_token = next_portal_token("cbx_clip_sess");
-        let mut create_opts: HashMap<&str, Value<'_>> = HashMap::new();
-        create_opts.insert("handle_token", Value::from(create_token.as_str()));
-        create_opts.insert("session_handle_token", Value::from(session_token.as_str()));
-
-        let create_req_path = rd_proxy
-            .call::<_, _, OwnedObjectPath>("CreateSession", &(create_opts,))
-            .map_err(|err| {
-                PlatformError::clipboard(format!("Portal Clipboard CreateSession failed: {err}"))
-            })?;
-
-        let session_path = match wait_for_portal_response(
-            &conn,
-            &mut sig_iter,
-            create_req_path.as_str(),
-            &stop_never,
-            CREATE_SESSION_TIMEOUT,
-        ) {
-            Ok((0, results)) => extract_session_handle(&results).ok_or_else(|| {
-                PlatformError::clipboard(
-                    "Portal Clipboard CreateSession returned empty session_handle".to_owned(),
-                )
-            })?,
-            Ok((code, _)) => {
-                return Err(PlatformError::clipboard(format!(
-                    "Portal Clipboard CreateSession rejected (code {code})"
-                )));
-            }
-            Err(err) => return Err(PlatformError::clipboard(err)),
-        };
+        let session_path =
+            create_portal_clipboard_session(&conn, &rd_proxy, &mut sig_iter, &stop_never)?;
 
         let Ok(session_obj) = ObjectPath::try_from(session_path.as_str()) else {
             close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
@@ -598,21 +629,7 @@ mod linux_imp {
 
         // Subscribe to `SelectionOwnerChanged` / `SelectionTransfer` BEFORE calling `Start()` so
         // initial selection signals emitted by xdg-desktop-portal during session start are buffered.
-        let clip_rule = zbus::MatchRule::builder()
-            .msg_type(MessageType::Signal)
-            .interface(PORTAL_CLIPBOARD_IFACE)
-            .and_then(|b| b.sender(PORTAL_DEST))
-            .and_then(|b| b.path(PORTAL_OBJECT_PATH))
-            .map(|b| b.build())
-            .map_err(|err| {
-                close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-                PlatformError::clipboard(format!("Portal Clipboard match rule failed: {err}"))
-            })?;
-        let clip_stream =
-            MessageIterator::for_match_rule(clip_rule, &conn, Some(64)).map_err(|err| {
-                close_portal_object_best_effort(&conn, &session_path, PORTAL_SESSION_IFACE);
-                PlatformError::clipboard(format!("Portal Clipboard signal stream failed: {err}"))
-            })?;
+        let clip_stream = subscribe_portal_clipboard_signals(&conn, &session_path)?;
 
         let start_token = next_portal_token("cbx_clip_start");
         let mut start_opts: HashMap<&str, Value<'_>> = HashMap::new();
