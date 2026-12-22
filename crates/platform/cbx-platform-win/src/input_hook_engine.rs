@@ -1,0 +1,635 @@
+use std::time::{Duration, Instant};
+
+use cbx_model::{
+    HotkeyEventKind, PassivePanelKeyEvent, ShortcutAction,
+    classify_passive_overlay_key_with_residual,
+};
+use cbx_platform_shared::{
+    CapturedHotkeyEvent, HotkeyModifiers, PlannedHookBinding, is_reserved_system_key,
+};
+
+use crate::ffi::kbd_hook::{
+    RawKeyInput, VK_ESCAPE_U32, VK_F1_U32, VK_F12_U32, format_canonical_hotkey, is_modifier_vk,
+    vk_to_canonical_key, vk_to_panel_key,
+};
+
+const SWALLOWED_VK_TTL: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HookDecision {
+    pub(super) suppress: bool,
+    pub(super) send_win_mask: bool,
+    pub(super) emit: Option<HotkeyEventKind>,
+    pub(super) passive_key: Option<PassivePanelKeyEvent>,
+}
+
+impl HookDecision {
+    const PASS: Self = Self {
+        suppress: false,
+        send_win_mask: false,
+        emit: None,
+        passive_key: None,
+    };
+}
+
+const fn allows_passive_auto_repeat(ev: PassivePanelKeyEvent) -> bool {
+    match ev {
+        PassivePanelKeyEvent::TypeToSearch(_) => true,
+        PassivePanelKeyEvent::Action(act) => matches!(
+            act,
+            ShortcutAction::SelectPrev
+                | ShortcutAction::SelectNext
+                | ShortcutAction::ExtendSelectionUp
+                | ShortcutAction::ExtendSelectionDown
+                | ShortcutAction::SelectPageUp
+                | ShortcutAction::SelectPageDown
+                | ShortcutAction::DeleteItem
+                | ShortcutAction::BackspaceDelete
+        ),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CaptureDecision {
+    pub(super) suppress: bool,
+    pub(super) send_win_mask: bool,
+    pub(super) event: Option<CapturedHotkeyEvent>,
+}
+
+impl CaptureDecision {
+    const PASS: Self = Self {
+        suppress: false,
+        send_win_mask: false,
+        event: None,
+    };
+}
+
+/// Runtime hook state machine matching summon/fallback shortcuts and passive-overlay navigation
+/// using hook-stream logical modifiers and summon-chord residual modifier stripping.
+#[derive(Debug, Clone)]
+pub(super) struct HookDecisionEngine {
+    bindings: Vec<PlannedHookBinding>,
+    swallowed_vks: Vec<(u32, Instant)>,
+}
+
+impl HookDecisionEngine {
+    pub(super) fn new(bindings: Vec<PlannedHookBinding>) -> Self {
+        Self {
+            bindings,
+            swallowed_vks: Vec::new(),
+        }
+    }
+
+    pub(super) fn reset_latched_state(&mut self) {
+        self.swallowed_vks.clear();
+    }
+
+    pub(super) fn process(
+        &mut self,
+        input: RawKeyInput,
+        passive_overlay_active: bool,
+        residual_mods: HotkeyModifiers,
+    ) -> HookDecision {
+        self.process_at(input, passive_overlay_active, residual_mods, Instant::now())
+    }
+
+    pub(super) fn process_at(
+        &mut self,
+        input: RawKeyInput,
+        passive_overlay_active: bool,
+        residual_mods: HotkeyModifiers,
+        now: Instant,
+    ) -> HookDecision {
+        if input.injection.is_self_synthesized() {
+            return HookDecision::PASS;
+        }
+
+        self.swallowed_vks
+            .retain(|(_, since)| now.saturating_duration_since(*since) < SWALLOWED_VK_TTL);
+
+        if is_reserved_system_key(input.logical_mods, input.vk) {
+            return HookDecision::PASS;
+        }
+
+        if !input.is_key_down {
+            if let Some(pos) = self
+                .swallowed_vks
+                .iter()
+                .position(|&(vk, _)| vk == input.vk)
+            {
+                self.swallowed_vks.swap_remove(pos);
+                return HookDecision {
+                    suppress: true,
+                    send_win_mask: false,
+                    emit: None,
+                    passive_key: None,
+                };
+            }
+            return HookDecision::PASS;
+        }
+
+        if is_modifier_vk(input.vk) {
+            return HookDecision::PASS;
+        }
+
+        if let Some(binding) = self
+            .bindings
+            .iter()
+            .find(|b| b.vk == input.vk && b.modifiers == input.logical_mods)
+        {
+            if let Some((_, since)) = self
+                .swallowed_vks
+                .iter_mut()
+                .find(|(vk, _)| *vk == input.vk)
+            {
+                *since = now;
+                return HookDecision {
+                    suppress: true,
+                    send_win_mask: false,
+                    emit: None,
+                    passive_key: None,
+                };
+            }
+
+            self.swallowed_vks.push((input.vk, now));
+            return HookDecision {
+                suppress: true,
+                // Disarm BOTH Windows Start-menu (`Win+*`) and `SC_KEYMENU` menu-bar focus
+                // steal (`Alt+*`, e.g. Microsoft Edge `...` menu activation on `Alt` release).
+                send_win_mask: binding.modifiers.meta || binding.modifiers.alt,
+                emit: Some(binding.event),
+                passive_key: None,
+            };
+        }
+
+        if passive_overlay_active && let Some(panel_key) = vk_to_panel_key(input.vk) {
+            let mods = input.logical_mods;
+            let is_alt_gr = mods.ctrl && mods.alt && !(residual_mods.ctrl || residual_mods.alt);
+            let primary = mods.ctrl && !is_alt_gr;
+            let alt = mods.alt && !is_alt_gr;
+            if let Some(routed) = classify_passive_overlay_key_with_residual(
+                panel_key,
+                primary,
+                mods.shift,
+                alt,
+                mods.meta,
+                residual_mods.ctrl,
+                residual_mods.shift,
+                residual_mods.alt,
+                residual_mods.meta,
+            ) {
+                let mask_residual_menu =
+                    (mods.meta && residual_mods.meta) || (mods.alt && residual_mods.alt);
+                if let Some((_, since)) = self
+                    .swallowed_vks
+                    .iter_mut()
+                    .find(|(vk, _)| *vk == input.vk)
+                {
+                    *since = now;
+                    return HookDecision {
+                        suppress: true,
+                        send_win_mask: false,
+                        emit: None,
+                        passive_key: allows_passive_auto_repeat(routed).then_some(routed),
+                    };
+                }
+                self.swallowed_vks.push((input.vk, now));
+                return HookDecision {
+                    suppress: true,
+                    send_win_mask: mask_residual_menu,
+                    emit: None,
+                    passive_key: Some(routed),
+                };
+            }
+        }
+
+        HookDecision::PASS
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub(super) struct CaptureDecisionEngine {
+    swallowed_vks: Vec<(u32, Instant)>,
+}
+
+impl CaptureDecisionEngine {
+    pub(super) fn new() -> Self {
+        Self {
+            swallowed_vks: Vec::new(),
+        }
+    }
+
+    pub(super) fn process(&mut self, input: RawKeyInput) -> CaptureDecision {
+        self.process_at(input, Instant::now())
+    }
+
+    pub(super) fn process_at(&mut self, input: RawKeyInput, now: Instant) -> CaptureDecision {
+        if input.injection.is_self_synthesized() {
+            return CaptureDecision::PASS;
+        }
+
+        self.swallowed_vks
+            .retain(|(_, since)| now.saturating_duration_since(*since) < SWALLOWED_VK_TTL);
+
+        if !input.is_key_down {
+            if let Some(pos) = self
+                .swallowed_vks
+                .iter()
+                .position(|&(vk, _)| vk == input.vk)
+            {
+                self.swallowed_vks.swap_remove(pos);
+                return CaptureDecision {
+                    suppress: true,
+                    send_win_mask: false,
+                    event: None,
+                };
+            }
+            return CaptureDecision::PASS;
+        }
+
+        if is_modifier_vk(input.vk) {
+            return CaptureDecision::PASS;
+        }
+
+        if is_reserved_system_key(input.logical_mods, input.vk) {
+            let key_label = vk_to_canonical_key(input.vk).unwrap_or("Key");
+            let spec = format_canonical_hotkey(input.logical_mods, key_label);
+            return CaptureDecision {
+                suppress: false,
+                send_win_mask: false,
+                event: Some(CapturedHotkeyEvent::ReservedBlocked(spec)),
+            };
+        }
+
+        if let Some((_, since)) = self
+            .swallowed_vks
+            .iter_mut()
+            .find(|(vk, _)| *vk == input.vk)
+        {
+            *since = now;
+            return CaptureDecision {
+                suppress: true,
+                send_win_mask: false,
+                event: None,
+            };
+        }
+
+        self.swallowed_vks.push((input.vk, now));
+
+        if input.vk == VK_ESCAPE_U32 {
+            return CaptureDecision {
+                suppress: true,
+                send_win_mask: input.logical_mods.meta || input.logical_mods.alt,
+                event: Some(CapturedHotkeyEvent::Cancelled),
+            };
+        }
+
+        let Some(canonical_key) = vk_to_canonical_key(input.vk) else {
+            return CaptureDecision {
+                suppress: true,
+                send_win_mask: input.logical_mods.meta || input.logical_mods.alt,
+                event: Some(CapturedHotkeyEvent::Unsupported(format!(
+                    "VK_0x{:02X}",
+                    input.vk
+                ))),
+            };
+        };
+
+        let is_fn_key = (VK_F1_U32..=VK_F12_U32).contains(&input.vk);
+        if !input.logical_mods.has_primary() && !is_fn_key {
+            return CaptureDecision {
+                suppress: true,
+                send_win_mask: false,
+                event: Some(CapturedHotkeyEvent::MissingModifier),
+            };
+        }
+
+        let spec = format_canonical_hotkey(input.logical_mods, canonical_key);
+        CaptureDecision {
+            suppress: true,
+            send_win_mask: input.logical_mods.meta || input.logical_mods.alt,
+            event: Some(CapturedHotkeyEvent::Captured(spec)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cbx_model::KeyInjectionKind;
+    use cbx_platform_shared::HotkeyModifiers;
+
+    use crate::ffi::kbd_hook::{
+        PBT_APMRESUMEAUTOMATIC_PARAM, PBT_APMRESUMESUSPEND_PARAM, VK_DELETE_U32,
+        WM_POWERBROADCAST_MSG, is_power_resume_event,
+    };
+
+    use super::*;
+
+    const VK_L_CODE: u32 = 0x4C;
+    const WIN_ONLY: HotkeyModifiers = HotkeyModifiers {
+        ctrl: false,
+        alt: false,
+        shift: false,
+        meta: true,
+    };
+    const ALT_ONLY: HotkeyModifiers = HotkeyModifiers {
+        ctrl: false,
+        alt: true,
+        shift: false,
+        meta: false,
+    };
+    const CTRL_ALT: HotkeyModifiers = HotkeyModifiers {
+        ctrl: true,
+        alt: true,
+        shift: false,
+        meta: false,
+    };
+    const NO_MODS: HotkeyModifiers = HotkeyModifiers::NONE;
+
+    #[test]
+    fn counterexample_issue63_alt_summon_emits_menu_mask_and_strips_residual_alt_on_down_arrow() {
+        let mut engine = HookDecisionEngine::new(vec![PlannedHookBinding {
+            event: HotkeyEventKind::TogglePanelPressed,
+            modifiers: ALT_ONLY,
+            vk: 0xBF, // `/`
+        }]);
+        let t0 = Instant::now();
+
+        // 1. `Alt+/` in hook sends `VK_WIN_MASK` (`send_win_mask == true`) so releasing `Alt`
+        //    never activates Microsoft Edge's `...` menu bar (`SC_KEYMENU`).
+        let summon = engine.process_at(
+            RawKeyInput {
+                vk: 0xBF,
+                is_key_down: true,
+                injection: KeyInjectionKind::Hardware,
+                logical_mods: ALT_ONLY,
+            },
+            false,
+            NO_MODS,
+            t0,
+        );
+        assert!(summon.suppress);
+        assert!(summon.send_win_mask);
+        assert_eq!(summon.emit, Some(HotkeyEventKind::TogglePanelPressed));
+
+        // 2. User immediately taps `Down` (`0x28`) while `Alt` is STILL held from `Alt+/`:
+        //    `residual_mods = ALT_ONLY` strips residual `Alt` and routes `SelectNext`!
+        let nav_with_residual = engine.process_at(
+            RawKeyInput {
+                vk: 0x28,
+                is_key_down: true,
+                injection: KeyInjectionKind::Hardware,
+                logical_mods: ALT_ONLY,
+            },
+            true,
+            ALT_ONLY,
+            t0 + Duration::from_millis(12),
+        );
+        assert!(nav_with_residual.suppress);
+        assert_eq!(
+            nav_with_residual.passive_key,
+            Some(PassivePanelKeyEvent::Action(ShortcutAction::SelectNext))
+        );
+
+        // 3. External remapper (`KeyInjectionKind::ExternalInjected`) injecting `Down` with
+        //    clean logical modifiers is also captured and routed to `SelectNext`.
+        let _ = engine.process_at(
+            RawKeyInput {
+                vk: 0x28,
+                is_key_down: false,
+                injection: KeyInjectionKind::Hardware,
+                logical_mods: NO_MODS,
+            },
+            true,
+            NO_MODS,
+            t0 + Duration::from_millis(24),
+        );
+        let remapped_down = engine.process_at(
+            RawKeyInput {
+                vk: 0x28,
+                is_key_down: true,
+                injection: KeyInjectionKind::ExternalInjected,
+                logical_mods: NO_MODS,
+            },
+            true,
+            NO_MODS,
+            t0 + Duration::from_millis(36),
+        );
+        assert!(remapped_down.suppress);
+        assert_eq!(
+            remapped_down.passive_key,
+            Some(PassivePanelKeyEvent::Action(ShortcutAction::SelectNext))
+        );
+    }
+
+    #[test]
+    fn runtime_hook_engine_emits_once_suppresses_repeat_and_evicts_stale_latch() {
+        let mut engine = HookDecisionEngine::new(vec![PlannedHookBinding {
+            event: HotkeyEventKind::TogglePanelPressed,
+            modifiers: WIN_ONLY,
+            vk: 0x56,
+        }]);
+        let t0 = Instant::now();
+
+        let first = engine.process_at(
+            RawKeyInput {
+                vk: 0x56,
+                is_key_down: true,
+                injection: KeyInjectionKind::Hardware,
+                logical_mods: WIN_ONLY,
+            },
+            false,
+            NO_MODS,
+            t0,
+        );
+        assert!(first.suppress);
+        assert!(first.send_win_mask);
+        assert_eq!(first.emit, Some(HotkeyEventKind::TogglePanelPressed));
+
+        let repeat = engine.process_at(
+            RawKeyInput {
+                vk: 0x56,
+                is_key_down: true,
+                injection: KeyInjectionKind::Hardware,
+                logical_mods: WIN_ONLY,
+            },
+            false,
+            NO_MODS,
+            t0 + Duration::from_millis(120),
+        );
+        assert!(repeat.suppress);
+        assert!(!repeat.send_win_mask);
+        assert_eq!(repeat.emit, None);
+
+        let recovered = engine.process_at(
+            RawKeyInput {
+                vk: 0x56,
+                is_key_down: true,
+                injection: KeyInjectionKind::Hardware,
+                logical_mods: WIN_ONLY,
+            },
+            false,
+            NO_MODS,
+            t0 + Duration::from_secs(4),
+        );
+        assert!(recovered.suppress);
+        assert_eq!(recovered.emit, Some(HotkeyEventKind::TogglePanelPressed));
+
+        let up = engine.process_at(
+            RawKeyInput {
+                vk: 0x56,
+                is_key_down: false,
+                injection: KeyInjectionKind::Hardware,
+                logical_mods: WIN_ONLY,
+            },
+            false,
+            NO_MODS,
+            t0 + Duration::from_secs(4) + Duration::from_millis(20),
+        );
+        assert!(up.suppress);
+        assert_eq!(up.emit, None);
+    }
+
+    #[test]
+    fn runtime_and_capture_engines_never_swallow_reserved_security_keys() {
+        let mut runtime = HookDecisionEngine::new(vec![PlannedHookBinding {
+            event: HotkeyEventKind::TogglePanelPressed,
+            modifiers: WIN_ONLY,
+            vk: VK_L_CODE,
+        }]);
+        let win_l = runtime.process(
+            RawKeyInput {
+                vk: VK_L_CODE,
+                is_key_down: true,
+                injection: KeyInjectionKind::Hardware,
+                logical_mods: WIN_ONLY,
+            },
+            true,
+            NO_MODS,
+        );
+        assert!(!win_l.suppress);
+        assert_eq!(win_l.emit, None);
+
+        let mut capture = CaptureDecisionEngine::new();
+        let cad = capture.process(RawKeyInput {
+            vk: VK_DELETE_U32,
+            is_key_down: true,
+            injection: KeyInjectionKind::Hardware,
+            logical_mods: CTRL_ALT,
+        });
+        assert!(!cad.suppress);
+        assert_eq!(
+            cad.event,
+            Some(CapturedHotkeyEvent::ReservedBlocked(
+                "Ctrl+Alt+Delete".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn capture_engine_handles_cancel_missing_modifier_fn_key_and_win_combo() {
+        let mut capture = CaptureDecisionEngine::new();
+        let t0 = Instant::now();
+
+        let esc = capture.process_at(
+            RawKeyInput {
+                vk: VK_ESCAPE_U32,
+                is_key_down: true,
+                injection: KeyInjectionKind::Hardware,
+                logical_mods: NO_MODS,
+            },
+            t0,
+        );
+        assert!(esc.suppress);
+        assert_eq!(esc.event, Some(CapturedHotkeyEvent::Cancelled));
+
+        let bare_v = capture.process_at(
+            RawKeyInput {
+                vk: 0x56,
+                is_key_down: true,
+                injection: KeyInjectionKind::Hardware,
+                logical_mods: NO_MODS,
+            },
+            t0 + Duration::from_millis(10),
+        );
+        assert!(bare_v.suppress);
+        assert_eq!(bare_v.event, Some(CapturedHotkeyEvent::MissingModifier));
+
+        let bare_f8 = capture.process_at(
+            RawKeyInput {
+                vk: 0x77,
+                is_key_down: true,
+                injection: KeyInjectionKind::Hardware,
+                logical_mods: NO_MODS,
+            },
+            t0 + Duration::from_millis(20),
+        );
+        assert!(bare_f8.suppress);
+        assert_eq!(
+            bare_f8.event,
+            Some(CapturedHotkeyEvent::Captured("F8".to_owned()))
+        );
+
+        let win_e = capture.process_at(
+            RawKeyInput {
+                vk: 0x45,
+                is_key_down: true,
+                injection: KeyInjectionKind::Hardware,
+                logical_mods: WIN_ONLY,
+            },
+            t0 + Duration::from_millis(30),
+        );
+        assert!(win_e.suppress);
+        assert!(win_e.send_win_mask);
+        assert_eq!(
+            win_e.event,
+            Some(CapturedHotkeyEvent::Captured("Win+E".to_owned()))
+        );
+    }
+
+    #[test]
+    fn power_resume_and_passive_auto_repeat_rules_hold() {
+        assert!(is_power_resume_event(
+            WM_POWERBROADCAST_MSG,
+            PBT_APMRESUMEAUTOMATIC_PARAM
+        ));
+        assert!(is_power_resume_event(
+            WM_POWERBROADCAST_MSG,
+            PBT_APMRESUMESUSPEND_PARAM
+        ));
+        assert!(!is_power_resume_event(WM_POWERBROADCAST_MSG, 0x0004));
+
+        let mut engine = HookDecisionEngine::new(Vec::new());
+        let t0 = Instant::now();
+        let enter1 = engine.process_at(
+            RawKeyInput {
+                vk: 0x0D,
+                is_key_down: true,
+                injection: KeyInjectionKind::Hardware,
+                logical_mods: NO_MODS,
+            },
+            true,
+            NO_MODS,
+            t0,
+        );
+        assert_eq!(
+            enter1.passive_key,
+            Some(PassivePanelKeyEvent::Action(
+                ShortcutAction::PasteOrAutofill
+            ))
+        );
+        let enter_rep = engine.process_at(
+            RawKeyInput {
+                vk: 0x0D,
+                is_key_down: true,
+                injection: KeyInjectionKind::Hardware,
+                logical_mods: NO_MODS,
+            },
+            true,
+            NO_MODS,
+            t0 + Duration::from_millis(40),
+        );
+        assert!(enter_rep.suppress);
+        assert_eq!(enter_rep.passive_key, None);
+    }
+}
