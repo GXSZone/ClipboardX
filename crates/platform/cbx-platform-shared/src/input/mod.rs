@@ -250,6 +250,19 @@ pub trait InputBackend: Send + Sync {
 
     fn send_native_key_tap(&self, key: SimulatedKey) -> Option<Result<(), PlatformError>>;
 
+    /// Returns whether the platform can replay a printable `ch` captured by its passive-overlay
+    /// keyboard hook after the panel is promoted to active input.
+    fn supports_search_char_replay(&self, _ch: char) -> bool {
+        false
+    }
+
+    /// Replays a printable search character through the native input queue after the panel has
+    /// been promoted to active input, allowing the OS IME to compose the first keystroke.
+    /// Returns `None` when replay is unsupported or native focus is not owned by the panel.
+    fn replay_search_char(&self, _ch: char) -> Option<Result<(), PlatformError>> {
+        None
+    }
+
     fn register_global_hotkeys(
         &self,
         slots: &GlobalHotkeySlots,

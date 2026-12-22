@@ -168,3 +168,47 @@ pub(crate) fn vk_to_panel_key(vk: u32) -> Option<&'static str> {
         vk_to_canonical_key(vk)
     }
 }
+
+/// Maps a US-layout printable character emitted by passive type-to-search back to its Win32
+/// virtual key and whether Shift must be synthesized with it.
+pub(crate) const fn panel_search_char_to_vk_shift(ch: char) -> Option<(u32, bool)> {
+    let code = ch as u32;
+    match ch {
+        'a'..='z' => Some((0x41 + (code - 'a' as u32), false)),
+        'A'..='Z' => Some((0x41 + (code - 'A' as u32), true)),
+        '0'..='9' => Some((0x30 + (code - '0' as u32), false)),
+        '!' => Some((0x31, true)),
+        '@' => Some((0x32, true)),
+        '#' => Some((0x33, true)),
+        '$' => Some((0x34, true)),
+        '%' => Some((0x35, true)),
+        '^' => Some((0x36, true)),
+        '&' => Some((0x37, true)),
+        '*' => Some((0x38, true)),
+        '(' => Some((0x39, true)),
+        ')' => Some((0x30, true)),
+        '-' => Some((VK_OEM_MINUS_U32, false)),
+        '_' => Some((VK_OEM_MINUS_U32, true)),
+        '=' => Some((VK_OEM_PLUS_U32, false)),
+        '+' => Some((VK_OEM_PLUS_U32, true)),
+        '[' => Some((VK_OEM_4_U32, false)),
+        '{' => Some((VK_OEM_4_U32, true)),
+        ']' => Some((VK_OEM_6_U32, false)),
+        '}' => Some((VK_OEM_6_U32, true)),
+        '\\' => Some((VK_OEM_5_U32, false)),
+        '|' => Some((VK_OEM_5_U32, true)),
+        ';' => Some((VK_OEM_1_U32, false)),
+        ':' => Some((VK_OEM_1_U32, true)),
+        '\'' => Some((VK_OEM_7_U32, false)),
+        '"' => Some((VK_OEM_7_U32, true)),
+        ',' => Some((VK_OEM_COMMA_U32, false)),
+        '<' => Some((VK_OEM_COMMA_U32, true)),
+        '.' => Some((VK_OEM_PERIOD_U32, false)),
+        '>' => Some((VK_OEM_PERIOD_U32, true)),
+        '/' => Some((VK_OEM_2_U32, false)),
+        '?' => Some((VK_OEM_2_U32, true)),
+        '`' => Some((VK_OEM_3_U32, false)),
+        '~' => Some((VK_OEM_3_U32, true)),
+        _ => None,
+    }
+}

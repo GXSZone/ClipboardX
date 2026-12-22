@@ -23,9 +23,9 @@ use windows::Win32::System::Threading::AttachThreadInput;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GWL_EXSTYLE, GWLP_WNDPROC, GetClientRect, GetCursorPos,
-    GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_DISPLAY_AFFINITY, WM_NCDESTROY,
-    WNDPROC, WS_EX_NOACTIVATE,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WINDOW_DISPLAY_AFFINITY, WM_NCDESTROY, WNDPROC, WS_EX_NOACTIVATE,
 };
 use windows::core::{PCSTR, PCWSTR};
 
@@ -255,6 +255,15 @@ pub(crate) fn resolve_registered_main_hwnd() -> Option<HWND> {
         let _ = roles.unbind_role(WindowRole::Main, Some(raw));
         None
     }
+}
+
+/// Returns `true` when the registered main window currently owns OS foreground activation.
+pub(crate) fn main_window_is_foreground() -> bool {
+    let Some(hwnd) = resolve_registered_main_hwnd() else {
+        return false;
+    };
+    // SAFETY: Both calls are read-only Win32 queries; `hwnd` was validated as live above.
+    unsafe { GetForegroundWindow() == hwnd }
 }
 
 /// Resolves the explicitly bound live `WindowRole::Main` handle (zero heuristic auto-discovery).

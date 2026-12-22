@@ -60,7 +60,13 @@ pub(in crate::shell) const fn needs_post_show_bounds_reconciliation(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::shell) enum MainWindowShowAction {
     /// Raises and activates the window (`SetForegroundWindow` / `activateIgnoringOtherApps:`).
-    Activate { keep_topmost: bool },
+    /// When `replay_search_char` is set, that printable character captured by the passive overlay
+    /// hook is replayed through native input once activation completes so the OS IME can compose
+    /// the first search keystroke.
+    Activate {
+        keep_topmost: bool,
+        replay_search_char: Option<char>,
+    },
     /// Shows the panel for passive keyboard navigation without activating the app process.
     ShowPassiveKey { keep_topmost: bool },
     /// Shows and raises the window above external popups without stealing OS or key-window focus,
@@ -119,7 +125,7 @@ pub(in crate::shell) fn schedule_main_window_placement(
 ) {
     let bounds_guard = placement.map(|_| bump_effect_gen(bounds_gen_cell));
     let focus_guard = action.map(|_| bump_effect_gen(focus_gen_cell));
-    cx.spawn(async move |_| {
+    cx.spawn(async move |cx| {
         let bounds_matches = bounds_guard
             .as_ref()
             .is_some_and(|(cell, token)| cell.get() == *token);
@@ -154,10 +160,23 @@ pub(in crate::shell) fn schedule_main_window_placement(
         }
         if run_action {
             match action {
-                Some(MainWindowShowAction::Activate { keep_topmost }) => {
+                Some(MainWindowShowAction::Activate {
+                    keep_topmost,
+                    replay_search_char,
+                }) => {
                     platform
                         .window_frame
                         .bring_main_window_to_front(keep_topmost);
+                    if let Some(ch) = replay_search_char {
+                        for _ in 0..4 {
+                            if platform.input.replay_search_char(ch).is_some() {
+                                break;
+                            }
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(8))
+                                .await;
+                        }
+                    }
                 }
                 Some(MainWindowShowAction::ShowPassiveKey { keep_topmost }) => {
                     platform

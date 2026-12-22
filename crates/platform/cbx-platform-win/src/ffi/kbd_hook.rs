@@ -1270,13 +1270,19 @@ pub(crate) fn send_native_key_tap(key: SimulatedKey) -> Result<(), PlatformError
     Ok(())
 }
 
+#[path = "kbd_hook_replay.rs"]
+mod replay;
+#[cfg(test)]
+pub(crate) use replay::build_search_char_inputs;
+pub(crate) use replay::send_search_char_tap;
+
 #[path = "kbd_hook_keymap.rs"]
 mod kbd_hook_keymap;
 #[cfg(test)]
 pub(crate) use kbd_hook_keymap::VK_DELETE_U32;
 pub(crate) use kbd_hook_keymap::{
     VK_ESCAPE_U32, VK_F1_U32, VK_F12_U32, format_canonical_hotkey, is_modifier_vk,
-    vk_to_canonical_key, vk_to_panel_key,
+    panel_search_char_to_vk_shift, vk_to_canonical_key, vk_to_panel_key,
 };
 
 #[cfg(test)]

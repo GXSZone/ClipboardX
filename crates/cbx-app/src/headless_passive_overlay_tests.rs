@@ -22,6 +22,36 @@ use crate::headless_ui_tests::{
 use crate::platform_bridge::extract_native_window_handle;
 use crate::shell::AppWorkspaceView;
 
+fn verify_native_replay_focuses_without_raw_insert(
+    vcx: &mut VisualTestContext,
+    history: &gpui_kit::Entity<crate::history::HistoryPanel>,
+) {
+    // 5. Native replay path focuses the search input without hard-inserting the captured
+    // character; the replayed OS key then arrives through normal text input (e.g. IME composition).
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            assert!(h.focus_search_for_native_key_replay('x', window, cx));
+        });
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_search_query_str().to_owned()),
+        "b",
+        "focusing for native replay must not insert the captured character directly"
+    );
+    vcx.simulate_input("x");
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        history.update(cx, |h, cx| {
+            let _ = h.flush_pending_search(cx);
+        });
+    });
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_search_query_str().to_owned()),
+        "bx"
+    );
+}
+
 #[gpui_kit::test]
 fn counterexample_issue63_headless_passive_overlay_routes_navigation_and_avoids_split_brain(
     cx: &mut TestAppContext,
@@ -194,6 +224,8 @@ fn counterexample_issue63_headless_passive_overlay_routes_navigation_and_avoids_
         vcx.read(|cx| history.read(cx).test_search_query_str().to_owned()),
         "b"
     );
+
+    verify_native_replay_focuses_without_raw_insert(&mut vcx, &history);
 
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();

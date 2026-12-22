@@ -48,7 +48,9 @@ mod sim {
         VK_XBUTTON1, VK_XBUTTON2,
     };
 
-    pub(super) use crate::ffi::kbd_hook::{send_native_key_tap, send_native_paste_chord};
+    pub(super) use crate::ffi::kbd_hook::{
+        send_native_key_tap, send_native_paste_chord, send_search_char_tap,
+    };
     use crate::ffi::win32_hwnd::is_vk_down;
 
     pub(super) fn is_hotkey_modifier_held(hotkey_spec: &str) -> bool {
@@ -240,6 +242,17 @@ impl InputBackend for WinInputBackend {
 
     fn send_native_key_tap(&self, key: SimulatedKey) -> Option<Result<(), PlatformError>> {
         Some(sim::send_native_key_tap(key))
+    }
+
+    fn supports_search_char_replay(&self, ch: char) -> bool {
+        crate::ffi::kbd_hook::panel_search_char_to_vk_shift(ch).is_some()
+    }
+
+    fn replay_search_char(&self, ch: char) -> Option<Result<(), PlatformError>> {
+        if !crate::ffi::win32_hwnd::main_window_is_foreground() {
+            return None;
+        }
+        sim::send_search_char_tap(ch)
     }
 
     fn register_global_hotkeys(

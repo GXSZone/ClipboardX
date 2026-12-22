@@ -461,6 +461,17 @@ impl ShellController {
     /// [`PanelFocusMode::ActiveInput`], disabling passive key interception and activating the
     /// native window so OS text input and IME composition attach cleanly.
     pub(super) fn promote_to_active_input(&mut self, cx: &mut App) {
+        self.promote_to_active_input_with_replay(None, cx);
+    }
+
+    /// Promotes to active input and optionally replays a printable search character captured by
+    /// the passive overlay hook after OS activation, allowing native IME composition for the first
+    /// search keystroke.
+    fn promote_to_active_input_with_replay(
+        &mut self,
+        replay_search_char: Option<char>,
+        cx: &mut App,
+    ) {
         if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
             sm.mark_interacted();
         }
@@ -470,7 +481,10 @@ impl ShellController {
             .window_frame
             .set_main_window_no_activate_click(false);
         self.passive_anchor_target = None;
-        if self.panel_focus_mode == PanelFocusMode::ActiveInput && self.last_window_focused {
+        if self.panel_focus_mode == PanelFocusMode::ActiveInput
+            && self.last_window_focused
+            && replay_search_char.is_none()
+        {
             return;
         }
         self.panel_focus_mode = PanelFocusMode::ActiveInput;
@@ -503,7 +517,10 @@ impl ShellController {
             &self.window_bounds_gen,
             &self.window_focus_gen,
             None,
-            Some(MainWindowShowAction::Activate { keep_topmost }),
+            Some(MainWindowShowAction::Activate {
+                keep_topmost,
+                replay_search_char,
+            }),
             cx,
         );
     }
@@ -519,6 +536,7 @@ impl ShellController {
             self.promote_to_active_input(cx);
         }
 
+        let mut pending_search_replay: Option<char> = None;
         while let Some(pev) = self.runtime.platform.input.poll_passive_overlay_key() {
             if self.main_window_hidden || !self.is_full_panel_visible(cx) {
                 self.runtime.platform.input.disarm_passive_overlay_capture();
@@ -571,29 +589,42 @@ impl ShellController {
                     }
                 }
                 PassivePanelKeyEvent::TypeToSearch(ch) => {
-                    // Defer `promote_to_active_input` until `promote_and_type_into_search`
-                    // confirms `ch` is not a residual summon-hotkey main-key auto-repeat
-                    // (`SwallowRepeat`), which sets the promotion request via `focus_for_trigger`.
+                    // Defer active-input promotion until we confirm `ch` is not a residual
+                    // summon-hotkey main-key auto-repeat (`SwallowRepeat`). On platforms with a
+                    // passive hook, focus the search box and replay the physical key after OS
+                    // activation so native IME composition observes the first keystroke.
+                    let replay_supported =
+                        self.runtime.platform.input.supports_search_char_replay(ch);
                     if let Some((handle, view)) = self.active_window.as_ref().cloned() {
+                        let mut accepted_search_char = false;
                         let _ = handle.update(cx, |_, window, cx| {
                             view.update(cx, |ws, cx| {
                                 if !ws.is_on_settings() {
                                     ws.history.update(cx, |h, cx| {
-                                        h.promote_and_type_into_search(ch, window, cx);
+                                        if replay_supported {
+                                            accepted_search_char = h
+                                                .focus_search_for_native_key_replay(ch, window, cx);
+                                        } else {
+                                            h.promote_and_type_into_search(ch, window, cx);
+                                        }
                                     });
                                 }
                             });
                         });
+                        if accepted_search_char {
+                            pending_search_replay = Some(ch);
+                        }
                     }
                 }
             }
         }
 
-        if take_active_input_promotion_request()
+        let promotion_requested = take_active_input_promotion_request();
+        if (pending_search_replay.is_some() || promotion_requested)
             && !self.main_window_hidden
             && self.is_full_panel_visible(cx)
         {
-            self.promote_to_active_input(cx);
+            self.promote_to_active_input_with_replay(pending_search_replay, cx);
         }
     }
 

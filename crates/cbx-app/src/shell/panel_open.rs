@@ -283,7 +283,10 @@ impl ShellController {
         );
         self.last_applied_topmost = Some(keep_topmost);
         let show_act = match presentation.focus_mode {
-            PanelFocusMode::ActiveInput => MainWindowShowAction::Activate { keep_topmost },
+            PanelFocusMode::ActiveInput => MainWindowShowAction::Activate {
+                keep_topmost,
+                replay_search_char: None,
+            },
             PanelFocusMode::PassiveOverlay | PanelFocusMode::PinnedBystander => {
                 passive_panel_show_action(
                     keep_topmost,
@@ -645,7 +648,10 @@ impl ShellController {
         );
         self.last_applied_topmost = Some(keep_topmost);
         let show_act = match settled_focus_mode {
-            PanelFocusMode::ActiveInput => MainWindowShowAction::Activate { keep_topmost },
+            PanelFocusMode::ActiveInput => MainWindowShowAction::Activate {
+                keep_topmost,
+                replay_search_char: None,
+            },
             PanelFocusMode::PassiveOverlay | PanelFocusMode::PinnedBystander => {
                 passive_panel_show_action(
                     keep_topmost,

@@ -73,6 +73,49 @@ fn classify_hook_injection_separates_hardware_external_remapper_and_self_tags() 
 }
 
 #[test]
+fn passive_search_char_replay_maps_ascii_keys_and_shift_state() {
+    assert_eq!(panel_search_char_to_vk_shift('a'), Some((0x41, false)));
+    assert_eq!(panel_search_char_to_vk_shift('G'), Some((0x47, true)));
+    assert_eq!(panel_search_char_to_vk_shift('7'), Some((0x37, false)));
+    assert_eq!(panel_search_char_to_vk_shift('!'), Some((0x31, true)));
+    assert_eq!(panel_search_char_to_vk_shift('?'), Some((0xBF, true)));
+    assert_eq!(panel_search_char_to_vk_shift('中'), None);
+
+    let lowercase = build_search_char_inputs('g', false).expect("lowercase mapping");
+    assert_eq!(lowercase.len(), 2);
+    // SAFETY: `build_search_char_inputs` initializes every entry as `INPUT_KEYBOARD`.
+    unsafe {
+        assert_eq!(lowercase[0].Anonymous.ki.wVk, VIRTUAL_KEY(0x47));
+        assert_eq!(lowercase[0].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
+        assert_eq!(lowercase[1].Anonymous.ki.wVk, VIRTUAL_KEY(0x47));
+        assert_eq!(lowercase[1].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+        assert!(
+            lowercase
+                .iter()
+                .all(|input| input.Anonymous.ki.dwExtraInfo == CLIPBOARDX_MASK_EXTRA_INFO)
+        );
+    }
+
+    let shifted = build_search_char_inputs('G', false).expect("shifted mapping");
+    assert_eq!(shifted.len(), 4);
+    // SAFETY: Every generated input is `INPUT_KEYBOARD`.
+    unsafe {
+        assert_eq!(shifted[0].Anonymous.ki.wVk, VK_LSHIFT);
+        assert_eq!(shifted[0].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
+        assert_eq!(shifted[1].Anonymous.ki.wVk, VIRTUAL_KEY(0x47));
+        assert_eq!(shifted[2].Anonymous.ki.wVk, VIRTUAL_KEY(0x47));
+        assert_eq!(shifted[2].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+        assert_eq!(shifted[3].Anonymous.ki.wVk, VK_LSHIFT);
+        assert_eq!(shifted[3].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+    }
+
+    let already_shifted =
+        build_search_char_inputs('G', true).expect("shift already physically held");
+    assert_eq!(already_shifted.len(), 2);
+    assert!(build_search_char_inputs('中', false).is_none());
+}
+
+#[test]
 fn native_ctrl_v_input_batch_is_atomic_and_uses_vk_codes() {
     let inputs = build_paste_inputs_for_state(PasteShortcut::PrimaryV, HeldModifierKeys::default());
     assert_eq!(inputs.len(), 4);
