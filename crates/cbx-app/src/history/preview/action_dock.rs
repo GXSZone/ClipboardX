@@ -696,6 +696,200 @@ fn append_url_secondary_actions<T: ParentElement>(
     left_group
 }
 
+fn append_ocr_actions<T: ParentElement>(
+    mut left_group: T,
+    layout: &PreviewDockLayout,
+    palette: &ThemePalette,
+    item: &ClipItem,
+    props: &PreviewRenderProps<'_>,
+    callbacks: &PreviewCallbacks,
+) -> T {
+    let ui_scale = props.ui_scale;
+    let id = item.summary.id;
+    let zh = is_zh_locale();
+    let ocr_trimmed = item.summary.ocr_text.trim();
+    let has_ocr = !ocr_trimmed.is_empty();
+    let ic_sm = spx(ui_scale, 12.0);
+    let ic_btn = spx(
+        ui_scale,
+        if layout.control_height <= 22.0 {
+            11.5
+        } else if layout.control_height <= 24.0 {
+            12.5
+        } else {
+            13.0
+        },
+    );
+    let on_copy_snippet = Rc::clone(&callbacks.on_copy_snippet);
+    let on_run_ocr = Rc::clone(&callbacks.on_run_ocr);
+    if has_ocr {
+        let ocr_copied = props.copied_badge == Some("dock-copy-ocr");
+        let ocr_val = ocr_trimmed.to_owned();
+        let cb = Rc::clone(&on_copy_snippet);
+        let label = if ocr_copied {
+            format!("{} ✓", crate::t!("preview.copied"))
+        } else if zh {
+            "复制 OCR".to_owned()
+        } else {
+            "Copy OCR".to_owned()
+        };
+        if matches!(
+            layout.style,
+            DockSecondaryStyle::FullLabels | DockSecondaryStyle::OneSecondaryLabel
+        ) {
+            left_group = left_group.child(action_dock_secondary_btn(
+                "preview-act-copy-ocr",
+                Some(app_icon(AppIcon::Copy, ic_sm, palette.text_secondary)),
+                &label,
+                false,
+                ui_scale,
+                palette,
+                move |_, _, cx| cb(SharedString::from("dock-copy-ocr"), ocr_val.clone(), cx),
+            ));
+        } else {
+            left_group = left_group.child(adaptive_dock_icon_btn(
+                "preview-act-copy-ocr",
+                app_icon(AppIcon::Copy, ic_btn, palette.text_secondary),
+                layout.control_height,
+                false,
+                ocr_copied.then_some((palette.accent_green_soft, palette.accent_green_ink)),
+                crate::t!("context_menu.copy_ocr").to_string(),
+                ui_scale,
+                palette,
+                move |_, _, cx| cb(SharedString::from("dock-copy-ocr"), ocr_val.clone(), cx),
+            ));
+        }
+    } else if props.ocr_engine_available && !props.ocr_running {
+        let run_label = crate::t!("preview.ocr_run").to_string();
+        if matches!(
+            layout.style,
+            DockSecondaryStyle::FullLabels | DockSecondaryStyle::OneSecondaryLabel
+        ) {
+            left_group = left_group.child(action_dock_secondary_btn(
+                "preview-act-run-ocr",
+                Some(kit_icon(KitIcon::ScanText, ic_sm, palette.text_secondary)),
+                &run_label,
+                false,
+                ui_scale,
+                palette,
+                move |_, _, _| on_run_ocr(id),
+            ));
+        } else {
+            left_group = left_group.child(adaptive_dock_icon_btn(
+                "preview-act-run-ocr",
+                kit_icon(KitIcon::ScanText, ic_btn, palette.text_secondary),
+                layout.control_height,
+                false,
+                None,
+                run_label,
+                ui_scale,
+                palette,
+                move |_, _, _| on_run_ocr(id),
+            ));
+        }
+    }
+    left_group
+}
+
+fn append_plain_clean_actions<T: ParentElement>(
+    mut left_group: T,
+    layout: &PreviewDockLayout,
+    palette: &ThemePalette,
+    item: &ClipItem,
+    props: &PreviewRenderProps<'_>,
+    callbacks: &PreviewCallbacks,
+) -> T {
+    let ui_scale = props.ui_scale;
+    let id = item.summary.id;
+    let ic_sm = spx(ui_scale, 12.0);
+    let ic_btn = spx(
+        ui_scale,
+        if layout.control_height <= 22.0 {
+            11.5
+        } else if layout.control_height <= 24.0 {
+            12.5
+        } else {
+            13.0
+        },
+    );
+    let on_paste_plain = Rc::clone(&callbacks.on_copy);
+    let on_toggle_clean = Rc::clone(&callbacks.on_toggle_text_clean);
+    let plain_label = crate::t!("footer.paste_plain").to_string();
+    let plain_tip = crate::t!("context_menu.paste_plain").to_string();
+    let clean_label = crate::t!("preview.clean_short").to_string();
+    let clean_tip = crate::t!("context_menu.clean_and_transform").to_string();
+    match layout.style {
+        DockSecondaryStyle::FullLabels => {
+            left_group = left_group
+                .child(action_dock_secondary_btn(
+                    "preview-act-paste-plain",
+                    Some(app_icon(AppIcon::Text, ic_sm, palette.text_secondary)),
+                    &plain_label,
+                    false,
+                    ui_scale,
+                    palette,
+                    move |_, _, _| on_paste_plain(id, true),
+                ))
+                .child(action_dock_soft_btn(
+                    "preview-act-clean",
+                    Some(app_icon(AppIcon::Sparkles, ic_sm, palette.accent_blue_ink)),
+                    &clean_label,
+                    ui_scale,
+                    palette,
+                    move |_, _, cx| on_toggle_clean(cx),
+                ));
+        }
+        DockSecondaryStyle::OneSecondaryLabel => {
+            left_group = left_group
+                .child(adaptive_dock_icon_btn(
+                    "preview-act-paste-plain",
+                    app_icon(AppIcon::Text, ic_btn, palette.text_secondary),
+                    layout.control_height,
+                    false,
+                    None,
+                    plain_tip,
+                    ui_scale,
+                    palette,
+                    move |_, _, _| on_paste_plain(id, true),
+                ))
+                .child(action_dock_soft_btn(
+                    "preview-act-clean",
+                    Some(app_icon(AppIcon::Sparkles, ic_sm, palette.accent_blue_ink)),
+                    &clean_label,
+                    ui_scale,
+                    palette,
+                    move |_, _, cx| on_toggle_clean(cx),
+                ));
+        }
+        DockSecondaryStyle::CompactIcons | DockSecondaryStyle::UltraCompactIcons => {
+            left_group = left_group
+                .child(adaptive_dock_icon_btn(
+                    "preview-act-paste-plain",
+                    app_icon(AppIcon::Text, ic_btn, palette.text_secondary),
+                    layout.control_height,
+                    false,
+                    None,
+                    plain_tip,
+                    ui_scale,
+                    palette,
+                    move |_, _, _| on_paste_plain(id, true),
+                ))
+                .child(adaptive_dock_icon_btn(
+                    "preview-act-clean",
+                    app_icon(AppIcon::Sparkles, ic_btn, palette.accent_blue_ink),
+                    layout.control_height,
+                    false,
+                    Some((palette.accent_blue_soft, palette.accent_blue_ink)),
+                    clean_tip,
+                    ui_scale,
+                    palette,
+                    move |_, _, cx| on_toggle_clean(cx),
+                ));
+        }
+    }
+    left_group
+}
+
 /// Renders the width-budgeted responsive bottom Action Dock (`h=26 r=7`, compacting smoothly to
 /// `24px`/`22px` icon clusters on narrow panes without hiding Group/Edit/Delete or clipping edges).
 pub(super) fn render_clean_action_bar(
@@ -706,7 +900,6 @@ pub(super) fn render_clean_action_bar(
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
     let ui_scale = props.ui_scale;
-    let zh = is_zh_locale();
 
     let id = item.summary.id;
     let is_image = item.summary.kind == ClipKind::Image;
@@ -737,22 +930,6 @@ pub(super) fn render_clean_action_bar(
     );
 
     let on_paste = Rc::clone(&callbacks.on_copy);
-    let on_paste_plain = Rc::clone(&callbacks.on_copy);
-    let on_copy_snippet = Rc::clone(&callbacks.on_copy_snippet);
-    let on_run_ocr = Rc::clone(&callbacks.on_run_ocr);
-    let on_toggle_clean = Rc::clone(&callbacks.on_toggle_text_clean);
-
-    let ic_sm = spx(ui_scale, 12.0);
-    let ic_btn = spx(
-        ui_scale,
-        if layout.control_height <= 22.0 {
-            11.5
-        } else if layout.control_height <= 24.0 {
-            12.5
-        } else {
-            13.0
-        },
-    );
 
     let paste_label = crate::t!("footer.key_paste").to_string();
     let mut left_group = div()
@@ -777,146 +954,10 @@ pub(super) fn render_clean_action_bar(
             left_group, &layout, palette, item, prep, props, callbacks,
         );
     } else if is_image {
-        if has_ocr {
-            let ocr_copied = props.copied_badge == Some("dock-copy-ocr");
-            let ocr_val = ocr_trimmed.to_owned();
-            let cb = Rc::clone(&on_copy_snippet);
-            let label = if ocr_copied {
-                format!("{} ✓", crate::t!("preview.copied"))
-            } else if zh {
-                "复制 OCR".to_owned()
-            } else {
-                "Copy OCR".to_owned()
-            };
-            if matches!(
-                layout.style,
-                DockSecondaryStyle::FullLabels | DockSecondaryStyle::OneSecondaryLabel
-            ) {
-                left_group = left_group.child(action_dock_secondary_btn(
-                    "preview-act-copy-ocr",
-                    Some(app_icon(AppIcon::Copy, ic_sm, palette.text_secondary)),
-                    &label,
-                    false,
-                    ui_scale,
-                    palette,
-                    move |_, _, cx| cb(SharedString::from("dock-copy-ocr"), ocr_val.clone(), cx),
-                ));
-            } else {
-                left_group = left_group.child(adaptive_dock_icon_btn(
-                    "preview-act-copy-ocr",
-                    app_icon(AppIcon::Copy, ic_btn, palette.text_secondary),
-                    layout.control_height,
-                    false,
-                    ocr_copied.then_some((palette.accent_green_soft, palette.accent_green_ink)),
-                    crate::t!("context_menu.copy_ocr").to_string(),
-                    ui_scale,
-                    palette,
-                    move |_, _, cx| cb(SharedString::from("dock-copy-ocr"), ocr_val.clone(), cx),
-                ));
-            }
-        } else if props.ocr_engine_available && !props.ocr_running {
-            let run_label = crate::t!("preview.ocr_run").to_string();
-            if matches!(
-                layout.style,
-                DockSecondaryStyle::FullLabels | DockSecondaryStyle::OneSecondaryLabel
-            ) {
-                left_group = left_group.child(action_dock_secondary_btn(
-                    "preview-act-run-ocr",
-                    Some(kit_icon(KitIcon::ScanText, ic_sm, palette.text_secondary)),
-                    &run_label,
-                    false,
-                    ui_scale,
-                    palette,
-                    move |_, _, _| on_run_ocr(id),
-                ));
-            } else {
-                left_group = left_group.child(adaptive_dock_icon_btn(
-                    "preview-act-run-ocr",
-                    kit_icon(KitIcon::ScanText, ic_btn, palette.text_secondary),
-                    layout.control_height,
-                    false,
-                    None,
-                    run_label,
-                    ui_scale,
-                    palette,
-                    move |_, _, _| on_run_ocr(id),
-                ));
-            }
-        }
+        left_group = append_ocr_actions(left_group, &layout, palette, item, props, callbacks);
     } else if !is_files && is_editable_text {
-        let plain_label = crate::t!("footer.paste_plain").to_string();
-        let plain_tip = crate::t!("context_menu.paste_plain").to_string();
-        let clean_label = crate::t!("preview.clean_short").to_string();
-        let clean_tip = crate::t!("context_menu.clean_and_transform").to_string();
-        match layout.style {
-            DockSecondaryStyle::FullLabels => {
-                left_group = left_group
-                    .child(action_dock_secondary_btn(
-                        "preview-act-paste-plain",
-                        Some(app_icon(AppIcon::Text, ic_sm, palette.text_secondary)),
-                        &plain_label,
-                        false,
-                        ui_scale,
-                        palette,
-                        move |_, _, _| on_paste_plain(id, true),
-                    ))
-                    .child(action_dock_soft_btn(
-                        "preview-act-clean",
-                        Some(app_icon(AppIcon::Sparkles, ic_sm, palette.accent_blue_ink)),
-                        &clean_label,
-                        ui_scale,
-                        palette,
-                        move |_, _, cx| on_toggle_clean(cx),
-                    ));
-            }
-            DockSecondaryStyle::OneSecondaryLabel => {
-                left_group = left_group
-                    .child(adaptive_dock_icon_btn(
-                        "preview-act-paste-plain",
-                        app_icon(AppIcon::Text, ic_btn, palette.text_secondary),
-                        layout.control_height,
-                        false,
-                        None,
-                        plain_tip,
-                        ui_scale,
-                        palette,
-                        move |_, _, _| on_paste_plain(id, true),
-                    ))
-                    .child(action_dock_soft_btn(
-                        "preview-act-clean",
-                        Some(app_icon(AppIcon::Sparkles, ic_sm, palette.accent_blue_ink)),
-                        &clean_label,
-                        ui_scale,
-                        palette,
-                        move |_, _, cx| on_toggle_clean(cx),
-                    ));
-            }
-            DockSecondaryStyle::CompactIcons | DockSecondaryStyle::UltraCompactIcons => {
-                left_group = left_group
-                    .child(adaptive_dock_icon_btn(
-                        "preview-act-paste-plain",
-                        app_icon(AppIcon::Text, ic_btn, palette.text_secondary),
-                        layout.control_height,
-                        false,
-                        None,
-                        plain_tip,
-                        ui_scale,
-                        palette,
-                        move |_, _, _| on_paste_plain(id, true),
-                    ))
-                    .child(adaptive_dock_icon_btn(
-                        "preview-act-clean",
-                        app_icon(AppIcon::Sparkles, ic_btn, palette.accent_blue_ink),
-                        layout.control_height,
-                        false,
-                        Some((palette.accent_blue_soft, palette.accent_blue_ink)),
-                        clean_tip,
-                        ui_scale,
-                        palette,
-                        move |_, _, cx| on_toggle_clean(cx),
-                    ));
-            }
-        }
+        left_group =
+            append_plain_clean_actions(left_group, &layout, palette, item, props, callbacks);
     }
 
     let right_group = clean_action_right_cluster(item, &layout, palette, props, callbacks);
