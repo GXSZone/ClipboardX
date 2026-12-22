@@ -444,7 +444,7 @@ fn counterexample_discard_ratchet_flags_new_and_raised_counts_and_allows_reducti
 /// shrink as files are split by responsibility; the hard 1500-line axiom remains in hygiene.rs.
 const FILE_SIZE_RATCHET_BASELINE: &[(&str, usize)] = &[
     ("crates/cbx-sync/src/engine.rs", 1495),
-    ("crates/cbx-app/src/shell/effect_executor.rs", 1491),
+    ("crates/cbx-app/src/shell/effect_executor.rs", 1409),
     ("crates/platform/cbx-platform-macos/src/window.rs", 1474),
     ("crates/platform/cbx-platform-win/src/input.rs", 1467),
     ("crates/cbx-app/src/shell/mod.rs", 1451),
