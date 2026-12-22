@@ -264,6 +264,250 @@ unsafe fn read_types_from_pasteboard_ptr(pb: *mut c_void) -> Vec<String> {
     }
 }
 
+/// Reads file URLs (or legacy filename plists) from the live `NSPasteboard*` on the main thread.
+unsafe fn read_pasteboard_files(
+    pb: *mut c_void,
+    formats: &[String],
+    read_files: bool,
+) -> Vec<String> {
+    if !read_files {
+        return Vec::new();
+    }
+    // SAFETY: Caller guarantees `pb` is a live `NSPasteboard*` and `formats` are its type names.
+    unsafe {
+        let mut files = Vec::new();
+        if let Some(&file_uti_name) =
+            select_declared_macos_pasteboard_utis(formats, MACOS_FILE_URL_PASTEBOARD_TYPES).first()
+            && let Some(file_uti) = rust_to_nsstring(file_uti_name)
+        {
+            let items = msg_ptr0(pb, sel(c"pasteboardItems"));
+            if is_nsarray_instance(items) {
+                let item_count = msg_usize0(items, sel(c"count")).min(4_096);
+                let obj_at = sel(c"objectAtIndex:");
+                let str_for_type = sel(c"stringForType:");
+                let url_cls = cls(c"NSURL");
+                let url_with_str = sel(c"URLWithString:");
+                let file_path_url_sel = sel(c"filePathURL");
+                let path_sel = sel(c"path");
+
+                for i in 0..item_count {
+                    let pb_item = msg_ptr1_usize(items, obj_at, i);
+                    let url_ns_str = msg_ptr1_ptr(pb_item, str_for_type, file_uti.cast_const());
+                    if !is_nsstring_instance(url_ns_str) {
+                        continue;
+                    }
+                    let ns_url = msg_ptr1_ptr(url_cls, url_with_str, url_ns_str.cast_const());
+                    if ns_url.is_null() {
+                        continue;
+                    }
+                    let resolved_url = {
+                        let fp = msg_ptr0(ns_url, file_path_url_sel);
+                        if fp.is_null() { ns_url } else { fp }
+                    };
+                    let path_ns = msg_ptr0(resolved_url, path_sel);
+                    if let Some(p) =
+                        nsstring_to_rust_bounded(path_ns, MAX_MACOS_FILE_PATH_BYTES).into_ready()
+                        && !p.trim().is_empty()
+                    {
+                        files.push(p);
+                    }
+                }
+            }
+        }
+        if files.is_empty()
+            && let Some(&legacy_uti_name) = select_declared_macos_pasteboard_utis(
+                formats,
+                MACOS_LEGACY_FILENAMES_PASTEBOARD_TYPES,
+            )
+            .first()
+            && let Some(legacy_uti) = rust_to_nsstring(legacy_uti_name)
+        {
+            let raw_plist_data = msg_ptr1_ptr(pb, sel(c"dataForType:"), legacy_uti.cast_const());
+            let plist = if is_nsdata_instance(raw_plist_data) {
+                msg_property_list_from_data(raw_plist_data)
+            } else {
+                std::ptr::null_mut()
+            };
+            if is_nsarray_instance(plist) {
+                let count = msg_usize0(plist, sel(c"count")).min(4_096);
+                let obj_at = sel(c"objectAtIndex:");
+                for i in 0..count {
+                    let elem = msg_ptr1_usize(plist, obj_at, i);
+                    if let Some(p) =
+                        nsstring_to_rust_bounded(elem, MAX_MACOS_FILE_PATH_BYTES).into_ready()
+                        && !p.trim().is_empty()
+                    {
+                        files.push(p);
+                    }
+                }
+            }
+        }
+
+        files
+    }
+}
+
+/// Snapshots raw pasteboard formats, file URLs, text/data fields, and native formats on the main thread.
+unsafe fn snapshot_pasteboard_main_thread(
+    check_confidential: bool,
+    max_text_bytes: usize,
+    max_image_bytes: usize,
+    collect_native_raw: bool,
+) -> Result<RawMainThreadSnapshot, RawMainThreadReadError> {
+    // SAFETY: Snapshots raw pasteboard pointers/bytes on the AppKit main thread inside a
+    // fresh autorelease pool; UTF-16/lossy text decoding runs after returning to the worker.
+    unsafe {
+        let pb = msg_ptr0(cls(c"NSPasteboard"), sel(c"generalPasteboard"));
+        if pb.is_null() {
+            return Err(RawMainThreadReadError::Unavailable);
+        }
+        let change_sel = sel(c"changeCount");
+        let change_before = u64::try_from(msg_isize0(pb, change_sel)).ok();
+        let formats = read_types_from_pasteboard_ptr(pb);
+        let plan = plan_macos_pasteboard_read(&formats, check_confidential, collect_native_raw);
+        if plan.block_confidential {
+            return Err(RawMainThreadReadError::ConfidentialBlocked);
+        }
+
+        let files = read_pasteboard_files(pb, &formats, plan.read_files);
+
+        let str_for_type = sel(c"stringForType:");
+        let data_for_type = sel(c"dataForType:");
+
+        let snapshot_first_text = |candidates: &[&'static str],
+                                   limit: usize|
+         -> MacosBoundedReadOutcome<CapturedTextField> {
+            for &candidate in candidates {
+                if !formats.iter().any(|f| f.eq_ignore_ascii_case(candidate)) {
+                    continue;
+                }
+                let Some(uti) = rust_to_nsstring(candidate) else {
+                    continue;
+                };
+                match nsstring_to_rust_bounded(
+                    msg_ptr1_ptr(pb, str_for_type, uti.cast_const()),
+                    limit,
+                ) {
+                    MacosBoundedReadOutcome::Ready(s) => {
+                        return MacosBoundedReadOutcome::Ready(CapturedTextField::Decoded(s));
+                    }
+                    MacosBoundedReadOutcome::Oversized => {
+                        return MacosBoundedReadOutcome::Oversized;
+                    }
+                    MacosBoundedReadOutcome::EmptyOrInvalid => {
+                        if !is_macos_utf16_pasteboard_uti(candidate) {
+                            continue;
+                        }
+                        match nsdata_to_vec_bounded(
+                            msg_ptr1_ptr(pb, data_for_type, uti.cast_const()),
+                            macos_utf16_raw_byte_budget(limit),
+                        ) {
+                            MacosBoundedReadOutcome::Ready(bytes) => {
+                                return MacosBoundedReadOutcome::Ready(
+                                    CapturedTextField::RawUtf16 {
+                                        uti_name: candidate,
+                                        bytes,
+                                    },
+                                );
+                            }
+                            MacosBoundedReadOutcome::Oversized => {
+                                return MacosBoundedReadOutcome::Oversized;
+                            }
+                            MacosBoundedReadOutcome::EmptyOrInvalid => {}
+                        }
+                    }
+                }
+            }
+            MacosBoundedReadOutcome::EmptyOrInvalid
+        };
+
+        let snapshot_first_data =
+            |candidates: &[&str], limit: usize| -> MacosBoundedReadOutcome<Vec<u8>> {
+                read_first_declared_macos_uti(&formats, candidates, |uti_name| {
+                    let Some(uti) = rust_to_nsstring(uti_name) else {
+                        return MacosBoundedReadOutcome::EmptyOrInvalid;
+                    };
+                    nsdata_to_vec_bounded(msg_ptr1_ptr(pb, data_for_type, uti.cast_const()), limit)
+                })
+            };
+
+        let plain_text = if plan.read_plain_text {
+            snapshot_first_text(MACOS_PLAIN_TEXT_PASTEBOARD_TYPES, max_text_bytes).into_ready()
+        } else {
+            None
+        };
+
+        let html = if plan.read_html {
+            snapshot_first_text(MACOS_HTML_PASTEBOARD_TYPES, max_text_bytes).into_ready()
+        } else {
+            None
+        };
+
+        let rtf_bytes = if plan.read_rtf {
+            snapshot_first_data(MACOS_RTF_PASTEBOARD_TYPES, max_text_bytes).into_ready()
+        } else {
+            None
+        };
+
+        let png_outcome = if plan.read_png {
+            snapshot_first_data(MACOS_PNG_PASTEBOARD_TYPES, max_image_bytes)
+        } else {
+            MacosBoundedReadOutcome::EmptyOrInvalid
+        };
+
+        let raw_tiff = if should_fallback_to_macos_tiff(plan.allow_tiff_fallback, &png_outcome) {
+            snapshot_first_data(MACOS_TIFF_PASTEBOARD_TYPES, max_image_bytes).into_ready()
+        } else {
+            None
+        };
+        let native_png = png_outcome.into_ready();
+
+        let mut collector = NativeFormatBudgetCollector::new(OsKind::MacOs);
+        if plan.collect_native_raw {
+            let length_sel = sel(c"length");
+            for fmt in &formats {
+                let remaining = collector.remaining_budget_bytes();
+                if remaining == 0 || !collector.can_accept_name(fmt) {
+                    continue;
+                }
+                let Some(ns_uti) = rust_to_nsstring(fmt) else {
+                    continue;
+                };
+                let ns_data = msg_ptr1_ptr(pb, data_for_type, ns_uti.cast_const());
+                if !is_nsdata_instance(ns_data) {
+                    continue;
+                }
+                let byte_len = msg_usize0(ns_data, length_sel);
+                if !collector.can_accept_len(byte_len) {
+                    continue;
+                }
+                let limit = remaining.min(MAX_SINGLE_NATIVE_FORMAT_BYTES);
+                if let Some(bytes) = nsdata_to_vec(ns_data, limit) {
+                    let _ = collector.try_push(fmt.clone(), bytes);
+                }
+            }
+        }
+
+        let change_after = u64::try_from(msg_isize0(pb, change_sel)).ok();
+        if is_pasteboard_change_count_torn(change_before, change_after) {
+            return Err(RawMainThreadReadError::TornChangeCount);
+        }
+
+        Ok(RawMainThreadSnapshot {
+            formats,
+            os_confidential: plan.os_confidential,
+            deferred_word_link_object: plan.deferred_word_link_object,
+            files,
+            plain_text,
+            html,
+            rtf_bytes,
+            native_png,
+            raw_tiff,
+            native_formats: collector.finish(),
+        })
+    }
+}
+
 pub(crate) fn read_pasteboard_raw(
     check_confidential: bool,
     max_text_bytes: usize,
@@ -274,230 +518,12 @@ pub(crate) fn read_pasteboard_raw(
         // SAFETY: Snapshots raw pasteboard pointers/bytes on the AppKit main thread inside a
         // fresh autorelease pool; UTF-16/lossy text decoding runs after returning to the worker.
         unsafe {
-            let pb = msg_ptr0(cls(c"NSPasteboard"), sel(c"generalPasteboard"));
-            if pb.is_null() {
-                return Err(RawMainThreadReadError::Unavailable);
-            }
-            let change_sel = sel(c"changeCount");
-            let change_before = u64::try_from(msg_isize0(pb, change_sel)).ok();
-            let formats = read_types_from_pasteboard_ptr(pb);
-            let plan = plan_macos_pasteboard_read(&formats, check_confidential, collect_native_raw);
-            if plan.block_confidential {
-                return Err(RawMainThreadReadError::ConfidentialBlocked);
-            }
-
-            let mut files = Vec::new();
-            if plan.read_files {
-                if let Some(&file_uti_name) =
-                    select_declared_macos_pasteboard_utis(&formats, MACOS_FILE_URL_PASTEBOARD_TYPES)
-                        .first()
-                    && let Some(file_uti) = rust_to_nsstring(file_uti_name)
-                {
-                    let items = msg_ptr0(pb, sel(c"pasteboardItems"));
-                    if is_nsarray_instance(items) {
-                        let item_count = msg_usize0(items, sel(c"count")).min(4_096);
-                        let obj_at = sel(c"objectAtIndex:");
-                        let str_for_type = sel(c"stringForType:");
-                        let url_cls = cls(c"NSURL");
-                        let url_with_str = sel(c"URLWithString:");
-                        let file_path_url_sel = sel(c"filePathURL");
-                        let path_sel = sel(c"path");
-
-                        for i in 0..item_count {
-                            let pb_item = msg_ptr1_usize(items, obj_at, i);
-                            let url_ns_str =
-                                msg_ptr1_ptr(pb_item, str_for_type, file_uti.cast_const());
-                            if !is_nsstring_instance(url_ns_str) {
-                                continue;
-                            }
-                            let ns_url =
-                                msg_ptr1_ptr(url_cls, url_with_str, url_ns_str.cast_const());
-                            if ns_url.is_null() {
-                                continue;
-                            }
-                            let resolved_url = {
-                                let fp = msg_ptr0(ns_url, file_path_url_sel);
-                                if fp.is_null() { ns_url } else { fp }
-                            };
-                            let path_ns = msg_ptr0(resolved_url, path_sel);
-                            if let Some(p) =
-                                nsstring_to_rust_bounded(path_ns, MAX_MACOS_FILE_PATH_BYTES)
-                                    .into_ready()
-                                && !p.trim().is_empty()
-                            {
-                                files.push(p);
-                            }
-                        }
-                    }
-                }
-                if files.is_empty()
-                    && let Some(&legacy_uti_name) = select_declared_macos_pasteboard_utis(
-                        &formats,
-                        MACOS_LEGACY_FILENAMES_PASTEBOARD_TYPES,
-                    )
-                    .first()
-                    && let Some(legacy_uti) = rust_to_nsstring(legacy_uti_name)
-                {
-                    let raw_plist_data =
-                        msg_ptr1_ptr(pb, sel(c"dataForType:"), legacy_uti.cast_const());
-                    let plist = if is_nsdata_instance(raw_plist_data) {
-                        msg_property_list_from_data(raw_plist_data)
-                    } else {
-                        std::ptr::null_mut()
-                    };
-                    if is_nsarray_instance(plist) {
-                        let count = msg_usize0(plist, sel(c"count")).min(4_096);
-                        let obj_at = sel(c"objectAtIndex:");
-                        for i in 0..count {
-                            let elem = msg_ptr1_usize(plist, obj_at, i);
-                            if let Some(p) =
-                                nsstring_to_rust_bounded(elem, MAX_MACOS_FILE_PATH_BYTES)
-                                    .into_ready()
-                                && !p.trim().is_empty()
-                            {
-                                files.push(p);
-                            }
-                        }
-                    }
-                }
-            }
-
-            let str_for_type = sel(c"stringForType:");
-            let data_for_type = sel(c"dataForType:");
-
-            let snapshot_first_text = |candidates: &[&'static str],
-                                       limit: usize|
-             -> MacosBoundedReadOutcome<CapturedTextField> {
-                for &candidate in candidates {
-                    if !formats.iter().any(|f| f.eq_ignore_ascii_case(candidate)) {
-                        continue;
-                    }
-                    let Some(uti) = rust_to_nsstring(candidate) else {
-                        continue;
-                    };
-                    match nsstring_to_rust_bounded(
-                        msg_ptr1_ptr(pb, str_for_type, uti.cast_const()),
-                        limit,
-                    ) {
-                        MacosBoundedReadOutcome::Ready(s) => {
-                            return MacosBoundedReadOutcome::Ready(CapturedTextField::Decoded(s));
-                        }
-                        MacosBoundedReadOutcome::Oversized => {
-                            return MacosBoundedReadOutcome::Oversized;
-                        }
-                        MacosBoundedReadOutcome::EmptyOrInvalid => {
-                            if !is_macos_utf16_pasteboard_uti(candidate) {
-                                continue;
-                            }
-                            match nsdata_to_vec_bounded(
-                                msg_ptr1_ptr(pb, data_for_type, uti.cast_const()),
-                                macos_utf16_raw_byte_budget(limit),
-                            ) {
-                                MacosBoundedReadOutcome::Ready(bytes) => {
-                                    return MacosBoundedReadOutcome::Ready(
-                                        CapturedTextField::RawUtf16 {
-                                            uti_name: candidate,
-                                            bytes,
-                                        },
-                                    );
-                                }
-                                MacosBoundedReadOutcome::Oversized => {
-                                    return MacosBoundedReadOutcome::Oversized;
-                                }
-                                MacosBoundedReadOutcome::EmptyOrInvalid => {}
-                            }
-                        }
-                    }
-                }
-                MacosBoundedReadOutcome::EmptyOrInvalid
-            };
-
-            let snapshot_first_data = |candidates: &[&str],
-                                       limit: usize|
-             -> MacosBoundedReadOutcome<Vec<u8>> {
-                read_first_declared_macos_uti(&formats, candidates, |uti_name| {
-                    let Some(uti) = rust_to_nsstring(uti_name) else {
-                        return MacosBoundedReadOutcome::EmptyOrInvalid;
-                    };
-                    nsdata_to_vec_bounded(msg_ptr1_ptr(pb, data_for_type, uti.cast_const()), limit)
-                })
-            };
-
-            let plain_text = if plan.read_plain_text {
-                snapshot_first_text(MACOS_PLAIN_TEXT_PASTEBOARD_TYPES, max_text_bytes).into_ready()
-            } else {
-                None
-            };
-
-            let html = if plan.read_html {
-                snapshot_first_text(MACOS_HTML_PASTEBOARD_TYPES, max_text_bytes).into_ready()
-            } else {
-                None
-            };
-
-            let rtf_bytes = if plan.read_rtf {
-                snapshot_first_data(MACOS_RTF_PASTEBOARD_TYPES, max_text_bytes).into_ready()
-            } else {
-                None
-            };
-
-            let png_outcome = if plan.read_png {
-                snapshot_first_data(MACOS_PNG_PASTEBOARD_TYPES, max_image_bytes)
-            } else {
-                MacosBoundedReadOutcome::EmptyOrInvalid
-            };
-
-            let raw_tiff = if should_fallback_to_macos_tiff(plan.allow_tiff_fallback, &png_outcome)
-            {
-                snapshot_first_data(MACOS_TIFF_PASTEBOARD_TYPES, max_image_bytes).into_ready()
-            } else {
-                None
-            };
-            let native_png = png_outcome.into_ready();
-
-            let mut collector = NativeFormatBudgetCollector::new(OsKind::MacOs);
-            if plan.collect_native_raw {
-                let length_sel = sel(c"length");
-                for fmt in &formats {
-                    let remaining = collector.remaining_budget_bytes();
-                    if remaining == 0 || !collector.can_accept_name(fmt) {
-                        continue;
-                    }
-                    let Some(ns_uti) = rust_to_nsstring(fmt) else {
-                        continue;
-                    };
-                    let ns_data = msg_ptr1_ptr(pb, data_for_type, ns_uti.cast_const());
-                    if !is_nsdata_instance(ns_data) {
-                        continue;
-                    }
-                    let byte_len = msg_usize0(ns_data, length_sel);
-                    if !collector.can_accept_len(byte_len) {
-                        continue;
-                    }
-                    let limit = remaining.min(MAX_SINGLE_NATIVE_FORMAT_BYTES);
-                    if let Some(bytes) = nsdata_to_vec(ns_data, limit) {
-                        let _ = collector.try_push(fmt.clone(), bytes);
-                    }
-                }
-            }
-
-            let change_after = u64::try_from(msg_isize0(pb, change_sel)).ok();
-            if is_pasteboard_change_count_torn(change_before, change_after) {
-                return Err(RawMainThreadReadError::TornChangeCount);
-            }
-
-            Ok(RawMainThreadSnapshot {
-                formats,
-                os_confidential: plan.os_confidential,
-                deferred_word_link_object: plan.deferred_word_link_object,
-                files,
-                plain_text,
-                html,
-                rtf_bytes,
-                native_png,
-                raw_tiff,
-                native_formats: collector.finish(),
-            })
+            snapshot_pasteboard_main_thread(
+                check_confidential,
+                max_text_bytes,
+                max_image_bytes,
+                collect_native_raw,
+            )
         }
     })
     .unwrap_or(Err(RawMainThreadReadError::Unavailable));
