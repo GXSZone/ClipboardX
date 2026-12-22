@@ -264,42 +264,115 @@ mod imp {
         }
     }
 
-    pub(super) fn start_xdnd_drag(data: &NativeDragData) -> NativeDragOutcome {
-        let (payload_bytes, uri_list_bytes, is_files) = match data {
+    struct XdndPayload {
+        bytes: Vec<u8>,
+        uri_list_bytes: Option<Vec<u8>>,
+        is_files: bool,
+    }
+
+    fn prepare_xdnd_payload(data: &NativeDragData) -> Option<XdndPayload> {
+        match data {
             NativeDragData::Text(text) => {
                 if text.is_empty() {
-                    return NativeDragOutcome::Cancelled;
+                    return None;
                 }
                 let trimmed = text.trim();
                 let url_uri = is_http_url(trimmed).then(|| format!("{trimmed}\r\n").into_bytes());
-                (text.as_bytes().to_vec(), url_uri, false)
+                Some(XdndPayload {
+                    bytes: text.as_bytes().to_vec(),
+                    uri_list_bytes: url_uri,
+                    is_files: false,
+                })
             }
             NativeDragData::Files(paths) => {
                 if paths.iter().all(|p| p.as_os_str().is_empty()) {
-                    return NativeDragOutcome::Cancelled;
+                    return None;
                 }
                 let encoded = encode_uri_list(paths);
-                (encoded.clone(), Some(encoded), true)
+                Some(XdndPayload {
+                    bytes: encoded.clone(),
+                    uri_list_bytes: Some(encoded),
+                    is_files: true,
+                })
             }
-        };
-
-        let Some(api) = load_x11_api() else {
-            return NativeDragOutcome::Unsupported;
-        };
-
-        let dpy = open_x11_display(api);
-        if dpy.is_null() {
-            return NativeDragOutcome::Unsupported;
         }
-        let mut cleanup = XdndSessionCleanup {
-            api,
-            dpy,
-            src_win: NONE,
-            pointer_grabbed: false,
-        };
+    }
 
-        // SAFETY: Operates exclusively on the private `Display*` returned by `open_x11_display`
-        // (with process-wide Xlib thread locking already initialized); `cleanup` tears down on exit.
+    struct XdndAtoms {
+        aware: c_ulong,
+        proxy: c_ulong,
+        selection: c_ulong,
+        enter: c_ulong,
+        type_list: c_ulong,
+        position: c_ulong,
+        status: c_ulong,
+        leave: c_ulong,
+        drop: c_ulong,
+        finished: c_ulong,
+        action_copy: c_ulong,
+        targets: c_ulong,
+        uri_list: c_ulong,
+        mime_atoms: Vec<c_ulong>,
+    }
+
+    fn intern_xdnd_atoms(
+        api: &X11Api,
+        dpy: *mut c_void,
+        is_files: bool,
+        has_uri_list: bool,
+    ) -> XdndAtoms {
+        let aware = intern_atom(api, dpy, "XdndAware");
+        let proxy = intern_atom(api, dpy, "XdndProxy");
+        let selection = intern_atom(api, dpy, "XdndSelection");
+        let enter = intern_atom(api, dpy, "XdndEnter");
+        let type_list = intern_atom(api, dpy, "XdndTypeList");
+        let position = intern_atom(api, dpy, "XdndPosition");
+        let status = intern_atom(api, dpy, "XdndStatus");
+        let leave = intern_atom(api, dpy, "XdndLeave");
+        let drop = intern_atom(api, dpy, "XdndDrop");
+        let finished = intern_atom(api, dpy, "XdndFinished");
+        let action_copy = intern_atom(api, dpy, "XdndActionCopy");
+        let targets = intern_atom(api, dpy, "TARGETS");
+        let uri_list = intern_atom(api, dpy, "text/uri-list");
+
+        let mime_atoms: Vec<c_ulong> = if is_files {
+            vec![uri_list]
+        } else {
+            let mut atoms = vec![
+                intern_atom(api, dpy, "UTF8_STRING"),
+                intern_atom(api, dpy, "text/plain;charset=utf-8"),
+                intern_atom(api, dpy, "text/plain;charset=UTF-8"),
+                intern_atom(api, dpy, "text/plain"),
+                intern_atom(api, dpy, "STRING"),
+            ];
+            if has_uri_list {
+                atoms.push(uri_list);
+            }
+            atoms
+        };
+        XdndAtoms {
+            aware,
+            proxy,
+            selection,
+            enter,
+            type_list,
+            position,
+            status,
+            leave,
+            drop,
+            finished,
+            action_copy,
+            targets,
+            uri_list,
+            mime_atoms,
+        }
+    }
+
+    fn query_initial_drag_pointer(
+        api: &X11Api,
+        dpy: *mut c_void,
+    ) -> Option<(c_ulong, c_int, c_int)> {
+        // SAFETY: Queries the root window and current pointer position on the private Display.
         unsafe {
             let root = (api.default_root_window)(dpy);
             let mut qr_root: c_ulong = 0;
@@ -321,40 +394,461 @@ mod imp {
                 &mut mask,
             );
             if ptr_ok == 0 || (mask & BUTTON1_MASK) == 0 {
-                return NativeDragOutcome::Cancelled;
+                return None;
             }
+            Some((root, rx, ry))
+        }
+    }
+
+    struct XdndWire<'a> {
+        api: &'a X11Api,
+        dpy: *mut c_void,
+        root: c_ulong,
+        src_win: c_ulong,
+        atoms: &'a XdndAtoms,
+    }
+
+    impl XdndWire<'_> {
+        fn update_target_and_position(
+            &self,
+            mx: c_int,
+            my: c_int,
+            event_time: c_ulong,
+            current_target: &mut Option<ActiveXdndTarget>,
+            target_accepts: &mut bool,
+        ) {
+            let api = self.api;
+            let dpy = self.dpy;
+            let src_win = self.src_win;
+            let next_target = find_xdnd_target(
+                api,
+                dpy,
+                self.root,
+                mx,
+                my,
+                self.atoms.aware,
+                self.atoms.proxy,
+            );
+            if next_target.map(|t| t.dispatch_win) != current_target.map(|t| t.dispatch_win) {
+                if let Some(prev) = *current_target {
+                    send_client_msg(
+                        api,
+                        dpy,
+                        prev.dispatch_win,
+                        self.atoms.leave,
+                        [ulong_to_clong(src_win), 0, 0, 0, 0],
+                    );
+                }
+                *current_target = next_target;
+                *target_accepts = false;
+                if let Some(new_t) = *current_target {
+                    let flags = i64_to_clong(encode_xdnd_enter_flags(
+                        clong_to_i64(new_t.version),
+                        self.atoms.mime_atoms.len(),
+                    ));
+                    send_client_msg(
+                        api,
+                        dpy,
+                        new_t.dispatch_win,
+                        self.atoms.enter,
+                        [
+                            ulong_to_clong(src_win),
+                            flags,
+                            ulong_to_clong(self.atoms.mime_atoms.first().copied().unwrap_or(0)),
+                            ulong_to_clong(self.atoms.mime_atoms.get(1).copied().unwrap_or(0)),
+                            ulong_to_clong(self.atoms.mime_atoms.get(2).copied().unwrap_or(0)),
+                        ],
+                    );
+                }
+            }
+            if let Some(active) = *current_target {
+                let packed_xy = u32_to_clong(pack_xdnd_position_xy(mx, my));
+                send_client_msg(
+                    api,
+                    dpy,
+                    active.dispatch_win,
+                    self.atoms.position,
+                    [
+                        ulong_to_clong(src_win),
+                        0,
+                        packed_xy,
+                        ulong_to_clong(event_time),
+                        ulong_to_clong(self.atoms.action_copy),
+                    ],
+                );
+            }
+        }
+
+        fn handle_selection_request(
+            &self,
+            req: XSelectionRequestEvent,
+            payload: &XdndPayload,
+            selection_transfer_served: &mut bool,
+        ) {
+            let api = self.api;
+            let dpy = self.dpy;
+            let prop = if req.property == NONE {
+                req.target
+            } else {
+                req.property
+            };
+            let mut reply_prop = NONE;
+            if req.target == self.atoms.targets {
+                let mut supported = vec![self.atoms.targets];
+                supported.extend_from_slice(&self.atoms.mime_atoms);
+                if let Ok(len) = c_int::try_from(supported.len()) {
+                    // SAFETY: Writes the atom list into the requestor property on the private Display.
+                    unsafe {
+                        let _ = (api.change_property)(
+                            dpy,
+                            req.requestor,
+                            prop,
+                            XA_ATOM,
+                            32,
+                            PROP_MODE_REPLACE,
+                            supported.as_ptr().cast(),
+                            len,
+                        );
+                    }
+                    reply_prop = prop;
+                }
+            } else if req.target == self.atoms.uri_list
+                && let Some(uri_bytes) = payload.uri_list_bytes.as_ref()
+            {
+                if super::is_xdnd_single_property_len_safe(uri_bytes.len())
+                    && let Ok(len) = c_int::try_from(uri_bytes.len())
+                {
+                    // SAFETY: Writes bounded URI list bytes into the requestor property.
+                    unsafe {
+                        let _ = (api.change_property)(
+                            dpy,
+                            req.requestor,
+                            prop,
+                            req.target,
+                            8,
+                            PROP_MODE_REPLACE,
+                            uri_bytes.as_ptr(),
+                            len,
+                        );
+                    }
+                    reply_prop = prop;
+                    *selection_transfer_served = true;
+                }
+            } else if self.atoms.mime_atoms.contains(&req.target)
+                && super::is_xdnd_single_property_len_safe(payload.bytes.len())
+                && let Ok(len) = c_int::try_from(payload.bytes.len())
+            {
+                // SAFETY: Writes bounded text payload bytes into the requestor property.
+                unsafe {
+                    let _ = (api.change_property)(
+                        dpy,
+                        req.requestor,
+                        prop,
+                        req.target,
+                        8,
+                        PROP_MODE_REPLACE,
+                        payload.bytes.as_ptr(),
+                        len,
+                    );
+                }
+                reply_prop = prop;
+                *selection_transfer_served = true;
+            }
+            let mut notify = XEvent {
+                sel_notify: XSelectionEvent {
+                    event_type: SELECTION_NOTIFY,
+                    _serial: 0,
+                    _send_event: 1,
+                    _display: dpy,
+                    _requestor: req.requestor,
+                    selection: req.selection,
+                    target: req.target,
+                    property: reply_prop,
+                    _time: req.time,
+                },
+            };
+            // SAFETY: Sends the selection reply to the requestor window and flushes the queue.
+            unsafe {
+                let _ = (api.send_event)(dpy, req.requestor, 0, 0, &mut notify);
+                let _ = (api.flush)(dpy);
+            }
+        }
+    }
+
+    struct XdndDragState {
+        current_target: Option<ActiveXdndTarget>,
+        target_accepts: bool,
+        drop_sent_at: Option<Instant>,
+        last_event_time: c_ulong,
+        outcome: NativeDragOutcome,
+        selection_transfer_served: bool,
+    }
+
+    fn poll_idle_pointer(
+        wire: &XdndWire<'_>,
+        esc_keycode: u8,
+        state: &mut XdndDragState,
+        cleanup: &mut XdndSessionCleanup<'_>,
+    ) -> bool {
+        let api = wire.api;
+        let dpy = wire.dpy;
+        let root = wire.root;
+        let src_win = wire.src_win;
+        if state.drop_sent_at.is_none() {
+            if is_keycode_pressed(api, dpy, esc_keycode) {
+                if let Some(active) = state.current_target {
+                    send_client_msg(
+                        api,
+                        dpy,
+                        active.dispatch_win,
+                        wire.atoms.leave,
+                        [ulong_to_clong(src_win), 0, 0, 0, 0],
+                    );
+                }
+                state.outcome = NativeDragOutcome::Cancelled;
+                return true;
+            }
+            let mut qr_root: c_ulong = 0;
+            let mut qr_child: c_ulong = 0;
+            let mut rx = 0;
+            let mut ry = 0;
+            let mut wx = 0;
+            let mut wy = 0;
+            let mut pmask: c_uint = 0;
+            // SAFETY: Queries the pointer position and button mask on the private Display.
+            let ok = unsafe {
+                (api.query_pointer)(
+                    dpy,
+                    root,
+                    &mut qr_root,
+                    &mut qr_child,
+                    &mut rx,
+                    &mut ry,
+                    &mut wx,
+                    &mut wy,
+                    &mut pmask,
+                )
+            };
+            if ok != 0 && (pmask & BUTTON1_MASK) == 0 {
+                // SAFETY: Releases the active XDND pointer grab.
+                unsafe {
+                    let _ = (api.ungrab_pointer)(dpy, CURRENT_TIME);
+                }
+                cleanup.pointer_grabbed = false;
+                if let Some(active) = state.current_target {
+                    if state.target_accepts {
+                        send_client_msg(
+                            api,
+                            dpy,
+                            active.dispatch_win,
+                            wire.atoms.drop,
+                            [
+                                ulong_to_clong(src_win),
+                                0,
+                                ulong_to_clong(state.last_event_time),
+                                0,
+                                0,
+                            ],
+                        );
+                        state.drop_sent_at = Some(Instant::now());
+                        state.outcome = NativeDragOutcome::Dropped;
+                    } else {
+                        send_client_msg(
+                            api,
+                            dpy,
+                            active.dispatch_win,
+                            wire.atoms.leave,
+                            [ulong_to_clong(src_win), 0, 0, 0, 0],
+                        );
+                        return true;
+                    }
+                } else {
+                    return true;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(4));
+        false
+    }
+
+    fn run_xdnd_event_loop(
+        wire: &XdndWire<'_>,
+        payload: &XdndPayload,
+        esc_keycode: u8,
+        state: &mut XdndDragState,
+        cleanup: &mut XdndSessionCleanup<'_>,
+    ) -> NativeDragOutcome {
+        let api = wire.api;
+        let dpy = wire.dpy;
+        let root = wire.root;
+        let src_win = wire.src_win;
+        let loop_started = Instant::now();
+
+        loop {
+            if loop_started.elapsed() > Duration::from_secs(60) {
+                break;
+            }
+            if let Some(sent_at) = state.drop_sent_at
+                && sent_at.elapsed() > XDND_DROP_FINISH_TIMEOUT
+            {
+                if state.selection_transfer_served {
+                    state.outcome = NativeDragOutcome::Dropped;
+                }
+                break;
+            }
+
+            // SAFETY: Queries the pending event count on the private Display.
+            let pending = unsafe { (api.pending)(dpy) };
+            if pending == 0 {
+                if poll_idle_pointer(wire, esc_keycode, state, cleanup) {
+                    break;
+                }
+                continue;
+            }
+
+            let mut ev = XEvent { pad: [0; 24] };
+            // SAFETY: Reads the next queued event from the private Display.
+            unsafe {
+                let _ = (api.next_event)(dpy, &mut ev);
+            }
+            match ev.event_type {
+                MOTION_NOTIFY if state.drop_sent_at.is_none() => {
+                    state.last_event_time = ev.motion.time;
+                    wire.update_target_and_position(
+                        ev.motion.x_root,
+                        ev.motion.y_root,
+                        ev.motion.time,
+                        &mut state.current_target,
+                        &mut state.target_accepts,
+                    );
+                }
+                BUTTON_PRESS if state.drop_sent_at.is_none() && ev.button.button == 3 => {
+                    if let Some(active) = state.current_target {
+                        send_client_msg(
+                            api,
+                            dpy,
+                            active.dispatch_win,
+                            wire.atoms.leave,
+                            [ulong_to_clong(src_win), 0, 0, 0, 0],
+                        );
+                    }
+                    state.outcome = NativeDragOutcome::Cancelled;
+                    break;
+                }
+                BUTTON_RELEASE if state.drop_sent_at.is_none() && ev.button.button == 1 => {
+                    let drop_ts = if ev.button.time != NONE {
+                        ev.button.time
+                    } else {
+                        state.last_event_time
+                    };
+                    // SAFETY: Releases the active XDND pointer grab.
+                    unsafe {
+                        let _ = (api.ungrab_pointer)(dpy, CURRENT_TIME);
+                    }
+                    cleanup.pointer_grabbed = false;
+                    if let Some(active) = state.current_target {
+                        if state.target_accepts {
+                            send_client_msg(
+                                api,
+                                dpy,
+                                active.dispatch_win,
+                                wire.atoms.drop,
+                                [ulong_to_clong(src_win), 0, ulong_to_clong(drop_ts), 0, 0],
+                            );
+                            state.drop_sent_at = Some(Instant::now());
+                        } else {
+                            send_client_msg(
+                                api,
+                                dpy,
+                                active.dispatch_win,
+                                wire.atoms.leave,
+                                [ulong_to_clong(src_win), 0, 0, 0, 0],
+                            );
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                CLIENT_MESSAGE => {
+                    let msg_win = ulong_to_u64(clong_to_ulong(ev.client.data.l[0]));
+                    if ev.client.message_type == wire.atoms.status {
+                        if state.drop_sent_at.is_none()
+                            && let Some(active) = state.current_target
+                            && xdnd_message_matches_target(
+                                msg_win,
+                                ulong_to_u64(active.target_win),
+                                ulong_to_u64(active.dispatch_win),
+                            )
+                        {
+                            state.target_accepts =
+                                parse_xdnd_status_accepts(clong_to_i64(ev.client.data.l[1]));
+                        }
+                    } else if ev.client.message_type == wire.atoms.finished
+                        && state.drop_sent_at.is_some()
+                        && let Some(active) = state.current_target
+                        && xdnd_message_matches_target(
+                            msg_win,
+                            ulong_to_u64(active.target_win),
+                            ulong_to_u64(active.dispatch_win),
+                        )
+                    {
+                        state.outcome = if resolve_xdnd_finished_dropped(
+                            clong_to_i64(active.version),
+                            clong_to_i64(ev.client.data.l[1]),
+                            true,
+                        ) {
+                            NativeDragOutcome::Dropped
+                        } else {
+                            NativeDragOutcome::Cancelled
+                        };
+                        break;
+                    }
+                }
+                SELECTION_REQUEST => {
+                    wire.handle_selection_request(
+                        ev.sel_req,
+                        payload,
+                        &mut state.selection_transfer_served,
+                    );
+                }
+                _ => {}
+            }
+        }
+        state.outcome
+    }
+
+    pub(super) fn start_xdnd_drag(data: &NativeDragData) -> NativeDragOutcome {
+        let Some(payload) = prepare_xdnd_payload(data) else {
+            return NativeDragOutcome::Cancelled;
+        };
+
+        let Some(api) = load_x11_api() else {
+            return NativeDragOutcome::Unsupported;
+        };
+
+        let dpy = open_x11_display(api);
+        if dpy.is_null() {
+            return NativeDragOutcome::Unsupported;
+        }
+        let mut cleanup = XdndSessionCleanup {
+            api,
+            dpy,
+            src_win: NONE,
+            pointer_grabbed: false,
+        };
+
+        // SAFETY: Operates exclusively on the private `Display*` returned by `open_x11_display`
+        // (with process-wide Xlib thread locking already initialized); `cleanup` tears down on exit.
+        unsafe {
+            let Some((root, rx, ry)) = query_initial_drag_pointer(api, dpy) else {
+                return NativeDragOutcome::Cancelled;
+            };
 
             let _drag_flag_guard = ActiveNativeDragGuard::enter();
 
-            let xdnd_aware = intern_atom(api, dpy, "XdndAware");
-            let xdnd_proxy = intern_atom(api, dpy, "XdndProxy");
-            let xdnd_selection = intern_atom(api, dpy, "XdndSelection");
-            let xdnd_enter = intern_atom(api, dpy, "XdndEnter");
-            let xdnd_type_list = intern_atom(api, dpy, "XdndTypeList");
-            let xdnd_position = intern_atom(api, dpy, "XdndPosition");
-            let xdnd_status = intern_atom(api, dpy, "XdndStatus");
-            let xdnd_leave = intern_atom(api, dpy, "XdndLeave");
-            let xdnd_drop = intern_atom(api, dpy, "XdndDrop");
-            let xdnd_finished = intern_atom(api, dpy, "XdndFinished");
-            let xdnd_action_copy = intern_atom(api, dpy, "XdndActionCopy");
-            let targets_atom = intern_atom(api, dpy, "TARGETS");
-            let uri_list_atom = intern_atom(api, dpy, "text/uri-list");
-
-            let mime_atoms: Vec<c_ulong> = if is_files {
-                vec![uri_list_atom]
-            } else {
-                let mut atoms = vec![
-                    intern_atom(api, dpy, "UTF8_STRING"),
-                    intern_atom(api, dpy, "text/plain;charset=utf-8"),
-                    intern_atom(api, dpy, "text/plain;charset=UTF-8"),
-                    intern_atom(api, dpy, "text/plain"),
-                    intern_atom(api, dpy, "STRING"),
-                ];
-                if uri_list_bytes.is_some() {
-                    atoms.push(uri_list_atom);
-                }
-                atoms
-            };
+            let atoms =
+                intern_xdnd_atoms(api, dpy, payload.is_files, payload.uri_list_bytes.is_some());
 
             let src_win = (api.create_simple_window)(dpy, root, -10, -10, 1, 1, 0, 0, 0);
             if src_win == NONE {
@@ -365,14 +859,14 @@ mod imp {
             let _ = (api.change_property)(
                 dpy,
                 src_win,
-                xdnd_type_list,
+                atoms.type_list,
                 XA_ATOM,
                 32,
                 PROP_MODE_REPLACE,
-                mime_atoms.as_ptr().cast(),
-                mime_atoms.len() as c_int,
+                atoms.mime_atoms.as_ptr().cast(),
+                atoms.mime_atoms.len() as c_int,
             );
-            let _ = (api.set_selection_owner)(dpy, xdnd_selection, src_win, CURRENT_TIME);
+            let _ = (api.set_selection_owner)(dpy, atoms.selection, src_win, CURRENT_TIME);
             let grab_status = (api.grab_pointer)(
                 dpy,
                 root,
@@ -390,337 +884,36 @@ mod imp {
             cleanup.pointer_grabbed = true;
 
             let esc_keycode = (api.keysym_to_keycode)(dpy, XK_ESCAPE);
-            let mut current_target: Option<ActiveXdndTarget> = None;
-            let mut target_accepts = false;
-            let mut drop_sent_at: Option<Instant> = None;
-            let mut last_event_time: c_ulong = CURRENT_TIME;
-            let mut outcome = NativeDragOutcome::Cancelled;
-            let loop_started = Instant::now();
-
-            let update_target_and_position =
-                |mx: c_int,
-                 my: c_int,
-                 event_time: c_ulong,
-                 current_target: &mut Option<ActiveXdndTarget>,
-                 target_accepts: &mut bool| {
-                    let next_target =
-                        find_xdnd_target(api, dpy, root, mx, my, xdnd_aware, xdnd_proxy);
-                    if next_target.map(|t| t.dispatch_win) != current_target.map(|t| t.dispatch_win)
-                    {
-                        if let Some(prev) = *current_target {
-                            send_client_msg(
-                                api,
-                                dpy,
-                                prev.dispatch_win,
-                                xdnd_leave,
-                                [ulong_to_clong(src_win), 0, 0, 0, 0],
-                            );
-                        }
-                        *current_target = next_target;
-                        *target_accepts = false;
-                        if let Some(new_t) = *current_target {
-                            let flags = i64_to_clong(encode_xdnd_enter_flags(
-                                clong_to_i64(new_t.version),
-                                mime_atoms.len(),
-                            ));
-                            send_client_msg(
-                                api,
-                                dpy,
-                                new_t.dispatch_win,
-                                xdnd_enter,
-                                [
-                                    ulong_to_clong(src_win),
-                                    flags,
-                                    ulong_to_clong(mime_atoms.first().copied().unwrap_or(0)),
-                                    ulong_to_clong(mime_atoms.get(1).copied().unwrap_or(0)),
-                                    ulong_to_clong(mime_atoms.get(2).copied().unwrap_or(0)),
-                                ],
-                            );
-                        }
-                    }
-                    if let Some(active) = *current_target {
-                        let packed_xy = u32_to_clong(pack_xdnd_position_xy(mx, my));
-                        send_client_msg(
-                            api,
-                            dpy,
-                            active.dispatch_win,
-                            xdnd_position,
-                            [
-                                ulong_to_clong(src_win),
-                                0,
-                                packed_xy,
-                                ulong_to_clong(event_time),
-                                ulong_to_clong(xdnd_action_copy),
-                            ],
-                        );
-                    }
-                };
-
-            update_target_and_position(
+            let wire = XdndWire {
+                api,
+                dpy,
+                root,
+                src_win,
+                atoms: &atoms,
+            };
+            let mut state = XdndDragState {
+                current_target: None,
+                target_accepts: false,
+                drop_sent_at: None,
+                last_event_time: CURRENT_TIME,
+                outcome: NativeDragOutcome::Cancelled,
+                selection_transfer_served: false,
+            };
+            wire.update_target_and_position(
                 rx,
                 ry,
                 CURRENT_TIME,
-                &mut current_target,
-                &mut target_accepts,
+                &mut state.current_target,
+                &mut state.target_accepts,
             );
+            let outcome =
+                run_xdnd_event_loop(&wire, &payload, esc_keycode, &mut state, &mut cleanup);
 
-            let mut selection_transfer_served = false;
-            let mut handle_selection_request = |req: XSelectionRequestEvent| {
-                let prop = if req.property == NONE {
-                    req.target
-                } else {
-                    req.property
-                };
-                let mut reply_prop = NONE;
-                if req.target == targets_atom {
-                    let mut supported = vec![targets_atom];
-                    supported.extend_from_slice(&mime_atoms);
-                    if let Ok(len) = c_int::try_from(supported.len()) {
-                        let _ = (api.change_property)(
-                            dpy,
-                            req.requestor,
-                            prop,
-                            XA_ATOM,
-                            32,
-                            PROP_MODE_REPLACE,
-                            supported.as_ptr().cast(),
-                            len,
-                        );
-                        reply_prop = prop;
-                    }
-                } else if req.target == uri_list_atom
-                    && let Some(uri_bytes) = uri_list_bytes.as_ref()
-                {
-                    if super::is_xdnd_single_property_len_safe(uri_bytes.len())
-                        && let Ok(len) = c_int::try_from(uri_bytes.len())
-                    {
-                        let _ = (api.change_property)(
-                            dpy,
-                            req.requestor,
-                            prop,
-                            req.target,
-                            8,
-                            PROP_MODE_REPLACE,
-                            uri_bytes.as_ptr(),
-                            len,
-                        );
-                        reply_prop = prop;
-                        selection_transfer_served = true;
-                    }
-                } else if mime_atoms.contains(&req.target)
-                    && super::is_xdnd_single_property_len_safe(payload_bytes.len())
-                    && let Ok(len) = c_int::try_from(payload_bytes.len())
-                {
-                    let _ = (api.change_property)(
-                        dpy,
-                        req.requestor,
-                        prop,
-                        req.target,
-                        8,
-                        PROP_MODE_REPLACE,
-                        payload_bytes.as_ptr(),
-                        len,
-                    );
-                    reply_prop = prop;
-                    selection_transfer_served = true;
-                }
-                let mut notify = XEvent {
-                    sel_notify: XSelectionEvent {
-                        event_type: SELECTION_NOTIFY,
-                        _serial: 0,
-                        _send_event: 1,
-                        _display: dpy,
-                        _requestor: req.requestor,
-                        selection: req.selection,
-                        target: req.target,
-                        property: reply_prop,
-                        _time: req.time,
-                    },
-                };
-                let _ = (api.send_event)(dpy, req.requestor, 0, 0, &mut notify);
-                let _ = (api.flush)(dpy);
-            };
-
-            loop {
-                if loop_started.elapsed() > Duration::from_secs(60) {
-                    break;
-                }
-                if let Some(sent_at) = drop_sent_at
-                    && sent_at.elapsed() > XDND_DROP_FINISH_TIMEOUT
-                {
-                    if selection_transfer_served {
-                        outcome = NativeDragOutcome::Dropped;
-                    }
-                    break;
-                }
-
-                if (api.pending)(dpy) == 0 {
-                    if drop_sent_at.is_none() {
-                        if is_keycode_pressed(api, dpy, esc_keycode) {
-                            if let Some(active) = current_target {
-                                send_client_msg(
-                                    api,
-                                    dpy,
-                                    active.dispatch_win,
-                                    xdnd_leave,
-                                    [ulong_to_clong(src_win), 0, 0, 0, 0],
-                                );
-                            }
-                            outcome = NativeDragOutcome::Cancelled;
-                            break;
-                        }
-                        let mut pmask: c_uint = 0;
-                        let ok = (api.query_pointer)(
-                            dpy,
-                            root,
-                            &mut qr_root,
-                            &mut qr_child,
-                            &mut rx,
-                            &mut ry,
-                            &mut wx,
-                            &mut wy,
-                            &mut pmask,
-                        );
-                        if ok != 0 && (pmask & BUTTON1_MASK) == 0 {
-                            let _ = (api.ungrab_pointer)(dpy, CURRENT_TIME);
-                            cleanup.pointer_grabbed = false;
-                            if let Some(active) = current_target {
-                                if target_accepts {
-                                    send_client_msg(
-                                        api,
-                                        dpy,
-                                        active.dispatch_win,
-                                        xdnd_drop,
-                                        [
-                                            ulong_to_clong(src_win),
-                                            0,
-                                            ulong_to_clong(last_event_time),
-                                            0,
-                                            0,
-                                        ],
-                                    );
-                                    drop_sent_at = Some(Instant::now());
-                                    outcome = NativeDragOutcome::Dropped;
-                                } else {
-                                    send_client_msg(
-                                        api,
-                                        dpy,
-                                        active.dispatch_win,
-                                        xdnd_leave,
-                                        [ulong_to_clong(src_win), 0, 0, 0, 0],
-                                    );
-                                    break;
-                                }
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    std::thread::sleep(Duration::from_millis(4));
-                    continue;
-                }
-
-                let mut ev = XEvent { pad: [0; 24] };
-                let _ = (api.next_event)(dpy, &mut ev);
-                match ev.event_type {
-                    MOTION_NOTIFY if drop_sent_at.is_none() => {
-                        last_event_time = ev.motion.time;
-                        update_target_and_position(
-                            ev.motion.x_root,
-                            ev.motion.y_root,
-                            ev.motion.time,
-                            &mut current_target,
-                            &mut target_accepts,
-                        );
-                    }
-                    BUTTON_PRESS if drop_sent_at.is_none() && ev.button.button == 3 => {
-                        if let Some(active) = current_target {
-                            send_client_msg(
-                                api,
-                                dpy,
-                                active.dispatch_win,
-                                xdnd_leave,
-                                [ulong_to_clong(src_win), 0, 0, 0, 0],
-                            );
-                        }
-                        outcome = NativeDragOutcome::Cancelled;
-                        break;
-                    }
-                    BUTTON_RELEASE if drop_sent_at.is_none() && ev.button.button == 1 => {
-                        let drop_ts = if ev.button.time != NONE {
-                            ev.button.time
-                        } else {
-                            last_event_time
-                        };
-                        let _ = (api.ungrab_pointer)(dpy, CURRENT_TIME);
-                        cleanup.pointer_grabbed = false;
-                        if let Some(active) = current_target {
-                            if target_accepts {
-                                send_client_msg(
-                                    api,
-                                    dpy,
-                                    active.dispatch_win,
-                                    xdnd_drop,
-                                    [ulong_to_clong(src_win), 0, ulong_to_clong(drop_ts), 0, 0],
-                                );
-                                drop_sent_at = Some(Instant::now());
-                            } else {
-                                send_client_msg(
-                                    api,
-                                    dpy,
-                                    active.dispatch_win,
-                                    xdnd_leave,
-                                    [ulong_to_clong(src_win), 0, 0, 0, 0],
-                                );
-                                break;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    CLIENT_MESSAGE => {
-                        let msg_win = ulong_to_u64(clong_to_ulong(ev.client.data.l[0]));
-                        if ev.client.message_type == xdnd_status {
-                            if drop_sent_at.is_none()
-                                && let Some(active) = current_target
-                                && xdnd_message_matches_target(
-                                    msg_win,
-                                    ulong_to_u64(active.target_win),
-                                    ulong_to_u64(active.dispatch_win),
-                                )
-                            {
-                                target_accepts =
-                                    parse_xdnd_status_accepts(clong_to_i64(ev.client.data.l[1]));
-                            }
-                        } else if ev.client.message_type == xdnd_finished
-                            && drop_sent_at.is_some()
-                            && let Some(active) = current_target
-                            && xdnd_message_matches_target(
-                                msg_win,
-                                ulong_to_u64(active.target_win),
-                                ulong_to_u64(active.dispatch_win),
-                            )
-                        {
-                            outcome = if resolve_xdnd_finished_dropped(
-                                clong_to_i64(active.version),
-                                clong_to_i64(ev.client.data.l[1]),
-                                true,
-                            ) {
-                                NativeDragOutcome::Dropped
-                            } else {
-                                NativeDragOutcome::Cancelled
-                            };
-                            break;
-                        }
-                    }
-                    SELECTION_REQUEST => {
-                        handle_selection_request(ev.sel_req);
-                    }
-                    _ => {}
-                }
-            }
-
-            tracing::debug!(is_files, ?outcome, "Linux X11 XDND drag finished");
+            tracing::debug!(
+                is_files = payload.is_files,
+                ?outcome,
+                "Linux X11 XDND drag finished"
+            );
             outcome
         }
     }
