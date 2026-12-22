@@ -54,7 +54,7 @@ use self::state::{
     AppearancePageState, HotkeyPageState, PrivacyPageState, StoragePageState, SyncPageState,
     VaultPageState,
 };
-use self::sync_card::build_sync_input_entities;
+use self::sync_card::{SyncInputEntities, build_sync_input_entities};
 
 /// Borderless nine-page settings center with a three-group navigation rail and `L1` content island.
 pub struct SettingsView {
@@ -89,6 +89,129 @@ impl Focusable for SettingsView {
     }
 }
 
+struct SettingsInputEntities {
+    blacklist_input: Entity<InputState>,
+    ignore_regex_input: Entity<InputState>,
+    ignore_title_input: Entity<InputState>,
+    cbx_pass_input: Entity<InputState>,
+    vault_old_pass_input: Entity<InputState>,
+    vault_new_pass_input: Entity<InputState>,
+    surface_hex_input: Entity<InputState>,
+    accent_hex_input: Entity<InputState>,
+    external_editor_input: Entity<InputState>,
+    app_rule_input: Entity<InputState>,
+    sync_inputs: SyncInputEntities,
+}
+
+/// Creates all settings text input entities and subscribes state from current config.
+fn build_settings_input_entities(
+    cfg: &AppConfig,
+    window: &mut Window,
+    cx: &mut Context<'_, SettingsView>,
+) -> SettingsInputEntities {
+    let make_input = |placeholder: String,
+                      initial: Option<&str>,
+                      masked: bool,
+                      window: &mut Window,
+                      cx: &mut Context<'_, SettingsView>| {
+        let init_owned = initial.filter(|s| !s.is_empty()).map(str::to_owned);
+        cx.new(|cx| {
+            let mut st = InputState::new(window, cx)
+                .masked(masked)
+                .placeholder(placeholder);
+            if let Some(val) = init_owned {
+                st.set_value(val, window, cx);
+            }
+            st
+        })
+    };
+
+    let blacklist_input = make_input(
+        crate::t!("settings.vault_privacy.blacklist_placeholder").into_owned(),
+        None,
+        false,
+        window,
+        cx,
+    );
+    let ignore_regex_input = make_input(
+        crate::t!("settings.vault_privacy.ignore_regex_placeholder").into_owned(),
+        None,
+        false,
+        window,
+        cx,
+    );
+    let ignore_title_input = make_input(
+        crate::t!("settings.vault_privacy.ignore_titles_placeholder").into_owned(),
+        None,
+        false,
+        window,
+        cx,
+    );
+    let cbx_pass_input = make_input(
+        crate::t!("settings.storage.cbx_pass_placeholder").into_owned(),
+        None,
+        true,
+        window,
+        cx,
+    );
+    let vault_old_pass_input = make_input(
+        crate::t!("settings.vault_privacy.old_pass_placeholder").into_owned(),
+        None,
+        true,
+        window,
+        cx,
+    );
+    let vault_new_pass_input = make_input(
+        crate::t!("settings.vault_privacy.new_pass_placeholder").into_owned(),
+        None,
+        true,
+        window,
+        cx,
+    );
+    let surface_hex_input = make_input(
+        "#FFFFFF".to_owned(),
+        cfg.portable.custom_surface_hex.as_deref(),
+        false,
+        window,
+        cx,
+    );
+    let accent_hex_input = make_input(
+        "#2563EB".to_owned(),
+        cfg.portable.custom_accent_hex.as_deref(),
+        false,
+        window,
+        cx,
+    );
+    let external_editor_input = make_input(
+        crate::t!("settings.general.external_editor_placeholder").into_owned(),
+        Some(&cfg.local.external_editor_command),
+        false,
+        window,
+        cx,
+    );
+    let app_rule_input = make_input(
+        crate::t!("settings.app_rules.input_placeholder").into_owned(),
+        None,
+        false,
+        window,
+        cx,
+    );
+    let sync_inputs = build_sync_input_entities(cfg, window, cx);
+    SettingsInputEntities {
+        blacklist_input,
+        ignore_regex_input,
+        ignore_title_input,
+        cbx_pass_input,
+        vault_old_pass_input,
+        vault_new_pass_input,
+        surface_hex_input,
+        accent_hex_input,
+        external_editor_input,
+        app_rule_input,
+        sync_inputs,
+    }
+}
+
 impl SettingsView {
     /// Initializes the nine-page settings center view and binds inline input submission listeners.
     pub fn new(
@@ -102,94 +225,19 @@ impl SettingsView {
         sync_component_theme(&palette, Some(window), cx);
 
         let focus_handle = cx.focus_handle();
-        let make_input = |placeholder: String,
-                          initial: Option<&str>,
-                          masked: bool,
-                          window: &mut Window,
-                          cx: &mut Context<'_, Self>| {
-            let init_owned = initial.filter(|s| !s.is_empty()).map(str::to_owned);
-            cx.new(|cx| {
-                let mut st = InputState::new(window, cx)
-                    .masked(masked)
-                    .placeholder(placeholder);
-                if let Some(val) = init_owned {
-                    st.set_value(val, window, cx);
-                }
-                st
-            })
-        };
-
-        let blacklist_input = make_input(
-            crate::t!("settings.vault_privacy.blacklist_placeholder").into_owned(),
-            None,
-            false,
-            window,
-            cx,
-        );
-        let ignore_regex_input = make_input(
-            crate::t!("settings.vault_privacy.ignore_regex_placeholder").into_owned(),
-            None,
-            false,
-            window,
-            cx,
-        );
-        let ignore_title_input = make_input(
-            crate::t!("settings.vault_privacy.ignore_titles_placeholder").into_owned(),
-            None,
-            false,
-            window,
-            cx,
-        );
-        let cbx_pass_input = make_input(
-            crate::t!("settings.storage.cbx_pass_placeholder").into_owned(),
-            None,
-            true,
-            window,
-            cx,
-        );
-        let vault_old_pass_input = make_input(
-            crate::t!("settings.vault_privacy.old_pass_placeholder").into_owned(),
-            None,
-            true,
-            window,
-            cx,
-        );
-        let vault_new_pass_input = make_input(
-            crate::t!("settings.vault_privacy.new_pass_placeholder").into_owned(),
-            None,
-            true,
-            window,
-            cx,
-        );
-        let surface_hex_input = make_input(
-            "#FFFFFF".to_owned(),
-            cfg.portable.custom_surface_hex.as_deref(),
-            false,
-            window,
-            cx,
-        );
-        let accent_hex_input = make_input(
-            "#2563EB".to_owned(),
-            cfg.portable.custom_accent_hex.as_deref(),
-            false,
-            window,
-            cx,
-        );
-        let external_editor_input = make_input(
-            crate::t!("settings.general.external_editor_placeholder").into_owned(),
-            Some(&cfg.local.external_editor_command),
-            false,
-            window,
-            cx,
-        );
-        let app_rule_input = make_input(
-            crate::t!("settings.app_rules.input_placeholder").into_owned(),
-            None,
-            false,
-            window,
-            cx,
-        );
-        let sync_inputs = build_sync_input_entities(&cfg, window, cx);
+        let SettingsInputEntities {
+            blacklist_input,
+            ignore_regex_input,
+            ignore_title_input,
+            cbx_pass_input,
+            vault_old_pass_input,
+            vault_new_pass_input,
+            surface_hex_input,
+            accent_hex_input,
+            external_editor_input,
+            app_rule_input,
+            sync_inputs,
+        } = build_settings_input_entities(&cfg, window, cx);
 
         let sub = subscribe_enter_submit(&blacklist_input, window, cx, |this, state, win, cx| {
             let trimmed = state.read(cx).value().trim().to_owned();
