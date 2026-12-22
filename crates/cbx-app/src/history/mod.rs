@@ -18,6 +18,7 @@ pub(crate) mod preview_cache;
 pub(crate) mod preview_loader;
 mod right_pane;
 mod shared_ui;
+mod shortcut_dispatch;
 mod tag_editor;
 #[cfg(test)]
 mod test_hooks;
