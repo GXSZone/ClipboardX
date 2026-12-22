@@ -454,7 +454,6 @@ const FILE_SIZE_RATCHET_BASELINE: &[(&str, usize)] = &[
         1427,
     ),
     ("crates/platform/cbx-platform-linux/src/ffi/x11.rs", 1400),
-    ("crates/cbx-app/src/history/batch_actions.rs", 1320),
 ];
 
 /// Returns size-ratchet violations for a list of `(relative path, line count)` production files.
