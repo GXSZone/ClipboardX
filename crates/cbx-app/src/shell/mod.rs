@@ -33,7 +33,8 @@ use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
 use cbx_model::{
-    ForegroundWindowToken, HotkeyEventKind, LayoutSpec, NativeWindowHandle, SettingsTab, WindowRole,
+    AppConfig, ForegroundWindowToken, HotkeyEventKind, LayoutSpec, NativeWindowHandle, SettingsTab,
+    WindowRole,
 };
 use cbx_platform::TriggerOutcome;
 use cbx_shell_fsm::{
@@ -476,6 +477,37 @@ impl ShellController {
         self.sync_fullscreen_capsule_visibility(&cfg, now, cx);
         self.poll_mouse_hold_trigger(&cfg, now, cx);
 
+        self.poll_shell_windows_on_tick(now, cx);
+        self.handle_tick_hotkey_event(&cfg, cx);
+        self.poll_hotkey_modifier_tick(&cfg, cx);
+        self.restore_focus_on_hotkey_release(&cfg, cx);
+
+        if let Some(action) = self.runtime.poll_tray_action() {
+            self.handle_tray_action(action, cx);
+        }
+
+        if self.apply_tick_ui_events(&cfg, cx) {
+            return;
+        }
+
+        let now = Instant::now();
+        if let Some(trim_due) = self.startup_trim_at
+            && now >= trim_due
+        {
+            self.startup_trim_at = None;
+            self.runtime.reclaim_storage_memory();
+            self.runtime.platform.system.trim_process_working_set();
+        }
+
+        self.advance_idle_reclaim_state(now, cx);
+
+        if can_exit_ephemeral_ui_worker(self, cx) {
+            handoff_and_exit_ephemeral_ui_worker(self, cx);
+        }
+    }
+
+    /// Polls tray/context/hover/focus window lifecycles unless quiet standby skips polling.
+    fn poll_shell_windows_on_tick(&mut self, now: Instant, cx: &mut App) {
         let skip_window_polling = self.is_quiet_standby(cx)
             && self.idle_reclaim_tier != IdleReclaimTier::Active
             && self.tray_menu_window.is_none()
@@ -493,7 +525,10 @@ impl ShellController {
         } else {
             self.runtime.remember_foreground_window();
         }
+    }
 
+    /// Handles a hotkey event produced by the runtime hotkey tick and the resulting trigger outcome.
+    fn handle_tick_hotkey_event(&mut self, cfg: &AppConfig, cx: &mut App) {
         let (hk_event, toggle_outcome) =
             self.runtime
                 .handle_hotkey_tick(is_panel_visible_on_target_monitor(
@@ -556,7 +591,10 @@ impl ShellController {
                 }
             }
         }
+    }
 
+    /// Polls modifier hold state for hybrid hotkey trigger mode and hides the panel when due.
+    fn poll_hotkey_modifier_tick(&mut self, cfg: &AppConfig, cx: &mut App) {
         let needs_poll = self
             .runtime
             .trigger_sm
@@ -584,7 +622,10 @@ impl ShellController {
                 self.dismiss_panel_explicitly(360, cx);
             }
         }
+    }
 
+    /// Restores root focus when the physical hotkey main key is released.
+    fn restore_focus_on_hotkey_release(&mut self, cfg: &AppConfig, cx: &mut App) {
         if is_hotkey_held()
             && poll_hotkey_physical_release(
                 self.runtime
@@ -602,11 +643,10 @@ impl ShellController {
                 });
             });
         }
+    }
 
-        if let Some(action) = self.runtime.poll_tray_action() {
-            self.handle_tray_action(action, cx);
-        }
-
+    /// Dispatches drained UI events and applies config/history/update refreshes; returns true on shutdown.
+    fn apply_tick_ui_events(&mut self, cfg: &AppConfig, cx: &mut App) -> bool {
         let updates = self.runtime.drain_ui_events();
         if !updates.is_empty() {
             let outcome = ui_event_dispatch::dispatch_ui_events(
@@ -616,7 +656,7 @@ impl ShellController {
                 cx,
             );
             if outcome.shutdown_requested {
-                return;
+                return true;
             }
             let config_changed = outcome.config_changed;
             let history_changed = outcome.history_changed;
@@ -712,20 +752,7 @@ impl ShellController {
             }
         }
 
-        let now = Instant::now();
-        if let Some(trim_due) = self.startup_trim_at
-            && now >= trim_due
-        {
-            self.startup_trim_at = None;
-            self.runtime.reclaim_storage_memory();
-            self.runtime.platform.system.trim_process_working_set();
-        }
-
-        self.advance_idle_reclaim_state(now, cx);
-
-        if can_exit_ephemeral_ui_worker(self, cx) {
-            handoff_and_exit_ephemeral_ui_worker(self, cx);
-        }
+        false
     }
 }
 
