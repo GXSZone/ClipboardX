@@ -527,30 +527,9 @@ fn top_jump_timeline_chip(
     })
 }
 
-/// Renders the lightweight top metadata strip of the right preview island.
-pub(super) fn render_clean_top_meta(
-    item: &ClipItem,
-    prep: &PreparedPreview,
-    props: &PreviewRenderProps<'_>,
-    palette: &ThemePalette,
-    callbacks: &PreviewCallbacks,
-) -> AnyElement {
-    let ui_scale = props.ui_scale;
-    let group_name = props.group_name;
+fn top_type_pill_text(item: &ClipItem, prep: &PreparedPreview, zh: bool) -> String {
     let summary = &item.summary;
-    let source = summary.source_app_name.as_deref().unwrap_or("System");
-    let alias_trimmed = summary.alias.trim();
-    let has_alias = !alias_trimmed.is_empty();
-    let time_str = format_relative_time(summary.updated_at_ms);
-    let size_bytes = format_bytes(summary.byte_size);
-
-    // Lightweight URL top metadata bar: status dot + protocol + `· size · source · time` + cleaned pill.
-    if let Some(url_meta) = render_url_top_meta_bar(item, prep, props, palette, callbacks) {
-        return url_meta;
-    }
-
-    let zh = is_zh_locale();
-    let type_pill_text = match summary.kind {
+    match summary.kind {
         ClipKind::Image => format!("{} · PNG", crate::t!("filter.image")),
         ClipKind::Files => crate::t!("filter.files").to_string(),
         ClipKind::Text | ClipKind::RichText => match summary.subtype {
@@ -579,11 +558,15 @@ pub(super) fn render_clean_top_meta(
                 }
             }
         },
-    };
-    let (_, type_tone) = summary.type_badge();
-    let (pill_bg, pill_fg) = palette.badge_tone_colors(type_tone);
+    }
+}
 
-    let meta_summary = if let Some(file) = &prep.file_image {
+fn top_meta_summary(item: &ClipItem, prep: &PreparedPreview) -> String {
+    let summary = &item.summary;
+    let source = summary.source_app_name.as_deref().unwrap_or("System");
+    let time_str = format_relative_time(summary.updated_at_ms);
+    let size_bytes = format_bytes(summary.byte_size);
+    if let Some(file) = &prep.file_image {
         let file_size = format_bytes(file.byte_len);
         format!(
             "{} × {} · {file_size} · {source} · {time_str}",
@@ -601,20 +584,15 @@ pub(super) fn render_clean_top_meta(
             }
             _ => format!("{size_bytes} · {source} · {time_str}"),
         }
-    };
+    }
+}
 
-    let on_group = Rc::clone(&callbacks.on_edit_group);
-
-    let utility_chip: Option<AnyElement> = match summary.kind {
-        ClipKind::Image => render_image_top_utility_chip(item, props, palette, callbacks),
-        ClipKind::Text | ClipKind::RichText => {
-            render_text_top_utility_chips(item, prep, props, palette, callbacks)
-        }
-        ClipKind::Files => render_files_top_utility_chip(item, prep, props, palette, callbacks),
-    };
-
-    let jump_timeline_chip = top_jump_timeline_chip(item, props, palette, callbacks);
-    let right_chips: Option<AnyElement> = match (jump_timeline_chip, utility_chip) {
+fn combine_top_right_chips(
+    jump_timeline_chip: Option<AnyElement>,
+    utility_chip: Option<AnyElement>,
+    ui_scale: f32,
+) -> Option<AnyElement> {
+    match (jump_timeline_chip, utility_chip) {
         (Some(jump_chip), Some(util_chip)) => Some(
             div()
                 .flex_shrink_0()
@@ -628,7 +606,48 @@ pub(super) fn render_clean_top_meta(
         (Some(jump_chip), None) => Some(div().flex_shrink_0().child(jump_chip).into_any_element()),
         (None, Some(util_chip)) => Some(div().flex_shrink_0().child(util_chip).into_any_element()),
         (None, None) => None,
+    }
+}
+
+/// Renders the lightweight top metadata strip of the right preview island.
+pub(super) fn render_clean_top_meta(
+    item: &ClipItem,
+    prep: &PreparedPreview,
+    props: &PreviewRenderProps<'_>,
+    palette: &ThemePalette,
+    callbacks: &PreviewCallbacks,
+) -> AnyElement {
+    let ui_scale = props.ui_scale;
+    let group_name = props.group_name;
+    let summary = &item.summary;
+    let alias_trimmed = summary.alias.trim();
+    let has_alias = !alias_trimmed.is_empty();
+
+    // Lightweight URL top metadata bar: status dot + protocol + `· size · source · time` + cleaned pill.
+    if let Some(url_meta) = render_url_top_meta_bar(item, prep, props, palette, callbacks) {
+        return url_meta;
+    }
+
+    let zh = is_zh_locale();
+    let type_pill_text = top_type_pill_text(item, prep, zh);
+
+    let (_, type_tone) = summary.type_badge();
+    let (pill_bg, pill_fg) = palette.badge_tone_colors(type_tone);
+
+    let meta_summary = top_meta_summary(item, prep);
+
+    let on_group = Rc::clone(&callbacks.on_edit_group);
+
+    let utility_chip: Option<AnyElement> = match summary.kind {
+        ClipKind::Image => render_image_top_utility_chip(item, props, palette, callbacks),
+        ClipKind::Text | ClipKind::RichText => {
+            render_text_top_utility_chips(item, prep, props, palette, callbacks)
+        }
+        ClipKind::Files => render_files_top_utility_chip(item, prep, props, palette, callbacks),
     };
+
+    let jump_timeline_chip = top_jump_timeline_chip(item, props, palette, callbacks);
+    let right_chips = combine_top_right_chips(jump_timeline_chip, utility_chip, ui_scale);
 
     let top_row = div()
         .w_full()
