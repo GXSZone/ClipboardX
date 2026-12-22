@@ -4,14 +4,12 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cbx_model::{AppConfig, CapsuleExpandTrigger, LayoutSpec, SettingsTab, WindowPopupPosition};
+use cbx_model::{AppConfig, CapsuleExpandTrigger, LayoutSpec, SettingsTab};
 use cbx_shell_fsm::{
     DOCK_MARGIN_LOGICAL, HoverExpandLockState, HoverExpandedCollapseInput, ScreenRect,
-    SearchFocusTrigger, clamp_height_to_work_area, compute_capsule_collapse_plan,
-    compute_panel_bounds_from_capsule, compute_resting_capsule_bounds,
-    compute_slim_collapse_target, estimate_display_scale_factor,
-    migrate_capsule_placement_to_monitor, should_collapse_hover_expanded_panel,
-    should_promote_hover_expanded_to_focused,
+    SearchFocusTrigger, compute_capsule_collapse_plan, compute_resting_capsule_bounds,
+    compute_slim_collapse_target, migrate_capsule_placement_to_monitor,
+    should_collapse_hover_expanded_panel, should_promote_hover_expanded_to_focused,
 };
 use cbx_ui_primitives::{
     MotionSpec, SpringConfig, SpringState, is_blind_dragging, request_active_input_promotion,
@@ -19,10 +17,10 @@ use cbx_ui_primitives::{
 use gpui_kit::{App, Context, Window};
 
 use crate::platform_bridge::{static_capabilities, window_shadow_margin};
-use crate::shell::capsule::{CAPSULE_IDLE_HEIGHT, CAPSULE_IDLE_WIDTH};
+use crate::shell::capsule::CAPSULE_IDLE_WIDTH;
+use crate::shell::capsule_restore::RestorePanelGeometry;
 use crate::shell::effect_executor::{
-    MainWindowPlacement, is_cross_monitor_cursor_summon, resize_visual_window,
-    resolve_panel_placement_with_platform, sync_native_shadow_region,
+    MainWindowPlacement, resize_visual_window, sync_native_shadow_region,
     sync_native_shadow_region_scaled, sync_passive_overlay_for_summon, wait_for_render_advance,
 };
 use crate::shell::layout_transition::{AtomicDrawerExpandTarget, MorphCompletion, ShellMorphAnim};
@@ -724,78 +722,8 @@ impl AppWorkspaceView {
         self.capsule_scale_spring = None;
         self.capsule_collapse_task = None;
 
-        if allow_expand
-            && self.stage == FloatingStage::FullPanel
-            && (self.shell_morph.is_some_and(|m| m.is_closing_to_idle())
-                || self.locked_shell_rect.is_some())
-        {
-            let cross_monitor_summon = !from_hover
-                && is_cross_monitor_cursor_summon(
-                    self.runtime.platform.as_ref(),
-                    self.runtime
-                        .snapshot_config()
-                        .portable
-                        .follow_cursor_monitor,
-                );
-            if cross_monitor_summon {
-                let _ = self.cancel_pending_geometry();
-                self.stage = FloatingStage::MiniCapsuleIdle;
-            } else {
-                self.suppress_hover_until_leave = false;
-                self.reset_history_for_panel_summon(cx);
-                let from_rect = if let Some(m) = self.shell_morph {
-                    let (x, y, w, h, r, _, _) = m.sample(now);
-                    (x, y, w, h, r)
-                } else if let Some((lx, ly, lw, lh)) = self.locked_shell_rect {
-                    (lx, ly, lw, lh, CAPSULE_IDLE_RADIUS)
-                } else {
-                    (
-                        0.0,
-                        0.0,
-                        CAPSULE_IDLE_WIDTH,
-                        CAPSULE_IDLE_HEIGHT,
-                        CAPSULE_IDLE_RADIUS,
-                    )
-                };
-                let _ = self.cancel_pending_geometry();
-                if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
-                    sm.mark_shown();
-                }
-                let target_w =
-                    if self.page == ActivePage::Settings || !self.history.read(cx).is_slim() {
-                        self.dual_width()
-                    } else {
-                        self.slim_width()
-                    };
-                let target_h = self.base_height_for_monitor(window.scale_factor());
-                if from_hover {
-                    self.hover_expanded_panel = true;
-                }
-                let rearm_passive = self.page != ActivePage::Settings
-                    && static_capabilities().supports_passive_overlay_key_hook();
-                let rearm_epoch =
-                    sync_passive_overlay_for_summon(&self.runtime.platform, rearm_passive);
-                if rearm_epoch != 0 {
-                    let main_handle = crate::platform_bridge::extract_native_window_handle(window);
-                    self.runtime
-                        .platform
-                        .input
-                        .commit_passive_overlay_visible(rearm_epoch, main_handle);
-                }
-                self.shell_morph = Some(
-                    ShellMorphAnim::new(
-                        from_rect,
-                        (0.0, 0.0, target_w, target_h, LayoutSpec::WINDOW_RADIUS),
-                        (target_w, target_h),
-                        now,
-                        MotionSpec::FULL_EXPAND_MS,
-                    )
-                    .with_fade(true),
-                );
-                self.schedule_animation_frame(window, cx);
-                cx.notify();
-                return;
-            }
+        if self.try_morph_reopen_full_panel(allow_expand, from_hover, now, window, cx) {
+            return;
         }
 
         let was_standby = self.stage != FloatingStage::FullPanel;
@@ -847,13 +775,7 @@ impl AppWorkspaceView {
             (f32::from(b.size.width), f32::from(b.size.height))
         });
 
-        let cap_work = platform.display.main_window_monitor_work_area();
-        let cross_cursor_work = (!from_hover && cfg.portable.follow_cursor_monitor)
-            .then(|| platform.display.cursor_monitor_work_area())
-            .flatten()
-            .filter(|&cw| Some(cw) != cap_work);
-
-        let (
+        let RestorePanelGeometry {
             target_panel_origin,
             target_scale,
             target_h,
@@ -862,116 +784,13 @@ impl AppWorkspaceView {
             phys_margin,
             from_x,
             from_y,
-        ) = if !from_hover && cfg.portable.popup_position != WindowPopupPosition::AutoEdge {
-            let placement = resolve_panel_placement_with_platform(
-                platform.as_ref(),
-                cfg.portable.popup_position,
-                cfg.portable.follow_cursor_monitor,
-                cfg.window.remembered_window_origin,
-                target_w,
-                self.base_height(),
-                None,
-                capsule_scale,
-                primary_logical,
-            );
-            if let Some(dst_work) = placement.target_work_area
-                && Some(dst_work) != cap_work
-            {
-                let _ = self.migrate_capsule_to_monitor(cap_work, dst_work, placement.scale);
-            }
-            if let Some((px_x, px_y)) = placement.visual_origin {
-                (
-                    Some((px_x, px_y)),
-                    placement.scale,
-                    placement.logical_h,
-                    placement.phys_w,
-                    placement.phys_h,
-                    placement.phys_margin,
-                    0.0,
-                    0.0,
-                )
-            } else {
-                let h = self.base_height_for_monitor(capsule_scale);
-                (
-                    None,
-                    capsule_scale,
-                    h,
-                    (target_w * capsule_scale).round() as i32,
-                    (h * capsule_scale).round() as i32,
-                    (DOCK_MARGIN_LOGICAL * capsule_scale).round() as i32,
-                    0.0,
-                    0.0,
-                )
-            }
-        } else if let Some(cwork) = cross_cursor_work {
-            let probe_x = cwork.0.saturating_add(cwork.2.saturating_sub(cwork.0) / 2);
-            let probe_y = cwork.1.saturating_add(cwork.3.saturating_sub(cwork.1) / 2);
-            let dst_scale = platform
-                .display
-                .monitor_scale_factor_at(probe_x, probe_y)
-                .unwrap_or_else(|| {
-                    if primary_logical.is_some() {
-                        estimate_display_scale_factor(cwork, primary_logical)
-                    } else {
-                        capsule_scale
-                    }
-                })
-                .max(0.5);
-            let h = clamp_height_to_work_area(self.base_height(), Some(cwork), dst_scale);
-            let pw = (target_w * dst_scale).round() as i32;
-            let ph = (h * dst_scale).round() as i32;
-            let pm = (DOCK_MARGIN_LOGICAL * dst_scale).round() as i32;
-            let migrated_cap_rect = self.migrate_capsule_to_monitor(cap_work, cwork, dst_scale);
-            let (px_x, px_y, new_free_offset) = compute_panel_bounds_from_capsule(
-                migrated_cap_rect,
-                ScreenRect::from_tuple(cwork),
-                self.capsule_placement,
-                None,
-                pw,
-                ph,
-                pm,
-            );
-            if new_free_offset.is_some() {
-                self.free_capsule_panel_offset = new_free_offset;
-            }
-            let lx = (migrated_cap_rect.left - px_x) as f32 / dst_scale;
-            let ly = (migrated_cap_rect.top - px_y) as f32 / dst_scale;
-            (Some((px_x, px_y)), dst_scale, h, pw, ph, pm, lx, ly)
-        } else if let (Some(cap_rect), Some(work)) =
-            (platform.window_frame.main_window_visual_rect(), cap_work)
-        {
-            let h = self.base_height_for_monitor(capsule_scale);
-            let pw = (target_w * capsule_scale).round() as i32;
-            let ph = (h * capsule_scale).round() as i32;
-            let pm = (DOCK_MARGIN_LOGICAL * capsule_scale).round() as i32;
-            let (px_x, px_y, new_free_offset) = compute_panel_bounds_from_capsule(
-                ScreenRect::from_tuple(cap_rect),
-                ScreenRect::from_tuple(work),
-                self.capsule_placement,
-                self.free_capsule_panel_offset,
-                pw,
-                ph,
-                pm,
-            );
-            if new_free_offset.is_some() {
-                self.free_capsule_panel_offset = new_free_offset;
-            }
-            let lx = (cap_rect.0 - px_x) as f32 / capsule_scale;
-            let ly = (cap_rect.1 - px_y) as f32 / capsule_scale;
-            (Some((px_x, px_y)), capsule_scale, h, pw, ph, pm, lx, ly)
-        } else {
-            let h = self.base_height_for_monitor(capsule_scale);
-            (
-                None,
-                capsule_scale,
-                h,
-                (target_w * capsule_scale).round() as i32,
-                (h * capsule_scale).round() as i32,
-                (DOCK_MARGIN_LOGICAL * capsule_scale).round() as i32,
-                0.0,
-                0.0,
-            )
-        };
+        } = self.resolve_restore_panel_geometry(
+            from_hover,
+            target_w,
+            capsule_scale,
+            primary_logical,
+            &cfg,
+        );
 
         self.window_geom_task = Some(cx.spawn(async move |this, cx| {
             let mut still_valid = false;

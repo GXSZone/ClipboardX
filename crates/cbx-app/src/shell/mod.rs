@@ -4,6 +4,7 @@
 
 pub mod capsule;
 mod capsule_morph;
+mod capsule_restore;
 pub mod color_loupe;
 pub mod context_popup;
 mod effect_executor;
