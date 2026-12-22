@@ -362,78 +362,15 @@ impl CbxArchive {
         };
 
         let tmp_path = unique_temp_path(output_path, "archive.cbx");
-        let write_res = (|| -> Result<(), ArchiveError> {
-            let file = File::create(&tmp_path)
-                .map_err(|err| ArchiveError::io(format!("create cbx archive failed: {err}")))?;
-            let mut zip = ZipWriter::new(file);
-            let deflated_opts =
-                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-            let stored_opts =
-                SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-
-            let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|err| {
-                ArchiveError::invalid_format(format!("serialize manifest: {err}"))
-            })?;
-            zip.start_file("manifest.json", deflated_opts)
-                .map_err(|err| ArchiveError::io(format!("zip manifest start: {err}")))?;
-            zip.write_all(&manifest_bytes)
-                .map_err(|err| ArchiveError::io(format!("zip manifest write: {err}")))?;
-
-            if let Some(cipher_bytes) = encrypted_payload {
-                zip.start_file("payload.enc", stored_opts)
-                    .map_err(|err| ArchiveError::io(format!("zip payload start: {err}")))?;
-                zip.write_all(&cipher_bytes)
-                    .map_err(|err| ArchiveError::io(format!("zip payload write: {err}")))?;
-            } else {
-                zip.start_file("payload.json", deflated_opts)
-                    .map_err(|err| ArchiveError::io(format!("zip payload start: {err}")))?;
-                zip.write_all(&bundle_json)
-                    .map_err(|err| ArchiveError::io(format!("zip payload write: {err}")))?;
-            }
-
-            // Stream CAS blobs one entry at a time so peak memory stays bounded to 1 blob.
-            for hash in &bundle.blob_hashes {
-                let plain_blob = history.blobs().get_bytes(hash).map_err(|err| {
-                    ArchiveError::io(format!("read CAS blob {hash} for export failed: {err}"))
-                })?;
-                if let Some(ref key) = derived_key {
-                    let blob_aad = build_archive_v3_blob_aad(hash);
-                    let sealed = AeadEnvelope::seal_framed(
-                        ARCHIVE_V3_BLOB_MAGIC,
-                        key,
-                        &blob_aad,
-                        &plain_blob,
-                    )
-                    .map_err(|err| {
-                        ArchiveError::invalid_format(format!(
-                            "encrypt CAS blob {hash} failed: {err}"
-                        ))
-                    })?;
-                    let entry_name = format!("blobs/{hash}.enc");
-                    zip.start_file(&entry_name, stored_opts).map_err(|err| {
-                        ArchiveError::io(format!("zip blob start {entry_name}: {err}"))
-                    })?;
-                    zip.write_all(&sealed).map_err(|err| {
-                        ArchiveError::io(format!("zip blob write {entry_name}: {err}"))
-                    })?;
-                } else {
-                    let entry_name = format!("blobs/{hash}.bin");
-                    zip.start_file(&entry_name, deflated_opts).map_err(|err| {
-                        ArchiveError::io(format!("zip blob start {entry_name}: {err}"))
-                    })?;
-                    zip.write_all(&plain_blob).map_err(|err| {
-                        ArchiveError::io(format!("zip blob write {entry_name}: {err}"))
-                    })?;
-                }
-            }
-
-            let file = zip
-                .finish()
-                .map_err(|err| ArchiveError::io(format!("zip finalize failed: {err}")))?;
-            file.sync_all()
-                .map_err(|err| ArchiveError::io(format!("sync cbx archive failed: {err}")))?;
-            Ok(())
-        })();
+        let write_res = write_cbx_archive_zip(
+            &tmp_path,
+            &manifest,
+            &bundle_json,
+            encrypted_payload.as_ref(),
+            derived_key.as_ref(),
+            history,
+            &bundle.blob_hashes,
+        );
         if let Err(err) = write_res {
             let _ = fs::remove_file(&tmp_path);
             return Err(err.into());
@@ -628,6 +565,78 @@ impl CbxArchive {
             restored_prefs,
         ))
     }
+}
+
+/// Writes the archive zip to a temp path with streamed CAS blob entries and syncs the file.
+fn write_cbx_archive_zip(
+    tmp_path: &Path,
+    manifest: &CbxManifest,
+    bundle_json: &[u8],
+    encrypted_payload: Option<&Vec<u8>>,
+    derived_key: Option<&AeadEnvelopeKey>,
+    history: &HistoryStore,
+    bundle_blob_hashes: &[String],
+) -> Result<(), ArchiveError> {
+    let file = File::create(tmp_path)
+        .map_err(|err| ArchiveError::io(format!("create cbx archive failed: {err}")))?;
+    let mut zip = ZipWriter::new(file);
+    let deflated_opts =
+        SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let stored_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|err| ArchiveError::invalid_format(format!("serialize manifest: {err}")))?;
+    zip.start_file("manifest.json", deflated_opts)
+        .map_err(|err| ArchiveError::io(format!("zip manifest start: {err}")))?;
+    zip.write_all(&manifest_bytes)
+        .map_err(|err| ArchiveError::io(format!("zip manifest write: {err}")))?;
+
+    if let Some(cipher_bytes) = encrypted_payload {
+        zip.start_file("payload.enc", stored_opts)
+            .map_err(|err| ArchiveError::io(format!("zip payload start: {err}")))?;
+        zip.write_all(cipher_bytes)
+            .map_err(|err| ArchiveError::io(format!("zip payload write: {err}")))?;
+    } else {
+        zip.start_file("payload.json", deflated_opts)
+            .map_err(|err| ArchiveError::io(format!("zip payload start: {err}")))?;
+        zip.write_all(bundle_json)
+            .map_err(|err| ArchiveError::io(format!("zip payload write: {err}")))?;
+    }
+
+    // Stream CAS blobs one entry at a time so peak memory stays bounded to 1 blob.
+    for hash in bundle_blob_hashes {
+        let plain_blob = history.blobs().get_bytes(hash).map_err(|err| {
+            ArchiveError::io(format!("read CAS blob {hash} for export failed: {err}"))
+        })?;
+        if let Some(key) = derived_key {
+            let blob_aad = build_archive_v3_blob_aad(hash);
+            let sealed =
+                AeadEnvelope::seal_framed(ARCHIVE_V3_BLOB_MAGIC, key, &blob_aad, &plain_blob)
+                    .map_err(|err| {
+                        ArchiveError::invalid_format(format!(
+                            "encrypt CAS blob {hash} failed: {err}"
+                        ))
+                    })?;
+            let entry_name = format!("blobs/{hash}.enc");
+            zip.start_file(&entry_name, stored_opts)
+                .map_err(|err| ArchiveError::io(format!("zip blob start {entry_name}: {err}")))?;
+            zip.write_all(&sealed)
+                .map_err(|err| ArchiveError::io(format!("zip blob write {entry_name}: {err}")))?;
+        } else {
+            let entry_name = format!("blobs/{hash}.bin");
+            zip.start_file(&entry_name, deflated_opts)
+                .map_err(|err| ArchiveError::io(format!("zip blob start {entry_name}: {err}")))?;
+            zip.write_all(&plain_blob)
+                .map_err(|err| ArchiveError::io(format!("zip blob write {entry_name}: {err}")))?;
+        }
+    }
+
+    let file = zip
+        .finish()
+        .map_err(|err| ArchiveError::io(format!("zip finalize failed: {err}")))?;
+    file.sync_all()
+        .map_err(|err| ArchiveError::io(format!("sync cbx archive failed: {err}")))?;
+    Ok(())
 }
 
 /// Reads and decrypts (or reads plain JSON) the archive payload entry within the size budget.
