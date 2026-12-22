@@ -8,6 +8,7 @@ pub mod color_loupe;
 pub mod context_popup;
 mod effect_executor;
 mod focus_controller;
+mod focus_poll;
 pub mod hover_preview;
 mod layout_transition;
 mod panel_open;
