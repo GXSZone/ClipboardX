@@ -107,6 +107,75 @@ impl HistoryStore {
         }
         Ok(outcome)
     }
+
+    pub(crate) fn tombstone_targets_tx(
+        &self,
+        tx: &Transaction<'_>,
+        targets: &[(i64, String)],
+        now_ms: i64,
+    ) -> Result<BTreeSet<String>, StorageError> {
+        let mut blobs = BTreeSet::new();
+        for (id, cur_uuid) in targets {
+            let sync_uuid = ensure_uuid(cur_uuid.clone(), now_ms);
+            let hlc = self.next_hlc_sortable(now_ms);
+            for h in tombstone_item_tx(tx, *id, &sync_uuid, &hlc, now_ms)? {
+                blobs.insert(h);
+            }
+        }
+        Ok(blobs)
+    }
+
+    pub(crate) fn gc_blob_if_unreferenced(&self, hash: &str) -> Result<(), StorageError> {
+        self.gc_blobs_if_unreferenced([hash])
+    }
+
+    /// Checks candidate CAS blob hashes against partial covering indexes inside a single connection
+    /// lock, releases the SQLite mutex immediately, and removes unreferenced `.blob` files on disk.
+    pub(crate) fn gc_blobs_if_unreferenced<I, S>(&self, hashes: I) -> Result<(), StorageError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let candidates: Vec<String> = hashes
+            .into_iter()
+            .map(|h| h.as_ref().to_owned())
+            .filter(|h| !h.is_empty())
+            .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+
+        // Hold the connection lock across reference checks and blob removal so a concurrent
+        // upsert on the same HistoryStore cannot re-reference a hash between check and unlink.
+        let conn = self.lock_conn()?;
+        // Serialize against blob staging in other processes (UI worker vs thin daemon): writers
+        // publish a pending marker under this cross-process lease before writing the blob, so a
+        // blob that is on disk but not yet referenced by a committed row is never reclaimed.
+        let _lifecycle_lease = self.blobs().lock_blob_lifecycle()?;
+        let mut stmt = conn
+            .prepare_cached(GC_BLOB_REFERENCED_EXISTS_SQL)
+            .map_err(|err| StorageError::database(format!("gc ref prepare failed: {err}")))?;
+        let mut dead = Vec::with_capacity(candidates.len());
+        for hash in candidates {
+            let referenced: bool = stmt
+                .query_row(params![hash.as_str()], |r| r.get(0))
+                .map_err(|err| StorageError::database(format!("gc ref check failed: {err}")))?;
+            if referenced {
+                // The staging writer committed its reference; clear its pending marker lazily.
+                self.blobs()
+                    .mark_blobs_committed(std::slice::from_ref(&hash));
+            } else if !self.blobs().is_blob_pending(&hash) {
+                dead.push(hash);
+            }
+        }
+        drop(stmt);
+
+        for hash in dead {
+            self.blobs().remove_if_exists(&hash)?;
+        }
+        drop(conn);
+        Ok(())
+    }
 }
 
 impl ClipRepo<'_> {
@@ -819,29 +888,6 @@ impl RetentionRepo<'_> {
     }
 }
 
-impl HistoryStore {
-    pub(crate) fn tombstone_targets_tx(
-        &self,
-        tx: &Transaction<'_>,
-        targets: &[(i64, String)],
-        now_ms: i64,
-    ) -> Result<BTreeSet<String>, StorageError> {
-        let mut blobs = BTreeSet::new();
-        for (id, cur_uuid) in targets {
-            let sync_uuid = ensure_uuid(cur_uuid.clone(), now_ms);
-            let hlc = self.next_hlc_sortable(now_ms);
-            for h in tombstone_item_tx(tx, *id, &sync_uuid, &hlc, now_ms)? {
-                blobs.insert(h);
-            }
-        }
-        Ok(blobs)
-    }
-
-    pub(crate) fn gc_blob_if_unreferenced(&self, hash: &str) -> Result<(), StorageError> {
-        self.gc_blobs_if_unreferenced([hash])
-    }
-}
-
 impl RetentionRepo<'_> {
     /// Scans `blobs_dir` for crash-orphaned `.blob` files whose modification timestamp is older
     /// than `min_age` (default 10 minutes in background maintenance) and that are not referenced by
@@ -941,56 +987,6 @@ impl RetentionRepo<'_> {
         }
         drop(conn);
         Ok(removed)
-    }
-}
-
-impl HistoryStore {
-    /// Checks candidate CAS blob hashes against partial covering indexes inside a single connection
-    /// lock, releases the SQLite mutex immediately, and removes unreferenced `.blob` files on disk.
-    pub(crate) fn gc_blobs_if_unreferenced<I, S>(&self, hashes: I) -> Result<(), StorageError>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let candidates: Vec<String> = hashes
-            .into_iter()
-            .map(|h| h.as_ref().to_owned())
-            .filter(|h| !h.is_empty())
-            .collect();
-        if candidates.is_empty() {
-            return Ok(());
-        }
-
-        // Hold the connection lock across reference checks and blob removal so a concurrent
-        // upsert on the same HistoryStore cannot re-reference a hash between check and unlink.
-        let conn = self.lock_conn()?;
-        // Serialize against blob staging in other processes (UI worker vs thin daemon): writers
-        // publish a pending marker under this cross-process lease before writing the blob, so a
-        // blob that is on disk but not yet referenced by a committed row is never reclaimed.
-        let _lifecycle_lease = self.blobs().lock_blob_lifecycle()?;
-        let mut stmt = conn
-            .prepare_cached(GC_BLOB_REFERENCED_EXISTS_SQL)
-            .map_err(|err| StorageError::database(format!("gc ref prepare failed: {err}")))?;
-        let mut dead = Vec::with_capacity(candidates.len());
-        for hash in candidates {
-            let referenced: bool = stmt
-                .query_row(params![hash.as_str()], |r| r.get(0))
-                .map_err(|err| StorageError::database(format!("gc ref check failed: {err}")))?;
-            if referenced {
-                // The staging writer committed its reference; clear its pending marker lazily.
-                self.blobs()
-                    .mark_blobs_committed(std::slice::from_ref(&hash));
-            } else if !self.blobs().is_blob_pending(&hash) {
-                dead.push(hash);
-            }
-        }
-        drop(stmt);
-
-        for hash in dead {
-            self.blobs().remove_if_exists(&hash)?;
-        }
-        drop(conn);
-        Ok(())
     }
 }
 
