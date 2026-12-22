@@ -425,28 +425,7 @@ impl HistoryPanel {
         let vault_unlocked = ctx.vault_unlocked;
         let use_cmd = primary_modifier_is_command();
 
-        let category_header = if is_accounts && !slim_visual {
-            let weak_cat = cx.weak_entity();
-            let on_select_cat: crate::vault::VaultFilterTabCb =
-                Rc::new(move |tab, cx: &mut App| {
-                    let _ = weak_cat.update(cx, |panel, cx| {
-                        if panel.vault_ui.active_category_tab != tab {
-                            panel.vault_ui.active_category_tab = tab;
-                            panel.refresh_items_with_scroll(cx, true);
-                        } else {
-                            panel.scroll_list_to_top(cx);
-                        }
-                    });
-                });
-            Some(render_vault_category_tabs(
-                self.vault_ui.active_category_tab,
-                ui_scale,
-                ctx.palette,
-                on_select_cat,
-            ))
-        } else {
-            None
-        };
+        let category_header = self.render_history_category_header(ctx, cx);
 
         let rows_snapshot = Rc::clone(&self.rows);
         if rows_snapshot.is_empty() {
@@ -622,6 +601,38 @@ impl HistoryPanel {
                 .into_any_element()
         } else {
             virtual_list
+        }
+    }
+
+    fn render_history_category_header(
+        &self,
+        ctx: &PanelChromeCtx<'_>,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        let ui_scale = ctx.ui_scale;
+        let slim_visual = ctx.slim_visual;
+        let is_accounts = ctx.is_accounts;
+        if is_accounts && !slim_visual {
+            let weak_cat = cx.weak_entity();
+            let on_select_cat: crate::vault::VaultFilterTabCb =
+                Rc::new(move |tab, cx: &mut App| {
+                    let _ = weak_cat.update(cx, |panel, cx| {
+                        if panel.vault_ui.active_category_tab != tab {
+                            panel.vault_ui.active_category_tab = tab;
+                            panel.refresh_items_with_scroll(cx, true);
+                        } else {
+                            panel.scroll_list_to_top(cx);
+                        }
+                    });
+                });
+            Some(render_vault_category_tabs(
+                self.vault_ui.active_category_tab,
+                ui_scale,
+                ctx.palette,
+                on_select_cat,
+            ))
+        } else {
+            None
         }
     }
 }
