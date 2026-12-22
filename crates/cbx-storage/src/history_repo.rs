@@ -794,6 +794,84 @@ impl ClipRepo<'_> {
         Ok(self.import_item_returning_id(rec, opts)?.1)
     }
 
+    fn resurrect_imported_tombstone_tx(
+        tx: &Transaction<'_>,
+        id: i64,
+        sync_uuid: &str,
+        rec: &NewClipRecord,
+        opts: &ImportClipOptions<'_>,
+        effective_formats: &[NewFormatRecord],
+        hlc: &str,
+    ) -> Result<(), StorageError> {
+        tx.execute(
+            "UPDATE clip_items
+             SET sync_uuid = ?1,
+                 lifecycle_state = 'active',
+                 deleted_at = NULL,
+                 kind = ?2,
+                 detected_subtype = ?3,
+                 detected_lang = ?4,
+                 preview_text = ?5,
+                 search_text = ?6,
+                 pinyin_index = ?7,
+                 ocr_text = ?8,
+                 alias = ?9,
+                 derived_text = ?10,
+                 thumb_ref = ?11,
+                 meta_json = ?12,
+                 source_app_name = ?13,
+                 source_app_id = ?14,
+                 is_pinned = ?15,
+                 pin_order = ?16,
+                 group_id = ?17,
+                 byte_size = ?18,
+                 created_at = ?19,
+                 updated_at = ?20,
+                 hlc_clock = ?21
+             WHERE id = ?22",
+            params![
+                sync_uuid,
+                rec.kind.as_str(),
+                rec.subtype.as_str(),
+                rec.detected_lang,
+                rec.preview_text,
+                rec.search_text,
+                rec.pinyin_index,
+                opts.ocr_text,
+                opts.alias,
+                opts.derived_text,
+                rec.thumb_ref,
+                rec.meta_json,
+                rec.source_app_name,
+                rec.source_app_id,
+                i64::from(opts.is_favorite),
+                shift_pin_neighbors(tx, None, opts.pin_order)?,
+                opts.group_id.map(|g| g.0),
+                rec.byte_size as i64,
+                opts.created_at_ms,
+                rec.timestamp_ms,
+                hlc,
+                id,
+            ],
+        )
+        .map_err(|err| {
+            StorageError::database(format!("import resurrect tombstone failed: {err}"))
+        })?;
+
+        replace_item_formats_tx(tx, id, effective_formats)?;
+        attach_import_tags_tx(tx, id, opts.tags, rec.timestamp_ms)?;
+        let payload = json!({ "content_hash": rec.content_hash }).to_string();
+        append_sync_oplog_tx(
+            tx,
+            sync_uuid,
+            SyncOpKind::Upsert,
+            hlc,
+            &payload,
+            rec.timestamp_ms,
+        )?;
+        Ok(())
+    }
+
     /// Inserts or resurrects an archived record idempotently by `content_hash`, returning both the
     /// exact [`ClipItemId`] and whether a new/resurrected active row was created (`O(1)`).
     pub fn import_item_returning_id(
@@ -836,71 +914,14 @@ impl ClipRepo<'_> {
             };
 
             if ClipLifecycleState::parse(&lifecycle_raw) == ClipLifecycleState::Tombstone {
-                tx.execute(
-                    "UPDATE clip_items
-                     SET sync_uuid = ?1,
-                         lifecycle_state = 'active',
-                         deleted_at = NULL,
-                         kind = ?2,
-                         detected_subtype = ?3,
-                         detected_lang = ?4,
-                         preview_text = ?5,
-                         search_text = ?6,
-                         pinyin_index = ?7,
-                         ocr_text = ?8,
-                         alias = ?9,
-                         derived_text = ?10,
-                         thumb_ref = ?11,
-                         meta_json = ?12,
-                         source_app_name = ?13,
-                         source_app_id = ?14,
-                         is_pinned = ?15,
-                         pin_order = ?16,
-                         group_id = ?17,
-                         byte_size = ?18,
-                         created_at = ?19,
-                         updated_at = ?20,
-                         hlc_clock = ?21
-                     WHERE id = ?22",
-                    params![
-                        sync_uuid,
-                        rec.kind.as_str(),
-                        rec.subtype.as_str(),
-                        rec.detected_lang,
-                        rec.preview_text,
-                        rec.search_text,
-                        rec.pinyin_index,
-                        opts.ocr_text,
-                        opts.alias,
-                        opts.derived_text,
-                        rec.thumb_ref,
-                        rec.meta_json,
-                        rec.source_app_name,
-                        rec.source_app_id,
-                        i64::from(opts.is_favorite),
-                        shift_pin_neighbors(&tx, None, opts.pin_order)?,
-                        opts.group_id.map(|g| g.0),
-                        rec.byte_size as i64,
-                        opts.created_at_ms,
-                        rec.timestamp_ms,
-                        hlc,
-                        id,
-                    ],
-                )
-                .map_err(|err| {
-                    StorageError::database(format!("import resurrect tombstone failed: {err}"))
-                })?;
-
-                replace_item_formats_tx(&tx, id, &effective_formats)?;
-                attach_import_tags_tx(&tx, id, opts.tags, rec.timestamp_ms)?;
-                let payload = json!({ "content_hash": rec.content_hash }).to_string();
-                append_sync_oplog_tx(
+                Self::resurrect_imported_tombstone_tx(
                     &tx,
+                    id,
                     &sync_uuid,
-                    SyncOpKind::Upsert,
+                    rec,
+                    opts,
+                    &effective_formats,
                     &hlc,
-                    &payload,
-                    rec.timestamp_ms,
                 )?;
                 tx.commit()
                     .map_err(|err| StorageError::database(format!("import commit: {err}")))?;
