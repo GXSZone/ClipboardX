@@ -123,9 +123,6 @@ impl RetentionRepo<'_> {
         policy: &RetentionPolicy,
         now_ms: i64,
     ) -> Result<PruneRetentionOutcome, StorageError> {
-        let prune_by_days = policy.max_days > 0;
-        let prune_by_items = policy.max_items > 0;
-        let cutoff_ms = now_ms.saturating_sub((policy.max_days as i64) * 86_400_000);
         let grace_cutoff_ms = now_ms.saturating_sub(PENDING_EVICTION_GRACE_MS);
 
         let mut affected_ids = BTreeSet::new();
@@ -140,118 +137,13 @@ impl RetentionRepo<'_> {
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(|err| StorageError::database(format!("prune_retention tx: {err}")))?;
 
-                let mut moved_this_batch = 0usize;
-
-                // Stage 1: Move overflowing unprotected `active` items into `pending_eviction`
-                // in bounded micro-batches of `PRUNE_RETENTION_STAGE1_BATCH_LIMIT`.
-                if prune_by_days || prune_by_items {
-                    let mut conditions = Vec::new();
-                    let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
-
-                    if prune_by_days {
-                        bind_vals.push(rusqlite::types::Value::Integer(cutoff_ms));
-                        conditions.push(format!("updated_at < ?{}", bind_vals.len()));
-                    }
-                    if prune_by_items {
-                        let boundary_sql = format!(
-                            "SELECT updated_at, id FROM clip_items
-                             WHERE {UNPROTECTED_ACTIVE_CLAUSE}
-                             ORDER BY updated_at DESC, id DESC
-                             LIMIT 1 OFFSET ?1"
-                        );
-                        let overflow_boundary: Option<(i64, i64)> = tx
-                            .query_row(&boundary_sql, params![policy.max_items as i64], |r| {
-                                Ok((r.get(0)?, r.get(1)?))
-                            })
-                            .optional()
-                            .map_err(|err| {
-                                StorageError::database(format!(
-                                    "prune stage1 boundary lookup failed: {err}"
-                                ))
-                            })?;
-                        if let Some((bound_updated_at, bound_id)) = overflow_boundary {
-                            bind_vals.push(rusqlite::types::Value::Integer(bound_updated_at));
-                            let ts_idx = bind_vals.len();
-                            bind_vals.push(rusqlite::types::Value::Integer(bound_id));
-                            let id_idx = bind_vals.len();
-                            conditions.push(format!(
-                                "(updated_at < ?{ts_idx} OR (updated_at = ?{ts_idx} AND id <= ?{id_idx}))"
-                            ));
-                        }
-                    }
-
-                    if !conditions.is_empty() {
-                        bind_vals.push(rusqlite::types::Value::Integer(
-                            PRUNE_RETENTION_STAGE1_BATCH_LIMIT as i64,
-                        ));
-                        let stage1_sql = format!(
-                            "SELECT id, COALESCE(sync_uuid, '')
-                             FROM clip_items
-                             WHERE {UNPROTECTED_ACTIVE_CLAUSE}
-                               AND ({})
-                             ORDER BY updated_at ASC, id ASC
-                             LIMIT ?{}",
-                            conditions.join(" OR "),
-                            bind_vals.len()
-                        );
-
-                        let stage1_targets: Vec<(i64, String)> = {
-                            let mut stmt = tx.prepare(&stage1_sql).map_err(|err| {
-                                StorageError::database(format!(
-                                    "prune stage1 prepare failed: {err}"
-                                ))
-                            })?;
-                            let rows = stmt
-                                .query_map(rusqlite::params_from_iter(bind_vals), |r| {
-                                    Ok((r.get(0)?, r.get(1)?))
-                                })
-                                .map_err(|err| {
-                                    StorageError::database(format!(
-                                        "prune stage1 query failed: {err}"
-                                    ))
-                                })?;
-                            let mut list = Vec::new();
-                            for row in rows {
-                                list.push(
-                                    row.map_err(|err| StorageError::database(err.to_string()))?,
-                                );
-                            }
-                            list
-                        };
-
-                        moved_this_batch = stage1_targets.len();
-                        if !stage1_targets.is_empty() {
-                            let mut upd = tx
-                                .prepare(
-                                    "UPDATE clip_items
-                                     SET lifecycle_state = 'pending_eviction',
-                                         deleted_at = ?1,
-                                         sync_uuid = ?2,
-                                         hlc_clock = ?3
-                                     WHERE id = ?4",
-                                )
-                                .map_err(|err| {
-                                    StorageError::database(format!(
-                                        "prune stage1 update prepare: {err}"
-                                    ))
-                                })?;
-
-                            for (id, cur_uuid) in stage1_targets {
-                                let sync_uuid = ensure_item_uuid(cur_uuid, now_ms);
-                                let hlc = self.next_hlc_sortable(now_ms);
-                                upd.execute(params![now_ms, sync_uuid, hlc, id]).map_err(
-                                    |err| {
-                                        StorageError::database(format!(
-                                            "prune stage1 update {id}: {err}"
-                                        ))
-                                    },
-                                )?;
-                                affected_ids.insert(id);
-                                removed_active_ids.push(ClipItemId(id));
-                            }
-                        }
-                    }
-                }
+                let moved_this_batch = self.enqueue_retention_overflow_batch(
+                    &tx,
+                    policy,
+                    now_ms,
+                    &mut affected_ids,
+                    &mut removed_active_ids,
+                )?;
 
                 // Stage 2: Tombstone pending-eviction items older than 72h, overflowing the
                 // 500-item pool cap, or exceeding the 256 MiB retained byte ceiling (oldest first).
@@ -337,6 +229,122 @@ impl RetentionRepo<'_> {
         })
     }
 
+    fn enqueue_retention_overflow_batch(
+        &self,
+        tx: &Transaction<'_>,
+        policy: &RetentionPolicy,
+        now_ms: i64,
+        affected_ids: &mut BTreeSet<i64>,
+        removed_active_ids: &mut Vec<ClipItemId>,
+    ) -> Result<usize, StorageError> {
+        let prune_by_days = policy.max_days > 0;
+        let prune_by_items = policy.max_items > 0;
+        let cutoff_ms = now_ms.saturating_sub((policy.max_days as i64) * 86_400_000);
+
+        let mut moved_this_batch = 0usize;
+
+        // Stage 1: Move overflowing unprotected `active` items into `pending_eviction`
+        // in bounded micro-batches of `PRUNE_RETENTION_STAGE1_BATCH_LIMIT`.
+        if prune_by_days || prune_by_items {
+            let mut conditions = Vec::new();
+            let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
+
+            if prune_by_days {
+                bind_vals.push(rusqlite::types::Value::Integer(cutoff_ms));
+                conditions.push(format!("updated_at < ?{}", bind_vals.len()));
+            }
+            if prune_by_items {
+                let boundary_sql = format!(
+                    "SELECT updated_at, id FROM clip_items
+                     WHERE {UNPROTECTED_ACTIVE_CLAUSE}
+                     ORDER BY updated_at DESC, id DESC
+                     LIMIT 1 OFFSET ?1"
+                );
+                let overflow_boundary: Option<(i64, i64)> = tx
+                    .query_row(&boundary_sql, params![policy.max_items as i64], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .optional()
+                    .map_err(|err| {
+                        StorageError::database(format!(
+                            "prune stage1 boundary lookup failed: {err}"
+                        ))
+                    })?;
+                if let Some((bound_updated_at, bound_id)) = overflow_boundary {
+                    bind_vals.push(rusqlite::types::Value::Integer(bound_updated_at));
+                    let ts_idx = bind_vals.len();
+                    bind_vals.push(rusqlite::types::Value::Integer(bound_id));
+                    let id_idx = bind_vals.len();
+                    conditions.push(format!(
+                        "(updated_at < ?{ts_idx} OR (updated_at = ?{ts_idx} AND id <= ?{id_idx}))"
+                    ));
+                }
+            }
+
+            if !conditions.is_empty() {
+                bind_vals.push(rusqlite::types::Value::Integer(
+                    PRUNE_RETENTION_STAGE1_BATCH_LIMIT as i64,
+                ));
+                let stage1_sql = format!(
+                    "SELECT id, COALESCE(sync_uuid, '')
+                     FROM clip_items
+                     WHERE {UNPROTECTED_ACTIVE_CLAUSE}
+                       AND ({})
+                     ORDER BY updated_at ASC, id ASC
+                     LIMIT ?{}",
+                    conditions.join(" OR "),
+                    bind_vals.len()
+                );
+
+                let stage1_targets: Vec<(i64, String)> = {
+                    let mut stmt = tx.prepare(&stage1_sql).map_err(|err| {
+                        StorageError::database(format!("prune stage1 prepare failed: {err}"))
+                    })?;
+                    let rows = stmt
+                        .query_map(rusqlite::params_from_iter(bind_vals), |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })
+                        .map_err(|err| {
+                            StorageError::database(format!("prune stage1 query failed: {err}"))
+                        })?;
+                    let mut list = Vec::new();
+                    for row in rows {
+                        list.push(row.map_err(|err| StorageError::database(err.to_string()))?);
+                    }
+                    list
+                };
+
+                moved_this_batch = stage1_targets.len();
+                if !stage1_targets.is_empty() {
+                    let mut upd = tx
+                        .prepare(
+                            "UPDATE clip_items
+                             SET lifecycle_state = 'pending_eviction',
+                                 deleted_at = ?1,
+                                 sync_uuid = ?2,
+                                 hlc_clock = ?3
+                             WHERE id = ?4",
+                        )
+                        .map_err(|err| {
+                            StorageError::database(format!("prune stage1 update prepare: {err}"))
+                        })?;
+
+                    for (id, cur_uuid) in stage1_targets {
+                        let sync_uuid = ensure_item_uuid(cur_uuid, now_ms);
+                        let hlc = self.next_hlc_sortable(now_ms);
+                        upd.execute(params![now_ms, sync_uuid, hlc, id])
+                            .map_err(|err| {
+                                StorageError::database(format!("prune stage1 update {id}: {err}"))
+                            })?;
+                        affected_ids.insert(id);
+                        removed_active_ids.push(ClipItemId(id));
+                    }
+                }
+            }
+        }
+
+        Ok(moved_this_batch)
+    }
     /// Queries live item count, total retained payload bytes, and oldest eviction timestamp
     /// across all entries currently residing in the `pending_eviction` buffer.
     pub fn pending_eviction_stats(&self) -> Result<PendingEvictionStats, StorageError> {
