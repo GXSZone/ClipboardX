@@ -116,12 +116,12 @@ The examples below use the stable cask. For beta, replace `clipboardx` with `cli
 
 ## Architecture
 
-ClipboardX uses a **14-crate three-tier isolated architecture** with a strict DAG. Eleven crates enforce `#![forbid(unsafe_code)]`; all OS FFI lives strictly inside three mutually independent platform crates (`cbx-platform-{win,macos,linux}`) with shared per-OS `src/ffi/` foundations, zero lateral sibling imports, and **zero `enigo` or `clipboard-rs` dependencies** (native Win32 single-lock clipboard & `SendInput`, macOS `NSPasteboard` & `CGEvent`, and Linux `dlopen` `libX11`/`libXtst` + pure-Rust `zbus` Wayland integration), backed by a single-writer `CoreEngineActor` publishing wait-free `ArcSwap` snapshots to `gpui-kit 0.13`.
+ClipboardX uses a **22-crate three-tier isolated architecture** with a strict DAG. Nineteen crates enforce `#![forbid(unsafe_code)]`; all OS FFI lives strictly inside three mutually independent platform crates (`cbx-platform-{win,macos,linux}`) with shared per-OS `src/ffi/` foundations, zero lateral sibling imports, and **zero `enigo` or `clipboard-rs` dependencies** (native Win32 single-lock clipboard & `SendInput`, macOS `NSPasteboard` & `CGEvent`, and Linux `dlopen` `libX11`/`libXtst` + pure-Rust `zbus` Wayland integration), backed by a single-writer `CoreEngineActor` publishing wait-free `ArcSwap` snapshots to `gpui-kit 0.13`. See [docs/architecture/overview.md](docs/architecture/overview.md) for the full DAG and runtime flows.
 
 | Crate | Responsibility |
 | :--- | :--- |
-| `cbx-model` | Single source of truth (SSOT) for domain models, `PlatformCapabilities`, themes, geometry, window-role registry, shortcuts, `AppConfig`, and error contracts |
-| `cbx-platform-shared` | Pure-safe platform foundation defining 8 orthogonal OS backend traits plus shared anti-loopback, corruption healing, multi-DPI math, hotkey FSM, quirks, drag codecs, and privacy marker rules |
+| `cbx-model` | Single source of truth (SSOT) for portable domain models, `PlatformCapabilities`, themes, geometry, window roles, shortcuts, `AppConfig`, and error contracts |
+| `cbx-platform-shared` | Pure-safe platform foundation defining 8 orthogonal OS backend traits plus window identity types, shared anti-loopback, corruption healing, multi-DPI math, hotkey FSM, quirks, drag codecs, and privacy marker rules |
 | `cbx-platform-win` | Isolated Windows native backend (`unsafe` boundary): Win32/DWM/OLE, non-null `HWND_MESSAGE` single-lock clipboard, `WH_KEYBOARD_LL`, `SendInput`, layered freeze-curtain transitions, and OLE drag-out |
 | `cbx-platform-macos` | Isolated macOS native backend (`unsafe` boundary): AppKit/CoreGraphics/AX, `NSPasteboard`, `CGEvent` atomic paste, heterogeneous Retina scaling, full-screen Spaces overlay, and `NSDraggingSession` |
 | `cbx-platform-linux` | Isolated Linux native backend (`unsafe` boundary): `dlopen` `libX11`/`libXrandr`/`libXFixes`/`libXtst`, XDND v5 drag-out, pure-Rust `ksni`/`zbus` tray & Wayland Portal shortcuts/EIS paste |
@@ -132,8 +132,16 @@ ClipboardX uses a **14-crate three-tier isolated architecture** with a strict DA
 | `cbx-sync` | On-demand zero-resident-port LAN QR instant drop and client-side `Argon2id + XChaCha20-Poly1305` E2EE WebDAV incremental `sync_oplog` synchronization |
 | `cbx-engine` | SoA `HotIndex`, 5-dimensional hybrid search (FTS5, Pinyin, fuzzy, regex, tags), word splitter, `.cbx` archives, unwind parser bulkhead, and single-writer `CoreEngineActor` |
 | `cbx-shell-fsm` | Pure functional window-shell state machine, focus arbitration, hover-triangle geometry, and sequential paste queue (zero UI dependency) |
+| `cbx-ipc` | Pure-safe dual-process IPC v2 message schema, bounded byte-frame reader (32 MiB), version handshake, and golden wire fixtures |
 | `cbx-ui-primitives` | Lean `gpui-kit` visual primitives, cached tonal palettes, local SVG icons, spring motion tokens, and proportional `UiScale` |
-| `cbx-app` | GPUI desktop host (`clipboardx` UI binary + zero-GPU resident `clipboardx-daemon`, zero `rusqlite`, zero `target_os`) assembling resident panel, dock capsule, dual-pane batch manager, stickers, color loupe, vault, and settings |
+| `cbx-runtime` | Non-UI runtime services, config persistence, background workers, host/worker orchestration, and feature-gated (`gui`) `AppRuntime`/GPU image cache/CLI operations |
+| `cbx-daemon` | Zero-GPU daemon host loop, IPC dispatch, config reload, capsule host, worker supervision, and atomic-update Clean-Room relaunch |
+| `cbx-ui-core` | Shared UI ports/types, focus driver, GPUI platform bridge, formatting helpers, and deterministic test helpers |
+| `cbx-ui-vault` | Password-isolated account vault UI (unlock panel, list pane, detail editor) |
+| `cbx-ui-history` | Clipboard history panel, list/preview renderers, batch manager, undo, tag/group overlays, and preview loaders |
+| `cbx-ui-settings` | Settings center tabs and cards (appearance, hotkeys, privacy, OCR, storage, sync, release notes, vault settings) |
+| `cbx-ui-shell` | GPUI window shell coordinator, capsule morphing, hover preview, context popup, tray menu, smoke test, and startup/CLI dispatch |
+| `cbx-app` | Thin two-binary composition root: `clipboardx` UI entry + zero-GPU `clipboardx-daemon` entry (zero `rusqlite`, zero `target_os`) |
 
 ---
 

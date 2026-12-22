@@ -116,12 +116,12 @@ brew tap gxszone/clipboardx https://github.com/GXSZone/ClipboardX.git
 
 ## 仓库架构
 
-ClipboardX 采用 **14-Crate 三层同异分离架构**与严格 DAG 依赖：11 个上层与核心 crate 全部强制 `#![forbid(unsafe_code)]`，所有 OS 原生 FFI 物理隔离在三个互不依赖的平台 crate（`cbx-platform-{win,macos,linux}`，同端共享唯一 `src/ffi/`、兄弟能力单文件零横向互引）中并按目标平台条件链接；全平台实现 **零 `enigo`、零 `clipboard-rs` 依赖**（Windows 单锁原生剪贴板与 `SendInput`、macOS `NSPasteboard` 与 `CGEvent`、Linux 动态 `dlopen` `libX11`/`libXtst` + 纯 Rust `zbus` Wayland 原生协议接入），配合单写者 `CoreEngineActor` 无锁 `ArcSwap` 快照与瘦身 `gpui-kit 0.13` 驱动三端一致体验。
+ClipboardX 采用 **22-Crate 三层同异分离架构**与严格 DAG 依赖：19 个上层与核心 crate 全部强制 `#![forbid(unsafe_code)]`，所有 OS 原生 FFI 物理隔离在三个互不依赖的平台 crate（`cbx-platform-{win,macos,linux}`，同端共享唯一 `src/ffi/`、兄弟能力单文件零横向互引）中并按目标平台条件链接；全平台实现 **零 `enigo`、零 `clipboard-rs` 依赖**（Windows 单锁原生剪贴板与 `SendInput`、macOS `NSPasteboard` 与 `CGEvent`、Linux 动态 `dlopen` `libX11`/`libXtst` + 纯 Rust `zbus` Wayland 原生协议接入），配合单写者 `CoreEngineActor` 无锁 `ArcSwap` 快照与瘦身 `gpui-kit 0.13` 驱动三端一致体验。完整 DAG 与核心时序见 [docs/architecture/overview.md](docs/architecture/overview.md)。
 
 | Crate | 职责 |
 | :--- | :--- |
-| `cbx-model` | 唯一事实来源（SSOT）：领域模型、`PlatformCapabilities`、主题色表、多屏几何、窗口角色互斥表、快捷键、`AppConfig` 与错误契约 |
-| `cbx-platform-shared` | 纯安全跨平台基座：8 大正交 OS 后端 Trait 及防自回环、错位乱码自愈、多屏 DPI 几何、热键状态机、`QuirkEngine`、拖放编解码与隐私标记规则 |
+| `cbx-model` | 唯一事实来源（SSOT）：便携领域模型、`PlatformCapabilities`、主题色表、多屏几何、窗口角色、快捷键、`AppConfig` 与错误契约 |
+| `cbx-platform-shared` | 纯安全跨平台基座：8 大正交 OS 后端 Trait 及窗口标识类型、防自回环、错位乱码自愈、多屏 DPI 几何、热键状态机、`QuirkEngine`、拖放编解码与隐私标记规则 |
 | `cbx-platform-win` | Windows 物理隔离后端（`unsafe` 边界）：Win32/DWM/OLE、非空 `HWND_MESSAGE` 单锁剪贴板、`WH_KEYBOARD_LL`、`SendInput`、分层冻帧幕布过渡与 OLE 原生拖出 |
 | `cbx-platform-macos` | macOS 物理隔离后端（`unsafe` 边界）：AppKit/CoreGraphics/AX、`NSPasteboard`、`CGEvent` 原子粘贴、异构 Retina 独立缩放、全屏 Spaces 浮层与 `NSDraggingSession` |
 | `cbx-platform-linux` | Linux 物理隔离后端（`unsafe` 边界）：动态 `dlopen` `libX11`/`libXrandr`/`libXFixes`/`libXtst`、XDND v5 原生拖出、纯 Rust `ksni`/`zbus` 托盘及 Wayland Portal/EIS 接入 |
@@ -132,8 +132,16 @@ ClipboardX 采用 **14-Crate 三层同异分离架构**与严格 DAG 依赖：11
 | `cbx-sync` | 按需零常驻端口局域网扫码秒传 + 客户端 `Argon2id + XChaCha20-Poly1305` 端到端加密 WebDAV 增量 `sync_oplog` 同步 |
 | `cbx-engine` | SoA `HotIndex` 热索引、五维混合检索（FTS5/拼音/模糊/正则/标签）、离线分词、`.cbx` 归档、解析防崩隔离舱与单写者 `CoreEngineActor` |
 | `cbx-shell-fsm` | 纯函数窗口外壳状态机、焦点仲裁、安全悬停三角走廊与顺序粘贴队列（零 UI 依赖） |
+| `cbx-ipc` | 纯安全双进程 IPC v2 消息模式、32 MiB 有界字节帧读取、版本握手与金样线帧夹具 |
 | `cbx-ui-primitives` | 瘦身 `gpui-kit` 视觉原语、色阶缓存、精选本地 SVG、弹簧动效参数与全局等比 `UiScale` |
-| `cbx-app` | GPUI 桌面应用主机（`clipboardx` UI 主程序 + 零 GPU 薄守护进程 `clipboardx-daemon`，零 `rusqlite`、零 `target_os`）：组装常驻面板、贴边胶囊、双栏批量管理、桌面贴纸、取色放大镜、保险箱与设置中心 |
+| `cbx-runtime` | 无 UI 运行时服务、配置持久化、后台受管 worker、主机/客户端编排，以及 `gui` feature 门控的 `AppRuntime`/GPU 图像缓存/CLI 操作 |
+| `cbx-daemon` | 零 GPU 守护宿主循环、IPC 分发、配置热重载、胶囊宿主、worker 监管与原子更新 Clean-Room 重启 |
+| `cbx-ui-core` | 共享 UI 端口/类型、焦点驱动、GPUI 平台桥接、格式化辅助与确定性测试辅助 |
+| `cbx-ui-vault` | 密码隔离账户保险箱 UI（解锁面板、列表与详情编辑器） |
+| `cbx-ui-history` | 剪贴板历史面板、列表/预览渲染、批量管理、撤销、标签/分组浮层与预览加载器 |
+| `cbx-ui-settings` | 设置中心标签页与卡片（外观、快捷键、隐私、OCR、存储、同步、更新说明与保险箱设置） |
+| `cbx-ui-shell` | GPUI 窗口外壳协调器、胶囊形变、悬停预览、右键弹窗、托盘菜单、冒烟测试及启动/CLI 分发 |
+| `cbx-app` | 极薄双二进制组合根：`clipboardx` UI 入口 + 零 GPU `clipboardx-daemon` 入口（零 `rusqlite`、零 `target_os`） |
 
 ---
 
