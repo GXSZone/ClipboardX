@@ -33,6 +33,22 @@ use super::{HistoryPanel, RowEntry};
 const LAN_DROP_TICK_INTERVAL_MS: u64 = 250;
 const URL_COPY_FEEDBACK_TTL: Duration = Duration::from_millis(1500);
 
+struct LanDropQrView {
+    qr_image: Arc<Image>,
+    qr_size_px: f32,
+    ttl_label: String,
+    ttl_bg: Hsla,
+    ttl_fg: Hsla,
+    has_shared_clip: bool,
+}
+
+struct LanDropUrlView {
+    pairing_url: String,
+    copy_btn_label: String,
+    copy_bg: Hsla,
+    copy_fg: Hsla,
+}
+
 /// Active state for an open LAN QR quick-drop modal session.
 /// Dropping this struct deterministically stops the underlying [`LanDropServer`] listener
 /// and cancels the periodic countdown task.
@@ -418,215 +434,34 @@ impl HistoryPanel {
         };
 
         let qr_size_px = spx(ui_scale, if self.is_slim { 132.0 } else { 152.0 });
+        let has_shared_clip = state.has_shared_clip;
 
         let card = floating_modal_card("lan-drop-modal", 356.0, 13.0, 15.0, 9.0, ui_scale, palette)
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_start()
-                    .justify_between()
-                    .gap(px(spx(ui_scale, 8.0)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(spx(ui_scale, 2.0)))
-                            .child(
-                                div()
-                                    .text_size(px(spx(ui_scale, 13.0)))
-                                    .line_height(px(spx(ui_scale, 17.5)))
-                                    .font_weight(ui_weight_bold())
-                                    .text_color(palette.text_primary)
-                                    .child(crate::t!("lan_drop.title").into_owned()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(spx(ui_scale, 9.5)))
-                                    .line_height(px(spx(ui_scale, 13.0)))
-                                    .text_color(palette.text_muted)
-                                    .child(crate::t!("lan_drop.subtitle").into_owned()),
-                            ),
-                    )
-                    .child(settings_close_button(
-                        "lan-drop-header-close-btn",
-                        ui_scale,
-                        false,
-                        palette,
-                        cx.listener(|this, _, win, cx| {
-                            this.close_lan_drop_modal(win, cx);
-                        }),
-                    )),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .rounded(px(spx(ui_scale, 11.0)))
-                    .bg(palette.bg_surface)
-                    .py(px(spx(ui_scale, 10.0)))
-                    .px(px(spx(ui_scale, 12.0)))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(spx(ui_scale, 7.5)))
-                    .child(
-                        div()
-                            .id("lan-drop-qr-card")
-                            .debug_selector(|| "lan-drop-qr-card".to_owned())
-                            .rounded(px(spx(ui_scale, 10.0)))
-                            .bg(rgb(0xFFFFFF))
-                            .p(px(spx(ui_scale, 7.0)))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                img(ImageSource::Image(qr_image))
-                                    .size(px(qr_size_px))
-                                    .object_fit(ObjectFit::Contain)
-                                    .flex_shrink_0(),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("lan-drop-ttl-pill")
-                            .debug_selector(|| "lan-drop-ttl-pill".to_owned())
-                            .rounded(px(spx(ui_scale, 999.0)))
-                            .bg(ttl_bg)
-                            .px(px(spx(ui_scale, 10.0)))
-                            .py(px(spx(ui_scale, 3.0)))
-                            .font_family(inter_font_family())
-                            .text_size(px(spx(ui_scale, 10.0)))
-                            .line_height(px(spx(ui_scale, 13.5)))
-                            .font_weight(ui_weight_bold())
-                            .text_color(ttl_fg)
-                            .child(ttl_label),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(spx(ui_scale, 4.5)))
-                            .when(state.has_shared_clip, |el| {
-                                el.child(
-                                    div()
-                                        .size(px(spx(ui_scale, 5.5)))
-                                        .rounded(px(999.0))
-                                        .bg(palette.accent_green)
-                                        .flex_shrink_0(),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .text_size(px(spx(ui_scale, 9.2)))
-                                    .line_height(px(spx(ui_scale, 12.5)))
-                                    .text_color(palette.text_secondary)
-                                    .child(crate::t!("lan_drop.sharing_current_hint").into_owned()),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(spx(ui_scale, 4.0)))
-                    .child(
-                        div()
-                            .text_size(px(spx(ui_scale, 9.0)))
-                            .line_height(px(spx(ui_scale, 12.0)))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.text_muted)
-                            .child(crate::t!("lan_drop.url_label").into_owned()),
-                    )
-                    .child(
-                        div()
-                            .id("lan-drop-url-slot")
-                            .debug_selector(|| "lan-drop-url-slot".to_owned())
-                            .w_full()
-                            .h(px(spx(ui_scale, 28.0)))
-                            .rounded(px(spx(ui_scale, 8.0)))
-                            .bg(palette.bg_recessed)
-                            .pl(px(spx(ui_scale, 9.0)))
-                            .pr(px(spx(ui_scale, 4.5)))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(spx(ui_scale, 6.0)))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(mono_font_family())
-                                    .text_size(px(spx(ui_scale, 9.5)))
-                                    .line_height(px(spx(ui_scale, 13.0)))
-                                    .text_color(palette.text_primary)
-                                    .child(pairing_url),
-                            )
-                            .child(lan_drop_action_btn(
-                                "lan-drop-copy-url-btn",
-                                copy_btn_label,
-                                20.5,
-                                8.0,
-                                9.2,
-                                copy_bg,
-                                copy_fg,
-                                ui_weight_bold(),
-                                Some(app_icon(AppIcon::Copy, spx(ui_scale, 10.0), copy_fg)),
-                                false,
-                                ui_scale,
-                                cx.listener(|this, _, _, cx| {
-                                    this.copy_lan_drop_pairing_url(cx);
-                                }),
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(spx(ui_scale, 7.0)))
-                    .child(lan_drop_action_btn(
-                        "lan-drop-rotate-btn",
-                        crate::t!("lan_drop.refresh_btn").into_owned(),
-                        27.0,
-                        10.0,
-                        10.0,
-                        palette.bg_surface,
-                        palette.text_secondary,
-                        FontWeight::MEDIUM,
-                        Some(kit_icon(
-                            KitIcon::RefreshCw,
-                            spx(ui_scale, 11.0),
-                            palette.text_secondary,
-                        )),
-                        false,
-                        ui_scale,
-                        cx.listener(|this, _, _, cx| {
-                            this.rotate_lan_drop_modal(cx);
-                        }),
-                    ))
-                    .child(lan_drop_action_btn(
-                        "lan-drop-close-btn",
-                        crate::t!("lan_drop.close_btn").into_owned(),
-                        27.0,
-                        11.0,
-                        10.0,
-                        palette.accent_blue,
-                        palette.accent_on_primary,
-                        ui_weight_bold(),
-                        None,
-                        true,
-                        ui_scale,
-                        cx.listener(|this, _, win, cx| {
-                            this.close_lan_drop_modal(win, cx);
-                        }),
-                    )),
-            );
+            .child(self.render_lan_drop_header(ui_scale, palette, cx))
+            .child(self.render_lan_drop_qr_section(
+                LanDropQrView {
+                    qr_image,
+                    qr_size_px,
+                    ttl_label,
+                    ttl_bg,
+                    ttl_fg,
+                    has_shared_clip,
+                },
+                ui_scale,
+                palette,
+            ))
+            .child(self.render_lan_drop_url_section(
+                LanDropUrlView {
+                    pairing_url,
+                    copy_btn_label,
+                    copy_bg,
+                    copy_fg,
+                },
+                ui_scale,
+                palette,
+                cx,
+            ))
+            .child(self.render_lan_drop_footer_actions(ui_scale, palette, cx));
 
         Some(centered_modal_overlay(
             "lan-drop-backdrop",
@@ -637,6 +472,260 @@ impl HistoryPanel {
                 this.close_lan_drop_modal(win, cx);
             }),
         ))
+    }
+
+    /// Renders the LAN drop modal title, subtitle, and header close button.
+    fn render_lan_drop_header(
+        &self,
+        ui_scale: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        div()
+            .w_full()
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap(px(spx(ui_scale, 8.0)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(spx(ui_scale, 2.0)))
+                    .child(
+                        div()
+                            .text_size(px(spx(ui_scale, 13.0)))
+                            .line_height(px(spx(ui_scale, 17.5)))
+                            .font_weight(ui_weight_bold())
+                            .text_color(palette.text_primary)
+                            .child(crate::t!("lan_drop.title").into_owned()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(spx(ui_scale, 9.5)))
+                            .line_height(px(spx(ui_scale, 13.0)))
+                            .text_color(palette.text_muted)
+                            .child(crate::t!("lan_drop.subtitle").into_owned()),
+                    ),
+            )
+            .child(settings_close_button(
+                "lan-drop-header-close-btn",
+                ui_scale,
+                false,
+                palette,
+                cx.listener(|this, _, win, cx| {
+                    this.close_lan_drop_modal(win, cx);
+                }),
+            ))
+            .into_any_element()
+    }
+
+    /// Renders the QR code well, TTL pill, and current-sharing status hint.
+    fn render_lan_drop_qr_section(
+        &self,
+        view: LanDropQrView,
+        ui_scale: f32,
+        palette: &ThemePalette,
+    ) -> AnyElement {
+        let LanDropQrView {
+            qr_image,
+            qr_size_px,
+            ttl_label,
+            ttl_bg,
+            ttl_fg,
+            has_shared_clip,
+        } = view;
+        div()
+            .w_full()
+            .rounded(px(spx(ui_scale, 11.0)))
+            .bg(palette.bg_surface)
+            .py(px(spx(ui_scale, 10.0)))
+            .px(px(spx(ui_scale, 12.0)))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(spx(ui_scale, 7.5)))
+            .child(
+                div()
+                    .id("lan-drop-qr-card")
+                    .debug_selector(|| "lan-drop-qr-card".to_owned())
+                    .rounded(px(spx(ui_scale, 10.0)))
+                    .bg(rgb(0xFFFFFF))
+                    .p(px(spx(ui_scale, 7.0)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        img(ImageSource::Image(qr_image))
+                            .size(px(qr_size_px))
+                            .object_fit(ObjectFit::Contain)
+                            .flex_shrink_0(),
+                    ),
+            )
+            .child(
+                div()
+                    .id("lan-drop-ttl-pill")
+                    .debug_selector(|| "lan-drop-ttl-pill".to_owned())
+                    .rounded(px(spx(ui_scale, 999.0)))
+                    .bg(ttl_bg)
+                    .px(px(spx(ui_scale, 10.0)))
+                    .py(px(spx(ui_scale, 3.0)))
+                    .font_family(inter_font_family())
+                    .text_size(px(spx(ui_scale, 10.0)))
+                    .line_height(px(spx(ui_scale, 13.5)))
+                    .font_weight(ui_weight_bold())
+                    .text_color(ttl_fg)
+                    .child(ttl_label),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(spx(ui_scale, 4.5)))
+                    .when(has_shared_clip, |el| {
+                        el.child(
+                            div()
+                                .size(px(spx(ui_scale, 5.5)))
+                                .rounded(px(999.0))
+                                .bg(palette.accent_green)
+                                .flex_shrink_0(),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(spx(ui_scale, 9.2)))
+                            .line_height(px(spx(ui_scale, 12.5)))
+                            .text_color(palette.text_secondary)
+                            .child(crate::t!("lan_drop.sharing_current_hint").into_owned()),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Renders the pairing URL field and copy-URL action button.
+    fn render_lan_drop_url_section(
+        &self,
+        view: LanDropUrlView,
+        ui_scale: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let LanDropUrlView {
+            pairing_url,
+            copy_btn_label,
+            copy_bg,
+            copy_fg,
+        } = view;
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(spx(ui_scale, 4.0)))
+            .child(
+                div()
+                    .text_size(px(spx(ui_scale, 9.0)))
+                    .line_height(px(spx(ui_scale, 12.0)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.text_muted)
+                    .child(crate::t!("lan_drop.url_label").into_owned()),
+            )
+            .child(
+                div()
+                    .id("lan-drop-url-slot")
+                    .debug_selector(|| "lan-drop-url-slot".to_owned())
+                    .w_full()
+                    .h(px(spx(ui_scale, 28.0)))
+                    .rounded(px(spx(ui_scale, 8.0)))
+                    .bg(palette.bg_recessed)
+                    .pl(px(spx(ui_scale, 9.0)))
+                    .pr(px(spx(ui_scale, 4.5)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(spx(ui_scale, 6.0)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono_font_family())
+                            .text_size(px(spx(ui_scale, 9.5)))
+                            .line_height(px(spx(ui_scale, 13.0)))
+                            .text_color(palette.text_primary)
+                            .child(pairing_url),
+                    )
+                    .child(lan_drop_action_btn(
+                        "lan-drop-copy-url-btn",
+                        copy_btn_label,
+                        20.5,
+                        8.0,
+                        9.2,
+                        copy_bg,
+                        copy_fg,
+                        ui_weight_bold(),
+                        Some(app_icon(AppIcon::Copy, spx(ui_scale, 10.0), copy_fg)),
+                        false,
+                        ui_scale,
+                        cx.listener(|this, _, _, cx| {
+                            this.copy_lan_drop_pairing_url(cx);
+                        }),
+                    )),
+            )
+            .into_any_element()
+    }
+
+    /// Renders the rotate-session and close modal footer buttons.
+    fn render_lan_drop_footer_actions(
+        &self,
+        ui_scale: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(spx(ui_scale, 7.0)))
+            .child(lan_drop_action_btn(
+                "lan-drop-rotate-btn",
+                crate::t!("lan_drop.refresh_btn").into_owned(),
+                27.0,
+                10.0,
+                10.0,
+                palette.bg_surface,
+                palette.text_secondary,
+                FontWeight::MEDIUM,
+                Some(kit_icon(
+                    KitIcon::RefreshCw,
+                    spx(ui_scale, 11.0),
+                    palette.text_secondary,
+                )),
+                false,
+                ui_scale,
+                cx.listener(|this, _, _, cx| {
+                    this.rotate_lan_drop_modal(cx);
+                }),
+            ))
+            .child(lan_drop_action_btn(
+                "lan-drop-close-btn",
+                crate::t!("lan_drop.close_btn").into_owned(),
+                27.0,
+                11.0,
+                10.0,
+                palette.accent_blue,
+                palette.accent_on_primary,
+                ui_weight_bold(),
+                None,
+                true,
+                ui_scale,
+                cx.listener(|this, _, win, cx| {
+                    this.close_lan_drop_modal(win, cx);
+                }),
+            ))
+            .into_any_element()
     }
 
     #[cfg(test)]
