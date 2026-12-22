@@ -234,6 +234,70 @@ pub fn filter_and_rank_candidates_with_context(
     filter_and_rank_candidate_refs_top_k(&refs, parsed, ctx, usize::MAX)
 }
 
+struct DirectPending<'a> {
+    det_score: i64,
+    cand: &'a SearchCandidate,
+    snippet: SnippetSource<'a>,
+}
+
+struct QueryTerms<'a> {
+    query_lower: &'a str,
+    query_is_ascii: bool,
+    q_tag: &'a str,
+    q_tag_is_ascii: bool,
+    tokens_lower: &'a [(&'a str, bool)],
+}
+
+struct DirectMatch<'a> {
+    any_alias: bool,
+    any_tag: bool,
+    any_title: bool,
+    any_preview: bool,
+    any_deep: bool,
+    any_derived: bool,
+    any_pinyin: bool,
+    any_ocr: bool,
+    any_app: bool,
+    deep_token: Option<&'a str>,
+    derived_token: Option<&'a str>,
+}
+
+struct FuzzyScorer {
+    pattern: Pattern,
+    matcher: Matcher,
+    haystack_buf: String,
+    utf32_buf: Vec<char>,
+}
+
+impl FuzzyScorer {
+    fn load(&mut self, cand: &SearchCandidate) {
+        write_fuzzy_haystack_into(cand, &mut self.haystack_buf);
+    }
+
+    fn haystack(&self) -> &str {
+        &self.haystack_buf
+    }
+
+    fn score(&mut self) -> Option<i64> {
+        self.pattern
+            .score(
+                Utf32Str::new(&self.haystack_buf, &mut self.utf32_buf),
+                &mut self.matcher,
+            )
+            .map(i64::from)
+    }
+}
+
+struct FuzzyFallbackParams<'a> {
+    active_app_lower: Option<&'a str>,
+    active_app_ascii: bool,
+    now_ms: i64,
+    min_fuzzy_only_score: i64,
+    max_non_direct_total: i64,
+    can_ascii_subseq_prefilter: bool,
+    tokens_lower: &'a [(&'a str, bool)],
+}
+
 /// Zero-copy borrowed Top-K search ranker avoiding intermediate `SearchCandidate` clones,
 /// per-row `.to_lowercase()` allocations, `format!` haystack allocations, and `serde_json`
 /// `HashMap` allocations in the hot scoring loop.
@@ -249,62 +313,8 @@ pub fn filter_and_rank_candidate_refs_top_k(
         return Vec::new();
     }
 
-    let regex = parsed.regex_pattern.as_deref().and_then(compile_safe_regex);
-    if parsed.regex_pattern.is_some() && regex.is_none() {
-        return Vec::new();
-    }
-
-    let app_filter_lower = parsed.app_filter.as_deref();
-    let app_filter_ascii = app_filter_lower.is_some_and(str::is_ascii);
     let mut scratch = String::with_capacity(256);
-
-    let mut filtered: Vec<(&SearchCandidate, SnippetSource<'_>)> =
-        Vec::with_capacity(candidates.len().min(256));
-
-    for &cand in candidates {
-        if let Some(tab) = parsed.type_filter
-            && !matches_filter_tab(&cand.summary, tab)
-        {
-            continue;
-        }
-        if let Some(app_sub) = app_filter_lower {
-            let matches_app = cand
-                .summary
-                .source_app_name
-                .as_deref()
-                .is_some_and(|name| contains_ci(name, app_sub, app_filter_ascii, &mut scratch));
-            if !matches_app {
-                continue;
-            }
-        }
-        if !parsed.tag_filters.is_empty()
-            && !tags_match_filter_groups(&cand.summary.tags, &parsed.tag_filters)
-        {
-            continue;
-        }
-        if let Some(re) = &regex {
-            if re.is_match(&cand.summary.alias)
-                || re.is_match(&cand.summary.preview_text)
-                || re.is_match(&cand.summary.ocr_text)
-            {
-                filtered.push((cand, SnippetSource::None));
-                continue;
-            }
-            if let Some(mat) = re.find(&cand.search_text) {
-                filtered.push((cand, SnippetSource::RegexSearch(mat.start(), mat.end())));
-                continue;
-            }
-            if let Some(derived) = cand.summary.derived_text.as_deref()
-                && let Some(mat) = re.find(derived)
-            {
-                filtered.push((cand, SnippetSource::RegexDerived(mat.start(), mat.end())));
-                continue;
-            }
-            continue;
-        }
-        filtered.push((cand, SnippetSource::None));
-    }
-
+    let mut filtered = filter_candidates(candidates, parsed, &mut scratch);
     if filtered.is_empty() {
         return Vec::new();
     }
@@ -336,6 +346,13 @@ pub fn filter_and_rank_candidate_refs_top_k(
         .filter(|t| !t.is_empty())
         .map(|t| (t, t.is_ascii()))
         .collect();
+    let terms = QueryTerms {
+        query_lower: &query_lower,
+        query_is_ascii,
+        q_tag,
+        q_tag_is_ascii,
+        tokens_lower: &tokens_lower,
+    };
     let active_app_lower = ctx
         .active_app
         .map(str::trim)
@@ -364,217 +381,17 @@ pub fn filter_and_rank_candidate_refs_top_k(
     // Add generous safety margin (+64) covering case-exact / delimiter bonus edge cases.
     let max_fuzzy_upper = self_perfect_score.saturating_add(64);
 
-    struct DirectPending<'a> {
-        det_score: i64,
-        cand: &'a SearchCandidate,
-        snippet: SnippetSource<'a>,
-    }
-
     let mut direct_pending: Vec<DirectPending<'_>> = Vec::with_capacity(filtered.len().min(256));
     let mut fuzzy_fallback: Vec<&SearchCandidate> = Vec::new();
     let mut pinned_direct_count = 0usize;
 
     for (cand, _) in filtered {
-        let alias_raw = cand.summary.alias.trim();
-        let preview_raw = cand.summary.preview_text.as_str();
-        let full_raw = cand.search_text.as_str();
-        let title_raw = extract_title_line(full_raw, preview_raw);
-        let title_eq_preview = title_raw == preview_raw;
-        let full_eq_preview = full_raw.len() == preview_raw.len() && full_raw == preview_raw;
-        let derived_raw = cand.summary.derived_text.as_deref().unwrap_or("");
-        let pinyin_raw = cand.pinyin_index.as_str();
-        let ocr_raw = cand.summary.ocr_text.as_str();
-        let app_raw = cand.summary.source_app_name.as_deref().unwrap_or("");
-
-        let mut all_tokens_direct = true;
-        let mut any_alias = false;
-        let mut any_tag = false;
-        let mut any_title = false;
-        let mut any_preview = false;
-        let mut any_deep = false;
-        let mut any_derived = false;
-        let mut any_pinyin = false;
-        let mut any_ocr = false;
-        let mut any_app = false;
-        let mut deep_token: Option<&str> = None;
-        let mut derived_token: Option<&str> = None;
-
-        for &(tok, tok_ascii) in &tokens_lower {
-            let tag_tok = tok.trim_start_matches('#');
-            let tag_ascii = tok_ascii;
-            let hit_alias =
-                !alias_raw.is_empty() && contains_ci(alias_raw, tok, tok_ascii, &mut scratch);
-            let hit_tag = !tag_tok.is_empty()
-                && !cand.summary.tags.is_empty()
-                && cand
-                    .summary
-                    .tags
-                    .iter()
-                    .any(|t| contains_ci(t, tag_tok, tag_ascii, &mut scratch));
-            let hit_preview = contains_ci(preview_raw, tok, tok_ascii, &mut scratch);
-            let hit_title = if title_eq_preview {
-                hit_preview
-            } else {
-                !title_raw.is_empty() && contains_ci(title_raw, tok, tok_ascii, &mut scratch)
-            };
-            let hit_full = if hit_preview || full_eq_preview {
-                hit_preview
-            } else {
-                contains_ci(full_raw, tok, tok_ascii, &mut scratch)
-            };
-            let hit_derived =
-                !derived_raw.is_empty() && contains_ci(derived_raw, tok, tok_ascii, &mut scratch);
-            let hit_pinyin =
-                !pinyin_raw.is_empty() && contains_ci(pinyin_raw, tok, tok_ascii, &mut scratch);
-            let hit_ocr = !ocr_raw.is_empty() && contains_ci(ocr_raw, tok, tok_ascii, &mut scratch);
-            let hit_app = !app_raw.is_empty() && contains_ci(app_raw, tok, tok_ascii, &mut scratch);
-
-            if !(hit_alias
-                || hit_tag
-                || hit_title
-                || hit_preview
-                || hit_full
-                || hit_derived
-                || hit_pinyin
-                || hit_ocr
-                || hit_app)
-            {
-                all_tokens_direct = false;
-                break;
-            }
-            any_alias |= hit_alias;
-            any_tag |= hit_tag;
-            any_title |= hit_title;
-            any_preview |= hit_preview;
-            if hit_full && !hit_preview {
-                any_deep = true;
-                if deep_token.is_none() {
-                    deep_token = Some(tok);
-                }
-            }
-            if hit_derived {
-                any_derived = true;
-                if !hit_preview && !hit_full && derived_token.is_none() {
-                    derived_token = Some(tok);
-                }
-            }
-            any_pinyin |= hit_pinyin;
-            any_ocr |= hit_ocr;
-            any_app |= hit_app;
-        }
-
-        if !all_tokens_direct {
+        let Some(matched) = match_direct_tokens(cand, terms.tokens_lower, &mut scratch) else {
             fuzzy_fallback.push(cand);
             continue;
-        }
-
-        let mut snippet = SnippetSource::None;
-        let mut det = 0i64;
-        // Field priority: alias > title > tags > body / derived_text > pinyin > OCR.
-        if any_alias {
-            det += 2_800;
-            det += exact_or_prefix_bonus_ci(
-                alias_raw,
-                &query_lower,
-                query_is_ascii,
-                900,
-                500,
-                &mut scratch,
-            );
-        }
-        if any_title {
-            det += 1_500;
-            det += exact_or_prefix_bonus_ci(
-                title_raw,
-                &query_lower,
-                query_is_ascii,
-                500,
-                320,
-                &mut scratch,
-            );
-        }
-        if any_tag {
-            det += 1_250;
-            if !q_tag.is_empty()
-                && cand
-                    .summary
-                    .tags
-                    .iter()
-                    .any(|t| eq_ci(t, q_tag, q_tag_is_ascii, &mut scratch))
-            {
-                det += 400;
-            }
-        }
-        if any_preview {
-            det += 900;
-            det += exact_or_prefix_bonus_ci(
-                preview_raw,
-                &query_lower,
-                query_is_ascii,
-                260,
-                180,
-                &mut scratch,
-            );
-        } else if any_deep {
-            det += 720;
-            if let Some(tok) = deep_token {
-                snippet = SnippetSource::DeepToken(tok);
-            }
-        }
-        if any_derived {
-            det += 760;
-            det += exact_or_prefix_bonus_ci(
-                derived_raw,
-                &query_lower,
-                query_is_ascii,
-                220,
-                150,
-                &mut scratch,
-            );
-            if !any_preview
-                && matches!(snippet, SnippetSource::None)
-                && cand.summary.derived_text.is_some()
-            {
-                let snippet_tok = derived_token
-                    .or_else(|| tokens_lower.first().map(|(t, _)| *t))
-                    .unwrap_or("");
-                if !snippet_tok.is_empty() {
-                    snippet = SnippetSource::DerivedToken(snippet_tok);
-                }
-            }
-        }
-        if any_pinyin {
-            det += 680;
-            det += exact_or_prefix_bonus_ci(
-                pinyin_raw,
-                &query_lower,
-                query_is_ascii,
-                200,
-                140,
-                &mut scratch,
-            );
-        }
-        if any_ocr {
-            det += 520;
-            det += exact_or_prefix_bonus_ci(
-                ocr_raw,
-                &query_lower,
-                query_is_ascii,
-                160,
-                100,
-                &mut scratch,
-            );
-            if !any_preview
-                && matches!(snippet, SnippetSource::None)
-                && let Some((tok, _)) = tokens_lower.first()
-            {
-                snippet = SnippetSource::OcrToken(tok);
-            }
-        }
-        if any_app {
-            det += 360;
-        }
-
+        };
+        let (det, snippet) = score_direct_fields(cand, &terms, &matched, &mut scratch);
+        let app_raw = cand.summary.source_app_name.as_deref().unwrap_or("");
         let frecency_boost = compute_frecency_boost(
             cand.paste_count,
             cand.summary.use_count,
@@ -601,48 +418,24 @@ pub fn filter_and_rank_candidate_refs_top_k(
     // Exact branch-and-bound Top-K threshold: compute the K-th highest deterministic lower bound
     // among non-pinned direct matches so rows whose `det_score + max_fuzzy_upper` falls strictly
     // below the threshold skip `nucleo` DP with mathematically identical Top-K results.
-    let non_pinned_slots = limit.saturating_sub(pinned_direct_count);
-    let non_pinned_direct_count = direct_pending.len().saturating_sub(pinned_direct_count);
-    let prune_cutoff: Option<i64> =
-        if limit < usize::MAX && non_pinned_slots > 0 && non_pinned_direct_count > non_pinned_slots
-        {
-            let mut non_pinned_scores: Vec<i64> = direct_pending
-                .iter()
-                .filter(|d| d.cand.summary.pin_order.is_none())
-                .map(|d| d.det_score)
-                .collect();
-            let kth = non_pinned_slots - 1;
-            let (_, pivot, _) = non_pinned_scores.select_nth_unstable_by(kth, |a, b| b.cmp(a));
-            Some(*pivot)
-        } else if limit < usize::MAX && non_pinned_slots == 0 {
-            Some(i64::MAX / 2)
-        } else {
-            None
-        };
+    let prune_cutoff = compute_prune_cutoff(&direct_pending, limit, pinned_direct_count);
 
-    let mut haystack_buf = String::with_capacity(512);
+    let mut scorer = FuzzyScorer {
+        pattern,
+        matcher,
+        haystack_buf: String::with_capacity(512),
+        utf32_buf,
+    };
     let mut scored: Vec<ScoredCandidateRef<'_>> =
         Vec::with_capacity(direct_pending.len().min(limit.saturating_mul(2).max(64)));
 
-    for item in direct_pending {
-        let is_favorite = item.cand.summary.pin_order.is_some();
-        if !is_favorite
-            && let Some(cutoff) = prune_cutoff
-            && item.det_score.saturating_add(max_fuzzy_upper) < cutoff
-        {
-            continue;
-        }
-        write_fuzzy_haystack_into(item.cand, &mut haystack_buf);
-        let fuzzy_score = pattern
-            .score(Utf32Str::new(&haystack_buf, &mut utf32_buf), &mut matcher)
-            .map(i64::from)
-            .unwrap_or(80);
-        scored.push(ScoredCandidateRef {
-            score: item.det_score + fuzzy_score,
-            cand: item.cand,
-            snippet: item.snippet,
-        });
-    }
+    score_direct_pending(
+        direct_pending,
+        prune_cutoff,
+        max_fuzzy_upper,
+        &mut scorer,
+        &mut scored,
+    );
 
     // Non-direct fuzzy fallback rows can only beat `prune_cutoff` if pinned or if their maximum
     // possible fuzzy + frecency + app boost reaches `prune_cutoff`.
@@ -656,50 +449,23 @@ pub fn filter_and_rank_candidate_refs_top_k(
         && !parsed.free_text.contains('|')
         && !parsed.free_text.contains('!')
         && !parsed.free_text.contains('\\');
-    for cand in fuzzy_fallback {
-        let is_favorite = cand.summary.pin_order.is_some();
-        if !is_favorite
-            && let Some(cutoff) = prune_cutoff
-            && max_non_direct_total < cutoff
-        {
-            continue;
-        }
-        write_fuzzy_haystack_into(cand, &mut haystack_buf);
-        if can_ascii_subseq_prefilter
-            && haystack_buf.is_ascii()
-            && !all_tokens_ascii_subsequence_ci(haystack_buf.as_bytes(), &tokens_lower)
-        {
-            continue;
-        }
-        let Some(fs) = pattern
-            .score(Utf32Str::new(&haystack_buf, &mut utf32_buf), &mut matcher)
-            .map(i64::from)
-        else {
-            continue;
-        };
-        if fs < min_fuzzy_only_score {
-            continue;
-        }
-        let app_raw = cand.summary.source_app_name.as_deref().unwrap_or("");
-        let frecency_boost = compute_frecency_boost(
-            cand.paste_count,
-            cand.summary.use_count,
-            cand.last_pasted_at_ms.unwrap_or(cand.summary.updated_at_ms),
-            ctx.now_ms,
-        );
-        let app_context_boost = compute_active_app_boost_fast(
-            active_app_lower.as_deref(),
-            active_app_ascii,
-            app_raw,
-            &cand.paste_apps_json,
-            &mut scratch,
-        );
-        scored.push(ScoredCandidateRef {
-            score: fs + frecency_boost + app_context_boost,
-            cand,
-            snippet: SnippetSource::None,
-        });
-    }
+    let fallback_params = FuzzyFallbackParams {
+        active_app_lower: active_app_lower.as_deref(),
+        active_app_ascii,
+        now_ms: ctx.now_ms,
+        min_fuzzy_only_score,
+        max_non_direct_total,
+        can_ascii_subseq_prefilter,
+        tokens_lower: &tokens_lower,
+    };
+    score_fuzzy_fallbacks(
+        fuzzy_fallback,
+        prune_cutoff,
+        &fallback_params,
+        &mut scorer,
+        &mut scratch,
+        &mut scored,
+    );
 
     let cmp = |a: &ScoredCandidateRef<'_>, b: &ScoredCandidateRef<'_>| {
         compare_pin_order(&a.cand.summary, &b.cand.summary)
@@ -723,6 +489,394 @@ pub fn filter_and_rank_candidate_refs_top_k(
         .into_iter()
         .map(|entry| materialize_summary(entry.cand, entry.snippet))
         .collect()
+}
+
+fn filter_candidates<'a>(
+    candidates: &[&'a SearchCandidate],
+    parsed: &ParsedQuery,
+    scratch: &mut String,
+) -> Vec<(&'a SearchCandidate, SnippetSource<'a>)> {
+    let regex = parsed.regex_pattern.as_deref().and_then(compile_safe_regex);
+    if parsed.regex_pattern.is_some() && regex.is_none() {
+        return Vec::new();
+    }
+
+    let app_filter_lower = parsed.app_filter.as_deref();
+    let app_filter_ascii = app_filter_lower.is_some_and(str::is_ascii);
+    let mut filtered: Vec<(&SearchCandidate, SnippetSource<'_>)> =
+        Vec::with_capacity(candidates.len().min(256));
+
+    for &cand in candidates {
+        if let Some(tab) = parsed.type_filter
+            && !matches_filter_tab(&cand.summary, tab)
+        {
+            continue;
+        }
+        if let Some(app_sub) = app_filter_lower {
+            let matches_app = cand
+                .summary
+                .source_app_name
+                .as_deref()
+                .is_some_and(|name| contains_ci(name, app_sub, app_filter_ascii, scratch));
+            if !matches_app {
+                continue;
+            }
+        }
+        if !parsed.tag_filters.is_empty()
+            && !tags_match_filter_groups(&cand.summary.tags, &parsed.tag_filters)
+        {
+            continue;
+        }
+        if let Some(re) = &regex {
+            if re.is_match(&cand.summary.alias)
+                || re.is_match(&cand.summary.preview_text)
+                || re.is_match(&cand.summary.ocr_text)
+            {
+                filtered.push((cand, SnippetSource::None));
+                continue;
+            }
+            if let Some(mat) = re.find(&cand.search_text) {
+                filtered.push((cand, SnippetSource::RegexSearch(mat.start(), mat.end())));
+                continue;
+            }
+            if let Some(derived) = cand.summary.derived_text.as_deref()
+                && let Some(mat) = re.find(derived)
+            {
+                filtered.push((cand, SnippetSource::RegexDerived(mat.start(), mat.end())));
+                continue;
+            }
+            continue;
+        }
+        filtered.push((cand, SnippetSource::None));
+    }
+    filtered
+}
+
+fn match_direct_tokens<'a>(
+    cand: &SearchCandidate,
+    tokens_lower: &[(&'a str, bool)],
+    scratch: &mut String,
+) -> Option<DirectMatch<'a>> {
+    let alias_raw = cand.summary.alias.trim();
+    let preview_raw = cand.summary.preview_text.as_str();
+    let full_raw = cand.search_text.as_str();
+    let title_raw = extract_title_line(full_raw, preview_raw);
+    let title_eq_preview = title_raw == preview_raw;
+    let full_eq_preview = full_raw.len() == preview_raw.len() && full_raw == preview_raw;
+    let derived_raw = cand.summary.derived_text.as_deref().unwrap_or("");
+    let pinyin_raw = cand.pinyin_index.as_str();
+    let ocr_raw = cand.summary.ocr_text.as_str();
+    let app_raw = cand.summary.source_app_name.as_deref().unwrap_or("");
+
+    let mut any_alias = false;
+    let mut any_tag = false;
+    let mut any_title = false;
+    let mut any_preview = false;
+    let mut any_deep = false;
+    let mut any_derived = false;
+    let mut any_pinyin = false;
+    let mut any_ocr = false;
+    let mut any_app = false;
+    let mut deep_token: Option<&str> = None;
+    let mut derived_token: Option<&str> = None;
+
+    for &(tok, tok_ascii) in tokens_lower {
+        let tag_tok = tok.trim_start_matches('#');
+        let tag_ascii = tok_ascii;
+        let hit_alias = !alias_raw.is_empty() && contains_ci(alias_raw, tok, tok_ascii, scratch);
+        let hit_tag = !tag_tok.is_empty()
+            && !cand.summary.tags.is_empty()
+            && cand
+                .summary
+                .tags
+                .iter()
+                .any(|t| contains_ci(t, tag_tok, tag_ascii, scratch));
+        let hit_preview = contains_ci(preview_raw, tok, tok_ascii, scratch);
+        let hit_title = if title_eq_preview {
+            hit_preview
+        } else {
+            !title_raw.is_empty() && contains_ci(title_raw, tok, tok_ascii, scratch)
+        };
+        let hit_full = if hit_preview || full_eq_preview {
+            hit_preview
+        } else {
+            contains_ci(full_raw, tok, tok_ascii, scratch)
+        };
+        let hit_derived =
+            !derived_raw.is_empty() && contains_ci(derived_raw, tok, tok_ascii, scratch);
+        let hit_pinyin = !pinyin_raw.is_empty() && contains_ci(pinyin_raw, tok, tok_ascii, scratch);
+        let hit_ocr = !ocr_raw.is_empty() && contains_ci(ocr_raw, tok, tok_ascii, scratch);
+        let hit_app = !app_raw.is_empty() && contains_ci(app_raw, tok, tok_ascii, scratch);
+
+        if !(hit_alias
+            || hit_tag
+            || hit_title
+            || hit_preview
+            || hit_full
+            || hit_derived
+            || hit_pinyin
+            || hit_ocr
+            || hit_app)
+        {
+            return None;
+        }
+        any_alias |= hit_alias;
+        any_tag |= hit_tag;
+        any_title |= hit_title;
+        any_preview |= hit_preview;
+        if hit_full && !hit_preview {
+            any_deep = true;
+            if deep_token.is_none() {
+                deep_token = Some(tok);
+            }
+        }
+        if hit_derived {
+            any_derived = true;
+            if !hit_preview && !hit_full && derived_token.is_none() {
+                derived_token = Some(tok);
+            }
+        }
+        any_pinyin |= hit_pinyin;
+        any_ocr |= hit_ocr;
+        any_app |= hit_app;
+    }
+
+    Some(DirectMatch {
+        any_alias,
+        any_tag,
+        any_title,
+        any_preview,
+        any_deep,
+        any_derived,
+        any_pinyin,
+        any_ocr,
+        any_app,
+        deep_token,
+        derived_token,
+    })
+}
+
+fn score_direct_fields<'a>(
+    cand: &SearchCandidate,
+    terms: &QueryTerms<'a>,
+    matched: &DirectMatch<'a>,
+    scratch: &mut String,
+) -> (i64, SnippetSource<'a>) {
+    let alias_raw = cand.summary.alias.trim();
+    let preview_raw = cand.summary.preview_text.as_str();
+    let full_raw = cand.search_text.as_str();
+    let title_raw = extract_title_line(full_raw, preview_raw);
+    let derived_raw = cand.summary.derived_text.as_deref().unwrap_or("");
+    let pinyin_raw = cand.pinyin_index.as_str();
+    let ocr_raw = cand.summary.ocr_text.as_str();
+
+    let mut snippet = SnippetSource::None;
+    let mut det = 0i64;
+    // Field priority: alias > title > tags > body / derived_text > pinyin > OCR.
+    if matched.any_alias {
+        det += 2_800;
+        det += exact_or_prefix_bonus_ci(
+            alias_raw,
+            terms.query_lower,
+            terms.query_is_ascii,
+            900,
+            500,
+            scratch,
+        );
+    }
+    if matched.any_title {
+        det += 1_500;
+        det += exact_or_prefix_bonus_ci(
+            title_raw,
+            terms.query_lower,
+            terms.query_is_ascii,
+            500,
+            320,
+            scratch,
+        );
+    }
+    if matched.any_tag {
+        det += 1_250;
+        if !terms.q_tag.is_empty()
+            && cand
+                .summary
+                .tags
+                .iter()
+                .any(|t| eq_ci(t, terms.q_tag, terms.q_tag_is_ascii, scratch))
+        {
+            det += 400;
+        }
+    }
+    if matched.any_preview {
+        det += 900;
+        det += exact_or_prefix_bonus_ci(
+            preview_raw,
+            terms.query_lower,
+            terms.query_is_ascii,
+            260,
+            180,
+            scratch,
+        );
+    } else if matched.any_deep {
+        det += 720;
+        if let Some(tok) = matched.deep_token {
+            snippet = SnippetSource::DeepToken(tok);
+        }
+    }
+    if matched.any_derived {
+        det += 760;
+        det += exact_or_prefix_bonus_ci(
+            derived_raw,
+            terms.query_lower,
+            terms.query_is_ascii,
+            220,
+            150,
+            scratch,
+        );
+        if !matched.any_preview
+            && matches!(snippet, SnippetSource::None)
+            && cand.summary.derived_text.is_some()
+        {
+            let snippet_tok = matched
+                .derived_token
+                .or_else(|| terms.tokens_lower.first().map(|(t, _)| *t))
+                .unwrap_or("");
+            if !snippet_tok.is_empty() {
+                snippet = SnippetSource::DerivedToken(snippet_tok);
+            }
+        }
+    }
+    if matched.any_pinyin {
+        det += 680;
+        det += exact_or_prefix_bonus_ci(
+            pinyin_raw,
+            terms.query_lower,
+            terms.query_is_ascii,
+            200,
+            140,
+            scratch,
+        );
+    }
+    if matched.any_ocr {
+        det += 520;
+        det += exact_or_prefix_bonus_ci(
+            ocr_raw,
+            terms.query_lower,
+            terms.query_is_ascii,
+            160,
+            100,
+            scratch,
+        );
+        if !matched.any_preview
+            && matches!(snippet, SnippetSource::None)
+            && let Some((tok, _)) = terms.tokens_lower.first()
+        {
+            snippet = SnippetSource::OcrToken(tok);
+        }
+    }
+    if matched.any_app {
+        det += 360;
+    }
+    (det, snippet)
+}
+
+fn compute_prune_cutoff(
+    direct_pending: &[DirectPending<'_>],
+    limit: usize,
+    pinned_direct_count: usize,
+) -> Option<i64> {
+    let non_pinned_slots = limit.saturating_sub(pinned_direct_count);
+    let non_pinned_direct_count = direct_pending.len().saturating_sub(pinned_direct_count);
+    if limit < usize::MAX && non_pinned_slots > 0 && non_pinned_direct_count > non_pinned_slots {
+        let mut non_pinned_scores: Vec<i64> = direct_pending
+            .iter()
+            .filter(|d| d.cand.summary.pin_order.is_none())
+            .map(|d| d.det_score)
+            .collect();
+        let kth = non_pinned_slots - 1;
+        let (_, pivot, _) = non_pinned_scores.select_nth_unstable_by(kth, |a, b| b.cmp(a));
+        Some(*pivot)
+    } else if limit < usize::MAX && non_pinned_slots == 0 {
+        Some(i64::MAX / 2)
+    } else {
+        None
+    }
+}
+
+fn score_direct_pending<'a>(
+    direct_pending: Vec<DirectPending<'a>>,
+    prune_cutoff: Option<i64>,
+    max_fuzzy_upper: i64,
+    scorer: &mut FuzzyScorer,
+    scored: &mut Vec<ScoredCandidateRef<'a>>,
+) {
+    for item in direct_pending {
+        let is_favorite = item.cand.summary.pin_order.is_some();
+        if !is_favorite
+            && let Some(cutoff) = prune_cutoff
+            && item.det_score.saturating_add(max_fuzzy_upper) < cutoff
+        {
+            continue;
+        }
+        scorer.load(item.cand);
+        let fuzzy_score = scorer.score().unwrap_or(80);
+        scored.push(ScoredCandidateRef {
+            score: item.det_score + fuzzy_score,
+            cand: item.cand,
+            snippet: item.snippet,
+        });
+    }
+}
+
+fn score_fuzzy_fallbacks<'a>(
+    fallback: Vec<&'a SearchCandidate>,
+    prune_cutoff: Option<i64>,
+    params: &FuzzyFallbackParams<'a>,
+    scorer: &mut FuzzyScorer,
+    scratch: &mut String,
+    scored: &mut Vec<ScoredCandidateRef<'a>>,
+) {
+    for cand in fallback {
+        let is_favorite = cand.summary.pin_order.is_some();
+        if !is_favorite
+            && let Some(cutoff) = prune_cutoff
+            && params.max_non_direct_total < cutoff
+        {
+            continue;
+        }
+        scorer.load(cand);
+        if params.can_ascii_subseq_prefilter
+            && scorer.haystack().is_ascii()
+            && !all_tokens_ascii_subsequence_ci(scorer.haystack().as_bytes(), params.tokens_lower)
+        {
+            continue;
+        }
+        let Some(fs) = scorer.score() else {
+            continue;
+        };
+        if fs < params.min_fuzzy_only_score {
+            continue;
+        }
+        let app_raw = cand.summary.source_app_name.as_deref().unwrap_or("");
+        let frecency_boost = compute_frecency_boost(
+            cand.paste_count,
+            cand.summary.use_count,
+            cand.last_pasted_at_ms.unwrap_or(cand.summary.updated_at_ms),
+            params.now_ms,
+        );
+        let app_context_boost = compute_active_app_boost_fast(
+            params.active_app_lower,
+            params.active_app_ascii,
+            app_raw,
+            &cand.paste_apps_json,
+            scratch,
+        );
+        scored.push(ScoredCandidateRef {
+            score: fs + frecency_boost + app_context_boost,
+            cand,
+            snippet: SnippetSource::None,
+        });
+    }
 }
 
 fn materialize_summary(cand: &SearchCandidate, snippet: SnippetSource<'_>) -> ClipSummary {
