@@ -24,6 +24,17 @@
 | **社区 PR 安全与致谢规范** | Harm-First 安全熔断、署名致谢规则与维护边界 | [../contributors.md](../contributors.md) |
 | **实战经验教训库** | 机器门禁速查表与不可静态检查的高频实战踩坑 | [../../LESSONS.md](../../LESSONS.md) |
 
+## 架构文档索引
+
+| 文档 | 职责 | 路径 |
+| :--- | :--- | :--- |
+| **架构总览（22-Crate）** | 系统上下文、C4 容器/组件视图、严格 DAG、关键运行时序列、三端隔离与安全/错误模型 | [overview.md](../architecture/overview.md) |
+| **维护与排障手册** | 症状→唯一落刀文件矩阵、诊断/冒烟命令、日志与脱敏、迁移/更新恢复、构建测试发布清单 | [maintenance-manual.md](../architecture/maintenance-manual.md) |
+| **扩展指南** | 新增能力/故障域/UI 特性/IPC/存储迁移/同步传输/OCR/更新通道的步骤与公理、夹具、文档同步规则 | [extension-guide.md](../architecture/extension-guide.md) |
+| **外部兼容性矩阵** | 冻结的磁盘格式、线协议、CLI 与用户可见行为及金样/测试锚点 | [compatibility-matrix.md](../architecture/compatibility-matrix.md) |
+| **协议与标准核验台账** | 平台 API、线协议、密码学算法与文件格式标准的官方来源核验结论 | [standards-verification.md](../architecture/standards-verification.md) |
+| **测试报告** | 重构测试方法学、覆盖率与最终门禁结果 | [test-report.md](../architecture/test-report.md) |
+
 ---
 
 ## 同步维护规范
