@@ -571,7 +571,7 @@ fn assert_v3_formats_and_identities(store: &HistoryStore, payload_bytes: &[u8]) 
     );
 
     // >64 KiB rich text blob_ref is unpacked into canonical plain/html/rtf formats.
-    let payload_json: serde_json::Value = serde_json::from_slice(&payload_bytes)?;
+    let payload_json: serde_json::Value = serde_json::from_slice(payload_bytes)?;
     let expected_html = payload_json["html"].as_str().ok_or("html field missing")?;
     assert!(expected_html.len() > 64 * 1024);
     let formats14 = store.clips().load_item_formats(ClipItemId(14))?;
@@ -607,21 +607,21 @@ fn assert_v3_formats_and_identities(store: &HistoryStore, payload_bytes: &[u8]) 
 
     // Legacy UUIDv7/HLC backfill is deterministic for every row that lacked sync identity.
     assert_deterministic_legacy_identity(
-        &store,
+        store,
         10,
         1_700_000_003_000,
         "v3_pinned_alpha_hash",
         1_700_000_003_000,
     )?;
     assert_deterministic_legacy_identity(
-        &store,
+        store,
         14,
         1_700_000_008_000,
         "v3_large_rich_hash",
         1_700_000_008_000,
     )?;
     assert_deterministic_legacy_identity(
-        &store,
+        store,
         15,
         1_700_000_009_000,
         "v3_image_hash",
