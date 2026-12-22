@@ -5,7 +5,10 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cbx_model::{CapturedClipboardEvent, ClipboardEventHandler, ClipboardPayload};
+use cbx_model::{
+    ActiveWindowInfo, CapturedClipboardEvent, CapturedNativeFormat, ClipboardEventHandler,
+    ClipboardPayload,
+};
 
 use super::gate::{CaptureGate, SelfWriteSuppressor};
 use super::image_io::{ClipboardReadOutcome, secondary_payload_fingerprint};
@@ -359,6 +362,17 @@ impl NativeChangeProcessor {
             }
         };
 
+        self.finish_captured_clipboard_event(payload, native_formats, hash, entry_seq, win_info)
+    }
+    /// Re-checks pause/self-write state, filters private window titles, and dispatches the event.
+    fn finish_captured_clipboard_event(
+        &self,
+        payload: ClipboardPayload,
+        native_formats: Vec<CapturedNativeFormat>,
+        hash: String,
+        entry_seq: Option<u64>,
+        win_info: ActiveWindowInfo,
+    ) -> (ClipboardCaptureOutcome, Option<u64>) {
         if self.gate.is_paused()
             || self
                 .suppressor
