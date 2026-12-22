@@ -13,6 +13,7 @@ pub(crate) mod paste_executor;
 mod paste_queue_runtime;
 pub(crate) mod services;
 mod sync_worker;
+mod tray_hotkeys;
 mod ui_event_routes;
 mod update_worker;
 mod worker_supervisor;
@@ -32,15 +33,14 @@ use cbx_engine::{
 };
 use cbx_model::{
     AppConfig, ClipItemId, ClipboardXError, ForegroundWindowToken, HotkeyEventKind,
-    NativeTrayLabels, PlatformCapabilities, QuickPasteHotkeyPrefix, SettingsTab,
-    SingleInstanceWakeup, TrayAction, UpdateReleaseInfo,
+    PlatformCapabilities, QuickPasteHotkeyPrefix, SettingsTab, SingleInstanceWakeup,
+    UpdateReleaseInfo,
 };
 use cbx_ocr::{ChildCommandConfigurator, OcrPluginManager, OcrRuntimeRegistry};
 use cbx_platform::{
-    CaptureGate, ClipboardWatchSubscription, GlobalHotkeySlots, HotkeyCaptureSubscription,
-    HotkeyRegistrationIssueCallback, HotkeySubscription, HotkeyTriggerStateMachine, PlatformBundle,
-    SelfWriteSuppressor, TrayController, TriggerOutcome, cleanup_stale_temp_drag_pngs,
-    is_reserved_system_hotkey, parse_hotkey,
+    CaptureGate, ClipboardWatchSubscription, GlobalHotkeySlots, HotkeySubscription,
+    HotkeyTriggerStateMachine, PlatformBundle, SelfWriteSuppressor, TrayController, TriggerOutcome,
+    cleanup_stale_temp_drag_pngs, is_reserved_system_hotkey, parse_hotkey,
 };
 use cbx_platform_shared::{ShutdownFlushHook, ShutdownHookGuard};
 use cbx_shell_fsm::SequentialPasteQueue;
@@ -730,187 +730,6 @@ impl AppRuntime {
     pub fn render_snapshot(&self) -> Arc<RenderSnapshot> {
         self.snapshot.load_full()
     }
-    fn build_hotkey_issue_callback(&self) -> HotkeyRegistrationIssueCallback {
-        let sink = Arc::clone(&self.last_hotkey_issue);
-        let toast_slot = Arc::clone(&self.ui.pending_toast);
-        let ui_tx = self.ui.ui_tx.clone();
-        let wakeup = Arc::clone(&self.ui.ui_wakeup);
-        Arc::new(move |issue| {
-            tracing::warn!(
-                slot = ?issue.slot,
-                shortcut = %issue.shortcut,
-                reason = %issue.reason,
-                "global hotkey registration reported issue"
-            );
-            if let Ok(mut guard) = sink.lock() {
-                *guard = Some(format!("{}: {}", issue.shortcut, issue.reason));
-            }
-            if issue.slot == Some(HotkeyEventKind::TogglePanelPressed) {
-                let msg = crate::t!(
-                    "toast.toggle_hotkey_conflict",
-                    shortcut = issue.shortcut.as_str()
-                )
-                .into_owned();
-                push_toast_to_slot(&toast_slot, &ui_tx, &wakeup, msg);
-            }
-            let _ = ui_tx.send(UiEvent::ConfigUpdated);
-            if let Ok(guard) = wakeup.lock()
-                && let Some(cb) = guard.as_ref()
-            {
-                cb();
-            }
-        })
-    }
-
-    /// Returns the most recent asynchronous global hotkey registration diagnostic (e.g. Wayland
-    /// Portal cancellation or secondary shortcut conflict), if any.
-    pub fn last_hotkey_issue(&self) -> Option<String> {
-        self.last_hotkey_issue
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone())
-    }
-
-    fn register_hotkeys_with_slot(
-        &self,
-        slots: &GlobalHotkeySlots,
-        required_slot: Option<HotkeyEventKind>,
-    ) -> Result<Box<dyn HotkeySubscription>, cbx_model::PlatformError> {
-        if let Ok(mut guard) = self.last_hotkey_issue.lock() {
-            *guard = None;
-        }
-        let sub = self.platform.input.register_global_hotkeys(
-            slots,
-            required_slot,
-            self.build_hotkey_issue_callback(),
-        )?;
-        let wakeup = Arc::clone(&self.ui.ui_wakeup);
-        let _ = sub.set_wakeup_callback(Arc::new(move || {
-            trigger_ui_wakeup(&wakeup);
-        }));
-        Ok(sub)
-    }
-
-    /// Initializes the OS tray icon and global hotkeys **after** GPUI has started its native
-    /// application loop (`Application::run`).
-    ///
-    /// On Wayland sessions backed by `xdg-desktop-portal` (`portal_global_shortcuts == true`),
-    /// initial registration runs asynchronously on a background worker thread so interactive
-    /// portal permission prompts never block cold-start window rendering.
-    pub fn init_desktop_integrations(&self) {
-        let cfg = self.snapshot_config();
-        let slots = GlobalHotkeySlots::from_config(&cfg);
-        let sub: Option<Box<dyn HotkeySubscription>> = if self.async_portal_hotkey_init {
-            if let Ok(mut guard) = self.last_hotkey_issue.lock() {
-                *guard = None;
-            }
-            let input = Arc::clone(&self.platform.input);
-            let issue_cb = self.build_hotkey_issue_callback();
-            let ui_tx = self.ui.ui_tx.clone();
-            let wakeup = Arc::clone(&self.ui.ui_wakeup);
-            let wakeup_on_event = Arc::clone(&self.ui.ui_wakeup);
-            let proxy = WorkerOwnedHotkeySubscription::spawn(
-                move || input.register_global_hotkeys(&slots, None, issue_cb),
-                move || {
-                    let _ = ui_tx.send(UiEvent::ConfigUpdated);
-                    trigger_ui_wakeup(&wakeup);
-                },
-            );
-            let _ = proxy.set_wakeup_callback(Arc::new(move || {
-                trigger_ui_wakeup(&wakeup_on_event);
-            }));
-            Some(Box::new(proxy))
-        } else {
-            match self.register_hotkeys_with_slot(&slots, None) {
-                Ok(sub) => Some(sub),
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "global hotkey registration partially unavailable"
-                    );
-                    None
-                }
-            }
-        };
-        if let Ok(mut guard) = self.hotkey_sub.lock() {
-            *guard = sub;
-        }
-
-        if cfg.portable.show_tray_icon {
-            let _ = self.ensure_tray_created();
-        } else {
-            self.destroy_tray();
-        }
-    }
-
-    /// Starts an interactive global hotkey capture session for Settings when supported by the OS.
-    pub fn start_hotkey_capture(&self) -> Option<Box<dyn HotkeyCaptureSubscription>> {
-        self.platform.input.start_hotkey_capture().ok().flatten()
-    }
-
-    /// Returns `true` when the system tray icon is currently registered and active.
-    pub fn has_tray(&self) -> bool {
-        self.tray.lock().is_ok_and(|g| g.is_some())
-    }
-
-    /// Builds a localized snapshot of OS-native tray menu labels matching current pause,
-    /// one-shot privacy bypass, and active UI locale state.
-    pub fn current_tray_labels(&self) -> NativeTrayLabels {
-        let pause_toggle = if self.is_paused() {
-            crate::t!("tray.resume").into_owned()
-        } else {
-            crate::t!("tray.pause_manual").into_owned()
-        };
-        let ignore_next_copy = if self.is_ignore_next_copy_armed() {
-            crate::t!("tray.ignore_next_copy_armed").into_owned()
-        } else {
-            crate::t!("tray.ignore_next_copy").into_owned()
-        };
-        NativeTrayLabels {
-            show_hide: crate::t!("tray.show_hide").into_owned(),
-            pause_toggle,
-            ignore_next_copy,
-            settings: crate::t!("tray.settings").into_owned(),
-            quit: crate::t!("tray.quit").into_owned(),
-        }
-    }
-
-    /// Synchronizes live OS-native tray menu labels in place when the tray is active.
-    pub fn sync_tray_labels(&self) {
-        let labels = self.current_tray_labels();
-        if let Ok(guard) = self.tray.lock()
-            && let Some(tray) = guard.as_ref()
-        {
-            tray.sync_labels(&labels);
-        }
-    }
-
-    /// Attempts to create and attach the OS tray icon if not already present.
-    pub fn ensure_tray_created(&self) -> bool {
-        if self.has_tray() {
-            return true;
-        }
-        let labels = self.current_tray_labels();
-        match self.platform.desktop.create_tray(&labels) {
-            Ok(svc) => {
-                if let Ok(mut guard) = self.tray.lock() {
-                    *guard = Some(svc);
-                }
-                true
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "system tray initialization failed");
-                false
-            }
-        }
-    }
-
-    /// Explicitly removes and drops the OS tray icon when `show_tray_icon` is disabled or on exit.
-    pub fn destroy_tray(&self) {
-        if let Ok(mut guard) = self.tray.lock() {
-            *guard = None;
-        }
-    }
 
     /// Flushes pending config writes, checkpoints and truncates SQLite WAL files via the
     /// single-writer actor, and drops global OS hotkey and tray registrations before process exit.
@@ -970,11 +789,6 @@ impl AppRuntime {
             }
         }
         events
-    }
-
-    pub fn poll_tray_action(&self) -> Option<TrayAction> {
-        let guard = self.tray.lock().ok()?;
-        guard.as_ref()?.poll_action()
     }
 
     pub fn is_paused(&self) -> bool {
