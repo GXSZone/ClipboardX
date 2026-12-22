@@ -335,6 +335,367 @@ fn adaptive_dock_primary_btn(
     btn.into_any_element()
 }
 
+fn clean_action_right_cluster(
+    item: &ClipItem,
+    layout: &PreviewDockLayout,
+    palette: &ThemePalette,
+    props: &PreviewRenderProps<'_>,
+    callbacks: &PreviewCallbacks,
+) -> AnyElement {
+    let ui_scale = props.ui_scale;
+    let id = item.summary.id;
+    let is_color = item.summary.subtype == SmartSubtype::Color;
+    let is_favorited = item.summary.is_favorite;
+    let is_top_pinned = item.summary.is_top_pinned();
+    let has_alias_or_group = !item.summary.alias.trim().is_empty()
+        || item.summary.group_id.is_some()
+        || !item.summary.tags.is_empty();
+    let is_editable_text =
+        matches!(item.summary.kind, ClipKind::Text | ClipKind::RichText) && !is_color;
+    let ic_btn = spx(
+        ui_scale,
+        if layout.control_height <= 22.0 {
+            11.5
+        } else if layout.control_height <= 24.0 {
+            12.5
+        } else {
+            13.0
+        },
+    );
+
+    let on_fav = Rc::clone(&callbacks.on_toggle_pin);
+    let on_top_pin = Rc::clone(&callbacks.on_toggle_top_pin);
+    let on_pin_screen = Rc::clone(&callbacks.on_pin_to_screen);
+    let on_alias = Rc::clone(&callbacks.on_edit_alias);
+    let on_edit = Rc::clone(&callbacks.on_edit_content);
+    let on_del = Rc::clone(&callbacks.on_delete);
+    let pin_tip = if is_top_pinned {
+        crate::t!("preview.unpin_top").to_string()
+    } else {
+        crate::t!("preview.pin_top").to_string()
+    };
+
+    // Always expose every right-cluster action ([PinScreen][TopPin][Favorite][Group][Edit][Delete])
+    // across all dual-pane widths since dual-pane omits overflow/context popups.
+    let mut right_group = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(spx(ui_scale, layout.right_gap)))
+        .child(adaptive_dock_icon_btn(
+            "preview-act-pin-screen",
+            app_icon(AppIcon::PinScreen, ic_btn, palette.text_muted),
+            layout.control_height,
+            false,
+            None,
+            crate::t!("context_menu.pin_to_screen").to_string(),
+            ui_scale,
+            palette,
+            move |_, _, _| on_pin_screen(id),
+        ))
+        .child(adaptive_dock_icon_btn(
+            "preview-act-top-pin",
+            kit_icon(
+                KitIcon::Pin,
+                ic_btn,
+                if is_top_pinned {
+                    palette.accent_blue_ink
+                } else {
+                    palette.text_muted
+                },
+            ),
+            layout.control_height,
+            false,
+            is_top_pinned.then_some((palette.accent_blue_soft, palette.accent_blue_ink)),
+            pin_tip,
+            ui_scale,
+            palette,
+            move |_, _, cx| on_top_pin(id, is_top_pinned, cx),
+        ))
+        .child(adaptive_dock_icon_btn(
+            "preview-act-favorite",
+            kit_icon(
+                if is_favorited {
+                    KitIcon::StarFill
+                } else {
+                    KitIcon::Star
+                },
+                ic_btn,
+                if is_favorited {
+                    palette.accent_amber
+                } else {
+                    palette.text_muted
+                },
+            ),
+            layout.control_height,
+            false,
+            is_favorited.then_some((palette.accent_amber_soft, palette.accent_amber)),
+            crate::t!("filter.favorites").to_string(),
+            ui_scale,
+            palette,
+            move |_, _, _| on_fav(id),
+        ))
+        .child(adaptive_dock_icon_btn(
+            "preview-act-alias",
+            kit_icon(
+                KitIcon::Folder,
+                ic_btn,
+                if has_alias_or_group {
+                    palette.accent_blue_ink
+                } else {
+                    palette.text_muted
+                },
+            ),
+            layout.control_height,
+            false,
+            has_alias_or_group.then_some((palette.accent_blue_soft, palette.accent_blue_ink)),
+            crate::t!("context_menu.organize_item").to_string(),
+            ui_scale,
+            palette,
+            move |_, win, cx| on_alias(win, cx),
+        ));
+
+    if is_editable_text {
+        right_group = right_group.child(adaptive_dock_icon_btn(
+            "preview-act-edit",
+            app_icon(AppIcon::Edit, ic_btn, palette.text_muted),
+            layout.control_height,
+            false,
+            None,
+            crate::t!("context_menu.edit_content").to_string(),
+            ui_scale,
+            palette,
+            move |_, win, cx| on_edit(win, cx),
+        ));
+    }
+    right_group = right_group.child(adaptive_dock_icon_btn(
+        "preview-act-del",
+        kit_icon(KitIcon::Trash, ic_btn, palette.accent_red_ink),
+        layout.control_height,
+        true,
+        None,
+        crate::t!("context_menu.delete").to_string(),
+        ui_scale,
+        palette,
+        move |_, _, cx| on_del(id, cx),
+    ));
+    right_group.into_any_element()
+}
+
+fn append_selected_snippet_actions<T: ParentElement>(
+    mut left_group: T,
+    layout: &PreviewDockLayout,
+    palette: &ThemePalette,
+    props: &PreviewRenderProps<'_>,
+    callbacks: &PreviewCallbacks,
+) -> T {
+    let ui_scale = props.ui_scale;
+    let ic_sm = spx(ui_scale, 12.0);
+    let ic_btn = spx(
+        ui_scale,
+        if layout.control_height <= 22.0 {
+            11.5
+        } else if layout.control_height <= 24.0 {
+            12.5
+        } else {
+            13.0
+        },
+    );
+
+    let on_copy_snippet = Rc::clone(&callbacks.on_copy_snippet);
+    let Some(snippet) = props.selected_snippet.clone() else {
+        return left_group;
+    };
+    let selected_copied = props.copied_badge == Some("preview-copy-selected");
+    let label = if selected_copied {
+        format!("{} ✓", crate::t!("preview.copied"))
+    } else {
+        crate::t!("preview.copy_selected").to_string()
+    };
+    let cb = Rc::clone(&on_copy_snippet);
+    if matches!(
+        layout.style,
+        DockSecondaryStyle::FullLabels | DockSecondaryStyle::OneSecondaryLabel
+    ) {
+        left_group = left_group.child(action_dock_secondary_btn(
+            "preview-act-copy-selected",
+            Some(app_icon(
+                AppIcon::Copy,
+                ic_sm,
+                if selected_copied {
+                    palette.accent_green_ink
+                } else {
+                    palette.text_secondary
+                },
+            )),
+            &label,
+            false,
+            ui_scale,
+            palette,
+            move |_, _, cx| {
+                cb(
+                    SharedString::from("preview-copy-selected"),
+                    snippet.clone(),
+                    cx,
+                )
+            },
+        ));
+    } else {
+        left_group = left_group.child(adaptive_dock_icon_btn(
+            "preview-act-copy-selected",
+            app_icon(AppIcon::Copy, ic_btn, palette.accent_blue_ink),
+            layout.control_height,
+            false,
+            Some((palette.accent_blue_soft, palette.accent_blue_ink)),
+            label,
+            ui_scale,
+            palette,
+            move |_, _, cx| {
+                cb(
+                    SharedString::from("preview-copy-selected"),
+                    snippet.clone(),
+                    cx,
+                )
+            },
+        ));
+    }
+    left_group
+}
+
+fn append_url_secondary_actions<T: ParentElement>(
+    mut left_group: T,
+    layout: &PreviewDockLayout,
+    palette: &ThemePalette,
+    item: &ClipItem,
+    prep: &PreparedPreview,
+    props: &PreviewRenderProps<'_>,
+    callbacks: &PreviewCallbacks,
+) -> T {
+    let ui_scale = props.ui_scale;
+    let ic_sm = spx(ui_scale, 12.0);
+    let ic_btn = spx(
+        ui_scale,
+        if layout.control_height <= 22.0 {
+            11.5
+        } else if layout.control_height <= 24.0 {
+            12.5
+        } else {
+            13.0
+        },
+    );
+
+    let on_copy_snippet = Rc::clone(&callbacks.on_copy_snippet);
+    let on_open_url = Rc::clone(&callbacks.on_open_url);
+    let clean_url = if prep.url_clean.is_empty() {
+        item.full_text.trim().to_owned()
+    } else {
+        prep.url_clean.clone()
+    };
+    let open_target = clean_url.clone();
+    let open_label = crate::t!("preview.url_open_short").to_string();
+    let clean_copied = props.copied_badge == Some("url-btn-clean");
+    let clean_label = if clean_copied {
+        format!("{} ✓", crate::t!("preview.copied"))
+    } else {
+        crate::t!("preview.url_clean_short").to_string()
+    };
+    let clean_tip = crate::t!("preview.semantic_clean_url").to_string();
+    match layout.style {
+        DockSecondaryStyle::FullLabels => {
+            left_group = left_group
+                .child(action_dock_secondary_btn(
+                    "url-btn-open",
+                    Some(app_icon(AppIcon::External, ic_sm, palette.text_secondary)),
+                    &open_label,
+                    false,
+                    ui_scale,
+                    palette,
+                    move |_, _, _| on_open_url(open_target.clone()),
+                ))
+                .child(action_dock_secondary_btn(
+                    "url-btn-clean",
+                    None,
+                    &clean_label,
+                    false,
+                    ui_scale,
+                    palette,
+                    move |_, _, cx| {
+                        on_copy_snippet(SharedString::from("url-btn-clean"), clean_url.clone(), cx)
+                    },
+                ));
+        }
+        DockSecondaryStyle::OneSecondaryLabel => {
+            left_group = left_group
+                .child(action_dock_secondary_btn(
+                    "url-btn-open",
+                    Some(app_icon(AppIcon::External, ic_sm, palette.text_secondary)),
+                    &open_label,
+                    false,
+                    ui_scale,
+                    palette,
+                    move |_, _, _| on_open_url(open_target.clone()),
+                ))
+                .child(adaptive_dock_icon_btn(
+                    "url-btn-clean",
+                    app_icon(
+                        AppIcon::Link,
+                        ic_btn,
+                        if clean_copied {
+                            palette.accent_green_ink
+                        } else {
+                            palette.text_secondary
+                        },
+                    ),
+                    layout.control_height,
+                    false,
+                    clean_copied.then_some((palette.accent_green_soft, palette.accent_green_ink)),
+                    clean_tip,
+                    ui_scale,
+                    palette,
+                    move |_, _, cx| {
+                        on_copy_snippet(SharedString::from("url-btn-clean"), clean_url.clone(), cx)
+                    },
+                ));
+        }
+        DockSecondaryStyle::CompactIcons | DockSecondaryStyle::UltraCompactIcons => {
+            left_group = left_group
+                .child(adaptive_dock_icon_btn(
+                    "url-btn-open",
+                    app_icon(AppIcon::External, ic_btn, palette.text_secondary),
+                    layout.control_height,
+                    false,
+                    None,
+                    open_label,
+                    ui_scale,
+                    palette,
+                    move |_, _, _| on_open_url(open_target.clone()),
+                ))
+                .child(adaptive_dock_icon_btn(
+                    "url-btn-clean",
+                    app_icon(
+                        AppIcon::Link,
+                        ic_btn,
+                        if clean_copied {
+                            palette.accent_green_ink
+                        } else {
+                            palette.text_secondary
+                        },
+                    ),
+                    layout.control_height,
+                    false,
+                    clean_copied.then_some((palette.accent_green_soft, palette.accent_green_ink)),
+                    clean_tip,
+                    ui_scale,
+                    palette,
+                    move |_, _, cx| {
+                        on_copy_snippet(SharedString::from("url-btn-clean"), clean_url.clone(), cx)
+                    },
+                ));
+        }
+    }
+    left_group
+}
+
 /// Renders the width-budgeted responsive bottom Action Dock (`h=26 r=7`, compacting smoothly to
 /// `24px`/`22px` icon clusters on narrow panes without hiding Group/Edit/Delete or clipping edges).
 pub(super) fn render_clean_action_bar(
@@ -348,11 +709,6 @@ pub(super) fn render_clean_action_bar(
     let zh = is_zh_locale();
 
     let id = item.summary.id;
-    let is_favorited = item.summary.is_favorite;
-    let is_top_pinned = item.summary.is_top_pinned();
-    let has_alias_or_group = !item.summary.alias.trim().is_empty()
-        || item.summary.group_id.is_some()
-        || !item.summary.tags.is_empty();
     let is_image = item.summary.kind == ClipKind::Image;
     let is_files = item.summary.kind == ClipKind::Files;
     let is_color = item.summary.subtype == SmartSubtype::Color;
@@ -383,15 +739,8 @@ pub(super) fn render_clean_action_bar(
     let on_paste = Rc::clone(&callbacks.on_copy);
     let on_paste_plain = Rc::clone(&callbacks.on_copy);
     let on_copy_snippet = Rc::clone(&callbacks.on_copy_snippet);
-    let on_open_url = Rc::clone(&callbacks.on_open_url);
     let on_run_ocr = Rc::clone(&callbacks.on_run_ocr);
-    let on_fav = Rc::clone(&callbacks.on_toggle_pin);
-    let on_top_pin = Rc::clone(&callbacks.on_toggle_top_pin);
-    let on_pin_screen = Rc::clone(&callbacks.on_pin_to_screen);
-    let on_alias = Rc::clone(&callbacks.on_edit_alias);
-    let on_edit = Rc::clone(&callbacks.on_edit_content);
     let on_toggle_clean = Rc::clone(&callbacks.on_toggle_text_clean);
-    let on_del = Rc::clone(&callbacks.on_delete);
 
     let ic_sm = spx(ui_scale, 12.0);
     let ic_btn = spx(
@@ -420,182 +769,13 @@ pub(super) fn render_clean_action_bar(
             move |_, _, _| on_paste(id, false),
         ));
 
-    if let Some(snippet) = props.selected_snippet.clone() {
-        let selected_copied = props.copied_badge == Some("preview-copy-selected");
-        let label = if selected_copied {
-            format!("{} ✓", crate::t!("preview.copied"))
-        } else {
-            crate::t!("preview.copy_selected").to_string()
-        };
-        let cb = Rc::clone(&on_copy_snippet);
-        if matches!(
-            layout.style,
-            DockSecondaryStyle::FullLabels | DockSecondaryStyle::OneSecondaryLabel
-        ) {
-            left_group = left_group.child(action_dock_secondary_btn(
-                "preview-act-copy-selected",
-                Some(app_icon(
-                    AppIcon::Copy,
-                    ic_sm,
-                    if selected_copied {
-                        palette.accent_green_ink
-                    } else {
-                        palette.text_secondary
-                    },
-                )),
-                &label,
-                false,
-                ui_scale,
-                palette,
-                move |_, _, cx| {
-                    cb(
-                        SharedString::from("preview-copy-selected"),
-                        snippet.clone(),
-                        cx,
-                    )
-                },
-            ));
-        } else {
-            left_group = left_group.child(adaptive_dock_icon_btn(
-                "preview-act-copy-selected",
-                app_icon(AppIcon::Copy, ic_btn, palette.accent_blue_ink),
-                layout.control_height,
-                false,
-                Some((palette.accent_blue_soft, palette.accent_blue_ink)),
-                label,
-                ui_scale,
-                palette,
-                move |_, _, cx| {
-                    cb(
-                        SharedString::from("preview-copy-selected"),
-                        snippet.clone(),
-                        cx,
-                    )
-                },
-            ));
-        }
+    if props.selected_snippet.is_some() {
+        left_group =
+            append_selected_snippet_actions(left_group, &layout, palette, props, callbacks);
     } else if is_url {
-        let clean_url = if prep.url_clean.is_empty() {
-            item.full_text.trim().to_owned()
-        } else {
-            prep.url_clean.clone()
-        };
-        let open_target = clean_url.clone();
-        let open_label = crate::t!("preview.url_open_short").to_string();
-        let clean_copied = props.copied_badge == Some("url-btn-clean");
-        let clean_label = if clean_copied {
-            format!("{} ✓", crate::t!("preview.copied"))
-        } else {
-            crate::t!("preview.url_clean_short").to_string()
-        };
-        let clean_tip = crate::t!("preview.semantic_clean_url").to_string();
-        match layout.style {
-            DockSecondaryStyle::FullLabels => {
-                left_group = left_group
-                    .child(action_dock_secondary_btn(
-                        "url-btn-open",
-                        Some(app_icon(AppIcon::External, ic_sm, palette.text_secondary)),
-                        &open_label,
-                        false,
-                        ui_scale,
-                        palette,
-                        move |_, _, _| on_open_url(open_target.clone()),
-                    ))
-                    .child(action_dock_secondary_btn(
-                        "url-btn-clean",
-                        None,
-                        &clean_label,
-                        false,
-                        ui_scale,
-                        palette,
-                        move |_, _, cx| {
-                            on_copy_snippet(
-                                SharedString::from("url-btn-clean"),
-                                clean_url.clone(),
-                                cx,
-                            )
-                        },
-                    ));
-            }
-            DockSecondaryStyle::OneSecondaryLabel => {
-                left_group = left_group
-                    .child(action_dock_secondary_btn(
-                        "url-btn-open",
-                        Some(app_icon(AppIcon::External, ic_sm, palette.text_secondary)),
-                        &open_label,
-                        false,
-                        ui_scale,
-                        palette,
-                        move |_, _, _| on_open_url(open_target.clone()),
-                    ))
-                    .child(adaptive_dock_icon_btn(
-                        "url-btn-clean",
-                        app_icon(
-                            AppIcon::Link,
-                            ic_btn,
-                            if clean_copied {
-                                palette.accent_green_ink
-                            } else {
-                                palette.text_secondary
-                            },
-                        ),
-                        layout.control_height,
-                        false,
-                        clean_copied
-                            .then_some((palette.accent_green_soft, palette.accent_green_ink)),
-                        clean_tip,
-                        ui_scale,
-                        palette,
-                        move |_, _, cx| {
-                            on_copy_snippet(
-                                SharedString::from("url-btn-clean"),
-                                clean_url.clone(),
-                                cx,
-                            )
-                        },
-                    ));
-            }
-            DockSecondaryStyle::CompactIcons | DockSecondaryStyle::UltraCompactIcons => {
-                left_group = left_group
-                    .child(adaptive_dock_icon_btn(
-                        "url-btn-open",
-                        app_icon(AppIcon::External, ic_btn, palette.text_secondary),
-                        layout.control_height,
-                        false,
-                        None,
-                        open_label,
-                        ui_scale,
-                        palette,
-                        move |_, _, _| on_open_url(open_target.clone()),
-                    ))
-                    .child(adaptive_dock_icon_btn(
-                        "url-btn-clean",
-                        app_icon(
-                            AppIcon::Link,
-                            ic_btn,
-                            if clean_copied {
-                                palette.accent_green_ink
-                            } else {
-                                palette.text_secondary
-                            },
-                        ),
-                        layout.control_height,
-                        false,
-                        clean_copied
-                            .then_some((palette.accent_green_soft, palette.accent_green_ink)),
-                        clean_tip,
-                        ui_scale,
-                        palette,
-                        move |_, _, cx| {
-                            on_copy_snippet(
-                                SharedString::from("url-btn-clean"),
-                                clean_url.clone(),
-                                cx,
-                            )
-                        },
-                    ));
-            }
-        }
+        left_group = append_url_secondary_actions(
+            left_group, &layout, palette, item, prep, props, callbacks,
+        );
     } else if is_image {
         if has_ocr {
             let ocr_copied = props.copied_badge == Some("dock-copy-ocr");
@@ -739,116 +919,7 @@ pub(super) fn render_clean_action_bar(
         }
     }
 
-    let pin_tip = if is_top_pinned {
-        crate::t!("preview.unpin_top").to_string()
-    } else {
-        crate::t!("preview.pin_top").to_string()
-    };
-
-    // Always expose every right-cluster action ([PinScreen][TopPin][Favorite][Group][Edit][Delete])
-    // across all dual-pane widths since dual-pane omits overflow/context popups.
-    let mut right_group = div()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .gap(px(spx(ui_scale, layout.right_gap)))
-        .child(adaptive_dock_icon_btn(
-            "preview-act-pin-screen",
-            app_icon(AppIcon::PinScreen, ic_btn, palette.text_muted),
-            layout.control_height,
-            false,
-            None,
-            crate::t!("context_menu.pin_to_screen").to_string(),
-            ui_scale,
-            palette,
-            move |_, _, _| on_pin_screen(id),
-        ))
-        .child(adaptive_dock_icon_btn(
-            "preview-act-top-pin",
-            kit_icon(
-                KitIcon::Pin,
-                ic_btn,
-                if is_top_pinned {
-                    palette.accent_blue_ink
-                } else {
-                    palette.text_muted
-                },
-            ),
-            layout.control_height,
-            false,
-            is_top_pinned.then_some((palette.accent_blue_soft, palette.accent_blue_ink)),
-            pin_tip,
-            ui_scale,
-            palette,
-            move |_, _, cx| on_top_pin(id, is_top_pinned, cx),
-        ))
-        .child(adaptive_dock_icon_btn(
-            "preview-act-favorite",
-            kit_icon(
-                if is_favorited {
-                    KitIcon::StarFill
-                } else {
-                    KitIcon::Star
-                },
-                ic_btn,
-                if is_favorited {
-                    palette.accent_amber
-                } else {
-                    palette.text_muted
-                },
-            ),
-            layout.control_height,
-            false,
-            is_favorited.then_some((palette.accent_amber_soft, palette.accent_amber)),
-            crate::t!("filter.favorites").to_string(),
-            ui_scale,
-            palette,
-            move |_, _, _| on_fav(id),
-        ))
-        .child(adaptive_dock_icon_btn(
-            "preview-act-alias",
-            kit_icon(
-                KitIcon::Folder,
-                ic_btn,
-                if has_alias_or_group {
-                    palette.accent_blue_ink
-                } else {
-                    palette.text_muted
-                },
-            ),
-            layout.control_height,
-            false,
-            has_alias_or_group.then_some((palette.accent_blue_soft, palette.accent_blue_ink)),
-            crate::t!("context_menu.organize_item").to_string(),
-            ui_scale,
-            palette,
-            move |_, win, cx| on_alias(win, cx),
-        ));
-
-    if is_editable_text {
-        right_group = right_group.child(adaptive_dock_icon_btn(
-            "preview-act-edit",
-            app_icon(AppIcon::Edit, ic_btn, palette.text_muted),
-            layout.control_height,
-            false,
-            None,
-            crate::t!("context_menu.edit_content").to_string(),
-            ui_scale,
-            palette,
-            move |_, win, cx| on_edit(win, cx),
-        ));
-    }
-    right_group = right_group.child(adaptive_dock_icon_btn(
-        "preview-act-del",
-        kit_icon(KitIcon::Trash, ic_btn, palette.accent_red_ink),
-        layout.control_height,
-        true,
-        None,
-        crate::t!("context_menu.delete").to_string(),
-        ui_scale,
-        palette,
-        move |_, _, cx| on_del(id, cx),
-    ));
+    let right_group = clean_action_right_cluster(item, &layout, palette, props, callbacks);
 
     div()
         .w_full()
