@@ -567,73 +567,7 @@ impl HoverPreviewPopupView {
                             .into_any_element(),
                     )
                 }
-                SmartSubtype::Jwt => {
-                    let is_zh = current_locale().to_ascii_lowercase().starts_with("zh");
-                    let (badge_text, badge_bg, badge_fg) =
-                        if let Some(decoded) = prep.jwt_parts.as_ref() {
-                            match decoded.is_expired {
-                                Some(true) => (
-                                    format!(
-                                        "{} · {}",
-                                        decoded.alg,
-                                        if is_zh { "已过期" } else { "Expired" }
-                                    ),
-                                    palette.accent_red_soft,
-                                    palette.accent_red,
-                                ),
-                                _ => (
-                                    format!(
-                                        "{} · {}",
-                                        decoded.alg,
-                                        if is_zh { "有效" } else { "Valid" }
-                                    ),
-                                    palette.accent_purple_soft,
-                                    palette.accent_purple,
-                                ),
-                            }
-                        } else {
-                            (
-                                "JWT".to_owned(),
-                                palette.accent_purple_soft,
-                                palette.accent_purple,
-                            )
-                        };
-                    let payload = prep
-                        .jwt_parts
-                        .as_ref()
-                        .map(|p| p.payload.clone())
-                        .unwrap_or_default();
-                    let label = t!("preview.copy_json");
-                    let copy_chip = self.copy_micro_chip(
-                        "hov-copy-jwt",
-                        label.as_ref(),
-                        payload,
-                        copied_key,
-                        palette,
-                        cx,
-                    );
-                    Some(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .bg(badge_bg)
-                                    .text_size(px(9.0))
-                                    .line_height(px(13.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(badge_fg)
-                                    .child(badge_text),
-                            )
-                            .child(copy_chip)
-                            .into_any_element(),
-                    )
-                }
+                SmartSubtype::Jwt => self.render_jwt_header_chip(prep, copied_key, palette, cx),
                 SmartSubtype::Base64 => {
                     let decoded = prep.base64_decoded_full.clone()?;
                     let label = t!("preview.copy_decoded");
@@ -684,6 +618,75 @@ impl HoverPreviewPopupView {
                 SmartSubtype::Timestamp => None,
             },
         }
+    }
+
+    fn render_jwt_header_chip(
+        &self,
+        prep: &PreparedPreview,
+        copied_key: Option<&str>,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        let is_zh = current_locale().to_ascii_lowercase().starts_with("zh");
+        let (badge_text, badge_bg, badge_fg) = if let Some(decoded) = prep.jwt_parts.as_ref() {
+            match decoded.is_expired {
+                Some(true) => (
+                    format!(
+                        "{} · {}",
+                        decoded.alg,
+                        if is_zh { "已过期" } else { "Expired" }
+                    ),
+                    palette.accent_red_soft,
+                    palette.accent_red,
+                ),
+                _ => (
+                    format!("{} · {}", decoded.alg, if is_zh { "有效" } else { "Valid" }),
+                    palette.accent_purple_soft,
+                    palette.accent_purple,
+                ),
+            }
+        } else {
+            (
+                "JWT".to_owned(),
+                palette.accent_purple_soft,
+                palette.accent_purple,
+            )
+        };
+        let payload = prep
+            .jwt_parts
+            .as_ref()
+            .map(|p| p.payload.clone())
+            .unwrap_or_default();
+        let label = t!("preview.copy_json");
+        let copy_chip = self.copy_micro_chip(
+            "hov-copy-jwt",
+            label.as_ref(),
+            payload,
+            copied_key,
+            palette,
+            cx,
+        );
+        Some(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
+                        .bg(badge_bg)
+                        .text_size(px(9.0))
+                        .line_height(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(badge_fg)
+                        .child(badge_text),
+                )
+                .child(copy_chip)
+                .into_any_element(),
+        )
     }
 
     pub(super) fn copy_micro_chip(
