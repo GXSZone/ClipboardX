@@ -443,7 +443,7 @@ fn counterexample_discard_ratchet_flags_new_and_raised_counts_and_allows_reducti
 /// Registered line counts for production files at or above 1300 lines. Each entry may only
 /// shrink as files are split by responsibility; the hard 1500-line axiom remains in hygiene.rs.
 const FILE_SIZE_RATCHET_BASELINE: &[(&str, usize)] = &[
-    ("crates/cbx-app/src/runtime/mod.rs", 1500),
+    ("crates/cbx-app/src/runtime/mod.rs", 1300),
     ("crates/cbx-updater/src/installer.rs", 1497),
     ("crates/cbx-sync/src/engine.rs", 1495),
     ("crates/cbx-app/src/shell/effect_executor.rs", 1491),
