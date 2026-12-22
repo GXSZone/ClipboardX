@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use crate::i18n::is_zh_locale;
-use cbx_model::ClipItem;
+use cbx_model::{ClipItem, ClipItemId};
 use cbx_ui_primitives::{KitIcon, ThemePalette, kit_icon, mono_font_family, spx};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -14,6 +14,7 @@ use gpui_kit::{
 };
 
 use super::{PreparedPreview, PreviewCallbacks, PreviewRenderProps};
+use crate::image_registry::CachedGpuImage;
 
 /// Extracts canonical file path entries from a `ClipKind::Files` clip item (`meta_json["paths"]`
 /// falling back to non-empty lines of `full_text`).
@@ -167,6 +168,35 @@ pub(crate) fn clamp_preview_image_pan(
 
 /// Renders the recessed cool-gray framed image preview canvas subcard (supporting wheel zoom,
 /// centered `1:1` view, and drag-to-pan) alongside the offline OCR subcard.
+/// Precomputed image canvas view state shared by the canvas card and area renderers.
+struct ImageCanvasView<'a> {
+    image_preview: Option<CachedGpuImage>,
+    actual_size: bool,
+    zoom_factor: f32,
+    dims: (u64, u64),
+    pan: (f32, f32),
+    is_panning: bool,
+    ui_scale: f32,
+    palette: &'a ThemePalette,
+    callbacks: &'a PreviewCallbacks,
+}
+
+/// Precomputed OCR subcard state shared by the image preview renderer.
+struct ImageOcrView<'a> {
+    item_id: ClipItemId,
+    ocr_text: &'a str,
+    has_ocr: bool,
+    ocr_copied: bool,
+    ocr_running: bool,
+    ocr_engine_available: bool,
+    native_ocr_tag: &'a str,
+    ui_scale: f32,
+    palette: &'a ThemePalette,
+    callbacks: &'a PreviewCallbacks,
+}
+
+/// Renders the recessed cool-gray framed image preview canvas subcard (supporting wheel zoom,
+/// centered `1:1` view, and drag-to-pan) alongside the offline OCR subcard.
 pub(super) fn render_image_main(
     item: &ClipItem,
     prep: &PreparedPreview,
@@ -174,31 +204,12 @@ pub(super) fn render_image_main(
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
-    let image_preview = props.image_preview.clone();
     let actual_size = props.image_actual_size;
     let zoom_factor = props
         .image_zoom_factor
         .clamp(PREVIEW_IMAGE_ZOOM_MIN, PREVIEW_IMAGE_ZOOM_MAX);
-    let (pan_x, pan_y) = props.image_pan;
-    let is_panning = props.image_panning;
-    let copied_badge = props.copied_badge;
-    let native_ocr_tag = props.native_ocr_tag;
-    let ocr_engine_available = props.ocr_engine_available;
-    let ocr_running = props.ocr_running;
     let ui_scale = props.ui_scale;
     let zh = is_zh_locale();
-    let (w, h) = prep.image_dims;
-    let ocr_cb = Rc::clone(&callbacks.on_run_ocr);
-    let copy_ocr_cb = Rc::clone(&callbacks.on_copy_snippet);
-    let wheel_zoom_cb = Rc::clone(&callbacks.on_wheel_image_zoom);
-    let toggle_scale_cb = Rc::clone(&callbacks.on_toggle_image_scale);
-    let pan_start_cb = Rc::clone(&callbacks.on_image_pan_start);
-    let pan_move_cb = Rc::clone(&callbacks.on_image_pan_move);
-    let pan_end_cb = Rc::clone(&callbacks.on_image_pan_end);
-    let item_id = item.summary.id;
-    let ocr_text = item.summary.ocr_text.trim().to_owned();
-    let has_ocr = !ocr_text.is_empty();
-    let ocr_copied = copied_badge == Some("img-copy-ocr-btn");
     let zoom_pct = (zoom_factor * 100.0).round() as u32;
     let hud_badge = if actual_size {
         if zh {
@@ -211,16 +222,32 @@ pub(super) fn render_image_main(
     } else {
         "Wheel to zoom · Double-click 1:1".to_owned()
     };
+    let ocr_text = item.summary.ocr_text.trim().to_owned();
+    let has_ocr = !ocr_text.is_empty();
+    let ocr_copied = props.copied_badge == Some("img-copy-ocr-btn");
 
-    let engine_caption = if zh {
-        format!("{native_ocr_tag} · 本地引擎")
-    } else {
-        format!("{native_ocr_tag} · Local Engine")
+    let canvas_view = ImageCanvasView {
+        image_preview: props.image_preview.clone(),
+        actual_size,
+        zoom_factor,
+        dims: prep.image_dims,
+        pan: props.image_pan,
+        is_panning: props.image_panning,
+        ui_scale,
+        palette,
+        callbacks,
     };
-    let ocr_ready_pill = if zh {
-        "● 离线 OCR 已识别".to_owned()
-    } else {
-        "● Offline OCR Ready".to_owned()
+    let ocr_view = ImageOcrView {
+        item_id: item.summary.id,
+        ocr_text: &ocr_text,
+        has_ocr,
+        ocr_copied,
+        ocr_running: props.ocr_running,
+        ocr_engine_available: props.ocr_engine_available,
+        native_ocr_tag: props.native_ocr_tag,
+        ui_scale,
+        palette,
+        callbacks,
     };
 
     div()
@@ -230,347 +257,386 @@ pub(super) fn render_image_main(
         .flex()
         .flex_col()
         .gap(px(spx(ui_scale, 10.0)))
+        .child(render_image_canvas_card(&canvas_view, hud_badge))
+        .child(render_image_ocr_subcard(&ocr_view))
+        .into_any_element()
+}
+
+fn render_image_canvas_card(view: &ImageCanvasView<'_>, hud_badge: String) -> AnyElement {
+    let ui_scale = view.ui_scale;
+    let palette = view.palette;
+    div()
+        .flex_1()
+        .min_h(px(spx(ui_scale, 128.0)))
+        .w_full()
+        .min_w_0()
+        .rounded(px(spx(ui_scale, 10.0)))
+        .bg(palette.bg_subcard)
+        .p(px(spx(ui_scale, 8.0)))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(render_image_canvas_well(view))
         .child(
             div()
-                .flex_1()
-                .min_h(px(spx(ui_scale, 128.0)))
+                .absolute()
+                .right(px(spx(ui_scale, 7.0)))
+                .bottom(px(spx(ui_scale, 6.0)))
+                .px(px(spx(ui_scale, 7.0)))
+                .py(px(spx(ui_scale, 2.0)))
+                .rounded(px(999.0))
+                .bg(palette.bg_subcard.opacity(0.86))
+                .text_size(px(spx(ui_scale, 9.5)))
+                .line_height(px(spx(ui_scale, 13.0)))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if view.actual_size {
+                    palette.accent_blue
+                } else {
+                    palette.text_muted
+                })
+                .child(hud_badge),
+        )
+        .into_any_element()
+}
+
+fn render_image_canvas_well(view: &ImageCanvasView<'_>) -> AnyElement {
+    let ui_scale = view.ui_scale;
+    let palette = view.palette;
+    let wheel_zoom_cb = Rc::clone(&view.callbacks.on_wheel_image_zoom);
+    div()
+        .id("preview-img-canvas-well")
+        .relative()
+        .flex_1()
+        .w_full()
+        .min_w_0()
+        .min_h_0()
+        .rounded(px(spx(ui_scale, 8.0)))
+        .bg(palette.bg_surface)
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .on_scroll(move |ev: &ScrollEvent, _, cx| {
+            let dy = match ev.delta {
+                ScrollDelta::Lines(p) => p.y,
+                ScrollDelta::Pixels(p) => f32::from(p.y) / 36.0,
+            };
+            if dy.abs() >= 0.01 {
+                cx.stop_propagation();
+                let step = if dy > 0.0 { 1.0 } else { -1.0 };
+                wheel_zoom_cb(step, cx);
+            }
+        })
+        .child(render_image_canvas_area(view))
+        .into_any_element()
+}
+
+fn render_image_canvas_area(view: &ImageCanvasView<'_>) -> AnyElement {
+    let ui_scale = view.ui_scale;
+    let palette = view.palette;
+    let actual_size = view.actual_size;
+    let zoom_factor = view.zoom_factor;
+    let (w, h) = view.dims;
+    let (pan_x, pan_y) = view.pan;
+    let is_panning = view.is_panning;
+    let Some(decoded) = view.image_preview.clone() else {
+        return div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .font_family(mono_font_family())
+            .text_size(px(spx(ui_scale, 11.0)))
+            .text_color(palette.text_muted)
+            .child(crate::t!("preview.image_loading").to_string())
+            .into_any_element();
+    };
+    let mut image_el = img(decoded.into_image_source()).rounded(px(spx(ui_scale, 6.0)));
+    if !actual_size {
+        image_el = image_el
+            .min_w_0()
+            .min_h_0()
+            .size_full()
+            .object_fit(ObjectFit::Contain);
+        if let Some((cap_w, cap_h)) = image_fit_logical_cap(w, h) {
+            image_el = image_el.max_w(px(cap_w)).max_h(px(cap_h));
+        }
+        let dbl_cb = Rc::clone(&view.callbacks.on_toggle_image_scale);
+        div()
+            .id("preview-img-fit-box")
+            .debug_selector(|| "preview-img-fit-box".to_owned())
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .p(px(spx(ui_scale, 6.0)))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
+                if ev.click_count >= 2 {
+                    cx.stop_propagation();
+                    dbl_cb(cx);
+                }
+            })
+            .child(image_el)
+            .into_any_element()
+    } else if w > 0 && h > 0 {
+        let img_w = (w as f32 * zoom_factor).round().max(16.0);
+        let img_h = (h as f32 * zoom_factor).round().max(16.0);
+        image_el = image_el.size_full();
+        let dbl_cb = Rc::clone(&view.callbacks.on_toggle_image_scale);
+        let pan_start_cb = Rc::clone(&view.callbacks.on_image_pan_start);
+        let pan_move_cb = Rc::clone(&view.callbacks.on_image_pan_move);
+        let pan_end_cb = Rc::clone(&view.callbacks.on_image_pan_end);
+        let pan_end_move = Rc::clone(&pan_end_cb);
+        div()
+            .id("preview-img-actual-scroll")
+            .debug_selector(|| "preview-img-actual-scroll".to_owned())
+            .cursor(if is_panning {
+                CursorStyle::ClosedHand
+            } else {
+                CursorStyle::OpenHand
+            })
+            .relative()
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                if ev.click_count >= 2 {
+                    dbl_cb(cx);
+                } else {
+                    pan_start_cb(ev.position, cx);
+                }
+            })
+            .on_mouse_move(move |ev: &MouseMoveEvent, _, cx| {
+                if is_panning {
+                    cx.stop_propagation();
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        pan_move_cb(ev.position, cx);
+                    } else {
+                        pan_end_move(cx);
+                    }
+                }
+            })
+            .on_mouse_up(MouseButton::Left, move |_: &MouseUpEvent, _, cx| {
+                if is_panning {
+                    cx.stop_propagation();
+                    pan_end_cb(cx);
+                }
+            })
+            .child(
+                div()
+                    .debug_selector(|| "preview-img-actual-node".to_owned())
+                    .relative()
+                    .left(px(pan_x))
+                    .top(px(pan_y))
+                    .w(px(img_w))
+                    .h(px(img_h))
+                    .flex_shrink_0()
+                    .child(image_el),
+            )
+            .into_any_element()
+    } else {
+        image_el = image_el
+            .min_w_0()
+            .min_h_0()
+            .size_full()
+            .object_fit(ObjectFit::Contain);
+        div()
+            .id("preview-img-actual-scroll")
+            .debug_selector(|| "preview-img-actual-scroll".to_owned())
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(image_el)
+            .into_any_element()
+    }
+}
+
+fn render_image_ocr_subcard(view: &ImageOcrView<'_>) -> AnyElement {
+    let ui_scale = view.ui_scale;
+    let palette = view.palette;
+    let zh = is_zh_locale();
+    let has_ocr = view.has_ocr;
+    let ocr_running = view.ocr_running;
+    let ocr_engine_available = view.ocr_engine_available;
+    let ocr_copied = view.ocr_copied;
+    let item_id = view.item_id;
+    let ocr_text = view.ocr_text;
+    let ocr_cb = Rc::clone(&view.callbacks.on_run_ocr);
+    let copy_ocr_cb = Rc::clone(&view.callbacks.on_copy_snippet);
+    let engine_caption = if zh {
+        format!("{} · 本地引擎", view.native_ocr_tag)
+    } else {
+        format!("{} · Local Engine", view.native_ocr_tag)
+    };
+    let ocr_ready_pill = if zh {
+        "● 离线 OCR 已识别".to_owned()
+    } else {
+        "● Offline OCR Ready".to_owned()
+    };
+
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .max_h(px(spx(ui_scale, 88.0)))
+        .rounded(px(spx(ui_scale, 10.0)))
+        .bg(palette.bg_subcard)
+        .pt(px(spx(ui_scale, 9.0)))
+        .px(px(spx(ui_scale, 12.0)))
+        .pb(px(spx(ui_scale, 10.0)))
+        .flex()
+        .flex_col()
+        .gap(px(spx(ui_scale, 5.0)))
+        .overflow_hidden()
+        .child(
+            div()
                 .w_full()
-                .min_w_0()
-                .rounded(px(spx(ui_scale, 10.0)))
-                .bg(palette.bg_subcard)
-                .p(px(spx(ui_scale, 8.0)))
                 .flex()
-                .flex_col()
-                .overflow_hidden()
-                .child(
+                .items_center()
+                .justify_between()
+                .gap(px(spx(ui_scale, 6.0)))
+                .child(if has_ocr {
                     div()
-                        .id("preview-img-canvas-well")
-                        .relative()
-                        .flex_1()
-                        .w_full()
-                        .min_w_0()
-                        .min_h_0()
-                        .rounded(px(spx(ui_scale, 8.0)))
-                        .bg(palette.bg_surface)
-                        .overflow_hidden()
+                        .px(px(spx(ui_scale, 7.0)))
+                        .py(px(spx(ui_scale, 2.0)))
+                        .rounded(px(spx(ui_scale, 5.0)))
+                        .bg(palette.accent_green_soft)
+                        .text_size(px(spx(ui_scale, 9.5)))
+                        .line_height(px(spx(ui_scale, 13.0)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.accent_green_ink)
+                        .child(ocr_ready_pill)
+                        .into_any_element()
+                } else if ocr_running {
+                    div()
+                        .id("img-ocr-running-chip")
+                        .px(px(spx(ui_scale, 7.0)))
+                        .py(px(spx(ui_scale, 2.0)))
+                        .rounded(px(spx(ui_scale, 5.0)))
+                        .bg(palette.accent_purple_soft)
+                        .text_size(px(spx(ui_scale, 9.5)))
+                        .line_height(px(spx(ui_scale, 13.0)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.accent_purple)
+                        .child(crate::t!("preview.ocr_running").to_string())
+                        .into_any_element()
+                } else if !ocr_engine_available {
+                    div()
+                        .id("img-ocr-unavailable-chip")
+                        .px(px(spx(ui_scale, 7.0)))
+                        .py(px(spx(ui_scale, 2.0)))
+                        .rounded(px(spx(ui_scale, 5.0)))
+                        .bg(palette.accent_amber_soft)
+                        .text_size(px(spx(ui_scale, 9.5)))
+                        .line_height(px(spx(ui_scale, 13.0)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.accent_amber_ink)
+                        .child(crate::t!("preview.ocr_unavailable_badge").to_string())
+                        .into_any_element()
+                } else {
+                    div()
+                        .id("img-run-ocr-btn")
+                        .cursor_pointer()
+                        .px(px(spx(ui_scale, 8.0)))
+                        .py(px(spx(ui_scale, 2.0)))
+                        .rounded(px(spx(ui_scale, 5.0)))
+                        .bg(palette.bg_control_secondary)
+                        .hover(|s| s.opacity(0.86))
                         .flex()
-                        .flex_col()
-                        .on_scroll(move |ev: &ScrollEvent, _, cx| {
-                            let dy = match ev.delta {
-                                ScrollDelta::Lines(p) => p.y,
-                                ScrollDelta::Pixels(p) => f32::from(p.y) / 36.0,
-                            };
-                            if dy.abs() >= 0.01 {
-                                cx.stop_propagation();
-                                let step = if dy > 0.0 { 1.0 } else { -1.0 };
-                                wheel_zoom_cb(step, cx);
-                            }
-                        })
-                        .child(if let Some(decoded) = image_preview {
-                            let mut image_el =
-                                img(decoded.into_image_source()).rounded(px(spx(ui_scale, 6.0)));
-                            if !actual_size {
-                                image_el = image_el
-                                    .min_w_0()
-                                    .min_h_0()
-                                    .size_full()
-                                    .object_fit(ObjectFit::Contain);
-                                if let Some((cap_w, cap_h)) = image_fit_logical_cap(w, h) {
-                                    image_el = image_el.max_w(px(cap_w)).max_h(px(cap_h));
-                                }
-                                let dbl_cb = Rc::clone(&toggle_scale_cb);
-                                div()
-                                    .id("preview-img-fit-box")
-                                    .debug_selector(|| "preview-img-fit-box".to_owned())
-                                    .flex_1()
-                                    .w_full()
-                                    .min_w_0()
-                                    .min_h_0()
-                                    .p(px(spx(ui_scale, 6.0)))
-                                    .overflow_hidden()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        move |ev: &MouseDownEvent, _, cx| {
-                                            if ev.click_count >= 2 {
-                                                cx.stop_propagation();
-                                                dbl_cb(cx);
-                                            }
-                                        },
-                                    )
-                                    .child(image_el)
-                                    .into_any_element()
-                            } else if w > 0 && h > 0 {
-                                let img_w = (w as f32 * zoom_factor).round().max(16.0);
-                                let img_h = (h as f32 * zoom_factor).round().max(16.0);
-                                image_el = image_el.size_full();
-                                let dbl_cb = Rc::clone(&toggle_scale_cb);
-                                let pan_end_move = Rc::clone(&pan_end_cb);
-                                div()
-                                    .id("preview-img-actual-scroll")
-                                    .debug_selector(|| "preview-img-actual-scroll".to_owned())
-                                    .cursor(if is_panning {
-                                        CursorStyle::ClosedHand
-                                    } else {
-                                        CursorStyle::OpenHand
-                                    })
-                                    .relative()
-                                    .flex_1()
-                                    .w_full()
-                                    .min_w_0()
-                                    .min_h_0()
-                                    .overflow_hidden()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        move |ev: &MouseDownEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            if ev.click_count >= 2 {
-                                                dbl_cb(cx);
-                                            } else {
-                                                pan_start_cb(ev.position, cx);
-                                            }
-                                        },
-                                    )
-                                    .on_mouse_move(move |ev: &MouseMoveEvent, _, cx| {
-                                        if is_panning {
-                                            cx.stop_propagation();
-                                            if ev.pressed_button == Some(MouseButton::Left) {
-                                                pan_move_cb(ev.position, cx);
-                                            } else {
-                                                pan_end_move(cx);
-                                            }
-                                        }
-                                    })
-                                    .on_mouse_up(
-                                        MouseButton::Left,
-                                        move |_: &MouseUpEvent, _, cx| {
-                                            if is_panning {
-                                                cx.stop_propagation();
-                                                pan_end_cb(cx);
-                                            }
-                                        },
-                                    )
-                                    .child(
-                                        div()
-                                            .debug_selector(|| "preview-img-actual-node".to_owned())
-                                            .relative()
-                                            .left(px(pan_x))
-                                            .top(px(pan_y))
-                                            .w(px(img_w))
-                                            .h(px(img_h))
-                                            .flex_shrink_0()
-                                            .child(image_el),
-                                    )
-                                    .into_any_element()
-                            } else {
-                                image_el = image_el
-                                    .min_w_0()
-                                    .min_h_0()
-                                    .size_full()
-                                    .object_fit(ObjectFit::Contain);
-                                div()
-                                    .id("preview-img-actual-scroll")
-                                    .debug_selector(|| "preview-img-actual-scroll".to_owned())
-                                    .flex_1()
-                                    .w_full()
-                                    .min_w_0()
-                                    .min_h_0()
-                                    .overflow_hidden()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(image_el)
-                                    .into_any_element()
-                            }
-                        } else {
-                            div()
-                                .flex_1()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .font_family(mono_font_family())
-                                .text_size(px(spx(ui_scale, 11.0)))
-                                .text_color(palette.text_muted)
-                                .child(crate::t!("preview.image_loading").to_string())
-                                .into_any_element()
+                        .items_center()
+                        .gap(px(spx(ui_scale, 4.0)))
+                        .text_size(px(spx(ui_scale, 9.5)))
+                        .line_height(px(spx(ui_scale, 13.0)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_secondary)
+                        .on_click(move |_, _, _| ocr_cb(item_id))
+                        .child(kit_icon(
+                            KitIcon::ScanText,
+                            spx(ui_scale, 10.5),
+                            palette.text_secondary,
+                        ))
+                        .child(crate::t!("preview.ocr_run").to_string())
+                        .into_any_element()
+                })
+                .child(if has_ocr {
+                    let text_for_copy = ocr_text.to_owned();
+                    div()
+                        .id("img-copy-ocr-btn")
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(spx(ui_scale, 6.0)))
+                        .on_click(move |_, _, cx| {
+                            copy_ocr_cb(
+                                SharedString::from("img-copy-ocr-btn"),
+                                text_for_copy.clone(),
+                                cx,
+                            )
                         })
                         .child(
                             div()
-                                .absolute()
-                                .right(px(spx(ui_scale, 7.0)))
-                                .bottom(px(spx(ui_scale, 6.0)))
-                                .px(px(spx(ui_scale, 7.0)))
-                                .py(px(spx(ui_scale, 2.0)))
-                                .rounded(px(999.0))
-                                .bg(palette.bg_subcard.opacity(0.86))
                                 .text_size(px(spx(ui_scale, 9.5)))
                                 .line_height(px(spx(ui_scale, 13.0)))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if actual_size {
-                                    palette.accent_blue
+                                .text_color(if ocr_copied {
+                                    palette.accent_green_ink
                                 } else {
-                                    palette.text_muted
+                                    palette.text_placeholder
                                 })
-                                .child(hud_badge),
-                        ),
-                ),
+                                .child(if ocr_copied {
+                                    format!("{} ✓", crate::t!("preview.copied"))
+                                } else {
+                                    engine_caption
+                                }),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .text_size(px(spx(ui_scale, 9.5)))
+                        .line_height(px(spx(ui_scale, 13.0)))
+                        .text_color(palette.text_placeholder)
+                        .child(engine_caption)
+                        .into_any_element()
+                }),
         )
         .child(
             div()
+                .id("img-ocr-text-scroll")
                 .w_full()
-                .flex_shrink_0()
-                .max_h(px(spx(ui_scale, 88.0)))
-                .rounded(px(spx(ui_scale, 10.0)))
-                .bg(palette.bg_subcard)
-                .pt(px(spx(ui_scale, 9.0)))
-                .px(px(spx(ui_scale, 12.0)))
-                .pb(px(spx(ui_scale, 10.0)))
-                .flex()
-                .flex_col()
-                .gap(px(spx(ui_scale, 5.0)))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(spx(ui_scale, 6.0)))
-                        .child(if has_ocr {
-                            div()
-                                .px(px(spx(ui_scale, 7.0)))
-                                .py(px(spx(ui_scale, 2.0)))
-                                .rounded(px(spx(ui_scale, 5.0)))
-                                .bg(palette.accent_green_soft)
-                                .text_size(px(spx(ui_scale, 9.5)))
-                                .line_height(px(spx(ui_scale, 13.0)))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.accent_green_ink)
-                                .child(ocr_ready_pill)
-                                .into_any_element()
-                        } else if ocr_running {
-                            div()
-                                .id("img-ocr-running-chip")
-                                .px(px(spx(ui_scale, 7.0)))
-                                .py(px(spx(ui_scale, 2.0)))
-                                .rounded(px(spx(ui_scale, 5.0)))
-                                .bg(palette.accent_purple_soft)
-                                .text_size(px(spx(ui_scale, 9.5)))
-                                .line_height(px(spx(ui_scale, 13.0)))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.accent_purple)
-                                .child(crate::t!("preview.ocr_running").to_string())
-                                .into_any_element()
-                        } else if !ocr_engine_available {
-                            div()
-                                .id("img-ocr-unavailable-chip")
-                                .px(px(spx(ui_scale, 7.0)))
-                                .py(px(spx(ui_scale, 2.0)))
-                                .rounded(px(spx(ui_scale, 5.0)))
-                                .bg(palette.accent_amber_soft)
-                                .text_size(px(spx(ui_scale, 9.5)))
-                                .line_height(px(spx(ui_scale, 13.0)))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.accent_amber_ink)
-                                .child(crate::t!("preview.ocr_unavailable_badge").to_string())
-                                .into_any_element()
-                        } else {
-                            div()
-                                .id("img-run-ocr-btn")
-                                .cursor_pointer()
-                                .px(px(spx(ui_scale, 8.0)))
-                                .py(px(spx(ui_scale, 2.0)))
-                                .rounded(px(spx(ui_scale, 5.0)))
-                                .bg(palette.bg_control_secondary)
-                                .hover(|s| s.opacity(0.86))
-                                .flex()
-                                .items_center()
-                                .gap(px(spx(ui_scale, 4.0)))
-                                .text_size(px(spx(ui_scale, 9.5)))
-                                .line_height(px(spx(ui_scale, 13.0)))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.text_secondary)
-                                .on_click(move |_, _, _| ocr_cb(item_id))
-                                .child(kit_icon(
-                                    KitIcon::ScanText,
-                                    spx(ui_scale, 10.5),
-                                    palette.text_secondary,
-                                ))
-                                .child(crate::t!("preview.ocr_run").to_string())
-                                .into_any_element()
-                        })
-                        .child(if has_ocr {
-                            let text_for_copy = ocr_text.clone();
-                            div()
-                                .id("img-copy-ocr-btn")
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap(px(spx(ui_scale, 6.0)))
-                                .on_click(move |_, _, cx| {
-                                    copy_ocr_cb(
-                                        SharedString::from("img-copy-ocr-btn"),
-                                        text_for_copy.clone(),
-                                        cx,
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .text_size(px(spx(ui_scale, 9.5)))
-                                        .line_height(px(spx(ui_scale, 13.0)))
-                                        .text_color(if ocr_copied {
-                                            palette.accent_green_ink
-                                        } else {
-                                            palette.text_placeholder
-                                        })
-                                        .child(if ocr_copied {
-                                            format!("{} ✓", crate::t!("preview.copied"))
-                                        } else {
-                                            engine_caption
-                                        }),
-                                )
-                                .into_any_element()
-                        } else {
-                            div()
-                                .text_size(px(spx(ui_scale, 9.5)))
-                                .line_height(px(spx(ui_scale, 13.0)))
-                                .text_color(palette.text_placeholder)
-                                .child(engine_caption)
-                                .into_any_element()
-                        }),
-                )
-                .child(
-                    div()
-                        .id("img-ocr-text-scroll")
-                        .w_full()
-                        .max_h(px(spx(ui_scale, 48.0)))
-                        .overflow_y_scroll()
-                        .text_size(px(spx(ui_scale, 11.0)))
-                        .line_height(px(spx(ui_scale, 16.0)))
-                        .text_color(if has_ocr {
-                            palette.text_secondary
-                        } else if ocr_running {
-                            palette.accent_purple
-                        } else if !ocr_engine_available {
-                            palette.accent_amber_ink
-                        } else {
-                            palette.text_muted
-                        })
-                        .child(if has_ocr {
-                            ocr_text
-                        } else if ocr_running {
-                            crate::t!("preview.ocr_running").to_string()
-                        } else if !ocr_engine_available {
-                            crate::t!("preview.ocr_unavailable").to_string()
-                        } else {
-                            crate::t!("preview.ocr_empty").to_string()
-                        }),
-                ),
+                .max_h(px(spx(ui_scale, 48.0)))
+                .overflow_y_scroll()
+                .text_size(px(spx(ui_scale, 11.0)))
+                .line_height(px(spx(ui_scale, 16.0)))
+                .text_color(if has_ocr {
+                    palette.text_secondary
+                } else if ocr_running {
+                    palette.accent_purple
+                } else if !ocr_engine_available {
+                    palette.accent_amber_ink
+                } else {
+                    palette.text_muted
+                })
+                .child(if has_ocr {
+                    ocr_text.to_owned()
+                } else if ocr_running {
+                    crate::t!("preview.ocr_running").to_string()
+                } else if !ocr_engine_available {
+                    crate::t!("preview.ocr_unavailable").to_string()
+                } else {
+                    crate::t!("preview.ocr_empty").to_string()
+                }),
         )
         .into_any_element()
 }
