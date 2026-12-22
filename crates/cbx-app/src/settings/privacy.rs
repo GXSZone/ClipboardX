@@ -112,15 +112,13 @@ impl SettingsView {
         );
     }
 
-    /// Renders the Privacy & Filter settings page.
-    pub(super) fn render_privacy_filter(
+    fn render_privacy_switch_rows(
         &self,
         cfg: &AppConfig,
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
+    ) -> (AnyElement, AnyElement, AnyElement) {
         let s = cfg.ui_scale_factor();
-        let bold = ui_weight_bold();
 
         let capture_state = self.cached_capabilities.capture_protection_state();
         let supports_capture = capture_state.is_supported();
@@ -249,13 +247,24 @@ impl SettingsView {
             8.0,
             s,
         );
+        (sw_row_1, sw_row_2, sw_row_3)
+    }
+
+    fn render_otp_expire_card(
+        &self,
+        cfg: &AppConfig,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let s = cfg.ui_scale_factor();
+        let bold = ui_weight_bold();
 
         let otp_spec = SegmentedTrackSpec {
             pill_pad_y: 3.5,
             pill_pad_x: 7.0,
             ..SegmentedTrackSpec::settings_compact(s)
         };
-        let otp_card = bento_horizontal_card(
+        bento_horizontal_card(
             &crate::t!("settings.vault_privacy.otp_expire_title"),
             None,
             Some(&crate::t!("settings.vault_privacy.otp_expire_sub")),
@@ -277,7 +286,17 @@ impl SettingsView {
             11.0,
             s,
             palette,
-        );
+        )
+    }
+
+    fn render_ignore_regex_section(
+        &self,
+        cfg: &AppConfig,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> (AnyElement, AnyElement) {
+        let s = cfg.ui_scale_factor();
+        let bold = ui_weight_bold();
 
         let add_regex_pill = sec_pill_btn(
             "regex-toggle-add-btn",
@@ -365,6 +384,17 @@ impl SettingsView {
             )
         })
         .into_any_element();
+        (add_regex_pill, regex_card)
+    }
+
+    fn render_ignored_titles_section(
+        &self,
+        cfg: &AppConfig,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> (AnyElement, AnyElement) {
+        let s = cfg.ui_scale_factor();
+        let bold = ui_weight_bold();
 
         let add_title_pill = sec_pill_btn(
             "title-toggle-add-btn",
@@ -442,6 +472,26 @@ impl SettingsView {
             )
         })
         .into_any_element();
+        (add_title_pill, title_card)
+    }
+
+    /// Renders the Privacy & Filter settings page.
+    pub(super) fn render_privacy_filter(
+        &self,
+        cfg: &AppConfig,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let s = cfg.ui_scale_factor();
+        let bold = ui_weight_bold();
+
+        let (sw_row_1, sw_row_2, sw_row_3) = self.render_privacy_switch_rows(cfg, palette, cx);
+
+        let otp_card = self.render_otp_expire_card(cfg, palette, cx);
+
+        let (add_regex_pill, regex_card) = self.render_ignore_regex_section(cfg, palette, cx);
+
+        let (add_title_pill, title_card) = self.render_ignored_titles_section(cfg, palette, cx);
 
         let rt_preset = Rc::clone(&self.runtime);
         let blacklist_actions = div()
