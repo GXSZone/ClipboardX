@@ -541,79 +541,22 @@ fn headless_lan_drop_modal_lifecycle_http_ingest_and_immediate_port_release(
     runtime.engine.shutdown();
 }
 
-#[gpui_kit::test]
-fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plaintext(
-    cx: &mut TestAppContext,
+struct E2eeCredentialFixture<'a> {
+    webdav_app_pw: &'a str,
+    e2ee_master_pw: &'a str,
+    secret_clip_plain: &'a str,
+}
+
+fn configure_e2ee_webdav_form_and_guards(
+    vcx_a: &mut VisualTestContext,
+    settings_a: &gpui_kit::Entity<crate::settings::SettingsView>,
+    runtime_a: &Rc<AppRuntime>,
+    dav_endpoint: &str,
+    webdav_app_pw: &str,
+    e2ee_master_pw: &str,
 ) {
-    let _serial_guard = crate::headless_ui_tests::acquire_headless_ui_test_lock();
-    let Some(dav) = LoopbackWebDavStub::spawn() else {
-        return;
-    };
-    let dir_a = IsolatedSyncTestDir::new("webdav_device_a");
-    let dir_b = IsolatedSyncTestDir::new("webdav_device_b");
-    let Some(runtime_a) = build_isolated_runtime(&dir_a) else {
-        return;
-    };
-    let Some(runtime_b) = build_isolated_runtime(&dir_b) else {
-        return;
-    };
-
-    let secret_clip_plain = "Confidential-CrossDevice-Clip-Payload-2026";
-    let webdav_app_pw = "WebDavAppSecret!84920";
-    let e2ee_master_pw = "ClientSideE2eeMaster!9931";
-
-    seed_text_clip(&runtime_a, secret_clip_plain, "VSCode", 1_700_000_600_000);
-    if let Some(first_clip) = runtime_a.render_snapshot().clips.first() {
-        let _ = runtime_a.engine.add_item_tag(first_clip.id, "#synced");
-    }
-
-    cx.update(gpui_kit::init);
-    let ws_a_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
-        Rc::new(RefCell::new(None));
-    let ws_a_cap = Rc::clone(&ws_a_slot);
-    let rt_a = Rc::clone(&runtime_a);
-    let handle_a = cx.open_window(size(px(860.0), px(1160.0)), move |window, cx| {
-        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt_a, window, cx));
-        *ws_a_cap.borrow_mut() = Some(view.clone());
-        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
-    });
-    let Some(workspace_a) = ws_a_slot.borrow_mut().take() else {
-        return;
-    };
-
-    let mut vcx_a = VisualTestContext::from_window(handle_a.into(), cx);
-    vcx_a.update(|window, cx| {
-        workspace_a.update(cx, |ws, cx| {
-            ws.open_settings(Some(SettingsTab::StorageBackup), window, cx)
-        });
-        let _ = window.draw(cx);
-    });
-    vcx_a.run_until_parked();
-
-    for sel in [
-        "settings-e2ee-webdav-sync-card",
-        "sync-enable-toggle",
-        "sync-save-creds-btn",
-        "sync-test-conn-btn",
-        "sync-run-now-btn",
-    ] {
-        assert!(
-            vcx_a.debug_bounds(sel).is_some(),
-            "expected E2EE WebDAV sync UI control `{sel}` in Storage & Backup settings"
-        );
-    }
-
-    // 1. Toggle sync switch on, verify validation guards on empty endpoint / short passphrase,
-    //    then populate valid endpoint, credentials, and E2EE master passphrase.
-    click_selector(&mut vcx_a, "sync-enable-toggle");
-    assert!(runtime_a.snapshot_config().local.webdav_sync_enabled);
-
-    let Some(settings_a) = vcx_a.read(|cx| workspace_a.read(cx).test_settings()) else {
-        return;
-    };
-
     // Counterexample guard 1: empty endpoint rejected immediately before spawning network work.
-    click_selector(&mut vcx_a, "sync-run-now-btn");
+    click_selector(vcx_a, "sync-run-now-btn");
     assert!(
         vcx_a
             .read(|cx| settings_a.read(cx).test_sync_status())
@@ -626,7 +569,7 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
         settings_a.update(cx, |s, cx| {
             s.test_set_sync_form_inputs(
                 (
-                    &dav.endpoint_url,
+                    dav_endpoint,
                     "alice",
                     "ClipboardX-E2EE-Test",
                     webdav_app_pw,
@@ -639,7 +582,7 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
         let _ = window.draw(cx);
     });
     vcx_a.run_until_parked();
-    click_selector(&mut vcx_a, "sync-run-now-btn");
+    click_selector(vcx_a, "sync-run-now-btn");
     assert!(
         vcx_a
             .read(|cx| settings_a.read(cx).test_sync_status())
@@ -650,7 +593,7 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
         settings_a.update(cx, |s, cx| {
             s.test_set_sync_form_inputs(
                 (
-                    &dav.endpoint_url,
+                    dav_endpoint,
                     "alice",
                     "ClipboardX-E2EE-Test",
                     webdav_app_pw,
@@ -677,10 +620,22 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
         let _ = window.draw(cx);
     });
     vcx_a.run_until_parked();
+}
 
+fn verify_e2ee_credentials_save_test_and_push(
+    vcx_a: &mut VisualTestContext,
+    settings_a: &gpui_kit::Entity<crate::settings::SettingsView>,
+    runtime_a: &Rc<AppRuntime>,
+    dir_a: &IsolatedSyncTestDir,
+    dav: &LoopbackWebDavStub,
+    credentials: &E2eeCredentialFixture<'_>,
+) {
+    let webdav_app_pw = credentials.webdav_app_pw;
+    let e2ee_master_pw = credentials.e2ee_master_pw;
+    let secret_clip_plain = credentials.secret_clip_plain;
     // 2. Click `[Save Sync Credentials]` -> config.toml must NEVER contain passwords or E2EE passphrases!
-    click_selector(&mut vcx_a, "sync-save-creds-btn");
-    redraw(&mut vcx_a);
+    click_selector(vcx_a, "sync-save-creds-btn");
+    redraw(vcx_a);
     runtime_a.flush_pending_config();
 
     assert!(!vcx_a.read(|cx| settings_a.read(cx).test_is_sync_in_progress()));
@@ -740,8 +695,8 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
         let _ = window.draw(cx);
     });
     vcx_a.run_until_parked();
-    click_selector(&mut vcx_a, "sync-test-conn-btn");
-    redraw(&mut vcx_a);
+    click_selector(vcx_a, "sync-test-conn-btn");
+    redraw(vcx_a);
     let test_status = vcx_a.read(|cx| settings_a.read(cx).test_sync_status());
     assert!(
         test_status.as_ref().is_some_and(|(_, is_err)| !*is_err),
@@ -776,8 +731,8 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
         let _ = window.draw(cx);
     });
     vcx_a.run_until_parked();
-    click_selector(&mut vcx_a, "sync-run-now-btn");
-    redraw(&mut vcx_a);
+    click_selector(vcx_a, "sync-run-now-btn");
+    redraw(vcx_a);
     let sync_a_status = vcx_a.read(|cx| settings_a.read(cx).test_sync_status());
     assert!(
         sync_a_status.as_ref().is_some_and(|(_, is_err)| !*is_err),
@@ -807,7 +762,17 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
             "remote WebDAV object `{remote_path}` leaked plaintext clip content or tag"
         );
     }
+}
 
+fn verify_e2ee_device_b_pull_and_settings_summary(
+    cx: &mut TestAppContext,
+    runtime_b: &Rc<AppRuntime>,
+    dav: &LoopbackWebDavStub,
+    credentials: &E2eeCredentialFixture<'_>,
+) {
+    let webdav_app_pw = credentials.webdav_app_pw;
+    let e2ee_master_pw = credentials.e2ee_master_pw;
+    let secret_clip_plain = credentials.secret_clip_plain;
     // 5. Pre-save credentials on Device B, open Settings -> verify masked inputs prefill from secret store,
     //    and run `[Sync Now]` to pull and decrypt Device A's history item.
     assert!(
@@ -825,7 +790,7 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
     let ws_b_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
         Rc::new(RefCell::new(None));
     let ws_b_cap = Rc::clone(&ws_b_slot);
-    let rt_b = Rc::clone(&runtime_b);
+    let rt_b = Rc::clone(runtime_b);
     let handle_b = cx.open_window(size(px(860.0), px(1160.0)), move |window, cx| {
         let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt_b, window, cx));
         *ws_b_cap.borrow_mut() = Some(view.clone());
@@ -931,6 +896,101 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
     click_selector(&mut vcx_b, "sync-pull-on-summon-toggle");
     redraw(&mut vcx_b);
     assert!(!runtime_b.snapshot_config().local.webdav_pull_on_summon);
+}
+
+#[gpui_kit::test]
+fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plaintext(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = crate::headless_ui_tests::acquire_headless_ui_test_lock();
+    let Some(dav) = LoopbackWebDavStub::spawn() else {
+        return;
+    };
+    let dir_a = IsolatedSyncTestDir::new("webdav_device_a");
+    let dir_b = IsolatedSyncTestDir::new("webdav_device_b");
+    let Some(runtime_a) = build_isolated_runtime(&dir_a) else {
+        return;
+    };
+    let Some(runtime_b) = build_isolated_runtime(&dir_b) else {
+        return;
+    };
+
+    let secret_clip_plain = "Confidential-CrossDevice-Clip-Payload-2026";
+    let webdav_app_pw = "WebDavAppSecret!84920";
+    let e2ee_master_pw = "ClientSideE2eeMaster!9931";
+
+    seed_text_clip(&runtime_a, secret_clip_plain, "VSCode", 1_700_000_600_000);
+    if let Some(first_clip) = runtime_a.render_snapshot().clips.first() {
+        let _ = runtime_a.engine.add_item_tag(first_clip.id, "#synced");
+    }
+
+    cx.update(gpui_kit::init);
+    let ws_a_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_a_cap = Rc::clone(&ws_a_slot);
+    let rt_a = Rc::clone(&runtime_a);
+    let handle_a = cx.open_window(size(px(860.0), px(1160.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt_a, window, cx));
+        *ws_a_cap.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace_a) = ws_a_slot.borrow_mut().take() else {
+        return;
+    };
+
+    let mut vcx_a = VisualTestContext::from_window(handle_a.into(), cx);
+    vcx_a.update(|window, cx| {
+        workspace_a.update(cx, |ws, cx| {
+            ws.open_settings(Some(SettingsTab::StorageBackup), window, cx)
+        });
+        let _ = window.draw(cx);
+    });
+    vcx_a.run_until_parked();
+
+    for sel in [
+        "settings-e2ee-webdav-sync-card",
+        "sync-enable-toggle",
+        "sync-save-creds-btn",
+        "sync-test-conn-btn",
+        "sync-run-now-btn",
+    ] {
+        assert!(
+            vcx_a.debug_bounds(sel).is_some(),
+            "expected E2EE WebDAV sync UI control `{sel}` in Storage & Backup settings"
+        );
+    }
+
+    // 1. Toggle sync switch on, verify validation guards on empty endpoint / short passphrase,
+    //    then populate valid endpoint, credentials, and E2EE master passphrase.
+    click_selector(&mut vcx_a, "sync-enable-toggle");
+    assert!(runtime_a.snapshot_config().local.webdav_sync_enabled);
+
+    let Some(settings_a) = vcx_a.read(|cx| workspace_a.read(cx).test_settings()) else {
+        return;
+    };
+
+    configure_e2ee_webdav_form_and_guards(
+        &mut vcx_a,
+        &settings_a,
+        &runtime_a,
+        &dav.endpoint_url,
+        webdav_app_pw,
+        e2ee_master_pw,
+    );
+    let credentials = E2eeCredentialFixture {
+        webdav_app_pw,
+        e2ee_master_pw,
+        secret_clip_plain,
+    };
+    verify_e2ee_credentials_save_test_and_push(
+        &mut vcx_a,
+        &settings_a,
+        &runtime_a,
+        &dir_a,
+        &dav,
+        &credentials,
+    );
+    verify_e2ee_device_b_pull_and_settings_summary(cx, &runtime_b, &dav, &credentials);
 
     runtime_a.shutdown_gracefully();
     runtime_a.engine.shutdown();
