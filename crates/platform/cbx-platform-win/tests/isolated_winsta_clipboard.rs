@@ -265,35 +265,11 @@ mod win_isolated_winsta {
             .map_err(|e| format!("WinClipboardBackend::read_batch_snapshot failed: {e}"))?
             .ok_or_else(|| "read_batch_snapshot returned None after write_batch".to_owned())?;
 
-        match &read_back.primary {
-            ClipboardPayload::RichText { plain, html, rtf } => {
-                if plain != expected_plain {
-                    return Err(format!(
-                        "plain text mismatch: actual={plain:?}, expected={expected_plain:?}"
-                    ));
-                }
-                let Some(html_str) = html.as_deref() else {
-                    return Err("expected HTML representation in RichText readback".to_owned());
-                };
-                if !html_str.contains(expected_html_fragment) {
-                    return Err(format!(
-                        "HTML readback missing expected table fragment: {html_str:?}"
-                    ));
-                }
-                let Some(rtf_str) = rtf.as_deref() else {
-                    return Err("expected RTF representation in RichText readback".to_owned());
-                };
-                if !rtf_str.contains("Revenue Q4") {
-                    return Err(format!("RTF readback missing expected text: {rtf_str:?}"));
-                }
-            }
-            other => {
-                return Err(format!(
-                    "expected RichText primary payload, got {:?}",
-                    other.kind()
-                ));
-            }
-        }
+        verify_isolated_rich_text_readback(
+            &read_back.primary,
+            expected_plain,
+            expected_html_fragment,
+        )?;
 
         if read_back
             .native_formats
@@ -377,6 +353,43 @@ mod win_isolated_winsta {
 
         verify_dual_channel_image_staged_hdrop_write(&backend)?;
 
+        Ok(())
+    }
+
+    fn verify_isolated_rich_text_readback(
+        primary: &ClipboardPayload,
+        expected_plain: &str,
+        expected_html_fragment: &str,
+    ) -> Result<(), String> {
+        match primary {
+            ClipboardPayload::RichText { plain, html, rtf } => {
+                if plain != expected_plain {
+                    return Err(format!(
+                        "plain text mismatch: actual={plain:?}, expected={expected_plain:?}"
+                    ));
+                }
+                let Some(html_str) = html.as_deref() else {
+                    return Err("expected HTML representation in RichText readback".to_owned());
+                };
+                if !html_str.contains(expected_html_fragment) {
+                    return Err(format!(
+                        "HTML readback missing expected table fragment: {html_str:?}"
+                    ));
+                }
+                let Some(rtf_str) = rtf.as_deref() else {
+                    return Err("expected RTF representation in RichText readback".to_owned());
+                };
+                if !rtf_str.contains("Revenue Q4") {
+                    return Err(format!("RTF readback missing expected text: {rtf_str:?}"));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "expected RichText primary payload, got {:?}",
+                    other.kind()
+                ));
+            }
+        }
         Ok(())
     }
 

@@ -602,6 +602,60 @@ fn workspace_headless_delete_and_undo_restores_history_item(cx: &mut TestAppCont
     runtime.engine.shutdown();
 }
 
+fn verify_general_settings_controls(
+    vcx: &mut VisualTestContext,
+    workspace: &gpui_kit::Entity<AppWorkspaceView>,
+    runtime: &Rc<AppRuntime>,
+) {
+    // 5. Open Settings -> General & Paste and verify dual-channel image paste switch + external editor input.
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.open_settings(Some(SettingsTab::GeneralPaste), window, cx)
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+
+    let dual_bounds = vcx.debug_bounds("toggle-dual-image-paste");
+    let editor_card_bounds = vcx.debug_bounds("external-editor-card");
+    assert!(
+        dual_bounds.is_some(),
+        "expected `toggle-dual-image-paste` switch card in General & Paste settings"
+    );
+    assert!(
+        editor_card_bounds.is_some(),
+        "expected `external-editor-card` input card in General & Paste settings"
+    );
+    assert!(runtime.snapshot_config().portable.dual_channel_image_paste);
+
+    if let Some(b) = dual_bounds {
+        let pt = b.center();
+        vcx.simulate_mouse_down(pt, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(pt, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+    }
+    assert!(!runtime.snapshot_config().portable.dual_channel_image_paste);
+
+    let settings_entity = vcx.read(|cx| workspace.read(cx).test_settings());
+    assert!(settings_entity.is_some());
+    if let Some(settings) = settings_entity {
+        vcx.update(|window, cx| {
+            settings.update(cx, |s, cx| {
+                s.test_focus_external_editor_input(window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        vcx.simulate_input("code --reuse-window");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+    }
+    assert_eq!(
+        runtime.snapshot_config().local.external_editor_command,
+        "code --reuse-window"
+    );
+}
+
 #[gpui_kit::test]
 fn workspace_headless_general_settings_and_lossless_derived_edit_restore_cycle(
     cx: &mut TestAppContext,
@@ -755,53 +809,7 @@ fn workspace_headless_general_settings_and_lossless_derived_edit_restore_cycle(
         assert_eq!(batch.native_formats[0].format_name, "XML Spreadsheet");
     }
 
-    // 5. Open Settings -> General & Paste and verify dual-channel image paste switch + external editor input.
-    vcx.update(|window, cx| {
-        workspace.update(cx, |ws, cx| {
-            ws.open_settings(Some(SettingsTab::GeneralPaste), window, cx)
-        });
-        let _ = window.draw(cx);
-    });
-    vcx.run_until_parked();
-
-    let dual_bounds = vcx.debug_bounds("toggle-dual-image-paste");
-    let editor_card_bounds = vcx.debug_bounds("external-editor-card");
-    assert!(
-        dual_bounds.is_some(),
-        "expected `toggle-dual-image-paste` switch card in General & Paste settings"
-    );
-    assert!(
-        editor_card_bounds.is_some(),
-        "expected `external-editor-card` input card in General & Paste settings"
-    );
-    assert!(runtime.snapshot_config().portable.dual_channel_image_paste);
-
-    if let Some(b) = dual_bounds {
-        let pt = b.center();
-        vcx.simulate_mouse_down(pt, MouseButton::Left, Modifiers::none());
-        vcx.simulate_mouse_up(pt, MouseButton::Left, Modifiers::none());
-        vcx.run_until_parked();
-    }
-    assert!(!runtime.snapshot_config().portable.dual_channel_image_paste);
-
-    let settings_entity = vcx.read(|cx| workspace.read(cx).test_settings());
-    assert!(settings_entity.is_some());
-    if let Some(settings) = settings_entity {
-        vcx.update(|window, cx| {
-            settings.update(cx, |s, cx| {
-                s.test_focus_external_editor_input(window, cx);
-            });
-            let _ = window.draw(cx);
-        });
-        vcx.run_until_parked();
-        vcx.simulate_input("code --reuse-window");
-        vcx.simulate_keystrokes("enter");
-        vcx.run_until_parked();
-    }
-    assert_eq!(
-        runtime.snapshot_config().local.external_editor_command,
-        "code --reuse-window"
-    );
+    verify_general_settings_controls(&mut vcx, &workspace, &runtime);
 
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();

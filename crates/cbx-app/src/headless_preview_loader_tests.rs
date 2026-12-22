@@ -13,6 +13,29 @@ use crate::headless_ui_tests::{
 };
 use crate::shell::AppWorkspaceView;
 
+fn verify_empty_filter_clears_selection(
+    vcx: &mut VisualTestContext,
+    history: &gpui_kit::Entity<crate::history::HistoryPanel>,
+) {
+    // 4. Filtering to an empty row list clears selected_item and prepared_preview cleanly.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_set_live_search_input_focused("no-such-clip-zz999", window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(vcx.read(|cx| history.read(cx).test_visible_clip_count()), 0);
+    assert!(
+        vcx.read(|cx| history.read(cx).test_selected_item_snapshot())
+            .is_none()
+    );
+    assert!(
+        vcx.read(|cx| history.read(cx).test_prepared_preview_item_id())
+            .is_none()
+    );
+}
+
 #[gpui_kit::test]
 fn headless_refresh_rows_preserves_image_zoom_pan_and_reloads_metadata_updates(
     cx: &mut TestAppContext,
@@ -198,23 +221,7 @@ fn headless_refresh_rows_preserves_image_zoom_pan_and_reloads_metadata_updates(
         Some("edited-derived-body")
     );
 
-    // 4. Filtering to an empty row list clears selected_item and prepared_preview cleanly.
-    vcx.update(|window, cx| {
-        history.update(cx, |h, cx| {
-            h.test_set_live_search_input_focused("no-such-clip-zz999", window, cx);
-        });
-        let _ = window.draw(cx);
-    });
-    vcx.run_until_parked();
-    assert_eq!(vcx.read(|cx| history.read(cx).test_visible_clip_count()), 0);
-    assert!(
-        vcx.read(|cx| history.read(cx).test_selected_item_snapshot())
-            .is_none()
-    );
-    assert!(
-        vcx.read(|cx| history.read(cx).test_prepared_preview_item_id())
-            .is_none()
-    );
+    verify_empty_filter_clears_selection(&mut vcx, &history);
 
     if let Some(prev) = prior_clip {
         let _ = runtime.platform.write_clipboard(&prev);

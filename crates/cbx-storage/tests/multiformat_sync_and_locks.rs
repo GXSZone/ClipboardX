@@ -578,42 +578,9 @@ fn v2_legacy_rows_backfill_deterministic_uuidv7_canonical_formats_and_favorite_l
     Ok(())
 }
 
-#[test]
-fn counterexample_v3_to_v4_migration_unpacks_large_richtext_blob_restores_masked_preview_and_drops_legacy_columns()
--> TestResult {
-    let dir = TempDirGuard::new("v3_to_v4_ssot")?;
-    let db_path = dir.path().join("history.db");
-    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
-
-    // Prepare a > 64 KiB legacy RichText JSON payload stored in `clip_items.blob_ref` while
-    // `item_formats` only had a stale `text/plain` row (the exact pre-v4 data-loss failure mode).
-    let large_html = format!(
-        "<article>{}</article>",
-        "<p>Rich paragraph</p>".repeat(4_000)
-    );
-    let large_rtf = format!("{{\\rtf1\\ansi {}}}", "Formatted line\\par ".repeat(3_500));
-    let large_plain = "Large rich document summary";
-    let legacy_rich_json = serde_json::json!({
-        "plain": large_plain,
-        "html": large_html,
-        "rtf": large_rtf,
-    })
-    .to_string();
-    assert!(legacy_rich_json.len() > 64 * 1024);
-    let legacy_rich_blob = blobs.put_bytes(legacy_rich_json.as_bytes())?;
-
-    let legacy_secret = "export   API_KEY=ghp_AbCdEfGhIjKlMnOpQrStUvWxYz1234567890";
-    let masked_preview = "export   API_KEY=ghp_••••7890";
-    let masked_meta = serde_json::json!({
-        "masked_preview": masked_preview,
-        "custom_tag": "preserved"
-    })
-    .to_string();
-
-    {
-        let conn = Connection::open(&db_path)?;
-        conn.execute_batch(
-            r#"
+fn create_legacy_v3_schema(conn: &Connection) -> TestResult {
+    conn.execute_batch(
+        r#"
             CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE groups (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -692,7 +659,45 @@ fn counterexample_v3_to_v4_migration_unpacks_large_richtext_blob_restores_masked
             );
             INSERT INTO schema_meta(key, value) VALUES ('version', '3');
             "#,
-        )?;
+    )?;
+    Ok(())
+}
+
+#[test]
+fn counterexample_v3_to_v4_migration_unpacks_large_richtext_blob_restores_masked_preview_and_drops_legacy_columns()
+-> TestResult {
+    let dir = TempDirGuard::new("v3_to_v4_ssot")?;
+    let db_path = dir.path().join("history.db");
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+
+    // Prepare a > 64 KiB legacy RichText JSON payload stored in `clip_items.blob_ref` while
+    // `item_formats` only had a stale `text/plain` row (the exact pre-v4 data-loss failure mode).
+    let large_html = format!(
+        "<article>{}</article>",
+        "<p>Rich paragraph</p>".repeat(4_000)
+    );
+    let large_rtf = format!("{{\\rtf1\\ansi {}}}", "Formatted line\\par ".repeat(3_500));
+    let large_plain = "Large rich document summary";
+    let legacy_rich_json = serde_json::json!({
+        "plain": large_plain,
+        "html": large_html,
+        "rtf": large_rtf,
+    })
+    .to_string();
+    assert!(legacy_rich_json.len() > 64 * 1024);
+    let legacy_rich_blob = blobs.put_bytes(legacy_rich_json.as_bytes())?;
+
+    let legacy_secret = "export   API_KEY=ghp_AbCdEfGhIjKlMnOpQrStUvWxYz1234567890";
+    let masked_preview = "export   API_KEY=ghp_••••7890";
+    let masked_meta = serde_json::json!({
+        "masked_preview": masked_preview,
+        "custom_tag": "preserved"
+    })
+    .to_string();
+
+    {
+        let conn = Connection::open(&db_path)?;
+        create_legacy_v3_schema(&conn)?;
 
         conn.execute(
             "INSERT INTO clip_items (

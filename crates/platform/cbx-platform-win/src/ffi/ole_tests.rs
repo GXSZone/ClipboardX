@@ -182,6 +182,15 @@ fn windows_com_data_object_and_drop_source_satisfy_ole_contract() {
             let _ = GlobalFree(Some(hg));
         }
 
+        assert_drop_source_query_contract(drop_ptr);
+        assert_eq!((data_vtbl.release)(data_ptr), 0);
+    }
+}
+
+/// Verifies the `IDropSource` vtable query-continue, feedback, and release contract.
+unsafe fn assert_drop_source_query_contract(drop_ptr: *mut c_void) {
+    // SAFETY: Caller provides a valid live `SimpleDropSource` COM pointer for this test.
+    unsafe {
         let drop_vtbl = &*(*(drop_ptr as *const *const DropSourceVTable));
         assert_eq!(
             (drop_vtbl.query_continue_drag)(drop_ptr, 1, MK_LBUTTON),
@@ -205,7 +214,6 @@ fn windows_com_data_object_and_drop_source_satisfy_ole_contract() {
         );
 
         assert_eq!((drop_vtbl.release)(drop_ptr), 0);
-        assert_eq!((data_vtbl.release)(data_ptr), 0);
     }
 }
 
