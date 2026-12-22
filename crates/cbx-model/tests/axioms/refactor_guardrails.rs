@@ -447,7 +447,7 @@ const FILE_SIZE_RATCHET_BASELINE: &[(&str, usize)] = &[
     ("crates/platform/cbx-platform-win/src/input.rs", 1452),
     ("crates/cbx-app/src/history/list_view.rs", 1354),
     ("crates/platform/cbx-platform-win/src/ffi/ole.rs", 1453),
-    ("crates/cbx-app/src/shell/workspace_view.rs", 1451),
+    ("crates/cbx-app/src/shell/workspace_view.rs", 1311),
     ("crates/platform/cbx-platform-win/src/ffi/kbd_hook.rs", 1439),
     (
         "crates/platform/cbx-platform-linux/src/ffi/wayland_data_control.rs",

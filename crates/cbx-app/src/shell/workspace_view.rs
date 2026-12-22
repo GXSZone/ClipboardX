@@ -5,8 +5,8 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use cbx_model::{AppConfig, CapsuleExpandTrigger, LayoutSpec, WindowResizeEdge};
-use cbx_platform_shared::{ResizeHandleLayout, compute_resize_handle_layout, global_window_chrome};
+use cbx_model::{AppConfig, CapsuleExpandTrigger, LayoutSpec};
+use cbx_platform_shared::{compute_resize_handle_layout, global_window_chrome};
 use cbx_shell_fsm::{
     CapsulePlacement, DragVelocityTracker, ScreenRect, clamp_height_to_work_area,
     compute_capsule_snap_after_drag_with_velocity, snap_to_physical_px,
@@ -14,19 +14,17 @@ use cbx_shell_fsm::{
 };
 use cbx_ui_primitives::{
     MotionSpec, SpringConfig, SpringState, ThemePalette, ThemeSignature, is_blind_dragging,
-    lerp_f32, reset_blind_drag_click_guard, spring_overshoot, sync_component_theme, ui_font_family,
+    lerp_f32, spring_overshoot, sync_component_theme, ui_font_family,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, CursorStyle, Div, Entity, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Render, ResizeEdge, Stateful, Task, Window, div, px,
+    AnyElement, App, Context, Entity, MouseButton, MouseDownEvent, MouseMoveEvent, Render, Task,
+    Window, div, px,
 };
 
 use crate::history::HistoryPanel;
 use crate::image_registry::CachedGpuImage;
-use crate::platform_bridge::{
-    global_platform_bundle, start_borderless_window_resize, window_shadow_margin,
-};
+use crate::platform_bridge::{global_platform_bundle, window_shadow_margin};
 use crate::runtime::AppRuntime;
 use crate::settings::SettingsView;
 use crate::shell::capsule::{
@@ -35,6 +33,10 @@ use crate::shell::capsule::{
 };
 use crate::shell::effect_executor::{BlindDragTracker, sync_native_shadow_region_scaled};
 use crate::shell::layout_transition::{PageTransition, ShellMorphAnim, ThemeTransition};
+#[path = "workspace_resize.rs"]
+mod workspace_resize;
+use self::workspace_resize::window_resize_handles;
+
 use crate::shell::{
     ActivePage, CAPSULE_DOCK_MARGIN_LOGICAL, CAPSULE_IDLE_RADIUS, CAPSULE_SNAP_THRESHOLD_LOGICAL,
     FloatingStage, ShellAction, USER_RESIZE_ARMED,
@@ -1306,146 +1308,4 @@ impl Render for AppWorkspaceView {
                 el.children(window_resize_handles(resize_layout, cx))
             })
     }
-}
-
-fn window_resize_handles(
-    layout: ResizeHandleLayout,
-    cx: &mut Context<'_, AppWorkspaceView>,
-) -> Vec<AnyElement> {
-    let inset = layout.handle_inset;
-    let edge_t = layout.edge_thickness;
-    let corner = layout.corner_span;
-    let clear = layout.edge_clear;
-    let alpha_hit = layout.needs_alpha_hit_surface;
-    use CursorStyle as Cs;
-    use ResizeEdge as Re;
-    use WindowResizeEdge as We;
-
-    vec![
-        resize_handle(
-            "resize-n",
-            We::Top,
-            Re::Top,
-            Cs::ResizeUpDown,
-            alpha_hit,
-            cx,
-            |d| {
-                d.top(px(inset))
-                    .left(px(clear))
-                    .right(px(clear))
-                    .h(px(edge_t))
-            },
-        ),
-        resize_handle(
-            "resize-s",
-            We::Bottom,
-            Re::Bottom,
-            Cs::ResizeUpDown,
-            alpha_hit,
-            cx,
-            |d| {
-                d.bottom(px(inset))
-                    .left(px(clear))
-                    .right(px(clear))
-                    .h(px(edge_t))
-            },
-        ),
-        resize_handle(
-            "resize-w",
-            We::Left,
-            Re::Left,
-            Cs::ResizeLeftRight,
-            alpha_hit,
-            cx,
-            |d| {
-                d.left(px(inset))
-                    .top(px(clear))
-                    .bottom(px(clear))
-                    .w(px(edge_t))
-            },
-        ),
-        resize_handle(
-            "resize-e",
-            We::Right,
-            Re::Right,
-            Cs::ResizeLeftRight,
-            alpha_hit,
-            cx,
-            |d| {
-                d.right(px(inset))
-                    .top(px(clear))
-                    .bottom(px(clear))
-                    .w(px(edge_t))
-            },
-        ),
-        resize_handle(
-            "resize-nw",
-            We::TopLeft,
-            Re::TopLeft,
-            Cs::ResizeUpLeftDownRight,
-            alpha_hit,
-            cx,
-            |d| d.top(px(inset)).left(px(inset)).size(px(corner)),
-        ),
-        resize_handle(
-            "resize-ne",
-            We::TopRight,
-            Re::TopRight,
-            Cs::ResizeUpRightDownLeft,
-            alpha_hit,
-            cx,
-            |d| d.top(px(inset)).right(px(inset)).size(px(corner)),
-        ),
-        resize_handle(
-            "resize-sw",
-            We::BottomLeft,
-            Re::BottomLeft,
-            Cs::ResizeUpRightDownLeft,
-            alpha_hit,
-            cx,
-            |d| d.bottom(px(inset)).left(px(inset)).size(px(corner)),
-        ),
-        resize_handle(
-            "resize-se",
-            We::BottomRight,
-            Re::BottomRight,
-            Cs::ResizeUpLeftDownRight,
-            alpha_hit,
-            cx,
-            |d| d.bottom(px(inset)).right(px(inset)).size(px(corner)),
-        ),
-    ]
-}
-
-fn resize_handle(
-    id: &'static str,
-    native_edge: WindowResizeEdge,
-    gpui_edge: ResizeEdge,
-    cursor: CursorStyle,
-    needs_alpha_hit_surface: bool,
-    cx: &mut Context<'_, AppWorkspaceView>,
-    position: impl FnOnce(Stateful<Div>) -> Stateful<Div>,
-) -> AnyElement {
-    position(div().id(id).absolute().cursor(cursor))
-        // Minimal 1/255 alpha (`0.004`) keeps outer border-straddling strips invisible while
-        // preventing macOS WindowServer from passing hover cursors and clicks through clear pixels.
-        .when(needs_alpha_hit_surface, |d| {
-            d.bg(gpui_kit::hsla(0.0, 0.0, 0.0, 0.004))
-        })
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _, window, cx| {
-                let _ = this.cancel_pending_geometry();
-                this.hover_expanded_panel = false;
-                this.is_focused = true;
-                this.hover_left_at = None;
-                this.sync_stage_min_visual_size(cx);
-                reset_blind_drag_click_guard();
-                USER_RESIZE_ARMED.store(true, Ordering::Release);
-                cbx_ui_primitives::request_active_input_promotion();
-                cx.stop_propagation();
-                start_borderless_window_resize(native_edge, gpui_edge, window);
-            }),
-        )
-        .into_any_element()
 }
