@@ -445,40 +445,19 @@ fn counterexample_discard_ratchet_flags_new_and_raised_counts_and_allows_reducti
 const FILE_SIZE_RATCHET_BASELINE: &[(&str, usize)] = &[
     ("crates/cbx-sync/src/engine.rs", 1495),
     ("crates/cbx-app/src/shell/effect_executor.rs", 1409),
-    ("crates/platform/cbx-platform-macos/src/window.rs", 1474),
-    ("crates/platform/cbx-platform-win/src/input.rs", 1467),
+    ("crates/platform/cbx-platform-win/src/input.rs", 1452),
     ("crates/cbx-app/src/history/list_view.rs", 1354),
     ("crates/platform/cbx-platform-win/src/ffi/ole.rs", 1453),
     ("crates/cbx-app/src/shell/workspace_view.rs", 1451),
     ("crates/platform/cbx-platform-win/src/ffi/kbd_hook.rs", 1439),
     (
-        "crates/platform/cbx-platform-shared/src/clipboard/html_codec.rs",
-        1428,
-    ),
-    (
         "crates/platform/cbx-platform-linux/src/ffi/wayland_data_control.rs",
         1427,
     ),
-    ("crates/platform/cbx-platform-linux/src/ffi/x11.rs", 1425),
+    ("crates/platform/cbx-platform-linux/src/ffi/x11.rs", 1400),
     ("crates/cbx-app/src/settings/mod.rs", 1334),
-    (
-        "crates/platform/cbx-platform-linux/src/ffi/gnome_extension.rs",
-        1395,
-    ),
-    ("crates/platform/cbx-platform-linux/src/ffi/eis.rs", 1386),
-    ("crates/platform/cbx-platform-win/src/desktop.rs", 1381),
     ("crates/cbx-app/src/history/batch_actions.rs", 1320),
-    (
-        "crates/platform/cbx-platform-linux/src/ffi/x11_clipboard.rs",
-        1367,
-    ),
-    ("crates/platform/cbx-platform-macos/src/focus.rs", 1357),
     ("crates/cbx-app/src/history/mod.rs", 1346),
-    (
-        "crates/platform/cbx-platform-linux/src/wayland/clipboard.rs",
-        1342,
-    ),
-    ("crates/platform/cbx-platform-win/src/clipboard.rs", 1328),
 ];
 
 /// Returns size-ratchet violations for a list of `(relative path, line count)` production files.
