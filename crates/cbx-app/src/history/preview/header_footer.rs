@@ -325,6 +325,124 @@ fn render_image_top_utility_chip(
     )
 }
 
+fn render_text_top_utility_chips(
+    item: &ClipItem,
+    prep: &PreparedPreview,
+    props: &PreviewRenderProps<'_>,
+    palette: &ThemePalette,
+    callbacks: &PreviewCallbacks,
+) -> Option<AnyElement> {
+    let summary = &item.summary;
+    let ui_scale = props.ui_scale;
+    let copied_badge = props.copied_badge;
+    let zh = is_zh_locale();
+
+    let mut text_chips: Vec<AnyElement> = Vec::new();
+    if summary.has_derived_text() {
+        let restore_cb = Rc::clone(&callbacks.on_restore_original);
+        let restore_id = summary.id;
+        text_chips.push(
+            div()
+                .id("top-restore-original-chip")
+                .debug_selector(|| "top-restore-original-chip".to_owned())
+                .cursor_pointer()
+                .px(px(spx(ui_scale, 8.0)))
+                .py(px(spx(ui_scale, 3.0)))
+                .rounded(px(spx(ui_scale, 6.0)))
+                .bg(palette.accent_amber_soft)
+                .hover(|s| s.opacity(0.86))
+                .text_size(px(spx(ui_scale, 10.0)))
+                .line_height(px(spx(ui_scale, 14.0)))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.accent_amber_ink)
+                .on_mouse_down(MouseButton::Left, |_, _, _| {
+                    reset_blind_drag_click_guard();
+                })
+                .on_click(move |_, win, cx| {
+                    if !was_blind_drag_consumed() {
+                        restore_cb(restore_id, win, cx);
+                    }
+                })
+                .child(crate::t!("editor.restore_original").to_string())
+                .into_any_element(),
+        );
+    }
+    if matches!(
+        summary.subtype,
+        SmartSubtype::Plain | SmartSubtype::Code | SmartSubtype::Json | SmartSubtype::Base64
+    ) {
+        let ext_cb = Rc::clone(&callbacks.on_open_external_editor);
+        let ext_id = summary.id;
+        text_chips.push(render_top_utility_chip(
+            "top-open-external-editor-chip",
+            crate::t!("editor.open_external").to_string(),
+            false,
+            ui_scale,
+            palette,
+            move |_| ext_cb(ext_id),
+        ));
+    }
+
+    if matches!(summary.subtype, SmartSubtype::Json | SmartSubtype::Code) {
+        if let Some(minified) = prep.json_minified.clone() {
+            let cb_min = Rc::clone(&callbacks.on_copy_snippet);
+            let min_copied = copied_badge == Some("top-json-minify-chip");
+            let min_label = if min_copied {
+                format!("{} ✓", crate::t!("preview.copied"))
+            } else if zh {
+                "压缩".to_owned()
+            } else {
+                "Minify".to_owned()
+            };
+            text_chips.push(render_top_utility_chip(
+                "top-json-minify-chip",
+                min_label,
+                min_copied,
+                ui_scale,
+                palette,
+                move |cx| {
+                    cb_min(
+                        SharedString::from("top-json-minify-chip"),
+                        minified.clone(),
+                        cx,
+                    )
+                },
+            ));
+        }
+        let cb = Rc::clone(&callbacks.on_copy_snippet);
+        let text = if item.full_text.len() > MAX_PREVIEW_TEXT_BYTES {
+            item.full_text.clone()
+        } else {
+            prep.code_formatted.clone()
+        };
+        let show_copied = copied_badge == Some("top-code-copy-chip");
+        let copy_label = if show_copied {
+            format!("{} ✓", crate::t!("preview.copied"))
+        } else if summary.subtype == SmartSubtype::Json {
+            crate::t!("preview.copy_formatted").to_string()
+        } else {
+            crate::t!("preview.copy").to_string()
+        };
+        text_chips.push(render_top_utility_chip(
+            "top-code-copy-chip",
+            copy_label,
+            show_copied,
+            ui_scale,
+            palette,
+            move |cx| cb(SharedString::from("top-code-copy-chip"), text.clone(), cx),
+        ));
+    }
+
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(spx(ui_scale, 4.0)))
+            .children(text_chips)
+            .into_any_element(),
+    )
+}
+
 /// Renders the lightweight top metadata strip of the right preview island.
 pub(super) fn render_clean_top_meta(
     item: &ClipItem,
@@ -407,113 +525,7 @@ pub(super) fn render_clean_top_meta(
     let utility_chip: Option<AnyElement> = match summary.kind {
         ClipKind::Image => render_image_top_utility_chip(item, props, palette, callbacks),
         ClipKind::Text | ClipKind::RichText => {
-            let mut text_chips: Vec<AnyElement> = Vec::new();
-            if summary.has_derived_text() {
-                let restore_cb = Rc::clone(&callbacks.on_restore_original);
-                let restore_id = summary.id;
-                text_chips.push(
-                    div()
-                        .id("top-restore-original-chip")
-                        .debug_selector(|| "top-restore-original-chip".to_owned())
-                        .cursor_pointer()
-                        .px(px(spx(ui_scale, 8.0)))
-                        .py(px(spx(ui_scale, 3.0)))
-                        .rounded(px(spx(ui_scale, 6.0)))
-                        .bg(palette.accent_amber_soft)
-                        .hover(|s| s.opacity(0.86))
-                        .text_size(px(spx(ui_scale, 10.0)))
-                        .line_height(px(spx(ui_scale, 14.0)))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.accent_amber_ink)
-                        .on_mouse_down(MouseButton::Left, |_, _, _| {
-                            reset_blind_drag_click_guard();
-                        })
-                        .on_click(move |_, win, cx| {
-                            if !was_blind_drag_consumed() {
-                                restore_cb(restore_id, win, cx);
-                            }
-                        })
-                        .child(crate::t!("editor.restore_original").to_string())
-                        .into_any_element(),
-                );
-            }
-            if matches!(
-                summary.subtype,
-                SmartSubtype::Plain
-                    | SmartSubtype::Code
-                    | SmartSubtype::Json
-                    | SmartSubtype::Base64
-            ) {
-                let ext_cb = Rc::clone(&callbacks.on_open_external_editor);
-                let ext_id = summary.id;
-                text_chips.push(render_top_utility_chip(
-                    "top-open-external-editor-chip",
-                    crate::t!("editor.open_external").to_string(),
-                    false,
-                    ui_scale,
-                    palette,
-                    move |_| ext_cb(ext_id),
-                ));
-            }
-
-            if matches!(summary.subtype, SmartSubtype::Json | SmartSubtype::Code) {
-                if let Some(minified) = prep.json_minified.clone() {
-                    let cb_min = Rc::clone(&callbacks.on_copy_snippet);
-                    let min_copied = copied_badge == Some("top-json-minify-chip");
-                    let min_label = if min_copied {
-                        format!("{} ✓", crate::t!("preview.copied"))
-                    } else if zh {
-                        "压缩".to_owned()
-                    } else {
-                        "Minify".to_owned()
-                    };
-                    text_chips.push(render_top_utility_chip(
-                        "top-json-minify-chip",
-                        min_label,
-                        min_copied,
-                        ui_scale,
-                        palette,
-                        move |cx| {
-                            cb_min(
-                                SharedString::from("top-json-minify-chip"),
-                                minified.clone(),
-                                cx,
-                            )
-                        },
-                    ));
-                }
-                let cb = Rc::clone(&callbacks.on_copy_snippet);
-                let text = if item.full_text.len() > MAX_PREVIEW_TEXT_BYTES {
-                    item.full_text.clone()
-                } else {
-                    prep.code_formatted.clone()
-                };
-                let show_copied = copied_badge == Some("top-code-copy-chip");
-                let copy_label = if show_copied {
-                    format!("{} ✓", crate::t!("preview.copied"))
-                } else if summary.subtype == SmartSubtype::Json {
-                    crate::t!("preview.copy_formatted").to_string()
-                } else {
-                    crate::t!("preview.copy").to_string()
-                };
-                text_chips.push(render_top_utility_chip(
-                    "top-code-copy-chip",
-                    copy_label,
-                    show_copied,
-                    ui_scale,
-                    palette,
-                    move |cx| cb(SharedString::from("top-code-copy-chip"), text.clone(), cx),
-                ));
-            }
-
-            Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(spx(ui_scale, 4.0)))
-                    .children(text_chips)
-                    .into_any_element(),
-            )
+            render_text_top_utility_chips(item, prep, props, palette, callbacks)
         }
         ClipKind::Files => {
             let paths: Vec<String> = prep.file_entries.iter().map(|(p, _)| p.clone()).collect();
