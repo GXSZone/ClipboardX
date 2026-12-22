@@ -8,6 +8,7 @@ use super::list_row_widgets::{
     row_micro_action_btn,
 };
 
+use std::ops::Range;
 use std::rc::Rc;
 
 use cbx_model::{ClipKind, DsRadius, DsType, ListItemStyle, SmartSubtype};
@@ -18,7 +19,9 @@ use cbx_ui_primitives::{
     was_blind_drag_consumed,
 };
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, FontWeight, MouseButton, ObjectFit, SharedString, div, img, px, rgb};
+use gpui_kit::{
+    AnyElement, FontWeight, HighlightStyle, MouseButton, ObjectFit, SharedString, div, img, px, rgb,
+};
 
 use crate::history::preview::build_query_highlights;
 use crate::platform_bridge::ui_weight_bold;
@@ -119,10 +122,7 @@ pub(super) fn render_clip_row(
 
     let summary = props.summary;
     let id = summary.id;
-    let ix = props.ix;
     let ui_scale = props.ui_scale;
-    let is_favorite = summary.is_favorite;
-    let is_top_pinned = summary.is_top_pinned();
     let has_alias = !summary.alias.trim().is_empty();
     let is_color = summary.subtype == SmartSubtype::Color;
     let is_mono_title = !has_alias
@@ -190,6 +190,70 @@ pub(super) fn render_clip_row(
         .truncate()
         .child(highlighted_styled_text(display_title, title_highlights));
 
+    let (leading_classic_badge, inline_micro_tag) =
+        render_two_line_type_indicators(&props, elevated_row, palette, actions);
+    let tag_pills = render_list_row_tag_pills(
+        id,
+        &summary.tags,
+        false,
+        ui_scale,
+        palette,
+        &actions.on_click_tag,
+    );
+    let subtitle_row = render_two_line_subtitle_row(
+        TwoLineSubtitleText {
+            body: meta_body,
+            highlights: subtitle_highlights,
+        },
+        rel_time,
+        summary.has_derived_text(),
+        inline_micro_tag,
+        tag_pills,
+        ui_scale,
+        palette,
+    );
+    let right_slot = render_two_line_right_slot(&props, actions, geom, palette);
+
+    wrap_clip_row_shell(
+        &props,
+        "clip-row-shell",
+        geom,
+        8.0,
+        palette,
+        actions,
+        |shell| {
+            shell
+                .when_some(left_checkbox, |el, cb| el.child(cb))
+                .when_some(leading_classic_badge, |el, badge| el.child(badge))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .gap(px(spx(ui_scale.min(1.0), 3.0)))
+                        .child(title_div)
+                        .child(subtitle_row),
+                )
+                .child(right_slot)
+        },
+    )
+}
+
+fn render_two_line_type_indicators(
+    props: &ClipRowProps<'_>,
+    elevated_row: bool,
+    palette: &ThemePalette,
+    actions: &ClipRowActions,
+) -> (Option<AnyElement>, Option<AnyElement>) {
+    let summary = props.summary;
+    let id = summary.id;
+    let ix = props.ix;
+    let ui_scale = props.ui_scale;
+    let is_top_pinned = summary.is_top_pinned();
+    let is_color = summary.subtype == SmartSubtype::Color;
     let tag_label = resolve_micro_type_tag_label(summary);
     let inline_badge_tone = resolve_inline_micro_tag_tone(summary);
     let color_swatch = is_color.then(|| {
@@ -217,53 +281,62 @@ pub(super) fn render_clip_row(
             .child(inner)
             .into_any_element()
     };
-    let (leading_classic_badge, inline_micro_tag) =
-        match resolve_two_line_type_indicator(props.list_item_style) {
-            TwoLineTypeIndicator::LeadingClassicTile => (
-                Some(wrap_drag_handle(
-                    render_classic_clip_badge_anchor(
-                        summary,
-                        props.thumb.clone(),
-                        color_swatch,
-                        ui_scale,
-                        palette,
-                    ),
-                    Some("clip-row-classic-badge"),
-                )),
-                None,
-            ),
-            TwoLineTypeIndicator::InlineMicroTag => (
-                None,
-                Some(wrap_drag_handle(
-                    micro_type_tag(
-                        &tag_label,
-                        inline_badge_tone,
-                        elevated_row,
-                        color_swatch,
-                        ui_scale,
-                        palette,
-                    )
-                    .into_any_element(),
-                    Some("clip-row-micro-tag"),
-                )),
-            ),
-        };
+    match resolve_two_line_type_indicator(props.list_item_style) {
+        TwoLineTypeIndicator::LeadingClassicTile => (
+            Some(wrap_drag_handle(
+                render_classic_clip_badge_anchor(
+                    summary,
+                    props.thumb.clone(),
+                    color_swatch,
+                    ui_scale,
+                    palette,
+                ),
+                Some("clip-row-classic-badge"),
+            )),
+            None,
+        ),
+        TwoLineTypeIndicator::InlineMicroTag => (
+            None,
+            Some(wrap_drag_handle(
+                micro_type_tag(
+                    &tag_label,
+                    inline_badge_tone,
+                    elevated_row,
+                    color_swatch,
+                    ui_scale,
+                    palette,
+                )
+                .into_any_element(),
+                Some("clip-row-micro-tag"),
+            )),
+        ),
+    }
+}
 
-    let tag_pills = render_list_row_tag_pills(
-        id,
-        &summary.tags,
-        false,
-        ui_scale,
-        palette,
-        &actions.on_click_tag,
-    );
+/// Meta body text paired with query-highlight ranges for the two-line subtitle row.
+struct TwoLineSubtitleText {
+    body: String,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+}
 
+fn render_two_line_subtitle_row(
+    text: TwoLineSubtitleText,
+    rel_time: String,
+    has_derived_text: bool,
+    inline_micro_tag: Option<AnyElement>,
+    tag_pills: Vec<AnyElement>,
+    ui_scale: f32,
+    palette: &ThemePalette,
+) -> AnyElement {
+    let TwoLineSubtitleText {
+        body: meta_body,
+        highlights: subtitle_highlights,
+    } = text;
     let meta_px = spx(ui_scale, DsType::CAPTION_PX);
     let meta_lh = spx(ui_scale, DsType::CAPTION_LH);
     let has_meta_body = !meta_body.is_empty();
     let has_rel_time = !rel_time.is_empty();
-
-    let subtitle_row = div()
+    div()
         .w_full()
         .h(px(spx(ui_scale, 14.0)))
         .min_w_0()
@@ -272,7 +345,7 @@ pub(super) fn render_clip_row(
         .items_center()
         .gap(px(spx(ui_scale, 5.0)))
         .when_some(inline_micro_tag, |el, tag| el.child(tag))
-        .when(summary.has_derived_text(), |el| {
+        .when(has_derived_text, |el| {
             el.child(derived_badge_pill(false, ui_scale, palette))
         })
         .children(tag_pills)
@@ -318,8 +391,22 @@ pub(super) fn render_clip_row(
                             .child(rel_time),
                     )
                 }),
-        );
+        )
+        .into_any_element()
+}
 
+fn render_two_line_right_slot(
+    props: &ClipRowProps<'_>,
+    actions: &ClipRowActions,
+    geom: SeamlessRowGeometry,
+    palette: &ThemePalette,
+) -> AnyElement {
+    let summary = props.summary;
+    let id = summary.id;
+    let ix = props.ix;
+    let ui_scale = props.ui_scale;
+    let is_favorite = summary.is_favorite;
+    let is_top_pinned = summary.is_top_pinned();
     let show_micro_actions = (props.is_active || props.is_pointer_hovered)
         && !props.is_multi_selected
         && !props.batch_mode;
@@ -327,7 +414,7 @@ pub(super) fn render_clip_row(
     let btn_r = spx(ui_scale, DsRadius::MICRO_BTN);
     let btn_ic_sz = spx(ui_scale, 10.0);
 
-    let right_slot: AnyElement = if show_micro_actions {
+    if show_micro_actions {
         let on_toggle_pin = Rc::clone(&actions.on_toggle_pin);
         let on_toggle_fav = Rc::clone(&actions.on_toggle_fav);
         div()
@@ -438,34 +525,7 @@ pub(super) fn render_clip_row(
                 },
             )
             .into_any_element()
-    };
-
-    wrap_clip_row_shell(
-        &props,
-        "clip-row-shell",
-        geom,
-        8.0,
-        palette,
-        actions,
-        |shell| {
-            shell
-                .when_some(left_checkbox, |el, cb| el.child(cb))
-                .when_some(leading_classic_badge, |el, badge| el.child(badge))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .justify_center()
-                        .gap(px(spx(ui_scale.min(1.0), 3.0)))
-                        .child(title_div)
-                        .child(subtitle_row),
-                )
-                .child(right_slot)
-        },
-    )
+    }
 }
 
 /// Renders the compact 31px single-line geek variant (`SeamlessRowGeometry::COMPACT_SINGLE_31`).
