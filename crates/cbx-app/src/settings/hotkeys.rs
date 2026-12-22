@@ -26,6 +26,274 @@ use super::shared::{
 };
 
 impl SettingsView {
+    fn render_hotkey_win_v_section(
+        &self,
+        cfg: &AppConfig,
+        s: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        let disabled = !self.cached_capabilities.global_hotkey_state().is_usable();
+
+        let supports_win_v = self.runtime.platform.supports_native_win_v_takeover();
+        let win_v_active = supports_win_v
+            && self.runtime.platform.is_native_win_v_takeover_enabled()
+            && cfg.portable.toggle_hotkey.eq_ignore_ascii_case("Win+V");
+        supports_win_v.then(|| {
+            div()
+                .w_full()
+                .debug_selector(|| "win-v-takeover-section".to_owned())
+                .flex()
+                .flex_col()
+                .gap(px(spx(s, 8.0)))
+                .child(sec_head(
+                    &crate::t!("settings.hotkeys.win_v_section_title"),
+                    None,
+                    s,
+                    palette,
+                ))
+                .child(bento_switch_card(
+                    "toggle-native-win-v",
+                    &crate::t!("settings.hotkeys.win_v_title"),
+                    &crate::t!("settings.hotkeys.win_v_sub"),
+                    win_v_active,
+                    disabled,
+                    s,
+                    palette,
+                    cx.listener(move |this, _, _, cx| {
+                        if disabled {
+                            return;
+                        }
+                        this.stop_hotkey_recording();
+                        let next_enable = !win_v_active;
+                        match this.runtime.platform.set_native_win_v_takeover(next_enable) {
+                            Ok(()) => {
+                                let target_hotkey = if next_enable {
+                                    Some("Win+V")
+                                } else if this
+                                    .runtime
+                                    .snapshot_config()
+                                    .portable
+                                    .toggle_hotkey
+                                    .eq_ignore_ascii_case("Win+V")
+                                {
+                                    Some("Alt+V")
+                                } else {
+                                    None
+                                };
+                                this.hotkeys.error = target_hotkey.and_then(|spec| {
+                                    this.runtime
+                                        .update_hotkey(HotkeySlot::Toggle, spec.to_owned())
+                                        .err()
+                                        .map(|err| {
+                                            crate::t!(
+                                                "settings.general.hotkey_err_conflict",
+                                                reason = err
+                                            )
+                                            .into_owned()
+                                        })
+                                });
+                            }
+                            Err(err) => {
+                                this.hotkeys.error = Some(err.to_string());
+                            }
+                        }
+                        cx.notify();
+                    }),
+                ))
+                .when(win_v_active, |el| {
+                    el.child(
+                        status_banner(
+                            crate::t!("settings.hotkeys.win_v_active_hint").into_owned(),
+                            palette.accent_blue_soft,
+                            palette.accent_blue,
+                            s,
+                            false,
+                        )
+                        .id("win-v-active-hint")
+                        .debug_selector(|| "win-v-active-hint".to_owned()),
+                    )
+                })
+                .into_any_element()
+        })
+    }
+
+    fn render_quick_paste_section(
+        &self,
+        cfg: &AppConfig,
+        s: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let bold = ui_weight_bold();
+
+        let is_cmd_mod = self.cached_capabilities.primary_modifier_is_command;
+        let quick_paste_prefix = cfg.portable.quick_paste_hotkey_prefix;
+        let quick_paste_section: AnyElement = if self
+            .cached_capabilities
+            .supports_quick_paste_hotkeys
+        {
+            let qp_spec = SegmentedTrackSpec {
+                pill_pad_y: 3.5,
+                pill_pad_x: 6.5,
+                ..SegmentedTrackSpec::settings_compact(s)
+            };
+            let qp_items: Vec<(String, bool, SegmentClickHandler)> = QuickPasteHotkeyPrefix::ALL
+                .iter()
+                .copied()
+                .map(|prefix| {
+                    let label = prefix
+                        .display_label(is_cmd_mod)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            crate::t!("settings.hotkeys.quick_paste_off").into_owned()
+                        });
+                    let handler: SegmentClickHandler =
+                        Rc::new(cx.listener(move |this, _, _, cx| {
+                            this.stop_hotkey_recording();
+                            this.hotkeys.error =
+                                this.runtime.update_quick_paste_hotkey_prefix(prefix).err();
+                            cx.notify();
+                        }));
+                    (label, quick_paste_prefix == prefix, handler)
+                })
+                .collect();
+            let high_conflict_chord = quick_paste_prefix
+                .is_high_conflict()
+                .then(|| quick_paste_prefix.example_chord_range(is_cmd_mod))
+                .flatten();
+            let recommended_chord = QuickPasteHotkeyPrefix::CtrlAlt
+                .example_chord_range(is_cmd_mod)
+                .unwrap_or("Ctrl+Alt+1~9");
+
+            div()
+                .w_full()
+                .debug_selector(|| "quick-paste-hotkeys-section".to_owned())
+                .flex()
+                .flex_col()
+                .gap(px(spx(s, 8.0)))
+                .child(bento_horizontal_card(
+                    &crate::t!("settings.hotkeys.quick_paste_title"),
+                    None,
+                    Some(&crate::t!("settings.hotkeys.quick_paste_sub")),
+                    segmented_track_bar("quick-paste-prefix-seg", qp_spec, bold, qp_items, palette),
+                    10.5,
+                    13.0,
+                    12.0,
+                    s,
+                    palette,
+                ))
+                .when_some(high_conflict_chord, |el, chord| {
+                    el.child(
+                        status_banner(
+                            crate::t!(
+                                "settings.hotkeys.quick_paste_high_conflict_hint",
+                                chord = chord,
+                                recommended = recommended_chord
+                            )
+                            .into_owned(),
+                            palette.accent_amber_soft,
+                            palette.accent_amber_ink,
+                            s,
+                            false,
+                        )
+                        .id("quick-paste-conflict-banner")
+                        .debug_selector(|| "quick-paste-conflict-banner".to_owned()),
+                    )
+                })
+                .into_any_element()
+        } else {
+            status_banner(
+                crate::t!("settings.hotkeys.quick_paste_wayland_hint").into_owned(),
+                palette.accent_blue_soft,
+                palette.accent_blue,
+                s,
+                false,
+            )
+            .id("quick-paste-wayland-banner")
+            .debug_selector(|| "quick-paste-wayland-banner".to_owned())
+            .into_any_element()
+        };
+        quick_paste_section
+    }
+
+    fn render_hotkey_cheat_sheet(&self, s: f32, palette: &ThemePalette) -> AnyElement {
+        let is_cmd_mod = self.cached_capabilities.primary_modifier_is_command;
+
+        let cheat_rows: &[(&str, &str, &str, &str)] = &[
+            (
+                cbx_model::cheatsheet_filter_tab_cycle_label(),
+                "settings.general.cheatsheet_switch_tab",
+                cbx_model::cheatsheet_enter_pair_label(),
+                "settings.general.cheatsheet_enter",
+            ),
+            (
+                cbx_model::ShortcutAction::CopyOnlyAndDismiss.cheatsheet_label(is_cmd_mod),
+                "settings.general.cheatsheet_copy_dismiss",
+                cbx_model::ShortcutAction::CopyOnly.cheatsheet_label(is_cmd_mod),
+                "settings.general.cheatsheet_copy_only",
+            ),
+            (
+                cbx_model::cheatsheet_quick_paste_range_label(is_cmd_mod),
+                "settings.general.cheatsheet_1_9",
+                cbx_model::ShortcutAction::ToggleBatchSelectAll.cheatsheet_label(is_cmd_mod),
+                "settings.general.cheatsheet_select_all",
+            ),
+            (
+                cbx_model::cheatsheet_edit_content_and_alias_label(is_cmd_mod),
+                "settings.general.cheatsheet_edit_alias",
+                cbx_model::cheatsheet_pin_and_favorite_label(is_cmd_mod),
+                "settings.general.cheatsheet_pin_fav",
+            ),
+            (
+                cbx_model::cheatsheet_group_assign_and_filter_label(is_cmd_mod),
+                "settings.general.cheatsheet_group",
+                cbx_model::ShortcutAction::PinToScreen.cheatsheet_label(is_cmd_mod),
+                "settings.general.cheatsheet_pin_screen",
+            ),
+            (
+                cbx_model::cheatsheet_delete_and_undo_label(is_cmd_mod),
+                "settings.general.cheatsheet_del_undo",
+                cbx_model::cheatsheet_search_and_compact_label(is_cmd_mod),
+                "settings.general.cheatsheet_search_compact",
+            ),
+            (
+                cbx_model::ShortcutAction::ToggleSpacePreview.cheatsheet_label(is_cmd_mod),
+                "settings.general.cheatsheet_space",
+                cbx_model::ShortcutAction::HideOrClearSearch.cheatsheet_label(is_cmd_mod),
+                "settings.general.cheatsheet_esc",
+            ),
+        ];
+        bento_subcard(
+            10.0,
+            13.0,
+            7.0,
+            LayoutSpec::SETTINGS_CARD_RADIUS,
+            s,
+            palette,
+        )
+        .children(cheat_rows.iter().map(|(k1, d1, k2, d2)| {
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(spx(s, 10.0)))
+                .child(cheat_sheet_cell(
+                    k1,
+                    &crate::i18n::translate(d1),
+                    s,
+                    palette,
+                ))
+                .child(cheat_sheet_cell(
+                    k2,
+                    &crate::i18n::translate(d2),
+                    s,
+                    palette,
+                ))
+        }))
+        .into_any_element()
+    }
+
     /// Renders the Hotkeys settings page.
     pub(super) fn render_hotkeys(
         &self,
@@ -206,248 +474,11 @@ impl SettingsView {
             ))
             .into_any_element();
 
-        let supports_win_v = self.runtime.platform.supports_native_win_v_takeover();
-        let win_v_active = supports_win_v
-            && self.runtime.platform.is_native_win_v_takeover_enabled()
-            && cfg.portable.toggle_hotkey.eq_ignore_ascii_case("Win+V");
-        let win_v_section = supports_win_v.then(|| {
-            div()
-                .w_full()
-                .debug_selector(|| "win-v-takeover-section".to_owned())
-                .flex()
-                .flex_col()
-                .gap(px(spx(s, 8.0)))
-                .child(sec_head(
-                    &crate::t!("settings.hotkeys.win_v_section_title"),
-                    None,
-                    s,
-                    palette,
-                ))
-                .child(bento_switch_card(
-                    "toggle-native-win-v",
-                    &crate::t!("settings.hotkeys.win_v_title"),
-                    &crate::t!("settings.hotkeys.win_v_sub"),
-                    win_v_active,
-                    disabled,
-                    s,
-                    palette,
-                    cx.listener(move |this, _, _, cx| {
-                        if disabled {
-                            return;
-                        }
-                        this.stop_hotkey_recording();
-                        let next_enable = !win_v_active;
-                        match this.runtime.platform.set_native_win_v_takeover(next_enable) {
-                            Ok(()) => {
-                                let target_hotkey = if next_enable {
-                                    Some("Win+V")
-                                } else if this
-                                    .runtime
-                                    .snapshot_config()
-                                    .portable
-                                    .toggle_hotkey
-                                    .eq_ignore_ascii_case("Win+V")
-                                {
-                                    Some("Alt+V")
-                                } else {
-                                    None
-                                };
-                                this.hotkeys.error = target_hotkey.and_then(|spec| {
-                                    this.runtime
-                                        .update_hotkey(HotkeySlot::Toggle, spec.to_owned())
-                                        .err()
-                                        .map(|err| {
-                                            crate::t!(
-                                                "settings.general.hotkey_err_conflict",
-                                                reason = err
-                                            )
-                                            .into_owned()
-                                        })
-                                });
-                            }
-                            Err(err) => {
-                                this.hotkeys.error = Some(err.to_string());
-                            }
-                        }
-                        cx.notify();
-                    }),
-                ))
-                .when(win_v_active, |el| {
-                    el.child(
-                        status_banner(
-                            crate::t!("settings.hotkeys.win_v_active_hint").into_owned(),
-                            palette.accent_blue_soft,
-                            palette.accent_blue,
-                            s,
-                            false,
-                        )
-                        .id("win-v-active-hint")
-                        .debug_selector(|| "win-v-active-hint".to_owned()),
-                    )
-                })
-                .into_any_element()
-        });
+        let win_v_section = self.render_hotkey_win_v_section(cfg, s, palette, cx);
 
-        let is_cmd_mod = self.cached_capabilities.primary_modifier_is_command;
-        let quick_paste_prefix = cfg.portable.quick_paste_hotkey_prefix;
-        let quick_paste_section: AnyElement = if self
-            .cached_capabilities
-            .supports_quick_paste_hotkeys
-        {
-            let qp_spec = SegmentedTrackSpec {
-                pill_pad_y: 3.5,
-                pill_pad_x: 6.5,
-                ..SegmentedTrackSpec::settings_compact(s)
-            };
-            let qp_items: Vec<(String, bool, SegmentClickHandler)> = QuickPasteHotkeyPrefix::ALL
-                .iter()
-                .copied()
-                .map(|prefix| {
-                    let label = prefix
-                        .display_label(is_cmd_mod)
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| {
-                            crate::t!("settings.hotkeys.quick_paste_off").into_owned()
-                        });
-                    let handler: SegmentClickHandler =
-                        Rc::new(cx.listener(move |this, _, _, cx| {
-                            this.stop_hotkey_recording();
-                            this.hotkeys.error =
-                                this.runtime.update_quick_paste_hotkey_prefix(prefix).err();
-                            cx.notify();
-                        }));
-                    (label, quick_paste_prefix == prefix, handler)
-                })
-                .collect();
-            let high_conflict_chord = quick_paste_prefix
-                .is_high_conflict()
-                .then(|| quick_paste_prefix.example_chord_range(is_cmd_mod))
-                .flatten();
-            let recommended_chord = QuickPasteHotkeyPrefix::CtrlAlt
-                .example_chord_range(is_cmd_mod)
-                .unwrap_or("Ctrl+Alt+1~9");
+        let quick_paste_section = self.render_quick_paste_section(cfg, s, palette, cx);
 
-            div()
-                .w_full()
-                .debug_selector(|| "quick-paste-hotkeys-section".to_owned())
-                .flex()
-                .flex_col()
-                .gap(px(spx(s, 8.0)))
-                .child(bento_horizontal_card(
-                    &crate::t!("settings.hotkeys.quick_paste_title"),
-                    None,
-                    Some(&crate::t!("settings.hotkeys.quick_paste_sub")),
-                    segmented_track_bar("quick-paste-prefix-seg", qp_spec, bold, qp_items, palette),
-                    10.5,
-                    13.0,
-                    12.0,
-                    s,
-                    palette,
-                ))
-                .when_some(high_conflict_chord, |el, chord| {
-                    el.child(
-                        status_banner(
-                            crate::t!(
-                                "settings.hotkeys.quick_paste_high_conflict_hint",
-                                chord = chord,
-                                recommended = recommended_chord
-                            )
-                            .into_owned(),
-                            palette.accent_amber_soft,
-                            palette.accent_amber_ink,
-                            s,
-                            false,
-                        )
-                        .id("quick-paste-conflict-banner")
-                        .debug_selector(|| "quick-paste-conflict-banner".to_owned()),
-                    )
-                })
-                .into_any_element()
-        } else {
-            status_banner(
-                crate::t!("settings.hotkeys.quick_paste_wayland_hint").into_owned(),
-                palette.accent_blue_soft,
-                palette.accent_blue,
-                s,
-                false,
-            )
-            .id("quick-paste-wayland-banner")
-            .debug_selector(|| "quick-paste-wayland-banner".to_owned())
-            .into_any_element()
-        };
-
-        let cheat_rows: &[(&str, &str, &str, &str)] = &[
-            (
-                cbx_model::cheatsheet_filter_tab_cycle_label(),
-                "settings.general.cheatsheet_switch_tab",
-                cbx_model::cheatsheet_enter_pair_label(),
-                "settings.general.cheatsheet_enter",
-            ),
-            (
-                cbx_model::ShortcutAction::CopyOnlyAndDismiss.cheatsheet_label(is_cmd_mod),
-                "settings.general.cheatsheet_copy_dismiss",
-                cbx_model::ShortcutAction::CopyOnly.cheatsheet_label(is_cmd_mod),
-                "settings.general.cheatsheet_copy_only",
-            ),
-            (
-                cbx_model::cheatsheet_quick_paste_range_label(is_cmd_mod),
-                "settings.general.cheatsheet_1_9",
-                cbx_model::ShortcutAction::ToggleBatchSelectAll.cheatsheet_label(is_cmd_mod),
-                "settings.general.cheatsheet_select_all",
-            ),
-            (
-                cbx_model::cheatsheet_edit_content_and_alias_label(is_cmd_mod),
-                "settings.general.cheatsheet_edit_alias",
-                cbx_model::cheatsheet_pin_and_favorite_label(is_cmd_mod),
-                "settings.general.cheatsheet_pin_fav",
-            ),
-            (
-                cbx_model::cheatsheet_group_assign_and_filter_label(is_cmd_mod),
-                "settings.general.cheatsheet_group",
-                cbx_model::ShortcutAction::PinToScreen.cheatsheet_label(is_cmd_mod),
-                "settings.general.cheatsheet_pin_screen",
-            ),
-            (
-                cbx_model::cheatsheet_delete_and_undo_label(is_cmd_mod),
-                "settings.general.cheatsheet_del_undo",
-                cbx_model::cheatsheet_search_and_compact_label(is_cmd_mod),
-                "settings.general.cheatsheet_search_compact",
-            ),
-            (
-                cbx_model::ShortcutAction::ToggleSpacePreview.cheatsheet_label(is_cmd_mod),
-                "settings.general.cheatsheet_space",
-                cbx_model::ShortcutAction::HideOrClearSearch.cheatsheet_label(is_cmd_mod),
-                "settings.general.cheatsheet_esc",
-            ),
-        ];
-        let cheat_sheet = bento_subcard(
-            10.0,
-            13.0,
-            7.0,
-            LayoutSpec::SETTINGS_CARD_RADIUS,
-            s,
-            palette,
-        )
-        .children(cheat_rows.iter().map(|(k1, d1, k2, d2)| {
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(px(spx(s, 10.0)))
-                .child(cheat_sheet_cell(
-                    k1,
-                    &crate::i18n::translate(d1),
-                    s,
-                    palette,
-                ))
-                .child(cheat_sheet_cell(
-                    k2,
-                    &crate::i18n::translate(d2),
-                    s,
-                    palette,
-                ))
-        }))
-        .into_any_element();
+        let cheat_sheet = self.render_hotkey_cheat_sheet(s, palette);
 
         div()
             .w_full()
