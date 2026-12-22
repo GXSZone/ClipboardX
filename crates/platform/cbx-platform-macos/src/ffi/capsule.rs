@@ -459,6 +459,38 @@ struct MacosNativeCapsule {
     last_pulsing: bool,
 }
 
+/// Creates and configures the capsule badge container and centered text layers.
+unsafe fn setup_capsule_badge_layers(
+    panel: *mut c_void,
+    glass_layer: *mut c_void,
+) -> (*mut c_void, *mut c_void) {
+    // SAFETY: Operates on the main-thread panel and glass layer inside an autorelease pool.
+    unsafe {
+        let badge_layer = msg_ptr0(cls(c"CALayer"), sel(c"layer"));
+        let badge_text_layer = msg_ptr0(cls(c"CATextLayer"), sel(c"layer"));
+        if !badge_layer.is_null() && !badge_text_layer.is_null() && !glass_layer.is_null() {
+            let blue = CGColorCreateSRGB(0.231, 0.510, 0.965, 0.96);
+            msg_void1_ptr(badge_layer, sel(c"setBackgroundColor:"), blue);
+            CGColorRelease(blue);
+            msg_void1_f64(badge_layer, sel(c"setCornerRadius:"), 7.0);
+            msg_void1_bool(badge_layer, sel(c"setHidden:"), true);
+
+            let white = CGColorCreateSRGB(1.0, 1.0, 1.0, 1.0);
+            msg_void1_ptr(badge_text_layer, sel(c"setForegroundColor:"), white);
+            CGColorRelease(white);
+            msg_void1_f64(badge_text_layer, sel(c"setFontSize:"), 9.0);
+            let init_scale = sanitize_backing_scale(msg_f64_0(panel, sel(c"backingScaleFactor")));
+            msg_void1_f64(badge_text_layer, sel(c"setContentsScale:"), init_scale);
+            if let Some(center) = rust_to_nsstring("center") {
+                msg_void1_ptr(badge_text_layer, sel(c"setAlignmentMode:"), center);
+            }
+            msg_void1_ptr(badge_layer, sel(c"addSublayer:"), badge_text_layer);
+            msg_void1_ptr(glass_layer, sel(c"addSublayer:"), badge_layer);
+        }
+        (badge_layer, badge_text_layer)
+    }
+}
+
 impl MacosNativeCapsule {
     fn new() -> Result<Self, PlatformError> {
         let _pool = AutoreleasePool::new();
@@ -601,28 +633,7 @@ impl MacosNativeCapsule {
             }
             msg_void1_ptr(glass_view, sel(c"addSubview:"), icon_view);
 
-            let badge_layer = msg_ptr0(cls(c"CALayer"), sel(c"layer"));
-            let badge_text_layer = msg_ptr0(cls(c"CATextLayer"), sel(c"layer"));
-            if !badge_layer.is_null() && !badge_text_layer.is_null() && !glass_layer.is_null() {
-                let blue = CGColorCreateSRGB(0.231, 0.510, 0.965, 0.96);
-                msg_void1_ptr(badge_layer, sel(c"setBackgroundColor:"), blue);
-                CGColorRelease(blue);
-                msg_void1_f64(badge_layer, sel(c"setCornerRadius:"), 7.0);
-                msg_void1_bool(badge_layer, sel(c"setHidden:"), true);
-
-                let white = CGColorCreateSRGB(1.0, 1.0, 1.0, 1.0);
-                msg_void1_ptr(badge_text_layer, sel(c"setForegroundColor:"), white);
-                CGColorRelease(white);
-                msg_void1_f64(badge_text_layer, sel(c"setFontSize:"), 9.0);
-                let init_scale =
-                    sanitize_backing_scale(msg_f64_0(panel, sel(c"backingScaleFactor")));
-                msg_void1_f64(badge_text_layer, sel(c"setContentsScale:"), init_scale);
-                if let Some(center) = rust_to_nsstring("center") {
-                    msg_void1_ptr(badge_text_layer, sel(c"setAlignmentMode:"), center);
-                }
-                msg_void1_ptr(badge_layer, sel(c"addSublayer:"), badge_text_layer);
-                msg_void1_ptr(glass_layer, sel(c"addSublayer:"), badge_layer);
-            }
+            let (badge_layer, badge_text_layer) = setup_capsule_badge_layers(panel, glass_layer);
 
             msg_void1_ptr(root_view, sel(c"addSubview:"), shadow_host);
             msg_void1_ptr(root_view, sel(c"addSubview:"), glass_view);
