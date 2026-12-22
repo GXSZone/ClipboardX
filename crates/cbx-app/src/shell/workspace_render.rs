@@ -3,6 +3,8 @@
 //!
 //! Moved verbatim from `shell/workspace_view.rs`; behavior is unchanged.
 
+use std::sync::Arc;
+
 use super::*;
 
 type ShellMorphSample = Option<(ShellMorphAnim, (f32, f32, f32, f32, f32, f32, bool))>;
@@ -183,15 +185,65 @@ impl AppWorkspaceView {
                 visual_h = live_visual_h,
                 "self-healing oversized MiniCapsuleIdle state back to FullPanel"
             );
-            let _ = self.cancel_pending_geometry();
+            let geom_token = self.cancel_pending_geometry();
             self.stage = FloatingStage::FullPanel;
             self.hover_expanded_panel = false;
             self.is_focused = true;
-            sync_native_shadow_region_scaled(window.scale_factor(), LayoutSpec::WINDOW_RADIUS);
+            let heal_scale = window.scale_factor();
+            cx.spawn(async move |this, cx| {
+                let still_valid = this
+                    .read_with(cx, |ws, _| ws.geom_gen == geom_token)
+                    .unwrap_or(false);
+                if still_valid {
+                    sync_native_shadow_region_scaled(heal_scale, LayoutSpec::WINDOW_RADIUS);
+                }
+            })
+            .detach();
         }
 
         self.schedule_animation_frame(window, cx);
-        self.sync_stage_min_visual_size(cx);
+        self.schedule_stage_min_visual_size_sync(cx);
+    }
+
+    /// Applies stage-aware min/max visual size changes outside active GPUI render borrows.
+    fn schedule_stage_min_visual_size_sync(&mut self, cx: &mut Context<'_, Self>) {
+        let is_capsule_or_morphing =
+            self.stage == FloatingStage::MiniCapsuleIdle || self.is_morphing_or_locked();
+        let is_dual_or_settings =
+            self.page == ActivePage::Settings || !self.history.read(cx).is_slim();
+        let min = Self::stage_min_visual_size_for_slim(
+            is_capsule_or_morphing,
+            is_dual_or_settings,
+            self.slim_width(),
+        );
+        let max = Self::stage_max_visual_size(is_dual_or_settings);
+        let min_changed = (min.0 - self.last_synced_min_visual_size.0).abs() > 0.5
+            || (min.1 - self.last_synced_min_visual_size.1).abs() > 0.5;
+        let max_changed = (max.0 - self.last_synced_max_visual_size.0).abs() > 0.5
+            || (max.1 - self.last_synced_max_visual_size.1).abs() > 0.5;
+        if !min_changed && !max_changed {
+            return;
+        }
+        if min_changed {
+            self.last_synced_min_visual_size = min;
+        }
+        if max_changed {
+            self.last_synced_max_visual_size = max;
+        }
+        let platform = Arc::clone(&self.runtime.platform);
+        cx.spawn(async move |_, _| {
+            if min_changed {
+                platform
+                    .window_frame
+                    .set_main_window_min_visual_size(min.0, min.1);
+            }
+            if max_changed {
+                platform
+                    .window_frame
+                    .set_main_window_max_visual_size(max.0, max.1);
+            }
+        })
+        .detach();
     }
 
     /// Records pending height/width persistence while the user is actively resizing the window.
