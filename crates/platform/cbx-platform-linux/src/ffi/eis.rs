@@ -117,56 +117,7 @@ impl<S: Read + Write> EisKeyboardSession<S> {
     where
         F: FnMut(&mut S) -> io::Result<(EisFrame, Option<u32>)>,
     {
-        let (first, _) = read_next(&mut stream)?;
-        if first.object_id != EI_HANDSHAKE_ID || first.opcode != EI_HANDSHAKE_EVT_HANDSHAKE_VERSION
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected initial ei_handshake.handshake_version event",
-            ));
-        }
-        let mut first_cur = EisPayloadCursor::new(&first.payload);
-        let server_handshake_ver = first_cur.take_u32()?;
-        let negotiated_ver = server_handshake_ver.min(1);
-        if negotiated_ver == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "EIS server reported handshake version 0",
-            ));
-        }
-
-        Self::write_u32_frame(
-            &mut stream,
-            EI_HANDSHAKE_ID,
-            EI_HANDSHAKE_REQ_HANDSHAKE_VERSION,
-            negotiated_ver,
-        )?;
-        Self::write_u32_frame(
-            &mut stream,
-            EI_HANDSHAKE_ID,
-            EI_HANDSHAKE_REQ_CONTEXT_TYPE,
-            EI_CONTEXT_TYPE_SENDER,
-        )?;
-        {
-            let mut b = EisPayloadBuilder::new();
-            b.put_string("ClipboardX")?;
-            let raw = encode_eis_frame(EI_HANDSHAKE_ID, EI_HANDSHAKE_REQ_NAME, &b.finish())?;
-            stream.write_all(&raw)?;
-        }
-        for &(iface, ver) in SUPPORTED_INTERFACES {
-            let mut b = EisPayloadBuilder::new();
-            b.put_string(iface)?;
-            b.put_u32(ver);
-            let raw = encode_eis_frame(
-                EI_HANDSHAKE_ID,
-                EI_HANDSHAKE_REQ_INTERFACE_VERSION,
-                &b.finish(),
-            )?;
-            stream.write_all(&raw)?;
-        }
-        let finish_raw = encode_eis_frame(EI_HANDSHAKE_ID, EI_HANDSHAKE_REQ_FINISH, &[])?;
-        stream.write_all(&finish_raw)?;
-        stream.flush()?;
+        Self::perform_eis_handshake(&mut stream, &mut read_next)?;
 
         let mut connection_id: Option<u64> = None;
         let mut last_serial: u32 = 0;
@@ -209,40 +160,7 @@ impl<S: Read + Write> EisKeyboardSession<S> {
 
             let cid = connection_id.unwrap_or(0);
             if frame.object_id == cid {
-                match frame.opcode {
-                    EI_CONNECTION_EVT_DISCONNECTED => {
-                        let mut cur = EisPayloadCursor::new(&frame.payload);
-                        let _ = cur.take_u32();
-                        let reason = cur.take_u32().unwrap_or(0);
-                        let explanation = cur.take_string().unwrap_or_default();
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            format!("EIS server disconnected (reason {reason}): {explanation}"),
-                        ));
-                    }
-                    EI_CONNECTION_EVT_SEAT => {
-                        let mut cur = EisPayloadCursor::new(&frame.payload);
-                        let sid = cur.take_u64()?;
-                        let _ver = cur.take_u32()?;
-                        if seat_id.is_none() {
-                            seat_id = Some(sid);
-                        }
-                    }
-                    EI_CONNECTION_EVT_INVALID_OBJECT => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "EIS server reported invalid object during setup",
-                        ));
-                    }
-                    EI_CONNECTION_EVT_PING => {
-                        let mut cur = EisPayloadCursor::new(&frame.payload);
-                        let ping_id = cur.take_u64()?;
-                        let _ver = cur.take_u32()?;
-                        Self::write_u64_frame(&mut stream, ping_id, EI_PINGPONG_REQ_DONE, 0)?;
-                        stream.flush()?;
-                    }
-                    _ => {}
-                }
+                Self::handle_eis_connection_event(&mut stream, &frame, &mut seat_id)?;
                 continue;
             }
 
@@ -367,6 +285,107 @@ impl<S: Read + Write> EisKeyboardSession<S> {
             io::ErrorKind::TimedOut,
             "EIS setup exceeded frame budget without resuming an ei_keyboard device",
         ))
+    }
+
+    /// Performs the initial EIS handshake version negotiation and interface advertisement writes.
+    fn perform_eis_handshake<F>(stream: &mut S, read_next: &mut F) -> io::Result<()>
+    where
+        F: FnMut(&mut S) -> io::Result<(EisFrame, Option<u32>)>,
+    {
+        let (first, _) = read_next(stream)?;
+        if first.object_id != EI_HANDSHAKE_ID || first.opcode != EI_HANDSHAKE_EVT_HANDSHAKE_VERSION
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected initial ei_handshake.handshake_version event",
+            ));
+        }
+        let mut first_cur = EisPayloadCursor::new(&first.payload);
+        let server_handshake_ver = first_cur.take_u32()?;
+        let negotiated_ver = server_handshake_ver.min(1);
+        if negotiated_ver == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "EIS server reported handshake version 0",
+            ));
+        }
+
+        Self::write_u32_frame(
+            stream,
+            EI_HANDSHAKE_ID,
+            EI_HANDSHAKE_REQ_HANDSHAKE_VERSION,
+            negotiated_ver,
+        )?;
+        Self::write_u32_frame(
+            stream,
+            EI_HANDSHAKE_ID,
+            EI_HANDSHAKE_REQ_CONTEXT_TYPE,
+            EI_CONTEXT_TYPE_SENDER,
+        )?;
+        {
+            let mut b = EisPayloadBuilder::new();
+            b.put_string("ClipboardX")?;
+            let raw = encode_eis_frame(EI_HANDSHAKE_ID, EI_HANDSHAKE_REQ_NAME, &b.finish())?;
+            stream.write_all(&raw)?;
+        }
+        for &(iface, ver) in SUPPORTED_INTERFACES {
+            let mut b = EisPayloadBuilder::new();
+            b.put_string(iface)?;
+            b.put_u32(ver);
+            let raw = encode_eis_frame(
+                EI_HANDSHAKE_ID,
+                EI_HANDSHAKE_REQ_INTERFACE_VERSION,
+                &b.finish(),
+            )?;
+            stream.write_all(&raw)?;
+        }
+        let finish_raw = encode_eis_frame(EI_HANDSHAKE_ID, EI_HANDSHAKE_REQ_FINISH, &[])?;
+        stream.write_all(&finish_raw)?;
+        stream.flush()?;
+        Ok(())
+    }
+
+    /// Handles one connection-object setup frame from the EIS server.
+    fn handle_eis_connection_event(
+        stream: &mut S,
+        frame: &EisFrame,
+        seat_id: &mut Option<u64>,
+    ) -> io::Result<()> {
+        match frame.opcode {
+            EI_CONNECTION_EVT_DISCONNECTED => {
+                let mut cur = EisPayloadCursor::new(&frame.payload);
+                let _ = cur.take_u32();
+                let reason = cur.take_u32().unwrap_or(0);
+                let explanation = cur.take_string().unwrap_or_default();
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("EIS server disconnected (reason {reason}): {explanation}"),
+                ));
+            }
+            EI_CONNECTION_EVT_SEAT => {
+                let mut cur = EisPayloadCursor::new(&frame.payload);
+                let sid = cur.take_u64()?;
+                let _ver = cur.take_u32()?;
+                if seat_id.is_none() {
+                    *seat_id = Some(sid);
+                }
+            }
+            EI_CONNECTION_EVT_INVALID_OBJECT => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "EIS server reported invalid object during setup",
+                ));
+            }
+            EI_CONNECTION_EVT_PING => {
+                let mut cur = EisPayloadCursor::new(&frame.payload);
+                let ping_id = cur.take_u64()?;
+                let _ver = cur.take_u32()?;
+                Self::write_u64_frame(stream, ping_id, EI_PINGPONG_REQ_DONE, 0)?;
+                stream.flush()?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Drains any pending server frames until the underlying stream reports `WouldBlock`/`TimedOut`,
