@@ -19,7 +19,7 @@ use cbx_model::{
     AppConfig, ArchiveError, ClipboardXError, GroupId, OsKind, PortablePreferences, VaultEntryDraft,
 };
 use cbx_storage::{
-    AEAD_NONCE_LEN, AEAD_TAG_LEN, AeadEnvelope, HistoryStore, ImportClipOptions,
+    AEAD_NONCE_LEN, AEAD_TAG_LEN, AeadEnvelope, AeadEnvelopeKey, HistoryStore, ImportClipOptions,
     MIN_AEAD_PASSPHRASE_BYTES, NewClipRecord, generate_aead_nonce, generate_aead_salt,
     rename_replacing_with_retry, sha256_hex, unique_temp_path,
 };
@@ -516,58 +516,8 @@ impl CbxArchive {
             .into());
         }
 
-        let (derived_key, bundle_bytes): (Option<_>, Zeroizing<Vec<u8>>) = if manifest.encrypted {
-            let pass = passphrase.ok_or(ArchiveError::BadPassphrase)?;
-            let salt_hex = manifest.salt_hex.as_deref().ok_or_else(|| {
-                ArchiveError::invalid_format("missing salt in manifest".to_owned())
-            })?;
-            let nonce_hex = manifest.nonce_hex.as_deref().ok_or_else(|| {
-                ArchiveError::invalid_format("missing nonce in manifest".to_owned())
-            })?;
-            let salt = hex::decode(salt_hex)
-                .map_err(|err| ArchiveError::invalid_format(format!("decode salt: {err}")))?;
-            let nonce_raw = hex::decode(nonce_hex)
-                .map_err(|err| ArchiveError::invalid_format(format!("decode nonce: {err}")))?;
-            if nonce_raw.len() != NONCE_LEN {
-                return Err(ArchiveError::invalid_format(
-                    "invalid archive nonce length".to_owned(),
-                )
-                .into());
-            }
-            let mut nonce_arr = [0u8; NONCE_LEN];
-            nonce_arr.copy_from_slice(&nonce_raw);
-
-            let cipher_bytes = {
-                let mut pf = zip.by_name("payload.enc").map_err(|err| {
-                    ArchiveError::invalid_format(format!("missing payload.enc: {err}"))
-                })?;
-                if pf.size() > max_payload_bytes {
-                    return Err(ArchiveError::invalid_format(format!(
-                        "payload.enc exceeds maximum allowed size of {max_payload_bytes} bytes"
-                    ))
-                    .into());
-                }
-                read_zip_entry_bounded(&mut pf, "payload.enc", max_payload_bytes)?
-            };
-
-            let aad = build_archive_manifest_aad(&manifest);
-            let key = derive_archive_key_legacy(pass, &salt)?;
-            let opened = AeadEnvelope::open_detached(&key, &nonce_arr, &aad, &cipher_bytes)
-                .map_err(|_| ArchiveError::BadPassphrase)?;
-            (Some(key), opened)
-        } else {
-            let mut pf = zip.by_name("payload.json").map_err(|err| {
-                ArchiveError::invalid_format(format!("missing payload.json: {err}"))
-            })?;
-            if pf.size() > max_payload_bytes {
-                return Err(ArchiveError::invalid_format(format!(
-                    "payload.json exceeds maximum allowed size of {max_payload_bytes} bytes"
-                ))
-                .into());
-            }
-            let raw = read_zip_entry_bounded(&mut pf, "payload.json", max_payload_bytes)?;
-            (None, Zeroizing::new(raw))
-        };
+        let (derived_key, bundle_bytes) =
+            read_manifest_payload(&mut zip, &manifest, passphrase, max_payload_bytes)?;
 
         let initial_blob_budget = max_payload_bytes.saturating_sub(bundle_bytes.len() as u64);
         let bundle: CbxBundle = serde_json::from_slice(&bundle_bytes).map_err(|err| {
@@ -641,100 +591,14 @@ impl CbxArchive {
             group_map.insert(g.id.0, local_gid);
         }
 
-        // 3. Merge history items idempotently by content_hash.
-        let mut history_imported = 0usize;
-        let mut history_skipped_duplicates = 0usize;
-        let mut dangling_blob_refs_cleared = 0usize;
-        for archived in &bundle.history_items {
-            let item = &archived.item;
-            let mapped_group = item
-                .summary
-                .group_id
-                .and_then(|old_gid| group_map.get(&old_gid.0).copied());
-            // A thumbnail hash missing from both the archive and the local CAS must be dropped
-            // instead of persisting a dangling reference that later reads cannot resolve.
-            let mapped_thumb = item.summary.thumb_ref.as_deref().and_then(|old| {
-                resolve_archived_blob_ref(
-                    history.blobs().as_ref(),
-                    old,
-                    &blob_remap,
-                    &mut dangling_blob_refs_cleared,
-                )
-            });
-            let restored_formats = reconstruct_archived_formats(
-                history.blobs().as_ref(),
-                archived,
-                &blob_remap,
-                &bundle.blobs_raw,
-                &mut dangling_blob_refs_cleared,
-            )?;
-
-            let indexed_text = truncate_utf8_bytes(&item.full_text, SEARCH_TEXT_INDEX_LIMIT_BYTES);
-            let rec = NewClipRecord {
-                content_hash: item.summary.content_hash.clone(),
-                kind: item.summary.kind,
-                subtype: item.summary.subtype,
-                detected_lang: item.summary.detected_lang.clone(),
-                preview_text: sanitize_preview_text(&item.summary.preview_text),
-                search_text: indexed_text.to_owned(),
-                pinyin_index: build_pinyin_index(indexed_text),
-                thumb_ref: mapped_thumb,
-                meta_json: item.summary.meta_json.clone(),
-                source_app_name: item.summary.source_app_name.clone(),
-                source_app_id: None,
-                byte_size: item.summary.byte_size,
-                timestamp_ms: item.summary.updated_at_ms,
-                formats: restored_formats,
-            };
-
-            let inserted = history.clips().import_item_with_options(
-                &rec,
-                &ImportClipOptions {
-                    is_favorite: item.summary.is_favorite,
-                    pin_order: item.summary.pin_order,
-                    group_id: mapped_group,
-                    alias: &item.summary.alias,
-                    ocr_text: &item.summary.ocr_text,
-                    derived_text: item.summary.derived_text.as_deref(),
-                    tags: &item.summary.tags,
-                    created_at_ms: item.summary.created_at_ms,
-                },
-            )?;
-            if inserted {
-                history_imported += 1;
-            } else {
-                history_skipped_duplicates += 1;
-            }
-        }
+        // 4. Merge history items idempotently by content_hash.
+        let (history_imported, history_skipped_duplicates, dangling_blob_refs_cleared) =
+            import_archived_history_items(history, &bundle, &group_map, &blob_remap)?;
 
         // 5. Import vault entries when vault is attached and unlocked, deduplicating by full
         //    semantic identity rather than `(title, username)` alone.
-        let mut vault_imported = 0usize;
-        let mut vault_skipped_duplicates = 0usize;
-        if let Some(v) = vault
-            && let Some(mut seen) = existing_vault_digests
-        {
-            for entry in &bundle.vault_entries {
-                let key = vault_entry_dedup_digest(entry);
-                if seen.contains(&key) {
-                    vault_skipped_duplicates += 1;
-                    continue;
-                }
-                let draft = VaultEntryDraft {
-                    title: entry.title.clone(),
-                    username: entry.username.clone(),
-                    password: entry.password.clone(),
-                    login_url: entry.login_url.clone(),
-                    category: entry.category,
-                    totp_secret: entry.totp_secret.clone(),
-                    note: entry.note.clone(),
-                    auto_submit: entry.auto_submit,
-                };
-                v.create_entry(&draft)?;
-                seen.insert(key);
-                vault_imported += 1;
-            }
-        }
+        let (vault_imported, vault_skipped_duplicates) =
+            import_archived_vault_entries(vault, existing_vault_digests, &bundle.vault_entries)?;
 
         // 6. Fault-tolerantly parse optional bundled `PortablePreferences`.
         let restored_prefs = bundle
@@ -764,4 +628,179 @@ impl CbxArchive {
             restored_prefs,
         ))
     }
+}
+
+/// Reads and decrypts (or reads plain JSON) the archive payload entry within the size budget.
+fn read_manifest_payload(
+    zip: &mut ZipArchive<File>,
+    manifest: &CbxManifest,
+    passphrase: Option<&[u8]>,
+    max_payload_bytes: u64,
+) -> Result<(Option<AeadEnvelopeKey>, Zeroizing<Vec<u8>>), ClipboardXError> {
+    if manifest.encrypted {
+        let pass = passphrase.ok_or(ArchiveError::BadPassphrase)?;
+        let salt_hex = manifest
+            .salt_hex
+            .as_deref()
+            .ok_or_else(|| ArchiveError::invalid_format("missing salt in manifest".to_owned()))?;
+        let nonce_hex = manifest
+            .nonce_hex
+            .as_deref()
+            .ok_or_else(|| ArchiveError::invalid_format("missing nonce in manifest".to_owned()))?;
+        let salt = hex::decode(salt_hex)
+            .map_err(|err| ArchiveError::invalid_format(format!("decode salt: {err}")))?;
+        let nonce_raw = hex::decode(nonce_hex)
+            .map_err(|err| ArchiveError::invalid_format(format!("decode nonce: {err}")))?;
+        if nonce_raw.len() != NONCE_LEN {
+            return Err(
+                ArchiveError::invalid_format("invalid archive nonce length".to_owned()).into(),
+            );
+        }
+        let mut nonce_arr = [0u8; NONCE_LEN];
+        nonce_arr.copy_from_slice(&nonce_raw);
+
+        let cipher_bytes = {
+            let mut pf = zip.by_name("payload.enc").map_err(|err| {
+                ArchiveError::invalid_format(format!("missing payload.enc: {err}"))
+            })?;
+            if pf.size() > max_payload_bytes {
+                return Err(ArchiveError::invalid_format(format!(
+                    "payload.enc exceeds maximum allowed size of {max_payload_bytes} bytes"
+                ))
+                .into());
+            }
+            read_zip_entry_bounded(&mut pf, "payload.enc", max_payload_bytes)?
+        };
+
+        let aad = build_archive_manifest_aad(manifest);
+        let key = derive_archive_key_legacy(pass, &salt)?;
+        let opened = AeadEnvelope::open_detached(&key, &nonce_arr, &aad, &cipher_bytes)
+            .map_err(|_| ArchiveError::BadPassphrase)?;
+        Ok((Some(key), opened))
+    } else {
+        let mut pf = zip
+            .by_name("payload.json")
+            .map_err(|err| ArchiveError::invalid_format(format!("missing payload.json: {err}")))?;
+        if pf.size() > max_payload_bytes {
+            return Err(ArchiveError::invalid_format(format!(
+                "payload.json exceeds maximum allowed size of {max_payload_bytes} bytes"
+            ))
+            .into());
+        }
+        let raw = read_zip_entry_bounded(&mut pf, "payload.json", max_payload_bytes)?;
+        Ok((None, Zeroizing::new(raw)))
+    }
+}
+
+/// Imports archived history items idempotently, remapping groups/blobs and returning counters.
+fn import_archived_history_items(
+    history: &HistoryStore,
+    bundle: &CbxBundle,
+    group_map: &HashMap<i64, GroupId>,
+    blob_remap: &HashMap<String, String>,
+) -> Result<(usize, usize, usize), ClipboardXError> {
+    let mut history_imported = 0usize;
+    let mut history_skipped_duplicates = 0usize;
+    let mut dangling_blob_refs_cleared = 0usize;
+    for archived in &bundle.history_items {
+        let item = &archived.item;
+        let mapped_group = item
+            .summary
+            .group_id
+            .and_then(|old_gid| group_map.get(&old_gid.0).copied());
+        // A thumbnail hash missing from both the archive and the local CAS must be dropped
+        // instead of persisting a dangling reference that later reads cannot resolve.
+        let mapped_thumb = item.summary.thumb_ref.as_deref().and_then(|old| {
+            resolve_archived_blob_ref(
+                history.blobs().as_ref(),
+                old,
+                blob_remap,
+                &mut dangling_blob_refs_cleared,
+            )
+        });
+        let restored_formats = reconstruct_archived_formats(
+            history.blobs().as_ref(),
+            archived,
+            blob_remap,
+            &bundle.blobs_raw,
+            &mut dangling_blob_refs_cleared,
+        )?;
+
+        let indexed_text = truncate_utf8_bytes(&item.full_text, SEARCH_TEXT_INDEX_LIMIT_BYTES);
+        let rec = NewClipRecord {
+            content_hash: item.summary.content_hash.clone(),
+            kind: item.summary.kind,
+            subtype: item.summary.subtype,
+            detected_lang: item.summary.detected_lang.clone(),
+            preview_text: sanitize_preview_text(&item.summary.preview_text),
+            search_text: indexed_text.to_owned(),
+            pinyin_index: build_pinyin_index(indexed_text),
+            thumb_ref: mapped_thumb,
+            meta_json: item.summary.meta_json.clone(),
+            source_app_name: item.summary.source_app_name.clone(),
+            source_app_id: None,
+            byte_size: item.summary.byte_size,
+            timestamp_ms: item.summary.updated_at_ms,
+            formats: restored_formats,
+        };
+
+        let inserted = history.clips().import_item_with_options(
+            &rec,
+            &ImportClipOptions {
+                is_favorite: item.summary.is_favorite,
+                pin_order: item.summary.pin_order,
+                group_id: mapped_group,
+                alias: &item.summary.alias,
+                ocr_text: &item.summary.ocr_text,
+                derived_text: item.summary.derived_text.as_deref(),
+                tags: &item.summary.tags,
+                created_at_ms: item.summary.created_at_ms,
+            },
+        )?;
+        if inserted {
+            history_imported += 1;
+        } else {
+            history_skipped_duplicates += 1;
+        }
+    }
+    Ok((
+        history_imported,
+        history_skipped_duplicates,
+        dangling_blob_refs_cleared,
+    ))
+}
+
+/// Imports vault entries into an unlocked vault, deduplicating by semantic identity digest.
+fn import_archived_vault_entries(
+    vault: Option<&VaultService>,
+    existing_vault_digests: Option<HashSet<String>>,
+    entries: &[cbx_model::VaultEntry],
+) -> Result<(usize, usize), ClipboardXError> {
+    let mut vault_imported = 0usize;
+    let mut vault_skipped_duplicates = 0usize;
+    if let Some(v) = vault
+        && let Some(mut seen) = existing_vault_digests
+    {
+        for entry in entries {
+            let key = vault_entry_dedup_digest(entry);
+            if seen.contains(&key) {
+                vault_skipped_duplicates += 1;
+                continue;
+            }
+            let draft = VaultEntryDraft {
+                title: entry.title.clone(),
+                username: entry.username.clone(),
+                password: entry.password.clone(),
+                login_url: entry.login_url.clone(),
+                category: entry.category,
+                totp_secret: entry.totp_secret.clone(),
+                note: entry.note.clone(),
+                auto_submit: entry.auto_submit,
+            };
+            v.create_entry(&draft)?;
+            seen.insert(key);
+            vault_imported += 1;
+        }
+    }
+    Ok((vault_imported, vault_skipped_duplicates))
 }
