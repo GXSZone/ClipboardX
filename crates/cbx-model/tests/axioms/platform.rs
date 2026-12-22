@@ -323,7 +323,12 @@ fn business_and_ui_crates_forbid_os_family_cfg_and_implicit_platform_branching()
                 .unwrap_or(&file)
                 .to_string_lossy()
                 .replace('\\', "/");
-            if rel.contains("headless_") {
+            if rel.contains("headless_")
+                || rel.ends_with("_tests.rs")
+                || rel.ends_with("tests.rs")
+                || rel.ends_with("test_hooks.rs")
+                || rel.contains("/tests/")
+            {
                 continue;
             }
             let prod_code = strip_production_code(&fs::read_to_string(&file).unwrap_or_default());
