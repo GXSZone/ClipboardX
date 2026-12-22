@@ -9,9 +9,9 @@ use cbx_ui_primitives::{ThemePalette, bento_subcard, mono_font_family, spx};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, FontWeight, ObjectFit, SharedString, div, img, px};
 
-use crate::i18n::is_zh_locale;
-use crate::image_registry::CachedGpuImage;
 use crate::platform_bridge::ui_weight_bold;
+use cbx_runtime::i18n::is_zh_locale;
+use cbx_runtime::image_registry::CachedGpuImage;
 
 use super::smart_cards::{smart_card_header, smart_card_primary_btn, smart_card_secondary_btn};
 use super::{PreparedPreview, PreviewCallbacks, SnippetCopyAction};
@@ -33,7 +33,10 @@ pub(super) fn render_timestamp_card(
         format_unix_timestamp_with_offset(item.full_text.trim(), offset)
     });
     let rows = [
-        (crate::t!("preview.local_time").to_string(), info.iso_local),
+        (
+            cbx_runtime::t!("preview.local_time").to_string(),
+            info.iso_local,
+        ),
         ("ISO 8601 (UTC)".to_owned(), info.iso_utc),
         ("Unix (s)".to_owned(), info.seconds),
         ("Unix (ms)".to_owned(), info.millis),
@@ -117,9 +120,9 @@ pub(super) fn render_timestamp_card(
                                     palette.text_secondary
                                 })
                                 .child(if show_copied {
-                                    format!("{} ✓", crate::t!("preview.copied"))
+                                    format!("{} ✓", cbx_runtime::t!("preview.copied"))
                                 } else {
-                                    crate::t!("preview.copy").to_string()
+                                    cbx_runtime::t!("preview.copy").to_string()
                                 }),
                         ),
                 ),
@@ -163,7 +166,7 @@ pub(super) fn render_base64_card(
             .overflow_hidden()
             .child(smart_card_header(
                 card_title,
-                &crate::t!("preview.inline_image"),
+                &cbx_runtime::t!("preview.inline_image"),
                 palette.accent_purple_soft,
                 palette.accent_purple,
                 ui_scale,
@@ -224,9 +227,9 @@ pub(super) fn render_base64_card(
         )
         .when_some(full_decoded, |el, decoded_str| {
             let btn_label = if decoded_copied {
-                format!("{} ✓", crate::t!("preview.copied"))
+                format!("{} ✓", cbx_runtime::t!("preview.copied"))
             } else {
-                crate::t!("preview.copy_decoded").to_string()
+                cbx_runtime::t!("preview.copy_decoded").to_string()
             };
             el.child(
                 div()
@@ -282,14 +285,14 @@ pub(super) fn render_cron_card(
     let cb_desc = Rc::clone(on_copy_snippet);
 
     let copy_expr_label = if expr_copied {
-        format!("{} ✓", crate::t!("preview.copied"))
+        format!("{} ✓", cbx_runtime::t!("preview.copied"))
     } else if zh {
         "复制表达式".to_owned()
     } else {
         "Copy Cron".to_owned()
     };
     let copy_desc_label = if desc_copied {
-        format!("{} ✓", crate::t!("preview.copied"))
+        format!("{} ✓", cbx_runtime::t!("preview.copied"))
     } else if zh {
         "复制语义解读".to_owned()
     } else {
@@ -302,7 +305,7 @@ pub(super) fn render_cron_card(
         .overflow_y_scroll()
         .child(smart_card_header(
             card_title,
-            &crate::t!("preview.semantic_cron"),
+            &cbx_runtime::t!("preview.semantic_cron"),
             palette.accent_blue_soft,
             palette.accent_blue,
             ui_scale,
@@ -393,9 +396,9 @@ pub(super) fn render_otp_card(
     let otp_val = otp.to_owned();
     let cb = Rc::clone(on_copy_snippet);
     let btn_label = if otp_copied {
-        format!("{} ✓", crate::t!("preview.copied"))
+        format!("{} ✓", cbx_runtime::t!("preview.copied"))
     } else {
-        crate::t!("preview.semantic_copy_otp").to_string()
+        cbx_runtime::t!("preview.semantic_copy_otp").to_string()
     };
 
     bento_subcard(12.0, 14.0, 9.0, 12.0, ui_scale, palette)
@@ -404,7 +407,7 @@ pub(super) fn render_otp_card(
         .overflow_y_scroll()
         .child(smart_card_header(
             card_title,
-            &crate::t!("preview.semantic_otp_badge"),
+            &cbx_runtime::t!("preview.semantic_otp_badge"),
             palette.accent_amber_soft,
             palette.accent_amber_ink,
             ui_scale,
@@ -557,7 +560,7 @@ fn render_insight_cron_pill(
                 .line_height(px(spx(ui_scale, 12.0)))
                 .font_weight(FontWeight::BOLD)
                 .text_color(palette.accent_blue)
-                .child(crate::t!("preview.semantic_cron").to_string()),
+                .child(cbx_runtime::t!("preview.semantic_cron").to_string()),
         )
         .child(
             div()
@@ -602,7 +605,7 @@ fn render_insight_clean_url_pill(
                 .text_color(palette.accent_green_ink)
                 .truncate()
                 .child(
-                    crate::t!("preview.semantic_tracking_stripped", count = stripped_count)
+                    cbx_runtime::t!("preview.semantic_tracking_stripped", count = stripped_count)
                         .to_string(),
                 ),
         )
@@ -635,9 +638,9 @@ fn render_insight_clean_url_pill(
                     );
                 })
                 .child(if clean_copied {
-                    format!("{} ✓", crate::t!("preview.copied"))
+                    format!("{} ✓", cbx_runtime::t!("preview.copied"))
                 } else {
-                    crate::t!("preview.semantic_clean_url").to_string()
+                    cbx_runtime::t!("preview.semantic_clean_url").to_string()
                 }),
         )
         .into_any_element()
@@ -678,7 +681,7 @@ fn render_insight_otp_pill(
                         .line_height(px(spx(ui_scale, 12.0)))
                         .font_weight(FontWeight::BOLD)
                         .text_color(palette.accent_amber_ink)
-                        .child(crate::t!("preview.semantic_otp_badge").to_string()),
+                        .child(cbx_runtime::t!("preview.semantic_otp_badge").to_string()),
                 )
                 .child(
                     div()
@@ -715,9 +718,9 @@ fn render_insight_otp_pill(
                     on_copy(SharedString::from("semantic-copy-otp"), otp_val.clone(), cx);
                 })
                 .child(if otp_copied {
-                    format!("{} ✓", crate::t!("preview.copied"))
+                    format!("{} ✓", cbx_runtime::t!("preview.copied"))
                 } else {
-                    crate::t!("preview.semantic_copy_otp").to_string()
+                    cbx_runtime::t!("preview.semantic_copy_otp").to_string()
                 }),
         )
         .into_any_element()
@@ -761,7 +764,7 @@ fn render_insight_sensitive_pill(
                         .line_height(px(spx(ui_scale, 12.0)))
                         .font_weight(FontWeight::BOLD)
                         .text_color(palette.accent_red)
-                        .child(crate::t!("preview.semantic_sensitive_badge").to_string()),
+                        .child(cbx_runtime::t!("preview.semantic_sensitive_badge").to_string()),
                 )
                 .child(
                     div()
@@ -790,9 +793,9 @@ fn render_insight_sensitive_pill(
                     .text_color(palette.text_secondary)
                     .on_click(move |_, _, cx| on_toggle(cx))
                     .child(if reveal_sensitive {
-                        crate::t!("preview.semantic_hide").to_string()
+                        cbx_runtime::t!("preview.semantic_hide").to_string()
                     } else {
-                        crate::t!("preview.semantic_reveal").to_string()
+                        cbx_runtime::t!("preview.semantic_reveal").to_string()
                     }),
             )
         })
@@ -860,11 +863,11 @@ pub(super) fn render_masked_sensitive_body(
                 .line_height(px(spx(ui_scale, 14.0)))
                 .text_color(palette.text_muted)
                 .text_center()
-                .child(crate::t!("preview.semantic_masked_hint").to_string()),
+                .child(cbx_runtime::t!("preview.semantic_masked_hint").to_string()),
         )
         .child(smart_card_secondary_btn(
             "masked-body-reveal-btn",
-            crate::t!("preview.semantic_reveal").to_string(),
+            cbx_runtime::t!("preview.semantic_reveal").to_string(),
             false,
             ui_scale,
             palette,

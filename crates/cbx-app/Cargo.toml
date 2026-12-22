@@ -15,6 +15,7 @@ gui = [
     "dep:cbx-ui-primitives",
     "dep:image",
     "dep:cbx-sync",
+    "cbx-runtime/gui",
     "cbx-ocr/network",
     "cbx-updater/network",
     "cbx-engine/sync",
@@ -44,6 +45,7 @@ cbx-sync = { workspace = true, optional = true }
 cbx-engine = { workspace = true, default-features = false }
 cbx-shell-fsm.workspace = true
 cbx-ipc.workspace = true
+cbx-runtime = { workspace = true, default-features = false }
 cbx-ui-primitives = { workspace = true, optional = true }
 arc-swap.workspace = true
 crossbeam-channel.workspace = true
@@ -51,8 +53,6 @@ gpui-kit = { workspace = true, optional = true }
 raw-window-handle = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 tracing.workspace = true
-tracing-subscriber.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
 
@@ -60,4 +60,5 @@ zeroize.workspace = true
 winresource.workspace = true
 
 [dev-dependencies]
+cbx-runtime = { workspace = true, default-features = false, features = ["test-support"] }
 gpui-kit = { workspace = true, features = ["test-support"] }

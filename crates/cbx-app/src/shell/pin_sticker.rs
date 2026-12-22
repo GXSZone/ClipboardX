@@ -20,10 +20,12 @@ use gpui_kit::{
 
 use crate::focus_driver::focus_raw_handle;
 use crate::history::preview::PreparedPreview;
-use crate::image_registry::{CachedGpuImage, FULL_GPU_MAX_EDGE, png_dimensions, release_gpu_image};
 use crate::platform_bridge::start_sticker_window_drag;
-use crate::runtime::AppRuntime;
-use crate::t;
+use cbx_runtime::image_registry::{
+    CachedGpuImage, FULL_GPU_MAX_EDGE, png_dimensions, release_gpu_image,
+};
+use cbx_runtime::runtime::AppRuntime;
+use cbx_runtime::t;
 
 /// Logical outer transparent margin around pinned sticker windows reserved for subtle elevation.
 pub const PIN_WINDOW_MARGIN: f32 = 10.0;

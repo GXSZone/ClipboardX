@@ -88,7 +88,7 @@ fn disk_budget_log_cap_migration_exclusions_and_sqlite_wal_limit_enforced() {
     let root = workspace_root();
 
     let logging_src =
-        fs::read_to_string(root.join("crates/cbx-app/src/logging.rs")).unwrap_or_default();
+        fs::read_to_string(root.join("crates/cbx-runtime/src/logging.rs")).unwrap_or_default();
     assert!(
         logging_src.contains("struct DiskBoundedRollingLog")
             && logging_src.contains("MAX_TOTAL_LOG_BYTES")
@@ -123,9 +123,10 @@ fn disk_budget_log_cap_migration_exclusions_and_sqlite_wal_limit_enforced() {
     }
 
     let runtime_mod =
-        fs::read_to_string(root.join("crates/cbx-app/src/runtime/mod.rs")).unwrap_or_default();
-    let bg_workers = fs::read_to_string(root.join("crates/cbx-app/src/host/background_workers.rs"))
-        .unwrap_or_default();
+        fs::read_to_string(root.join("crates/cbx-runtime/src/runtime/mod.rs")).unwrap_or_default();
+    let bg_workers =
+        fs::read_to_string(root.join("crates/cbx-runtime/src/host/background_workers.rs"))
+            .unwrap_or_default();
     assert!(
         runtime_mod.contains("prune_stale_updates_dir")
             && bg_workers.contains("prune_stale_updates_dir")
@@ -137,17 +138,17 @@ fn disk_budget_log_cap_migration_exclusions_and_sqlite_wal_limit_enforced() {
 #[test]
 fn production_app_forbids_cas_thumb_bytes_as_sync_barrier() {
     let root = workspace_root();
-    let app_src = root.join("crates/cbx-app/src");
     let mut files = Vec::new();
-    collect_rs_files(&app_src, &mut files);
+    collect_rs_files(&root.join("crates/cbx-app/src"), &mut files);
+    collect_rs_files(&root.join("crates/cbx-runtime/src"), &mut files);
 
     for file in files {
         let rel = file
-            .strip_prefix(&app_src)
+            .strip_prefix(&root)
             .unwrap_or(&file)
             .to_string_lossy()
             .replace('\\', "/");
-        if rel == "runtime/services.rs" {
+        if rel.ends_with("/runtime/services.rs") {
             continue;
         }
         let prod_code = strip_production_code(&fs::read_to_string(&file).unwrap_or_default());
@@ -165,6 +166,10 @@ fn destructive_audit_invariants_lock_ipc_framing_archive_gates_relaunch_and_comp
     // 1. Dual-process daemon stdio IPC must NEVER call raw BufRead::read_line(&mut String).
     let mut daemon_files = Vec::new();
     collect_rs_files(&root.join("crates/cbx-app/src/daemon"), &mut daemon_files);
+    collect_rs_files(
+        &root.join("crates/cbx-runtime/src/daemon"),
+        &mut daemon_files,
+    );
     assert!(!daemon_files.is_empty());
     for file in daemon_files {
         let code = strip_rust_comments_and_strings(&fs::read_to_string(&file).unwrap_or_default());

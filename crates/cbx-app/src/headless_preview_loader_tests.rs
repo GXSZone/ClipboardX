@@ -7,11 +7,11 @@ use std::rc::Rc;
 use cbx_model::{CapturedClipboardEvent, ClipboardPayload};
 use gpui_kit::{AppContext, Modifiers, Styled, TestAppContext, VisualTestContext, px, size};
 
-use crate::headless_ui_tests::{
-    IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime, click_debug_selector,
-    ingest_text, redraw_headless,
-};
+use crate::headless_ui_tests::{click_debug_selector, redraw_headless};
 use crate::shell::AppWorkspaceView;
+use cbx_runtime::test_support::{
+    IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime, ingest_text,
+};
 
 fn verify_empty_filter_clears_selection(
     vcx: &mut VisualTestContext,
@@ -232,7 +232,7 @@ fn headless_refresh_rows_preserves_image_zoom_pan_and_reloads_metadata_updates(
 
 fn verify_hover_url_preview_wraps(
     cx: &mut TestAppContext,
-    runtime: &Rc<crate::runtime::AppRuntime>,
+    runtime: &Rc<cbx_runtime::runtime::AppRuntime>,
     outlook_item: &cbx_model::ClipItem,
 ) {
     // 5. Slim-mode hover preview URL card must also wrap unbroken long URLs within its width.

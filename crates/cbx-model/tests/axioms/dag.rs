@@ -1,4 +1,4 @@
-//! 15-crate workspace convergence, strict DAG edges, lean dependency hygiene,
+//! 16-crate workspace convergence, strict DAG edges, lean dependency hygiene,
 //! single focus/storage boundaries in `cbx-app`, and thin-daemon zero-UI/GPU isolation.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,13 +28,14 @@ fn workspace_converges_to_exact_15_crates_with_zero_legacy_crates() {
         "crates/cbx-shell-fsm",
         "crates/cbx-ipc",
         "crates/cbx-ui-primitives",
+        "crates/cbx-runtime",
         "crates/cbx-app",
     ]);
     let actual: BTreeSet<&str> = members.iter().map(String::as_str).collect();
     assert_eq!(
         members.len(),
-        15,
-        "workspace must contain exactly 15 crates, found {}: {:?}",
+        16,
+        "workspace must contain exactly 16 crates, found {}: {:?}",
         members.len(),
         members
     );
@@ -95,7 +96,7 @@ fn strict_15_crate_dag_and_zero_cross_os_platform_dependencies() {
     }
 
     let internal_names: BTreeSet<String> = manifests.keys().cloned().collect();
-    assert_eq!(internal_names.len(), 15);
+    assert_eq!(internal_names.len(), 16);
 
     let os_impl_names = BTreeSet::from([
         "cbx-platform-win".to_owned(),
@@ -159,6 +160,19 @@ fn strict_15_crate_dag_and_zero_cross_os_platform_dependencies() {
                 "cbx-updater" => BTreeSet::from(["cbx-model", "cbx-platform-shared"]),
                 "cbx-sync" => BTreeSet::from(["cbx-model", "cbx-storage"]),
                 "cbx-engine" => BTreeSet::from(["cbx-model", "cbx-storage", "cbx-sync"]),
+                "cbx-runtime" => BTreeSet::from([
+                    "cbx-model",
+                    "cbx-platform",
+                    "cbx-platform-shared",
+                    "cbx-storage",
+                    "cbx-ocr",
+                    "cbx-updater",
+                    "cbx-sync",
+                    "cbx-engine",
+                    "cbx-shell-fsm",
+                    "cbx-ipc",
+                    "cbx-ui-primitives",
+                ]),
                 "cbx-app" => BTreeSet::from([
                     "cbx-model",
                     "cbx-platform",
@@ -171,6 +185,7 @@ fn strict_15_crate_dag_and_zero_cross_os_platform_dependencies() {
                     "cbx-shell-fsm",
                     "cbx-ipc",
                     "cbx-ui-primitives",
+                    "cbx-runtime",
                 ]),
                 other => panic!("unexpected workspace crate `{other}`"),
             };
@@ -479,16 +494,23 @@ fn thin_daemon_host_forbids_gpu_and_ui_toolkit_imports() {
             && app_cargo.contains("cbx-updater = { workspace = true, default-features = false }")
             && app_cargo.contains("cbx-engine = { workspace = true, default-features = false }")
             && app_cargo.contains("cbx-sync = { workspace = true, optional = true }")
+            && app_cargo.contains("cbx-runtime = { workspace = true, default-features = false }")
             && app_cargo.contains("raw-window-handle = { workspace = true, optional = true }"),
-        "clipboardx-daemon must exclude HTTP/TLS/sync/window-handle features by default to keep static segments minimal"
+        "clipboardx-daemon must exclude HTTP/TLS/sync/window-handle/runtime-gui features by default to keep static segments minimal"
     );
 
     let daemon_dir = root.join("crates/cbx-app/src/daemon");
-    let host_dir = root.join("crates/cbx-app/src/host");
+    let runtime_daemon_dir = root.join("crates/cbx-runtime/src/daemon");
+    let runtime_host_dir = root.join("crates/cbx-runtime/src/host");
     let mut files = Vec::new();
     collect_rs_files(&daemon_dir, &mut files);
-    collect_rs_files(&host_dir, &mut files);
+    collect_rs_files(&runtime_daemon_dir, &mut files);
+    collect_rs_files(&runtime_host_dir, &mut files);
     files.push(root.join("crates/cbx-app/src/daemon_main.rs"));
+    files.push(root.join("crates/cbx-runtime/src/diagnose.rs"));
+    files.push(root.join("crates/cbx-runtime/src/i18n.rs"));
+    files.push(root.join("crates/cbx-runtime/src/logging.rs"));
+    files.push(root.join("crates/cbx-runtime/src/platform_bundle.rs"));
     assert!(
         !files.is_empty(),
         "expected thin daemon source files under {:?}",
@@ -501,6 +523,53 @@ fn thin_daemon_host_forbids_gpu_and_ui_toolkit_imports() {
                 && !code.contains("cbx_ui_primitives")
                 && !code.contains("mimalloc"),
             "thin daemon file {:?} must never import gpui_kit, cbx_ui_primitives, or mimalloc",
+            file
+        );
+    }
+}
+
+#[test]
+fn cbx_runtime_core_stays_zero_gpu_outside_gui_feature() {
+    let root = workspace_root();
+    let runtime_cargo =
+        fs::read_to_string(root.join("crates/cbx-runtime/Cargo.toml")).unwrap_or_default();
+    assert!(
+        runtime_cargo.contains("default = [\"gui\"]")
+            && runtime_cargo.contains("test-support = [\"gui\"]")
+            && runtime_cargo.contains("dep:cbx-sync")
+            && runtime_cargo.contains("dep:cbx-ui-primitives")
+            && runtime_cargo.contains("dep:gpui-kit")
+            && runtime_cargo.contains("dep:image"),
+        "cbx-runtime must keep GPUI/UI/sync/image dependencies behind the optional `gui` feature"
+    );
+    for dependent in [
+        "cbx-sync = { workspace = true, optional = true }",
+        "cbx-ui-primitives = { workspace = true, optional = true }",
+        "gpui-kit = { workspace = true, optional = true }",
+        "image = { workspace = true, optional = true }",
+    ] {
+        assert!(
+            runtime_cargo.contains(dependent),
+            "cbx-runtime GUI dependency must stay optional: {dependent}"
+        );
+    }
+
+    let runtime_src = root.join("crates/cbx-runtime/src");
+    let mut files = vec![
+        runtime_src.join("diagnose.rs"),
+        runtime_src.join("i18n.rs"),
+        runtime_src.join("logging.rs"),
+        runtime_src.join("platform_bundle.rs"),
+    ];
+    collect_rs_files(&runtime_src.join("daemon"), &mut files);
+    collect_rs_files(&runtime_src.join("host"), &mut files);
+    for file in files {
+        let code = strip_rust_comments_and_strings(&fs::read_to_string(&file).unwrap_or_default());
+        assert!(
+            !code.contains("gpui_kit")
+                && !code.contains("cbx_ui_primitives")
+                && !code.contains("mimalloc"),
+            "cbx-runtime non-GUI file {:?} must never reference gpui_kit, cbx_ui_primitives, or mimalloc",
             file
         );
     }

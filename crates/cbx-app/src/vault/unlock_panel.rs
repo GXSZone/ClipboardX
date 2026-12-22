@@ -39,19 +39,19 @@ pub(super) fn render_locked_card(
     let is_init = !props.vault_initialized || !props.has_passphrase;
 
     let title = if is_init {
-        crate::t!("vault.init_title").into_owned()
+        cbx_runtime::t!("vault.init_title").into_owned()
     } else {
-        crate::t!("vault.unlock_island_title").into_owned()
+        cbx_runtime::t!("vault.unlock_island_title").into_owned()
     };
     let hint = if is_init {
-        crate::t!("vault.init_hint").into_owned()
+        cbx_runtime::t!("vault.init_hint").into_owned()
     } else {
-        crate::t!("vault.unlock_hint").into_owned()
+        cbx_runtime::t!("vault.unlock_hint").into_owned()
     };
     let btn_label = if is_init {
-        crate::t!("vault.create_btn").into_owned()
+        cbx_runtime::t!("vault.create_btn").into_owned()
     } else {
-        crate::t!("vault.unlock_now_btn").into_owned()
+        cbx_runtime::t!("vault.unlock_now_btn").into_owned()
     };
 
     let footer_security_note = if is_english_locale() {
@@ -202,7 +202,7 @@ fn render_vault_status_lock_pill(s: f32, palette: &ThemePalette) -> AnyElement {
                 .line_height(px(spx(s, 13.5)))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.accent_amber_ink)
-                .child(crate::t!("vault.status_locked_pill").into_owned()),
+                .child(cbx_runtime::t!("vault.status_locked_pill").into_owned()),
         )
         .into_any_element()
 }
@@ -316,7 +316,7 @@ fn render_vault_alt_actions(
                         on_trusted(VaultAction::UnlockTrusted, window, cx);
                     }
                 })
-                .child(crate::t!("vault.trusted_unlock_btn").into_owned())
+                .child(cbx_runtime::t!("vault.trusted_unlock_btn").into_owned())
                 .into_any_element(),
         )
     } else {
@@ -331,7 +331,7 @@ fn render_vault_alt_actions(
                 .line_height(px(spx(s, 13.0)))
                 .text_color(palette.text_muted)
                 .text_center()
-                .child(crate::t!("vault.trusted_unavailable_hint").into_owned())
+                .child(cbx_runtime::t!("vault.trusted_unavailable_hint").into_owned())
                 .into_any_element(),
         )
     } else {
@@ -362,7 +362,7 @@ fn render_vault_alt_actions(
                         on_reset(VaultAction::ResetVault, window, cx);
                     }
                 })
-                .child(crate::t!("vault.reset_vault_btn").into_owned())
+                .child(cbx_runtime::t!("vault.reset_vault_btn").into_owned())
                 .into_any_element(),
         )
     } else {

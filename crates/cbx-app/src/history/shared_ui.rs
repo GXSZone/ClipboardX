@@ -13,7 +13,7 @@ use gpui_kit::{
     SharedString, Stateful, Window, div, img, px,
 };
 
-use crate::image_registry::CachedGpuImage;
+use cbx_runtime::image_registry::CachedGpuImage;
 
 /// Placement of the content-type visual indicator on two-line list rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

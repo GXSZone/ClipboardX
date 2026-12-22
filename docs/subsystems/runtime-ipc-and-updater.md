@@ -16,21 +16,21 @@
 - **帧边界与抗驱动噪声**：双进程 stdio 管道线协议由纯安全 `cbx-ipc` 包装载，[ipc.rs](../../crates/cbx-ipc/src/ipc.rs) 中统一经 `read_next_ipc_frame` 按原始字节流扫描（上限 `MAX_IPC_FRAME_BYTES = 32 MiB`，退出前零化缓冲），忽略图形或输入法驱动向 `stdout` 混入的非 UTF-8 字节而不切断管道。
 - **命令与通知类型隔离**：`WorkerToDaemonMsg` 在类型层拆分为强制回执的 `Command { req_id, command: DaemonCommand }`、被动查询 `QueryVaultDek { req_id }` 与单向 `Notice { notice: DaemonNotice }`（协议版本 `WORKER_IPC_PROTOCOL_VERSION = 2`）。
 - **单一分发与防陈旧执行**：[ipc_dispatch.rs](../../crates/cbx-app/src/daemon/ipc_dispatch.rs) 在 `!is_current` 时入口直接返回，已退休 worker 的滞后命令不再执行；所有 `DaemonCommand` 在唯一出口统一发送 `Ack`。
-- **非阻塞有界写通道**：[worker_bridge.rs](../../crates/cbx-app/src/daemon/worker_bridge.rs) 与 [worker_process.rs](../../crates/cbx-app/src/daemon/worker_process.rs) 使用有界写队列与专用 writer thread，UI 主线程与守护主循环不得在写锁内阻塞；逐帧 ACK 超时返回 `AckUncertain` 以便上层区分未送达与送达状态不确定；写帧等待超时同样按不确定处理（帧仍在队列中可能被刷出），`send_command` 继续等待关联 ACK 后才返回结果或 `AckUncertain`。
+- **非阻塞有界写通道**：[worker_bridge.rs](../../crates/cbx-runtime/src/daemon/worker_bridge.rs) 与 [worker_process.rs](../../crates/cbx-app/src/daemon/worker_process.rs) 使用有界写队列与专用 writer thread，UI 主线程与守护主循环不得在写锁内阻塞；逐帧 ACK 超时返回 `AckUncertain` 以便上层区分未送达与送达状态不确定；写帧等待超时同样按不确定处理（帧仍在队列中可能被刷出），`send_command` 继续等待关联 ACK 后才返回结果或 `AckUncertain`。
 
 ---
 
 ## 3. 受管后台线程、自愈与配置落盘
 
-- **统一线程监督原语**：[worker_supervisor.rs](../../crates/cbx-app/src/runtime/worker_supervisor.rs) 提供 `spawn_named_worker`、编译期强制提供错误处理回调的 `spawn_tracked_task`，以及带原子 `needs_respawn` 标记与弱回通知句柄 `ActorWeakSender` 的 `SelfHealingActor`。生产代码禁止用 `let _ =` 或 `.ok()` 丢弃 OS 线程创建错误。
-- **单进程调度收敛与静置自愈**：单进程周期更新检查并入 [maintenance_worker.rs](../../crates/cbx-app/src/runtime/maintenance_worker.rs) 的最小截止时间统一调度器，减少常驻睡眠线程；`AppRuntime::poll_background_supervisors` 接入外壳自适应心跳，在瞬态 `EAGAIN` 解除后静置期间即可自动恢复维护与同步线程；机密剪贴板写入前必须通过 `ensure_running()` 门禁（Fail-Closed）。
+- **统一线程监督原语**：[worker_supervisor.rs](../../crates/cbx-runtime/src/runtime/worker_supervisor.rs) 提供 `spawn_named_worker`、编译期强制提供错误处理回调的 `spawn_tracked_task`，以及带原子 `needs_respawn` 标记与弱回通知句柄 `ActorWeakSender` 的 `SelfHealingActor`。生产代码禁止用 `let _ =` 或 `.ok()` 丢弃 OS 线程创建错误。
+- **单进程调度收敛与静置自愈**：单进程周期更新检查并入 [maintenance_worker.rs](../../crates/cbx-runtime/src/runtime/maintenance_worker.rs) 的最小截止时间统一调度器，减少常驻睡眠线程；`AppRuntime::poll_background_supervisors` 接入外壳自适应心跳，在瞬态 `EAGAIN` 解除后静置期间即可自动恢复维护与同步线程；机密剪贴板写入前必须通过 `ensure_running()` 门禁（Fail-Closed）。
 - **重载路径与启动同构**：[apply_daemon_config_reload](../../crates/cbx-app/src/daemon/config_reload.rs) 在重载/回滚热键时使用与启动一致的 `caps.portal_global_shortcuts` 判定，Wayland portal 的阻塞 D-Bus 注册/绑定不在 daemon 主循环执行；`ActiveUiWorker::send` 仅在管道断开时返回 false，队列短暂满按背压有限重试，不退休健康 worker。
 - **同步与配置一致性**：
-  - [sync_worker.rs](../../crates/cbx-app/src/runtime/sync_worker.rs) 在 `sync_in_flight_depth > 0` 时阻塞等待而不再自旋；
+  - [sync_worker.rs](../../crates/cbx-runtime/src/runtime/sync_worker.rs) 在 `sync_in_flight_depth > 0` 时阻塞等待而不再自旋；
   - daemon 的 `HistoryMutated` 仅当 engine revision 实际变化时才记录本地变更，auto-sync pull 后同步更新 `last_seen_revision`；
   - 配置重载仅在 `active_ocr_plugin` 变化时释放或刷新 OCR 暖进程；
-  - [ConfigPersister](../../crates/cbx-app/src/runtime/config_persister.rs) 的 `pending_startup` 仅在配置落盘且 OS 开机自启同步均成功后清除；任一步失败时保留待办并在下次 flush 重试，错误经 `flush` 返回给调用方；支持单调世代刷新与内联落盘兜底。
-  - [HostClient::sync_config_reloaded](../../crates/cbx-app/src/runtime/host_client.rs) 返回 `ConfigSyncError::{PersistFailed, AckUncertain}`：写盘失败时 [update_config](../../crates/cbx-app/src/runtime/mod.rs) 回滚内存到旧快照；写盘已成功但 daemon `ReloadConfig` ACK 超时/断连时保留与磁盘一致的新快照并弹出提示，不再单方面回滚内存造成 UI/磁盘/daemon 三方不一致。
+  - [ConfigPersister](../../crates/cbx-runtime/src/runtime/config_persister.rs) 的 `pending_startup` 仅在配置落盘且 OS 开机自启同步均成功后清除；任一步失败时保留待办并在下次 flush 重试，错误经 `flush` 返回给调用方；支持单调世代刷新与内联落盘兜底。
+  - [HostClient::sync_config_reloaded](../../crates/cbx-runtime/src/runtime/host_client.rs) 返回 `ConfigSyncError::{PersistFailed, AckUncertain}`：写盘失败时 [update_config](../../crates/cbx-runtime/src/runtime/mod.rs) 回滚内存到旧快照；写盘已成功但 daemon `ReloadConfig` ACK 超时/断连时保留与磁盘一致的新快照并弹出提示，不再单方面回滚内存造成 UI/磁盘/daemon 三方不一致。
   - 配置演进与失败语义（[config.rs](../../crates/cbx-engine/src/config.rs)、[settings.rs](../../crates/cbx-model/src/settings.rs)）：`AppConfig` 各子结构 `#[serde(default)]`，缺失字段取默认值、未知字段被忽略（向前兼容）；`ConfigStore::load_existing_readonly_for_os` 对缺失文件返回 `Ok(None)` 且不落盘，对类型错误/语法损坏的 `config.toml` 返回 `ErrorCode::Config` 且不改写文件（Fail-Closed）；`load_or_default` 的损坏恢复先备份为 `config.toml.corrupt.<ts>.bak` 再重置默认；`window-state.toml` 与 `config.toml` 完全隔离，损坏时备份并重置窗口几何、不触碰 `config.toml`。`save` 只写 `config.toml`（窗口几何 `skip_serializing`），非默认窗口几何写入独立的 `window-state.toml`。
 
 ---

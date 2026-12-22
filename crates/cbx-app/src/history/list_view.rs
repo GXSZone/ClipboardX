@@ -22,11 +22,11 @@ use gpui_kit::{AnyElement, App, Context, ListOffset, Pixels, Point, WeakEntity, 
 use crate::history::chrome::PanelChromeCtx;
 use crate::history::drag_paste::should_activate_pressed_clip;
 use crate::history::preview::format_bytes;
-use crate::image_registry::CachedGpuImage;
 use crate::platform_bridge::primary_modifier_is_command;
 use crate::vault::{
     VaultRowActions, VaultRowRenderSpec, render_vault_category_tabs, render_vault_list_row,
 };
+use cbx_runtime::image_registry::CachedGpuImage;
 
 use super::tag_editor::RowTagClickCb;
 use super::{
@@ -245,7 +245,7 @@ fn build_clip_row_actions(
 
 fn build_vault_row_actions(
     list_weak: &WeakEntity<HistoryPanel>,
-    runtime: &Rc<crate::runtime::AppRuntime>,
+    runtime: &Rc<cbx_runtime::runtime::AppRuntime>,
     on_request: &Rc<dyn Fn(PanelRequest)>,
     on_hover: RowHoverCb,
     on_context_menu: RowContextMenuCb,

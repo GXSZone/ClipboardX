@@ -7,7 +7,7 @@
 ## 1. 顺序粘贴队列
 
 - [SequentialPasteQueue](../../crates/cbx-shell-fsm/src/paste_queue.rs) 使用 `peek` 读取待贴项，满载时可回收已消费前缀；`retain_items` 稳定过滤并修正游标；停止已耗尽的录制后，下次从空队列开始。
-- [AppRuntime](../../crates/cbx-app/src/runtime/paste_queue_runtime.rs) 是唯一消费方。后台捕获可追加并回收已消费前缀；加载与剪贴板写入期间释放队列锁，写入与派发确认成功并复核队首后再推进游标。`advance_sequential_paste_queue` 通过 `Result` 返回失败，加载或写入失败时保留重试位置。
+- [AppRuntime](../../crates/cbx-runtime/src/runtime/paste_queue_runtime.rs) 是唯一消费方。后台捕获可追加并回收已消费前缀；加载与剪贴板写入期间释放队列锁，写入与派发确认成功并复核队首后再推进游标。`advance_sequential_paste_queue` 通过 `Result` 返回失败，加载或写入失败时保留重试位置。
 - `reconcile_paste_queue` 必须经 [CoreEngineActor::missing_clip_ids](../../crates/cbx-engine/src/actor.rs) 确认记录缺失才清理；搜索结果不可见、分页截断或引擎不可用均不能作为条目已删除的依据。
 - 跨进程 IPC 的写帧等待（500ms）超时不等同于未送达：帧已进入有界写队列，仍可能被 writer 线程刷出并被执行。send_command 与 elaunch_daemon 在写超时后继续等待关联 ACK（总预算不变），否则返回 AckUncertain，避免顺序粘贴队列在 daemon 稍后执行同一命令时重复粘贴。ActiveUiWorker::send 仅在管道真正断开时返回 false，短暂队列满按背压有限重试，不退休健康 worker。
 

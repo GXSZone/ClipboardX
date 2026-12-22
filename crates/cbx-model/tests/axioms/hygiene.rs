@@ -395,6 +395,7 @@ fn cbx_app_forbids_discarded_thread_spawns() {
     let root = workspace_root();
     let mut files = Vec::new();
     collect_rs_files(&root.join("crates/cbx-app/src"), &mut files);
+    collect_rs_files(&root.join("crates/cbx-runtime/src"), &mut files);
 
     for file in files {
         let content = fs::read_to_string(&file).unwrap_or_default();

@@ -16,7 +16,7 @@ use crate::history::preview::{
     PreparedPreview, decode_base64_bytes, format_bytes, format_relative_time,
     slice_utf8_preview_window,
 };
-use crate::image_registry::CachedGpuImage;
+use cbx_runtime::image_registry::CachedGpuImage;
 
 use super::{INITIAL_FETCH_LIMIT, MAX_FETCH_LIMIT, RowEntry};
 
@@ -166,11 +166,11 @@ pub(crate) fn resolve_micro_type_tag_label(summary: &ClipSummary) -> String {
         return "PNG".to_owned();
     }
     if summary.kind == ClipKind::Files {
-        return crate::t!("row_tag.file").into_owned();
+        return cbx_runtime::t!("row_tag.file").into_owned();
     }
     match summary.subtype {
         SmartSubtype::Url => "URL".to_owned(),
-        SmartSubtype::Color => crate::t!("row_tag.color").into_owned(),
+        SmartSubtype::Color => cbx_runtime::t!("row_tag.color").into_owned(),
         SmartSubtype::Jwt => "JWT".to_owned(),
         SmartSubtype::Timestamp => "TS".to_owned(),
         SmartSubtype::Json => "JSON".to_owned(),
@@ -199,7 +199,7 @@ pub(crate) fn resolve_micro_type_tag_label(summary: &ClipSummary) -> String {
             "CODE".to_owned()
         }
         SmartSubtype::Base64 => "B64".to_owned(),
-        SmartSubtype::Plain => crate::t!("row_tag.text").into_owned(),
+        SmartSubtype::Plain => cbx_runtime::t!("row_tag.text").into_owned(),
     }
 }
 
@@ -613,7 +613,7 @@ pub(crate) fn load_data_uri_image(raw: &str, max_edge: u32) -> Option<CachedGpuI
 
 /// Returns the localized top search input placeholder string matching `tab`.
 pub(super) fn search_placeholder_for_tab(tab: FilterTab) -> String {
-    search_placeholder_in_locale(tab, crate::i18n::current_locale())
+    search_placeholder_in_locale(tab, cbx_runtime::i18n::current_locale())
 }
 
 fn search_placeholder_in_locale(tab: FilterTab, locale: &str) -> String {
@@ -622,7 +622,7 @@ fn search_placeholder_in_locale(tab: FilterTab, locale: &str) -> String {
     } else {
         "search.placeholder_slim"
     };
-    crate::i18n::translate_in_locale(locale, key).into_owned()
+    cbx_runtime::i18n::translate_in_locale(locale, key).into_owned()
 }
 
 #[cfg(test)]
@@ -717,9 +717,9 @@ mod tests {
 
     #[test]
     fn counterexample_search_placeholder_syncs_across_accounts_and_history_tabs() {
-        for &locale in crate::i18n::available_locales() {
-            let vault = crate::i18n::translate_in_locale(locale, "vault.search_placeholder");
-            let history = crate::i18n::translate_in_locale(locale, "search.placeholder_slim");
+        for &locale in cbx_runtime::i18n::available_locales() {
+            let vault = cbx_runtime::i18n::translate_in_locale(locale, "vault.search_placeholder");
+            let history = cbx_runtime::i18n::translate_in_locale(locale, "search.placeholder_slim");
             assert_ne!(vault, history);
             for &tab in FilterTab::ALL_FULL {
                 let expected = if tab == FilterTab::Accounts {

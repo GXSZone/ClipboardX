@@ -29,17 +29,17 @@ use super::host::{
     maybe_spawn_update_probe, spawn_next_ui_worker, sync_daemon_tray_labels, wire_tray_wakeup,
 };
 use super::ipc_dispatch::{WorkerDispatchCtx, dispatch_worker_message};
-use super::paste_worker::PasteExecutor;
-use super::state::{
+use super::worker_process::ActiveUiWorker;
+use cbx_ipc::ipc::{DaemonToWorkerMsg, WorkerToDaemonMsg};
+use cbx_runtime::daemon::paste_worker::PasteExecutor;
+use cbx_runtime::daemon::state::{
     DAEMON_MIN_IDLE_WAIT, DaemonIdleWaitInputs, DaemonUpdateCheckScheduler, DaemonVaultDekCache,
     RetentionPruneTracker, WORKER_RETIRE_KILL_GRACE, build_daemon_tray_labels,
     compute_daemon_idle_wait, compute_main_thread_daemon_pump_timeout, reap_retiring_workers,
     should_poll_wakeup_signal_file, should_retry_without_gpu_affinity,
 };
-use super::worker_process::ActiveUiWorker;
-use crate::host::background_workers::LazyOcrWorker;
-use crate::host::confidential_scrubber::ConfidentialClipboardScrubber;
-use cbx_ipc::ipc::{DaemonToWorkerMsg, WorkerToDaemonMsg};
+use cbx_runtime::host::background_workers::LazyOcrWorker;
+use cbx_runtime::host::confidential_scrubber::ConfidentialClipboardScrubber;
 
 /// Shared handles and mutable loop state owned by [`super::host::run_thin_daemon`].
 pub(super) struct DaemonLoopCtx<'a, F> {
@@ -215,7 +215,7 @@ impl<F: FnOnce()> DaemonLoopCtx<'_, F> {
             SingleInstanceWakeup::Wake => DaemonToWorkerMsg::ShowPanel,
             SingleInstanceWakeup::PasteSlot(slot) => {
                 let cfg_now = self.shared_config.load();
-                if let Err(err) = crate::host::quick_paste::execute_headless_quick_paste_slot(
+                if let Err(err) = cbx_runtime::host::quick_paste::execute_headless_quick_paste_slot(
                     self.engine,
                     self.platform,
                     self.paste_executor,
@@ -498,18 +498,20 @@ impl<F: FnOnce()> DaemonLoopCtx<'_, F> {
                 }
                 HotkeyEventKind::QuickPasteSlot(slot) => {
                     let cfg_now = self.shared_config.load();
-                    if let Err(err) = crate::host::quick_paste::execute_headless_quick_paste_slot(
-                        self.engine,
-                        self.platform,
-                        self.paste_executor,
-                        &cfg_now,
-                        &self.paths.paste_staging_dir,
-                        slot,
-                        None,
-                        || {
-                            let _ = self.event_tx.send(DaemonEvent::HistoryMutated);
-                        },
-                    ) {
+                    if let Err(err) =
+                        cbx_runtime::host::quick_paste::execute_headless_quick_paste_slot(
+                            self.engine,
+                            self.platform,
+                            self.paste_executor,
+                            &cfg_now,
+                            &self.paths.paste_staging_dir,
+                            slot,
+                            None,
+                            || {
+                                let _ = self.event_tx.send(DaemonEvent::HistoryMutated);
+                            },
+                        )
+                    {
                         tracing::warn!(
                             slot,
                             error = %err,

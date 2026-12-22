@@ -170,7 +170,7 @@ pub(crate) fn transform_chip_label(kind: TextTransformKind) -> String {
         TextTransformKind::SnakeCase => "snake".to_owned(),
         TextTransformKind::KebabCase => "kebab".to_owned(),
         TextTransformKind::ScreamingSnakeCase => "UPPER".to_owned(),
-        other => crate::t!(other.i18n_key()).into_owned(),
+        other => cbx_runtime::t!(other.i18n_key()).into_owned(),
     }
 }
 
@@ -390,7 +390,7 @@ pub(crate) fn render_shared_text_clean_card(
                 .line_height(px(spx(ui_scale, DsType::BODY_LH)))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text_primary)
-                .child(crate::t!("transform.panel_title").to_string()),
+                .child(cbx_runtime::t!("transform.panel_title").to_string()),
         );
 
     let mode_toggle = render_clean_mode_toggle(props, palette, callbacks);
@@ -490,7 +490,7 @@ fn render_clean_mode_toggle(
                         on_mode_paste(false, win, cx);
                     }
                 })
-                .child(crate::t!("transform.mode_paste").to_string()),
+                .child(cbx_runtime::t!("transform.mode_paste").to_string()),
         )
         .child(
             div()
@@ -532,7 +532,7 @@ fn render_clean_mode_toggle(
                         on_mode_copy(true, win, cx);
                     }
                 })
-                .child(crate::t!("transform.mode_copy").to_string()),
+                .child(cbx_runtime::t!("transform.mode_copy").to_string()),
         )
         .into_any_element()
 }
@@ -549,7 +549,7 @@ fn render_clean_transform_groups(
     let symbol_row_bottom = &TextTransformKind::SYMBOL_AND_PATH[3..];
 
     let grp_basic = render_group_card(
-        crate::t!("transform.group_basic").to_string(),
+        cbx_runtime::t!("transform.group_basic").to_string(),
         vec![render_transform_chip_row(
             props,
             TextTransformKind::BASIC_CLEANING,
@@ -564,7 +564,7 @@ fn render_clean_transform_groups(
     );
 
     let grp_symbol_path = render_group_card(
-        crate::t!("transform.group_symbol_path").to_string(),
+        cbx_runtime::t!("transform.group_symbol_path").to_string(),
         vec![
             render_transform_chip_row(
                 props,
@@ -589,7 +589,7 @@ fn render_clean_transform_groups(
     );
 
     let grp_dev_naming = render_group_card(
-        crate::t!("transform.group_dev_naming").to_string(),
+        cbx_runtime::t!("transform.group_dev_naming").to_string(),
         vec![render_transform_chip_row(
             props,
             TextTransformKind::DEVELOPER_NAMING,
@@ -613,17 +613,17 @@ fn render_clean_live_preview_box(
     palette: &ThemePalette,
 ) -> AnyElement {
     let preview_title = match props.hovered_kind {
-        Some(kind) => crate::t!(
+        Some(kind) => cbx_runtime::t!(
             "transform.live_preview_active",
             action = transform_chip_label(kind)
         )
         .to_string(),
-        None => crate::t!("transform.live_preview_idle").to_string(),
+        None => cbx_runtime::t!("transform.live_preview_idle").to_string(),
     };
     let mode_hint = if props.copy_only {
-        crate::t!("transform.click_to_copy").to_string()
+        cbx_runtime::t!("transform.click_to_copy").to_string()
     } else {
-        crate::t!("transform.click_to_paste").to_string()
+        cbx_runtime::t!("transform.click_to_paste").to_string()
     };
     let preview_line = compute_live_preview_line(props.source_text, props.hovered_kind);
 

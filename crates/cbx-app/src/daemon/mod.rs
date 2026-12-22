@@ -7,11 +7,6 @@ pub mod host;
 mod host_loop;
 mod ipc_dispatch;
 pub(crate) mod launch;
-pub(crate) mod paste_worker;
-pub(crate) mod shared;
-pub(crate) mod state;
-#[cfg(feature = "gui")]
-pub mod worker_bridge;
 pub(crate) mod worker_process;
 
 use std::path::{Path, PathBuf};
@@ -81,34 +76,6 @@ pub fn should_use_ephemeral_ui_worker(
             || trimmed.eq_ignore_ascii_case("yes")
     });
     !forced_single
-}
-
-/// Resolves the sibling GPUI worker executable when invoked from the zero-GPU thin daemon:
-/// - `<stem>-daemon` / `<stem>-daemon.exe` -> `<stem>` / `<stem>.exe` (Linux / target output)
-/// - `<stem>` (e.g. `ClipboardX` inside `ClipboardX.app/Contents/MacOS`) -> `<stem>-ui`
-///
-/// Falls back to `current_exe` for single-binary installations.
-pub fn resolve_sibling_ui_binary(current_exe: &Path) -> PathBuf {
-    let Some(file_name) = current_exe.file_name().and_then(|n| n.to_str()) else {
-        return current_exe.to_path_buf();
-    };
-    let candidate_name = if let Some(prefix) = file_name.strip_suffix("-daemon") {
-        prefix.to_owned()
-    } else if let Some(prefix) = file_name.strip_suffix("-daemon.exe") {
-        format!("{prefix}.exe")
-    } else if file_name.ends_with("-ui") || file_name.ends_with("-ui.exe") {
-        return current_exe.to_path_buf();
-    } else if let Some(stem) = file_name.strip_suffix(".exe") {
-        format!("{stem}-ui.exe")
-    } else {
-        format!("{file_name}-ui")
-    };
-    let candidate = current_exe.with_file_name(candidate_name);
-    if candidate.is_file() {
-        candidate
-    } else {
-        current_exe.to_path_buf()
-    }
 }
 
 /// Resolves the sibling zero-GPU thin daemon executable when invoked from the GPUI binary:
@@ -243,6 +210,7 @@ pub fn format_cli_help(bin_name: &str, version: &str) -> String {
 #[cfg(test)]
 mod tests {
     use cbx_model::ClipboardWatchMode;
+    use cbx_runtime::daemon::shared::resolve_sibling_ui_binary;
 
     use super::*;
 

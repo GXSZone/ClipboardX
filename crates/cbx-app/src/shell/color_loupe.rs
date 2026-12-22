@@ -473,7 +473,7 @@ impl Render for ColorLoupePopupView {
         } else {
             (
                 "--".to_owned(),
-                crate::t!("color_picker.sampling_interrupted_short").into_owned(),
+                cbx_runtime::t!("color_picker.sampling_interrupted_short").into_owned(),
             )
         };
 

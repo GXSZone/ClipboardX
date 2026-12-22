@@ -23,9 +23,9 @@ use gpui_kit::{
     MouseButton, ObjectFit, Task, Window, div, img, px, rgb,
 };
 
-use crate::image_registry::png_dimensions;
 use crate::platform_bridge::ui_weight_bold;
-use crate::runtime::UiEvent;
+use cbx_runtime::image_registry::png_dimensions;
+use cbx_runtime::runtime::UiEvent;
 
 use super::shared_ui::{centered_modal_overlay, floating_modal_card};
 use super::{HistoryPanel, RowEntry};
@@ -160,9 +160,9 @@ impl HistoryPanel {
                 Ok(_) => {
                     received_for_cb.fetch_add(1, Ordering::AcqRel);
                     let toast_msg = if is_image {
-                        crate::t!("lan_drop.received_image_toast").into_owned()
+                        cbx_runtime::t!("lan_drop.received_image_toast").into_owned()
                     } else {
-                        crate::t!("lan_drop.received_text_toast").into_owned()
+                        cbx_runtime::t!("lan_drop.received_text_toast").into_owned()
                     };
                     sink.push_toast(toast_msg);
                     sink.notify_ui(UiEvent::HistoryUpdated);
@@ -177,7 +177,8 @@ impl HistoryPanel {
             Ok(srv) => srv,
             Err(err) => {
                 self.show_toast(
-                    crate::t!("lan_drop.start_err_toast", error = err.to_string()).into_owned(),
+                    cbx_runtime::t!("lan_drop.start_err_toast", error = err.to_string())
+                        .into_owned(),
                     cx,
                 );
                 return;
@@ -368,7 +369,7 @@ impl HistoryPanel {
         {
             tracing::warn!(error = %err, "copy LAN drop URL to clipboard failed");
             self.show_toast(
-                crate::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
+                cbx_runtime::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
                 cx,
             );
             return;
@@ -410,7 +411,7 @@ impl HistoryPanel {
             .url_copied_at
             .is_some_and(|at| at.elapsed() < URL_COPY_FEEDBACK_TTL);
 
-        let ttl_label = crate::t!(
+        let ttl_label = cbx_runtime::t!(
             "lan_drop.ttl_stats",
             seconds = remaining_secs,
             received = received
@@ -423,9 +424,9 @@ impl HistoryPanel {
         };
 
         let copy_btn_label = if url_copied {
-            crate::t!("preview.copied").into_owned()
+            cbx_runtime::t!("preview.copied").into_owned()
         } else {
-            crate::t!("lan_drop.copy_url_btn").into_owned()
+            cbx_runtime::t!("lan_drop.copy_url_btn").into_owned()
         };
         let (copy_bg, copy_fg) = if url_copied {
             (palette.accent_green_soft, palette.accent_green_ink)
@@ -500,14 +501,14 @@ impl HistoryPanel {
                             .line_height(px(spx(ui_scale, 17.5)))
                             .font_weight(ui_weight_bold())
                             .text_color(palette.text_primary)
-                            .child(crate::t!("lan_drop.title").into_owned()),
+                            .child(cbx_runtime::t!("lan_drop.title").into_owned()),
                     )
                     .child(
                         div()
                             .text_size(px(spx(ui_scale, 9.5)))
                             .line_height(px(spx(ui_scale, 13.0)))
                             .text_color(palette.text_muted)
-                            .child(crate::t!("lan_drop.subtitle").into_owned()),
+                            .child(cbx_runtime::t!("lan_drop.subtitle").into_owned()),
                     ),
             )
             .child(settings_close_button(
@@ -599,7 +600,7 @@ impl HistoryPanel {
                             .text_size(px(spx(ui_scale, 9.2)))
                             .line_height(px(spx(ui_scale, 12.5)))
                             .text_color(palette.text_secondary)
-                            .child(crate::t!("lan_drop.sharing_current_hint").into_owned()),
+                            .child(cbx_runtime::t!("lan_drop.sharing_current_hint").into_owned()),
                     ),
             )
             .into_any_element()
@@ -630,7 +631,7 @@ impl HistoryPanel {
                     .line_height(px(spx(ui_scale, 12.0)))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(palette.text_muted)
-                    .child(crate::t!("lan_drop.url_label").into_owned()),
+                    .child(cbx_runtime::t!("lan_drop.url_label").into_owned()),
             )
             .child(
                 div()
@@ -691,7 +692,7 @@ impl HistoryPanel {
             .gap(px(spx(ui_scale, 7.0)))
             .child(lan_drop_action_btn(
                 "lan-drop-rotate-btn",
-                crate::t!("lan_drop.refresh_btn").into_owned(),
+                cbx_runtime::t!("lan_drop.refresh_btn").into_owned(),
                 27.0,
                 10.0,
                 10.0,
@@ -711,7 +712,7 @@ impl HistoryPanel {
             ))
             .child(lan_drop_action_btn(
                 "lan-drop-close-btn",
-                crate::t!("lan_drop.close_btn").into_owned(),
+                cbx_runtime::t!("lan_drop.close_btn").into_owned(),
                 27.0,
                 11.0,
                 10.0,

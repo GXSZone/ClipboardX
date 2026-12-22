@@ -24,27 +24,27 @@ pub(super) fn localized_source_badge(
 ) -> (String, Hsla, Hsla) {
     match source {
         DataDirSource::OsDefault => (
-            crate::t!("settings.storage.source_badge_default").into_owned(),
+            cbx_runtime::t!("settings.storage.source_badge_default").into_owned(),
             palette.bg_control_secondary,
             palette.text_secondary,
         ),
         DataDirSource::CustomPointer => (
-            crate::t!("settings.storage.source_badge_custom").into_owned(),
+            cbx_runtime::t!("settings.storage.source_badge_custom").into_owned(),
             palette.accent_blue_soft,
             palette.accent_blue,
         ),
         DataDirSource::Portable => (
-            crate::t!("settings.storage.source_badge_portable").into_owned(),
+            cbx_runtime::t!("settings.storage.source_badge_portable").into_owned(),
             palette.accent_green_soft,
             palette.accent_green_ink,
         ),
         DataDirSource::CliArg => (
-            crate::t!("settings.storage.source_badge_cli").into_owned(),
+            cbx_runtime::t!("settings.storage.source_badge_cli").into_owned(),
             palette.accent_amber_soft,
             palette.accent_amber_ink,
         ),
         DataDirSource::EnvVar => (
-            crate::t!("settings.storage.source_badge_env").into_owned(),
+            cbx_runtime::t!("settings.storage.source_badge_env").into_owned(),
             palette.accent_amber_soft,
             palette.accent_amber_ink,
         ),
@@ -55,11 +55,13 @@ fn localized_source_subtitle(source: DataDirSource) -> String {
     match source {
         DataDirSource::OsDefault => "history.db · vault.db · blobs · logs".to_owned(),
         DataDirSource::CustomPointer => {
-            crate::t!("settings.storage.data_dir_sub_custom").into_owned()
+            cbx_runtime::t!("settings.storage.data_dir_sub_custom").into_owned()
         }
-        DataDirSource::Portable => crate::t!("settings.storage.data_dir_sub_portable").into_owned(),
+        DataDirSource::Portable => {
+            cbx_runtime::t!("settings.storage.data_dir_sub_portable").into_owned()
+        }
         DataDirSource::CliArg | DataDirSource::EnvVar => {
-            crate::t!("settings.storage.data_dir_sub_override").into_owned()
+            cbx_runtime::t!("settings.storage.data_dir_sub_override").into_owned()
         }
     }
 }
@@ -67,23 +69,23 @@ fn localized_source_subtitle(source: DataDirSource) -> String {
 pub(super) fn format_validation_error(err: &StorageSwitchValidationError) -> String {
     match err {
         StorageSwitchValidationError::ExternallyLocked => {
-            crate::t!("settings.storage.dir_err_locked").into_owned()
+            cbx_runtime::t!("settings.storage.dir_err_locked").into_owned()
         }
         StorageSwitchValidationError::EmptyTargetPath
         | StorageSwitchValidationError::TargetIsFile => {
-            crate::t!("settings.storage.dir_err_not_dir").into_owned()
+            cbx_runtime::t!("settings.storage.dir_err_not_dir").into_owned()
         }
         StorageSwitchValidationError::SameDirectory => {
-            crate::t!("settings.storage.dir_err_same").into_owned()
+            cbx_runtime::t!("settings.storage.dir_err_same").into_owned()
         }
         StorageSwitchValidationError::TargetInsideCurrent => {
-            crate::t!("settings.storage.dir_err_nested_child").into_owned()
+            cbx_runtime::t!("settings.storage.dir_err_nested_child").into_owned()
         }
         StorageSwitchValidationError::CurrentInsideTarget => {
-            crate::t!("settings.storage.dir_err_nested_parent").into_owned()
+            cbx_runtime::t!("settings.storage.dir_err_nested_parent").into_owned()
         }
         StorageSwitchValidationError::NotWritable(reason) => {
-            crate::t!("settings.storage.dir_err_not_writable", error = reason).into_owned()
+            cbx_runtime::t!("settings.storage.dir_err_not_writable", error = reason).into_owned()
         }
     }
 }
@@ -94,30 +96,32 @@ pub(super) fn format_switch_confirmation_dialog(
     let from = plan.from_dir.display().to_string();
     let to = plan.to_dir.display().to_string();
     if plan.target_is_default && plan.mode == StorageSwitchMode::MigrateCurrent {
-        let title = crate::t!("settings.storage.confirm_restore_title").into_owned();
-        let msg =
-            crate::t!("settings.storage.confirm_restore_msg", from = from, to = to).into_owned();
-        let action = crate::t!("settings.storage.confirm_restore_action").into_owned();
+        let title = cbx_runtime::t!("settings.storage.confirm_restore_title").into_owned();
+        let msg = cbx_runtime::t!("settings.storage.confirm_restore_msg", from = from, to = to)
+            .into_owned();
+        let action = cbx_runtime::t!("settings.storage.confirm_restore_action").into_owned();
         (title, msg, action)
     } else {
         match plan.mode {
             StorageSwitchMode::MigrateCurrent => {
                 let size = format_storage_bytes(plan.estimated_bytes);
-                let title = crate::t!("settings.storage.confirm_migrate_title").into_owned();
-                let msg = crate::t!(
+                let title = cbx_runtime::t!("settings.storage.confirm_migrate_title").into_owned();
+                let msg = cbx_runtime::t!(
                     "settings.storage.confirm_migrate_msg",
                     size = size,
                     from = from,
                     to = to
                 )
                 .into_owned();
-                let action = crate::t!("settings.storage.confirm_migrate_action").into_owned();
+                let action =
+                    cbx_runtime::t!("settings.storage.confirm_migrate_action").into_owned();
                 (title, msg, action)
             }
             StorageSwitchMode::AttachExisting => {
-                let title = crate::t!("settings.storage.confirm_attach_title").into_owned();
-                let msg = crate::t!("settings.storage.confirm_attach_msg", to = to).into_owned();
-                let action = crate::t!("settings.storage.confirm_attach_action").into_owned();
+                let title = cbx_runtime::t!("settings.storage.confirm_attach_title").into_owned();
+                let msg =
+                    cbx_runtime::t!("settings.storage.confirm_attach_msg", to = to).into_owned();
+                let action = cbx_runtime::t!("settings.storage.confirm_attach_action").into_owned();
                 (title, msg, action)
             }
         }
@@ -132,7 +136,7 @@ impl SettingsView {
             directories: true,
             multiple: false,
             prompt: Some(SharedString::from(
-                crate::t!("settings.storage.choose_data_dir_prompt").into_owned(),
+                cbx_runtime::t!("settings.storage.choose_data_dir_prompt").into_owned(),
             )),
         });
         let paths_snapshot = self.runtime.app_paths_snapshot();
@@ -320,7 +324,7 @@ impl SettingsView {
                 .when(can_customize, |row| {
                     row.child(card_action_btn(
                         "settings-change-data-dir",
-                        &crate::t!("settings.storage.change_dir_btn"),
+                        &cbx_runtime::t!("settings.storage.change_dir_btn"),
                         26.0,
                         10.0,
                         SettingsTypography::HINT_PX,
@@ -338,7 +342,7 @@ impl SettingsView {
                 .when(can_restore_default, |row| {
                     row.child(card_action_btn(
                         "settings-restore-default-data-dir",
-                        &crate::t!("settings.storage.restore_default_dir_btn"),
+                        &cbx_runtime::t!("settings.storage.restore_default_dir_btn"),
                         25.0,
                         8.5,
                         9.0,
@@ -355,7 +359,7 @@ impl SettingsView {
                 })
                 .child(card_action_btn(
                     "settings-open-data-dir",
-                    &crate::t!("settings.storage.open_dir_btn"),
+                    &cbx_runtime::t!("settings.storage.open_dir_btn"),
                     25.0,
                     9.0,
                     9.0,
@@ -380,12 +384,12 @@ impl SettingsView {
                     cx.listener(move |this, _, _, cx| {
                         match rt_open.platform.system.reveal_file_in_os(&dir_for_open) {
                             Ok(()) => {
-                                let msg = crate::t!("settings.storage.opened_data_dir_toast")
+                                let msg = cbx_runtime::t!("settings.storage.opened_data_dir_toast")
                                     .into_owned();
                                 this.show_feedback_toast(msg, false, cx);
                             }
                             Err(err) => {
-                                let msg = crate::t!(
+                                let msg = cbx_runtime::t!(
                                     "settings.storage.open_dir_err",
                                     error = err.to_string()
                                 )
@@ -397,7 +401,7 @@ impl SettingsView {
                 ))
                 .child(card_action_btn(
                     "settings-copy-data-dir",
-                    &crate::t!("settings.storage.copy_path_btn"),
+                    &cbx_runtime::t!("settings.storage.copy_path_btn"),
                     25.0,
                     8.5,
                     9.0,
@@ -413,8 +417,8 @@ impl SettingsView {
                         };
                         match rt_copy.write_clipboard_with_copy_cue(&payload) {
                             Ok(()) => {
-                                let msg =
-                                    crate::t!("settings.storage.path_copied_msg").into_owned();
+                                let msg = cbx_runtime::t!("settings.storage.path_copied_msg")
+                                    .into_owned();
                                 this.set_storage_feedback(msg, false, false, cx);
                             }
                             Err(err) => {
@@ -422,9 +426,11 @@ impl SettingsView {
                                     error = %err,
                                     "failed to copy data directory path to clipboard"
                                 );
-                                let msg =
-                                    crate::t!("preview.copy_failed_toast", error = err.to_string())
-                                        .into_owned();
+                                let msg = cbx_runtime::t!(
+                                    "preview.copy_failed_toast",
+                                    error = err.to_string()
+                                )
+                                .into_owned();
                                 this.set_storage_feedback(msg, true, false, cx);
                             }
                         }
@@ -441,7 +447,7 @@ mod tests {
 
     #[test]
     fn confirmation_dialogs_cover_migrate_attach_and_restore_modes() {
-        crate::i18n::set_locale("zh-CN");
+        cbx_runtime::i18n::set_locale("zh-CN");
 
         let migrate_plan = PlannedStorageSwitch {
             from_dir: PathBuf::from(r"C:\Users\Alice\AppData\Local\ClipboardX"),
@@ -481,7 +487,7 @@ mod tests {
 
     #[test]
     fn validation_error_messages_translate_all_error_variants() {
-        crate::i18n::set_locale("en-US");
+        cbx_runtime::i18n::set_locale("en-US");
         for err in [
             StorageSwitchValidationError::ExternallyLocked,
             StorageSwitchValidationError::EmptyTargetPath,
@@ -495,7 +501,7 @@ mod tests {
             assert!(!msg.is_empty());
             assert!(!msg.starts_with("settings.storage."));
         }
-        crate::i18n::set_locale("zh-CN");
+        cbx_runtime::i18n::set_locale("zh-CN");
     }
 
     #[gpui_kit::test]
@@ -508,8 +514,8 @@ mod tests {
         use cbx_model::SettingsTab;
         use gpui_kit::{AppContext, VisualTestContext, px, size};
 
-        use crate::headless_ui_tests::{IsolatedTestDir, acquire_headless_ui_test_lock};
-        use crate::runtime::AppRuntime;
+        use cbx_runtime::runtime::AppRuntime;
+        use cbx_runtime::test_support::{IsolatedTestDir, acquire_headless_ui_test_lock};
 
         let _lock = acquire_headless_ui_test_lock();
         cx.update(gpui_kit::init);

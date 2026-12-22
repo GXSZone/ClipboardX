@@ -36,9 +36,9 @@ use crate::platform_bridge::{
     mount_borderless_window_root, resolve_window_role_app_id, uses_strict_os_foreground_focus,
     window_shadow_margin,
 };
-use crate::runtime::AppRuntime;
 use crate::shell::effect_executor::{bump_effect_gen, schedule_hover_popup_restore_main_focus};
 use crate::shell::{ShellAction, ShellController};
+use cbx_runtime::runtime::AppRuntime;
 
 mod placement;
 

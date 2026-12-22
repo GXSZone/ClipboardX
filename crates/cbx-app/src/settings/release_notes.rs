@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 
 use crate::platform_bridge::ui_weight_bold;
-use crate::runtime::UpdateStatus;
+use cbx_runtime::runtime::UpdateStatus;
 
 use super::SettingsView;
 use super::about::REPO_URL;
@@ -63,12 +63,12 @@ impl SettingsView {
                 ParsedReleaseNotes {
                     summary_quote: None,
                     sections: vec![ReleaseNotesSection {
-                        title: crate::t!("settings.about.whats_new").into_owned(),
+                        title: cbx_runtime::t!("settings.about.whats_new").into_owned(),
                         tone: ReleaseSectionTone::FeatureBlue,
                         items: vec![ReleaseNoteItem {
                             indent_level: 0,
                             bullet: ReleaseBulletKind::Bullet,
-                            text: crate::t!("settings.about.no_notes_fallback").into_owned(),
+                            text: cbx_runtime::t!("settings.about.no_notes_fallback").into_owned(),
                         }],
                     }],
                 },
@@ -200,7 +200,7 @@ impl SettingsView {
                                     .truncate()
                                     .child(format!(
                                         "v{target_ver} {}",
-                                        crate::t!("settings.about.release_notes_title")
+                                        cbx_runtime::t!("settings.about.release_notes_title")
                                     )),
                             )
                             .child(
@@ -222,7 +222,7 @@ impl SettingsView {
                     .items_center()
                     .gap(px(spx(s, 6.0)))
                     .child(tone_badge(
-                        crate::t!("settings.about.verified_sig_badge").into_owned(),
+                        cbx_runtime::t!("settings.about.verified_sig_badge").into_owned(),
                         palette.accent_green_soft,
                         palette.accent_green_ink,
                         SettingsTypography::BADGE_PX,
@@ -295,7 +295,7 @@ impl SettingsView {
                                 Ok(true) => cx.quit(),
                                 Ok(false) => {
                                     this.show_feedback_toast(
-                                        crate::t!(
+                                        cbx_runtime::t!(
                                             "settings.about.diag_action_failed_toast",
                                             error = "staged update is not ready"
                                         )
@@ -306,7 +306,7 @@ impl SettingsView {
                                 }
                                 Err(err) => {
                                     this.show_feedback_toast(
-                                        crate::t!(
+                                        cbx_runtime::t!(
                                             "settings.about.diag_action_failed_toast",
                                             error = err.to_string()
                                         )
@@ -325,7 +325,7 @@ impl SettingsView {
                 .when(!is_downloading, |row| {
                     row.child(card_action_btn(
                         "about-full-notes-later-btn",
-                        &crate::t!("settings.about.restart_later"),
+                        &cbx_runtime::t!("settings.about.restart_later"),
                         28.0,
                         10.0,
                         SettingsTypography::CONTROL_LABEL_PX,
@@ -341,7 +341,7 @@ impl SettingsView {
                     ))
                     .child(card_action_btn(
                         "about-full-notes-ignore-btn",
-                        &crate::t!("settings.about.ignore_version"),
+                        &cbx_runtime::t!("settings.about.ignore_version"),
                         28.0,
                         10.0,
                         SettingsTypography::CONTROL_LABEL_PX,
@@ -362,7 +362,7 @@ impl SettingsView {
         } else {
             card_action_btn(
                 "about-full-notes-back-btn",
-                &crate::t!("settings.about.back_to_about"),
+                &cbx_runtime::t!("settings.about.back_to_about"),
                 28.0,
                 13.0,
                 SettingsTypography::CONTROL_LABEL_PX,
@@ -820,12 +820,12 @@ mod headless_tests {
     use cbx_model::{Locale, SettingsTab, UpdateReleaseInfo};
     use gpui_kit::{AppContext, Modifiers, TestAppContext, VisualTestContext, px, size};
 
-    use crate::headless_ui_tests::{
-        IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime, click_debug_selector,
-        redraw_headless,
-    };
-    use crate::runtime::UpdateStatus;
+    use crate::headless_ui_tests::{click_debug_selector, redraw_headless};
     use crate::shell::AppWorkspaceView;
+    use cbx_runtime::runtime::UpdateStatus;
+    use cbx_runtime::test_support::{
+        IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime,
+    };
 
     #[gpui_kit::test]
     fn headless_release_notes_summary_and_full_island_render_structured_markdown(

@@ -1,0 +1,46 @@
+[package]
+name = "cbx-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = ["gui"]
+gui = [
+    "dep:cbx-sync",
+    "dep:cbx-ui-primitives",
+    "dep:gpui-kit",
+    "dep:image",
+    "cbx-ocr/network",
+    "cbx-updater/network",
+    "cbx-engine/sync",
+]
+test-support = ["gui"]
+
+[lints]
+workspace = true
+
+[dependencies]
+cbx-model.workspace = true
+cbx-platform.workspace = true
+cbx-platform-shared.workspace = true
+cbx-storage.workspace = true
+cbx-ocr = { workspace = true, default-features = false }
+cbx-updater = { workspace = true, default-features = false }
+cbx-sync = { workspace = true, optional = true }
+cbx-engine = { workspace = true, default-features = false }
+cbx-shell-fsm.workspace = true
+cbx-ipc.workspace = true
+cbx-ui-primitives = { workspace = true, optional = true }
+arc-swap.workspace = true
+crossbeam-channel.workspace = true
+gpui-kit = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true

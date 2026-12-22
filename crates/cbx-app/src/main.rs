@@ -9,7 +9,6 @@
 static GLOBAL_ALLOCATOR: cbx_platform::PlatformAllocator = cbx_platform::platform_allocator();
 
 pub mod daemon;
-pub mod diagnose;
 pub mod focus_driver;
 #[cfg(test)]
 mod headless_context_menu_tests;
@@ -28,12 +27,7 @@ mod headless_sync_tests;
 #[cfg(test)]
 mod headless_ui_tests;
 pub mod history;
-pub mod host;
-pub mod i18n;
-pub mod image_registry;
-pub mod logging;
 pub mod platform_bridge;
-pub mod runtime;
 pub mod settings;
 pub mod shell;
 pub mod vault;
@@ -59,8 +53,9 @@ use crate::platform_bridge::{
     apply_borderless_window_chrome, global_platform_bundle, mount_borderless_window_root,
     resolve_window_role_app_id, should_remember_window_on_launch, window_shadow_margin,
 };
-use crate::runtime::AppRuntime;
 use crate::shell::{AppWorkspaceView, ShellController};
+use cbx_runtime::logging;
+use cbx_runtime::runtime::AppRuntime;
 
 fn run_check_update_once() -> ExitCode {
     let Ok(paths) = AppPaths::resolve_default() else {
@@ -76,7 +71,7 @@ fn run_check_update_once() -> ExitCode {
             Err(_) => return ExitCode::FAILURE,
         };
     if !cfg.local.background_auto_update {
-        crate::runtime::save_or_clear_pending_update(&paths.data_dir, None);
+        cbx_runtime::runtime::save_or_clear_pending_update(&paths.data_dir, None);
         return ExitCode::SUCCESS;
     }
     let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
@@ -93,14 +88,14 @@ fn run_check_update_once() -> ExitCode {
                         .eq_ignore_ascii_case(clean_found)
                 });
             if is_ignored {
-                crate::runtime::save_or_clear_pending_update(&paths.data_dir, None);
+                cbx_runtime::runtime::save_or_clear_pending_update(&paths.data_dir, None);
             } else {
-                crate::runtime::save_or_clear_pending_update(&paths.data_dir, Some(&info));
+                cbx_runtime::runtime::save_or_clear_pending_update(&paths.data_dir, Some(&info));
             }
             ExitCode::SUCCESS
         }
         Ok(None) => {
-            crate::runtime::save_or_clear_pending_update(&paths.data_dir, None);
+            cbx_runtime::runtime::save_or_clear_pending_update(&paths.data_dir, None);
             ExitCode::SUCCESS
         }
         Err(_) => ExitCode::FAILURE,
@@ -137,7 +132,7 @@ fn run_sync_webdav_once(cli_args: &[String]) -> ExitCode {
             _ => cbx_sync::SyncDirection::Bidirectional,
         })
         .unwrap_or(cbx_sync::SyncDirection::Bidirectional);
-    match crate::host::storage_worker::run_webdav_sync_once_headless(
+    match cbx_runtime::host::storage_worker::run_webdav_sync_once_headless(
         &paths, &cfg, &caps, trigger, direction,
     ) {
         Ok(Some(report)) => {

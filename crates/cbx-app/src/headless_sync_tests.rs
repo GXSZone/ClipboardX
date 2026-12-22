@@ -22,8 +22,8 @@ use gpui_kit::{
     AppContext, Modifiers, MouseButton, Styled, TestAppContext, VisualTestContext, px, size,
 };
 
-use crate::runtime::AppRuntime;
 use crate::shell::AppWorkspaceView;
+use cbx_runtime::runtime::AppRuntime;
 
 static SYNC_TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -375,7 +375,7 @@ fn verify_lan_drop_ttl_and_panel_hide(
 fn headless_lan_drop_modal_lifecycle_http_ingest_and_immediate_port_release(
     cx: &mut TestAppContext,
 ) {
-    let _serial_guard = crate::headless_ui_tests::acquire_headless_ui_test_lock();
+    let _serial_guard = cbx_runtime::test_support::acquire_headless_ui_test_lock();
     let dir = IsolatedSyncTestDir::new("lan_drop_ui");
     let Some(runtime) = build_isolated_runtime(&dir) else {
         return;
@@ -902,7 +902,7 @@ fn verify_e2ee_device_b_pull_and_settings_summary(
 fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plaintext(
     cx: &mut TestAppContext,
 ) {
-    let _serial_guard = crate::headless_ui_tests::acquire_headless_ui_test_lock();
+    let _serial_guard = cbx_runtime::test_support::acquire_headless_ui_test_lock();
     let Some(dav) = LoopbackWebDavStub::spawn() else {
         return;
     };
@@ -1002,7 +1002,7 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
 fn headless_main_panel_webdav_sync_entry_respects_visibility_dual_and_slim_modes(
     cx: &mut TestAppContext,
 ) {
-    let _serial_guard = crate::headless_ui_tests::acquire_headless_ui_test_lock();
+    let _serial_guard = cbx_runtime::test_support::acquire_headless_ui_test_lock();
     let Some(dav) = LoopbackWebDavStub::spawn() else {
         return;
     };

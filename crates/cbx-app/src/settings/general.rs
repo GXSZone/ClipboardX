@@ -50,7 +50,7 @@ impl SettingsView {
                 )
             })
             .child(sec_head(
-                &crate::t!("settings.general.paste_section_title"),
+                &cbx_runtime::t!("settings.general.paste_section_title"),
                 None,
                 s,
                 palette,
@@ -62,7 +62,7 @@ impl SettingsView {
             .child(sound_cues_row)
             .child(external_editor_card)
             .child(sec_head(
-                &crate::t!("settings.general.tray_startup_section_title"),
+                &cbx_runtime::t!("settings.general.tray_startup_section_title"),
                 None,
                 s,
                 palette,
@@ -74,7 +74,7 @@ impl SettingsView {
                 |el| {
                     el.child(
                         status_banner(
-                            crate::t!("settings.general.wayland_autostart_hint").into_owned(),
+                            cbx_runtime::t!("settings.general.wayland_autostart_hint").into_owned(),
                             palette.accent_blue_soft,
                             palette.accent_blue,
                             s,
@@ -87,7 +87,7 @@ impl SettingsView {
             )
             .when(!cfg.portable.show_tray_icon, |el| {
                 el.child(status_banner(
-                    crate::t!(
+                    cbx_runtime::t!(
                         "settings.general.show_tray_hidden_hint",
                         hotkey = cfg.portable.toggle_hotkey.as_str()
                     )
@@ -115,13 +115,13 @@ impl SettingsView {
         let auto_paste_usable = auto_paste_state.is_usable();
         let paste_subtitle = auto_paste_state
             .reason_locale_key()
-            .map(|k| crate::i18n::translate(k).into_owned())
-            .unwrap_or_else(|| crate::t!("settings.general.paste_auto_sub").into_owned());
+            .map(|k| cbx_runtime::i18n::translate(k).into_owned())
+            .unwrap_or_else(|| cbx_runtime::t!("settings.general.paste_auto_sub").into_owned());
 
         let rt_paste = Rc::clone(&self.runtime);
         let paste_segments: Vec<(String, bool, SegmentClickHandler)> = vec![
             (
-                crate::t!("settings.general.paste_auto_short").into_owned(),
+                cbx_runtime::t!("settings.general.paste_auto_short").into_owned(),
                 auto_paste_usable && cfg.portable.paste_mode == PasteActionMode::AutoPaste,
                 Rc::new(cx.listener({
                     let rt = Rc::clone(&rt_paste);
@@ -136,7 +136,7 @@ impl SettingsView {
                 })),
             ),
             (
-                crate::t!("settings.general.paste_copy_short").into_owned(),
+                cbx_runtime::t!("settings.general.paste_copy_short").into_owned(),
                 !auto_paste_usable || cfg.portable.paste_mode == PasteActionMode::CopyOnly,
                 Rc::new(cx.listener(move |_, _, _, cx| {
                     rt_paste.update_config(|c| c.portable.paste_mode = PasteActionMode::CopyOnly);
@@ -146,7 +146,7 @@ impl SettingsView {
         ];
 
         bento_horizontal_card(
-            &crate::t!("settings.general.paste_mode"),
+            &cbx_runtime::t!("settings.general.paste_mode"),
             None,
             Some(&paste_subtitle),
             segmented_track_bar(
@@ -175,8 +175,8 @@ impl SettingsView {
         let row_a = two_col_row(
             self.config_switch_card(
                 "toggle-paste-plain-default",
-                &crate::t!("settings.general.paste_plain_label"),
-                &crate::t!("settings.general.paste_plain_short_sub"),
+                &cbx_runtime::t!("settings.general.paste_plain_label"),
+                &cbx_runtime::t!("settings.general.paste_plain_short_sub"),
                 cfg.portable.paste_plain_text_by_default,
                 false,
                 s,
@@ -188,8 +188,8 @@ impl SettingsView {
             ),
             self.config_switch_card(
                 "toggle-move-to-top",
-                &crate::t!("settings.general.move_top_label"),
-                &crate::t!("settings.general.move_top_short_sub"),
+                &cbx_runtime::t!("settings.general.move_top_label"),
+                &cbx_runtime::t!("settings.general.move_top_short_sub"),
                 cfg.portable.move_to_top_on_use,
                 false,
                 s,
@@ -203,8 +203,8 @@ impl SettingsView {
 
         let dual_image_card = self.config_switch_card(
             "toggle-dual-image-paste",
-            &crate::t!("settings.general.dual_image_paste"),
-            &crate::t!("settings.general.dual_image_paste_sub"),
+            &cbx_runtime::t!("settings.general.dual_image_paste"),
+            &cbx_runtime::t!("settings.general.dual_image_paste_sub"),
             cfg.portable.dual_channel_image_paste,
             false,
             s,
@@ -215,8 +215,8 @@ impl SettingsView {
 
         let hide_fav_card = self.config_switch_card(
             "toggle-hide-fav-all",
-            &crate::t!("settings.general.hide_favorites_in_all"),
-            &crate::t!("settings.general.hide_favorites_in_all_sub"),
+            &cbx_runtime::t!("settings.general.hide_favorites_in_all"),
+            &cbx_runtime::t!("settings.general.hide_favorites_in_all_sub"),
             cfg.portable.hide_favorites_in_all,
             false,
             s,
@@ -238,8 +238,8 @@ impl SettingsView {
         two_col_row(
             self.render_sound_cue_switch(
                 "toggle-sound-on-copy",
-                &crate::t!("settings.general.sound_on_copy"),
-                &crate::t!("settings.general.sound_on_copy_sub"),
+                &cbx_runtime::t!("settings.general.sound_on_copy"),
+                &cbx_runtime::t!("settings.general.sound_on_copy_sub"),
                 cfg.portable.sound_on_copy,
                 SoundCue::CopyCaptured,
                 s,
@@ -252,8 +252,8 @@ impl SettingsView {
             ),
             self.render_sound_cue_switch(
                 "toggle-sound-on-paste",
-                &crate::t!("settings.general.sound_on_paste"),
-                &crate::t!("settings.general.sound_on_paste_sub"),
+                &cbx_runtime::t!("settings.general.sound_on_paste"),
+                &cbx_runtime::t!("settings.general.sound_on_paste_sub"),
                 cfg.portable.sound_on_paste,
                 SoundCue::PasteDispatched,
                 s,
@@ -282,8 +282,8 @@ impl SettingsView {
         .id("external-editor-card")
         .debug_selector(|| "external-editor-card".to_owned())
         .child(title_subtitle_stack(
-            crate::t!("settings.general.external_editor").into_owned(),
-            Some(crate::t!("settings.general.external_editor_sub").into_owned()),
+            cbx_runtime::t!("settings.general.external_editor").into_owned(),
+            Some(cbx_runtime::t!("settings.general.external_editor_sub").into_owned()),
             SettingsTitleStyle::Card,
             false,
             s,
@@ -314,8 +314,8 @@ impl SettingsView {
         two_col_row(
             bento_switch_card(
                 "toggle-launch-startup",
-                &crate::t!("settings.general.launch_startup_label"),
-                &crate::t!("settings.general.launch_startup_short_sub"),
+                &cbx_runtime::t!("settings.general.launch_startup_label"),
+                &cbx_runtime::t!("settings.general.launch_startup_short_sub"),
                 cfg.local.launch_at_startup,
                 false,
                 s,
@@ -325,7 +325,7 @@ impl SettingsView {
                     if let Err(err) = rt_startup.set_launch_at_startup(next) {
                         tracing::warn!(error = %err, target = next, "launch-at-startup toggle failed");
                         this.show_feedback_toast(
-                            crate::t!(
+                            cbx_runtime::t!(
                                 "settings.general.launch_startup_failed_toast",
                                 error = err
                             )
@@ -339,8 +339,8 @@ impl SettingsView {
             ),
             self.config_switch_card(
                 "toggle-show-tray-icon",
-                &crate::t!("settings.general.tray_resident_label"),
-                &crate::t!("settings.general.tray_resident_sub"),
+                &cbx_runtime::t!("settings.general.tray_resident_label"),
+                &cbx_runtime::t!("settings.general.tray_resident_sub"),
                 cfg.portable.show_tray_icon,
                 false,
                 s,

@@ -21,7 +21,7 @@ use gpui_kit::{
 };
 
 use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
-use crate::runtime::UpdateStatus;
+use cbx_runtime::runtime::UpdateStatus;
 
 use super::topbar_tooltips::{TopbarTooltipContext, TopbarTooltipSpec, attach_topbar_tooltip};
 use super::{HistoryPanel, PanelRequest};
@@ -222,7 +222,7 @@ impl HistoryPanel {
                     })
                     .children(FilterTab::ALL_FULL.iter().copied().map(|tab| {
                         let active = self.active_tab == tab;
-                        let label = crate::t!(tab.i18n_key()).to_string();
+                        let label = cbx_runtime::t!(tab.i18n_key()).to_string();
                         let show_static_pill = active && !spring_moving;
                         let pill_shadows = palette.segmented_pill_shadows();
 
@@ -294,20 +294,20 @@ impl HistoryPanel {
             if snap.capture_recording && !slim_visual {
                 format!(
                     "{} · {}",
-                    crate::t!("queue.status_badge", current = cur, total = total),
-                    crate::t!("queue.recording_badge", total = total)
+                    cbx_runtime::t!("queue.status_badge", current = cur, total = total),
+                    cbx_runtime::t!("queue.recording_badge", total = total)
                 )
             } else {
-                crate::t!("queue.status_badge", current = cur, total = total).into_owned()
+                cbx_runtime::t!("queue.status_badge", current = cur, total = total).into_owned()
             }
         } else {
-            crate::t!("queue.recording_badge", total = snap.total).into_owned()
+            cbx_runtime::t!("queue.recording_badge", total = snap.total).into_owned()
         };
 
         let rec_label = if snap.capture_recording {
-            crate::t!("queue.stop_record").into_owned()
+            cbx_runtime::t!("queue.stop_record").into_owned()
         } else {
-            crate::t!("queue.start_record").into_owned()
+            cbx_runtime::t!("queue.start_record").into_owned()
         };
         let (rec_bg, rec_fg) = if snap.capture_recording {
             (palette.accent_amber_soft, palette.accent_amber_ink)
@@ -382,7 +382,7 @@ impl HistoryPanel {
                         ))
                         .child(queue_banner_pill_btn(
                             "queue-banner-advance-btn",
-                            crate::t!("queue.advance_now").into_owned(),
+                            cbx_runtime::t!("queue.advance_now").into_owned(),
                             palette.accent_blue,
                             palette.accent_on_primary,
                             ui_weight_bold(),
@@ -396,7 +396,7 @@ impl HistoryPanel {
                         ))
                         .child(queue_banner_pill_btn(
                             "queue-banner-clear-btn",
-                            crate::t!("queue.clear_btn").into_owned(),
+                            cbx_runtime::t!("queue.clear_btn").into_owned(),
                             palette.bg_subcard,
                             palette.text_muted,
                             FontWeight::MEDIUM,
@@ -435,13 +435,14 @@ impl HistoryPanel {
             !is_external_manual && matches!(update_state, UpdateStatus::Downloading(_));
 
         let title_str = if is_external_manual {
-            crate::t!("settings.about.manual_update_badge", version = info.version).to_string()
+            cbx_runtime::t!("settings.about.manual_update_badge", version = info.version)
+                .to_string()
         } else if update_is_ready {
-            crate::t!("settings.about.banner_ready", version = info.version).to_string()
+            cbx_runtime::t!("settings.about.banner_ready", version = info.version).to_string()
         } else if update_is_downloading {
-            crate::t!("settings.about.banner_downloading", version = info.version).to_string()
+            cbx_runtime::t!("settings.about.banner_downloading", version = info.version).to_string()
         } else {
-            crate::t!("settings.about.banner_available", version = info.version).to_string()
+            cbx_runtime::t!("settings.about.banner_available", version = info.version).to_string()
         };
         let left_message = if !slim_visual
             && !update_is_ready
@@ -518,7 +519,7 @@ impl HistoryPanel {
                                         Ok(false) => {
                                             let _ = weak_update_toast.update(cx, |this, cx| {
                                                 this.show_toast(
-                                                    crate::t!(
+                                                    cbx_runtime::t!(
                                                         "settings.about.diag_action_failed_toast",
                                                         error = "staged update is not ready"
                                                     )
@@ -530,7 +531,7 @@ impl HistoryPanel {
                                         Err(err) => {
                                             let _ = weak_update_toast.update(cx, |this, cx| {
                                                 this.show_toast(
-                                                    crate::t!(
+                                                    cbx_runtime::t!(
                                                         "settings.about.diag_action_failed_toast",
                                                         error = err.to_string()
                                                     )

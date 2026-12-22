@@ -17,13 +17,13 @@ use cbx_platform::{CaptureGate, HotkeySubscription, PlatformBundle, TrayControll
 
 use super::capsule_host::NativeCapsuleHost;
 use super::host::{DaemonEvent, register_daemon_hotkeys, wire_hotkey_wakeup, wire_tray_wakeup};
-use super::state::{
+use super::worker_process::ActiveUiWorker;
+use cbx_ipc::ipc::DaemonToWorkerMsg;
+use cbx_runtime::daemon::state::{
     DaemonVaultDekCache, RetentionPruneTracker, build_daemon_tray_labels,
     parse_required_hotkey_slot,
 };
-use super::worker_process::ActiveUiWorker;
-use crate::host::background_workers::LazyOcrWorker;
-use cbx_ipc::ipc::DaemonToWorkerMsg;
+use cbx_runtime::host::background_workers::LazyOcrWorker;
 
 pub(super) struct DaemonReloadCtx<'a> {
     pub(super) config_store: &'a ConfigStore,
@@ -65,7 +65,7 @@ pub(super) fn apply_daemon_config_reload(
     let prev = ctx.shared_config.load();
     let mut apply_err: Option<String> = None;
 
-    crate::i18n::set_locale(reloaded.portable.locale.code());
+    cbx_runtime::i18n::set_locale(reloaded.portable.locale.code());
     ctx.gate.update_from_config(&reloaded);
     ctx.platform
         .sync_user_app_paste_rules(&ctx.paths.data_dir, &reloaded.portable.app_paste_rules);

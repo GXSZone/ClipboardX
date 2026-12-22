@@ -25,7 +25,6 @@ use cbx_ui_primitives::{
 };
 use gpui_kit::App;
 
-use crate::image_registry::release_gpu_image;
 use crate::platform_bridge::{
     effective_blur_behavior, static_capabilities, uses_strict_os_foreground_focus,
 };
@@ -36,6 +35,7 @@ use crate::shell::focus_poll::{
     ActiveWindowPollWindow, PanelPollFrame, PointerPollRequest, UnfocusedPollFlags,
 };
 use crate::shell::{FloatingStage, ShellController};
+use cbx_runtime::image_registry::release_gpu_image;
 
 /// Resolves live caret screen rectangle and its containing monitor work area when `FollowCaret`
 /// popup positioning is configured.
@@ -633,7 +633,7 @@ impl ShellController {
     /// the previously focused external target before pasting.
     pub(super) fn trigger_quick_paste_slot(&mut self, slot: u8, cx: &mut App) {
         let target_override = if !self.main_window_hidden && self.is_full_panel_visible(cx) {
-            let ov = crate::host::quick_paste::QuickPasteTargetOverride {
+            let ov = cbx_runtime::host::quick_paste::QuickPasteTargetOverride {
                 window: self.runtime.current_foreground_target(),
                 app_name: self.runtime.last_foreground_app_name(),
             };

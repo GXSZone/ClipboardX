@@ -489,7 +489,7 @@ impl HistoryPanel {
                     "failed to prepare native drag-out payload"
                 );
                 self.show_toast(
-                    crate::t!("toast.drag_prepare_failed", error = err).into_owned(),
+                    cbx_runtime::t!("toast.drag_prepare_failed", error = err).into_owned(),
                     cx,
                 );
                 drop(guard);
@@ -499,7 +499,7 @@ impl HistoryPanel {
         };
         if prepared.missing_file_count > 0 {
             self.show_toast(
-                crate::t!(
+                cbx_runtime::t!(
                     "toast.drag_skipped_missing_files",
                     count = prepared.missing_file_count
                 )
@@ -508,7 +508,7 @@ impl HistoryPanel {
             );
         } else if prepared.used_thumb_fallback {
             self.show_toast(
-                crate::t!("toast.drag_image_thumb_fallback").into_owned(),
+                cbx_runtime::t!("toast.drag_image_thumb_fallback").into_owned(),
                 cx,
             );
         }
@@ -527,7 +527,7 @@ impl HistoryPanel {
                     runtime_for_drag.emit_paste_sound_cue_if_enabled();
                     if prepared.missing_file_count > 0 {
                         runtime_for_drag.push_toast(
-                            crate::t!(
+                            cbx_runtime::t!(
                                 "toast.drag_skipped_missing_files",
                                 count = prepared.missing_file_count
                             )
@@ -662,17 +662,17 @@ mod tests {
     #[test]
     fn resolve_paste_plain_mode_truth_table() {
         // Default off: Enter -> rich, Shift+Enter -> plain.
-        assert!(!crate::runtime::AppRuntime::resolve_paste_plain_mode(
+        assert!(!cbx_runtime::runtime::AppRuntime::resolve_paste_plain_mode(
             false, false
         ));
-        assert!(crate::runtime::AppRuntime::resolve_paste_plain_mode(
+        assert!(cbx_runtime::runtime::AppRuntime::resolve_paste_plain_mode(
             false, true
         ));
         // Default on: Enter -> plain, Shift+Enter -> rich (inverted).
-        assert!(crate::runtime::AppRuntime::resolve_paste_plain_mode(
+        assert!(cbx_runtime::runtime::AppRuntime::resolve_paste_plain_mode(
             true, false
         ));
-        assert!(!crate::runtime::AppRuntime::resolve_paste_plain_mode(
+        assert!(!cbx_runtime::runtime::AppRuntime::resolve_paste_plain_mode(
             true, true
         ));
     }

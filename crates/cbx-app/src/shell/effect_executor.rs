@@ -369,10 +369,10 @@ pub(super) fn can_exit_ephemeral_ui_worker(shell: &ShellController, cx: &App) ->
             .is_some_and(|(_, view)| view.read(cx).is_capsule_standby_for_reclaim());
     let has_active_download = matches!(
         shell.runtime.update_status(),
-        crate::runtime::UpdateStatus::Downloading(_)
+        cbx_runtime::runtime::UpdateStatus::Downloading(_)
     ) || matches!(
         shell.runtime.ocr_download_status(),
-        crate::runtime::OcrDownloadStatus::Downloading { .. }
+        cbx_runtime::runtime::OcrDownloadStatus::Downloading { .. }
     );
     let quiet_idle_secs = shell
         .quiet_idle_since
@@ -458,10 +458,10 @@ pub(super) fn handoff_and_exit_ephemeral_ui_worker(shell: &mut ShellController, 
 /// local history/status chrome should refresh.
 pub(super) fn handle_worker_ui_events(
     shell: &mut ShellController,
-    updates: &[crate::runtime::UiEvent],
+    updates: &[cbx_runtime::runtime::UiEvent],
     cx: &mut App,
 ) -> bool {
-    use crate::runtime::UiEvent;
+    use cbx_runtime::runtime::UiEvent;
     let mut state_changed = false;
     for ev in updates {
         match *ev {
@@ -501,7 +501,7 @@ pub(super) fn handle_worker_ui_events(
                     .trigger_sm
                     .lock()
                     .map(|mut sm| {
-                        crate::runtime::sync_trigger_visibility(&mut sm, visible);
+                        cbx_runtime::runtime::sync_trigger_visibility(&mut sm, visible);
                         sm.on_hotkey_pressed(
                             cfg.portable.hotkey_trigger_mode,
                             std::time::Instant::now(),

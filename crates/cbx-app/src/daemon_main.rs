@@ -8,10 +8,6 @@
 //! single-digit MiB range while spawning the sibling `clipboardx --ui-worker` strictly on demand.
 
 pub mod daemon;
-pub mod diagnose;
-pub mod host;
-pub mod i18n;
-pub mod logging;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -19,6 +15,7 @@ use std::process::{Command, ExitCode};
 
 use cbx_engine::AppPaths;
 use cbx_platform::PlatformBundle;
+use cbx_runtime::logging;
 use cbx_updater::{begin_startup_session, handle_updater_cli_args};
 
 use crate::daemon::launch;
@@ -27,7 +24,7 @@ fn delegate_to_ui_binary(cli_args: &[String]) -> ExitCode {
     let Ok(exe) = std::env::current_exe() else {
         return ExitCode::FAILURE;
     };
-    let ui_bin = daemon::resolve_sibling_ui_binary(&exe);
+    let ui_bin = cbx_runtime::daemon::shared::resolve_sibling_ui_binary(&exe);
     if ui_bin == exe {
         let _ = writeln!(
             std::io::stderr(),

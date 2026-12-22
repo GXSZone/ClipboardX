@@ -13,7 +13,8 @@ use cbx_model::{ClipboardXError, SingleInstanceWakeup};
 use cbx_platform::{PlatformBundle, SystemBackend, send_single_instance_wakeup};
 use cbx_updater::{UpdateRecoveryNotice, UpdateStartupGuard};
 
-use crate::{daemon, diagnose, logging};
+use crate::daemon;
+use cbx_runtime::{diagnose, logging};
 
 pub(crate) fn detect_saved_locale(config_path: &Path) -> &'static str {
     let Ok(raw) = std::fs::read_to_string(config_path) else {
@@ -51,15 +52,15 @@ pub(crate) fn format_bootstrap_failure_dialog(
     logs_dir: &Path,
 ) -> (String, String, String) {
     let logs_display = logs_dir.display().to_string();
-    let title = crate::t!("app.startup_failed_title", locale = locale).into_owned();
-    let message = crate::t!(
+    let title = cbx_runtime::t!("app.startup_failed_title", locale = locale).into_owned();
+    let message = cbx_runtime::t!(
         "app.startup_failed_message",
         locale = locale,
         error = error_message,
         logs_dir = logs_display
     )
     .into_owned();
-    let open_logs = crate::t!("app.startup_failed_open_logs", locale = locale).into_owned();
+    let open_logs = cbx_runtime::t!("app.startup_failed_open_logs", locale = locale).into_owned();
     (title, message, open_logs)
 }
 
@@ -70,7 +71,7 @@ pub(crate) fn present_bootstrap_failure_dialog(
     error_message: &str,
 ) {
     let locale = detect_saved_locale(&paths.config_path);
-    crate::i18n::set_locale(locale);
+    cbx_runtime::i18n::set_locale(locale);
     let (title, message, open_logs_label) =
         format_bootstrap_failure_dialog(locale, error_message, &paths.logs_dir);
     match system.show_native_confirm_dialog(&title, &message, &open_logs_label) {
@@ -93,7 +94,7 @@ pub(crate) fn is_update_handoff_launch(args: &[String]) -> bool {
 
 /// Handle immediate requests without acquiring the single-instance lock or initializing a GUI.
 pub(crate) fn startup_args() -> Option<Vec<String>> {
-    daemon::shared::record_initial_launch_executable();
+    cbx_runtime::daemon::shared::record_initial_launch_executable();
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--native-ocr-worker")) {
         run_native_ocr_worker_and_exit();
     }
@@ -223,13 +224,13 @@ pub(crate) fn confirm_startup(
 }
 
 fn present_update_recovery_notice(notice: &UpdateRecoveryNotice, system: &dyn SystemBackend) {
-    let title = crate::t!("settings.about.recovery_title");
-    let message = crate::t!(
+    let title = cbx_runtime::t!("settings.about.recovery_title");
+    let message = cbx_runtime::t!(
         "settings.about.recovery_message",
         error = notice.error_message,
         path = notice.retained_previous_path.display()
     );
-    let reveal = crate::t!("settings.about.recovery_reveal");
+    let reveal = cbx_runtime::t!("settings.about.recovery_reveal");
     match system.show_native_confirm_dialog(&title, &message, &reveal) {
         Ok(true) => {
             if let Err(err) = notice.reveal_retained_backup(system) {
@@ -353,17 +354,20 @@ pub(crate) fn build_relaunch_args(args: &[String]) -> Vec<String> {
 
 fn resolve_relaunch_executable(explicit_target: Option<PathBuf>) -> Option<PathBuf> {
     if let Some(explicit) = explicit_target.filter(|p| !p.as_os_str().is_empty()) {
-        return Some(daemon::shared::strip_cbx_prev_backup_suffix(explicit));
+        return Some(cbx_runtime::daemon::shared::strip_cbx_prev_backup_suffix(
+            explicit,
+        ));
     }
     if let Some(appimage) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
-        let candidate = daemon::shared::strip_cbx_prev_backup_suffix(PathBuf::from(appimage));
+        let candidate =
+            cbx_runtime::daemon::shared::strip_cbx_prev_backup_suffix(PathBuf::from(appimage));
         if candidate.is_file() {
             return Some(candidate);
         }
     }
-    daemon::shared::initial_launch_executable()
+    cbx_runtime::daemon::shared::initial_launch_executable()
         .or_else(|| std::env::current_exe().ok())
-        .map(daemon::shared::strip_cbx_prev_backup_suffix)
+        .map(cbx_runtime::daemon::shared::strip_cbx_prev_backup_suffix)
 }
 
 /// Startup-session, rolling-log, and single-instance locks MUST be dropped before this call so the
@@ -375,7 +379,7 @@ pub(crate) fn relaunch_if_requested(
     cli_args: &[String],
     system: &dyn SystemBackend,
 ) -> Result<bool, String> {
-    let Some(explicit_target) = daemon::shared::take_relaunch_request_on_exit() else {
+    let Some(explicit_target) = cbx_runtime::daemon::shared::take_relaunch_request_on_exit() else {
         return Ok(false);
     };
     let Some(exe) = resolve_relaunch_executable(explicit_target) else {
@@ -467,12 +471,12 @@ mod relaunch_tests {
 
     #[test]
     fn counterexample_relaunch_missing_executable_returns_error() {
-        let _guard = daemon::shared::relaunch_test_guard();
-        let _ = daemon::shared::take_relaunch_request_on_exit();
+        let _guard = cbx_runtime::daemon::shared::relaunch_test_guard();
+        let _ = cbx_runtime::daemon::shared::take_relaunch_request_on_exit();
         let missing =
             std::env::temp_dir().join(format!("cbx_missing_relaunch_bin_{}", std::process::id()));
         let _ = std::fs::remove_file(&missing);
-        daemon::shared::request_relaunch_on_exit(Some(missing));
+        cbx_runtime::daemon::shared::request_relaunch_on_exit(Some(missing));
         let platform = PlatformBundle::detect();
         let res = relaunch_if_requested(&["clipboardx".to_owned()], platform.system.as_ref());
         assert!(

@@ -198,7 +198,8 @@ impl HistoryPanel {
             Err(err) => {
                 tracing::warn!(error = %err, "clip activation by id failed");
                 self.show_toast(
-                    crate::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
+                    cbx_runtime::t!("preview.copy_failed_toast", error = err.to_string())
+                        .into_owned(),
                     cx,
                 );
             }
@@ -220,8 +221,11 @@ impl HistoryPanel {
                         Err(err) => {
                             tracing::warn!(error = %err, "image OCR text paste failed");
                             self.runtime.push_toast(
-                                crate::t!("preview.copy_failed_toast", error = err.to_string())
-                                    .into_owned(),
+                                cbx_runtime::t!(
+                                    "preview.copy_failed_toast",
+                                    error = err.to_string()
+                                )
+                                .into_owned(),
                             );
                         }
                     }
@@ -232,7 +236,7 @@ impl HistoryPanel {
                     Err(err) => {
                         tracing::warn!(error = %err, "paste execution failed");
                         self.runtime.push_toast(
-                            crate::t!("preview.copy_failed_toast", error = err.to_string())
+                            cbx_runtime::t!("preview.copy_failed_toast", error = err.to_string())
                                 .into_owned(),
                         );
                     }
@@ -279,7 +283,7 @@ impl HistoryPanel {
                     Err(err) => {
                         tracing::warn!(error = %err, "context menu clip paste failed");
                         self.show_toast(
-                            crate::t!("preview.copy_failed_toast", error = err.to_string())
+                            cbx_runtime::t!("preview.copy_failed_toast", error = err.to_string())
                                 .into_owned(),
                             cx,
                         );
@@ -294,7 +298,7 @@ impl HistoryPanel {
                     Err(err) => {
                         tracing::warn!(error = %err, "context menu copy-only failed");
                         self.show_toast(
-                            crate::t!("preview.copy_failed_toast", error = err.to_string())
+                            cbx_runtime::t!("preview.copy_failed_toast", error = err.to_string())
                                 .into_owned(),
                             cx,
                         );
@@ -335,7 +339,7 @@ impl HistoryPanel {
                     Err(err) => {
                         tracing::warn!(error = %err, "copy OCR text to clipboard failed");
                         self.show_toast(
-                            crate::t!("preview.copy_failed_toast", error = err.to_string())
+                            cbx_runtime::t!("preview.copy_failed_toast", error = err.to_string())
                                 .into_owned(),
                             cx,
                         );

@@ -16,7 +16,7 @@ use cbx_shell_fsm::{
 use gpui_kit::App;
 
 use crate::platform_bridge::effective_blur_behavior;
-use crate::runtime::AppRuntime;
+use cbx_runtime::runtime::AppRuntime;
 
 use super::{ShellAction, ShellController};
 

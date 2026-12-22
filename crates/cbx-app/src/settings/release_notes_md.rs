@@ -239,7 +239,7 @@ fn pick_blocks_for_locale(blocks: &[String], locale: Locale) -> Option<String> {
 /// containing an optional lead blockquote and tone-classified sections.
 pub(super) fn parse_release_notes(raw: &str, locale: Locale) -> ParsedReleaseNotes {
     let localized = select_localized_markdown(raw, locale);
-    let default_title = crate::t!("settings.about.release_notes_default_title").into_owned();
+    let default_title = cbx_runtime::t!("settings.about.release_notes_default_title").into_owned();
     let mut quote_lines: Vec<String> = Vec::new();
     let mut sections: Vec<ReleaseNotesSection> = Vec::new();
     let mut in_fence = false;
@@ -319,7 +319,7 @@ pub(super) fn parse_release_notes(raw: &str, locale: Locale) -> ParsedReleaseNot
             items: vec![ReleaseNoteItem {
                 indent_level: 0,
                 bullet: ReleaseBulletKind::Bullet,
-                text: crate::t!("settings.about.release_notes_fallback_item").into_owned(),
+                text: cbx_runtime::t!("settings.about.release_notes_fallback_item").into_owned(),
             }],
         });
     }

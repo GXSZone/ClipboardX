@@ -18,14 +18,14 @@ use gpui_kit::{
 
 use crate::history::HoverPreviewContent;
 use crate::history::preview::{MAX_PREVIEW_TEXT_BYTES, PreparedPreview, format_relative_time};
-use crate::i18n::current_locale;
-use crate::image_registry::CachedGpuImage;
 use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
 use crate::shell::hover_preview::HoverPreviewPopupView;
 use crate::shell::hover_preview::spec::{
     HOVER_IMAGE_CARD_PADDING, HOVER_IMAGE_INNER_RADIUS, hover_zoom_percent,
 };
-use crate::t;
+use cbx_runtime::i18n::current_locale;
+use cbx_runtime::image_registry::CachedGpuImage;
+use cbx_runtime::t;
 
 /// Bundled rendering inputs for hover clip cards and type-specific bodies.
 pub(super) struct HoverPreviewRenderParams<'a> {

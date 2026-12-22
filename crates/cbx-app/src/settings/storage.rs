@@ -14,7 +14,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, FontWeight, Hsla, MouseButton, Window, div, px};
 
 use crate::platform_bridge::ui_weight_bold;
-use crate::runtime::{StorageBreakdown, UiEvent};
+use cbx_runtime::runtime::{StorageBreakdown, UiEvent};
+use cbx_runtime::t;
 
 use super::SettingsView;
 use super::shared::{
@@ -82,7 +83,7 @@ impl SettingsView {
                                     }
                                     (false, false, false) => "settings.storage.cbx_export_ok",
                                 };
-                                let msg = crate::t!(
+                                let msg = t!(
                                     key,
                                     clips = stats.history_exported,
                                     groups = stats.groups_exported,
@@ -106,7 +107,7 @@ impl SettingsView {
         self.prompt_single_path(
             true,
             false,
-            crate::t!("settings.storage.cbx_choose_import").into_owned(),
+            t!("settings.storage.cbx_choose_import").into_owned(),
             cx,
             |view, path, cx| {
                 let pass_str = zeroize::Zeroizing::new(
@@ -129,7 +130,7 @@ impl SettingsView {
                                 } else {
                                     "settings.storage.cbx_import_ok_with_vault_skipped"
                                 };
-                                crate::t!(
+                                t!(
                                     key,
                                     imported = stats.history_imported,
                                     skipped = stats.history_skipped_duplicates,
@@ -143,7 +144,7 @@ impl SettingsView {
                                 } else {
                                     "settings.storage.cbx_import_ok"
                                 };
-                                crate::t!(
+                                t!(
                                     key,
                                     imported = stats.history_imported,
                                     skipped = stats.history_skipped_duplicates,
@@ -166,10 +167,7 @@ impl SettingsView {
             return;
         }
         self.storage.ditto_importing = true;
-        self.storage.status = Some((
-            crate::t!("settings.storage.ditto_importing").into_owned(),
-            false,
-        ));
+        self.storage.status = Some((t!("settings.storage.ditto_importing").into_owned(), false));
         cx.notify();
 
         let rt_engine = self.runtime.engine.clone();
@@ -185,7 +183,7 @@ impl SettingsView {
                 match result {
                     Ok(stats) => {
                         let msg = if stats.skipped_unsupported > 0 {
-                            crate::t!(
+                            t!(
                                 "settings.storage.ditto_import_ok_unsupported",
                                 imported = stats.imported_items,
                                 groups = stats.groups_created,
@@ -194,7 +192,7 @@ impl SettingsView {
                             )
                             .into_owned()
                         } else {
-                            crate::t!(
+                            t!(
                                 "settings.storage.ditto_import_ok",
                                 imported = stats.imported_items,
                                 groups = stats.groups_created,
@@ -214,7 +212,7 @@ impl SettingsView {
         self.prompt_single_path(
             true,
             false,
-            crate::t!("settings.storage.ditto_choose_prompt").into_owned(),
+            t!("settings.storage.ditto_choose_prompt").into_owned(),
             cx,
             |view, path, cx| view.run_ditto_import(path, cx),
         );
@@ -241,7 +239,7 @@ impl SettingsView {
             .child(format!(
                 "{} · {}",
                 format_storage_bytes(usage.total_bytes()),
-                crate::t!("search.count_items", count = format_thousands_u64(count))
+                t!("search.count_items", count = format_thousands_u64(count))
             ))
             .into_any_element();
 
@@ -251,14 +249,14 @@ impl SettingsView {
             .flex_col()
             .gap(px(spx(s, 8.0)))
             .child(sec_head(
-                &crate::t!("settings.storage.total_usage"),
+                &t!("settings.storage.total_usage"),
                 Some(usage_right),
                 s,
                 palette,
             ))
             .child(render_storage_usage_card(usage, s, palette))
             .child(sec_head(
-                &crate::t!("settings.storage.retention_title"),
+                &t!("settings.storage.retention_title"),
                 None,
                 s,
                 palette,
@@ -266,7 +264,7 @@ impl SettingsView {
             .child(self.render_retention_card(cfg, s, bold, palette, cx))
             .child(self.render_pending_eviction_pool_card(s, bold, palette, cx))
             .child(sec_head(
-                &crate::t!("settings.storage.data_dir_title"),
+                &t!("settings.storage.data_dir_title"),
                 None,
                 s,
                 palette,
@@ -274,7 +272,7 @@ impl SettingsView {
             .child(self.render_data_dir_card(s, bold, palette, cx))
             .child(self.render_e2ee_webdav_sync_section(cfg, s, bold, palette, cx))
             .child(sec_head(
-                &crate::t!("settings.storage.archive_section_head"),
+                &t!("settings.storage.archive_section_head"),
                 None,
                 s,
                 palette,
@@ -383,18 +381,18 @@ impl SettingsView {
         let current_mb = (cfg.portable.retention.max_item_bytes / (1024 * 1024)).max(1);
 
         let days_value = if cfg.portable.retention.max_days == 0 {
-            crate::t!("settings.storage.keep_days_never").into_owned()
+            t!("settings.storage.keep_days_never").into_owned()
         } else {
-            crate::t!(
+            t!(
                 "settings.storage.keep_days_val",
                 days = cfg.portable.retention.max_days
             )
             .into_owned()
         };
         let items_value = if cfg.portable.retention.max_items == 0 {
-            crate::t!("settings.storage.max_items_unlimited").into_owned()
+            t!("settings.storage.max_items_unlimited").into_owned()
         } else {
-            crate::t!(
+            t!(
                 "settings.storage.max_items_val",
                 items = format_thousands(cfg.portable.retention.max_items)
             )
@@ -408,7 +406,7 @@ impl SettingsView {
             .gap(px(spx(s, 8.0)))
             .child(retention_selector_cell(
                 "ret-days",
-                &crate::t!("settings.storage.keep_days_label"),
+                &t!("settings.storage.keep_days_label"),
                 &days_value,
                 cfg.portable.retention.max_days == 0,
                 s,
@@ -425,7 +423,7 @@ impl SettingsView {
             ))
             .child(retention_selector_cell(
                 "ret-items",
-                &crate::t!("settings.storage.max_items_label"),
+                &t!("settings.storage.max_items_label"),
                 &items_value,
                 cfg.portable.retention.max_items == 0,
                 s,
@@ -442,8 +440,8 @@ impl SettingsView {
             ))
             .child(retention_selector_cell(
                 "ret-mb",
-                &crate::t!("settings.storage.max_size_label"),
-                &crate::t!("settings.storage.max_size_val", mb = current_mb),
+                &t!("settings.storage.max_size_label"),
+                &t!("settings.storage.max_size_val", mb = current_mb),
                 false,
                 s,
                 bold_weight,
@@ -474,7 +472,7 @@ impl SettingsView {
         let rt_prune = Rc::clone(&self.runtime);
         card_action_btn(
             "settings-prune-now",
-            &crate::t!("settings.storage.prune_now"),
+            &t!("settings.storage.prune_now"),
             26.0,
             10.0,
             9.5,
@@ -507,8 +505,10 @@ impl SettingsView {
                                 );
                             }
                         }
-                        let _ =
-                            crate::runtime::prune_transient_disk_caches(&data_dir, &updates_dir);
+                        let _ = cbx_runtime::runtime::prune_transient_disk_caches(
+                            &data_dir,
+                            &updates_dir,
+                        );
                         Ok::<_, cbx_model::ClipboardXError>(removed)
                     },
                     move |view, result, cx| match result {
@@ -543,7 +543,7 @@ impl SettingsView {
         let rt_reclaim = Rc::clone(&self.runtime);
         card_action_btn(
             "settings-reclaim-disk-space",
-            &crate::t!("settings.storage.reclaim_space"),
+            &t!("settings.storage.reclaim_space"),
             26.0,
             10.0,
             9.5,
@@ -562,8 +562,10 @@ impl SettingsView {
                     cx,
                     move || {
                         let reclaim_outcome = engine.reclaim_disk_space()?;
-                        let transient_reclaimed =
-                            crate::runtime::prune_transient_disk_caches(&data_dir, &updates_dir);
+                        let transient_reclaimed = cbx_runtime::runtime::prune_transient_disk_caches(
+                            &data_dir,
+                            &updates_dir,
+                        );
                         Ok::<(cbx_model::DiskReclaimOutcome, u64), cbx_model::ClipboardXError>((
                             reclaim_outcome,
                             transient_reclaimed,
@@ -587,11 +589,9 @@ impl SettingsView {
                             );
                         }
                         Err(err) => {
-                            let msg = crate::t!(
-                                "settings.storage.reclaim_err_msg",
-                                error = err.to_string()
-                            )
-                            .into_owned();
+                            let msg =
+                                t!("settings.storage.reclaim_err_msg", error = err.to_string())
+                                    .into_owned();
                             view.refresh_tab_metrics(SettingsTab::StorageBackup);
                             view.set_storage_feedback(msg, true, true, cx);
                         }
@@ -612,7 +612,7 @@ impl SettingsView {
         let rt_clear = Rc::clone(&self.runtime);
         card_action_btn(
             "settings-clear-unpinned",
-            &crate::t!("settings.storage.clear_unpinned_btn"),
+            &t!("settings.storage.clear_unpinned_btn"),
             26.0,
             10.0,
             9.5,
@@ -635,15 +635,14 @@ impl SettingsView {
                     let _ = this.update(cx, |view, cx| match result {
                         Ok(removed) => {
                             rt_bg.reconcile_paste_queue();
-                            let msg =
-                                crate::t!("settings.storage.clear_unpinned_msg", count = removed)
-                                    .into_owned();
+                            let msg = t!("settings.storage.clear_unpinned_msg", count = removed)
+                                .into_owned();
                             view.refresh_tab_metrics(SettingsTab::StorageBackup);
                             rt_bg.notify_ui(UiEvent::HistoryUpdated);
                             view.set_storage_feedback(msg, false, true, cx);
                         }
                         Err(err) => {
-                            let msg = crate::t!(
+                            let msg = t!(
                                 "settings.storage.clear_unpinned_err",
                                 error = err.to_string()
                             )
@@ -670,7 +669,7 @@ impl SettingsView {
 
         let (badge_text, badge_bg, badge_fg) = if has_staged {
             (
-                crate::t!(
+                t!(
                     "settings.storage.eviction_pool_stats",
                     count = format_thousands_u64(pending.item_count),
                     size = format_storage_bytes(pending.total_bytes)
@@ -681,7 +680,7 @@ impl SettingsView {
             )
         } else {
             (
-                crate::t!("settings.storage.eviction_pool_empty").into_owned(),
+                t!("settings.storage.eviction_pool_empty").into_owned(),
                 palette.bg_surface,
                 palette.text_tertiary,
             )
@@ -708,8 +707,8 @@ impl SettingsView {
                 .justify_between()
                 .gap(px(spx(s, 8.0)))
                 .child(title_subtitle_stack(
-                    crate::t!("settings.storage.eviction_pool_title").into_owned(),
-                    Some(crate::t!("settings.storage.eviction_pool_sub").into_owned()),
+                    t!("settings.storage.eviction_pool_title").into_owned(),
+                    Some(t!("settings.storage.eviction_pool_sub").into_owned()),
                     SettingsTitleStyle::Card,
                     false,
                     s,
@@ -741,7 +740,7 @@ impl SettingsView {
                 .gap(px(spx(s, 6.0)))
                 .child(card_action_btn(
                     "storage-eviction-restore-all-btn",
-                    &crate::t!("settings.storage.eviction_restore_all_btn"),
+                    &t!("settings.storage.eviction_restore_all_btn"),
                     26.0,
                     10.0,
                     9.5,
@@ -772,7 +771,7 @@ impl SettingsView {
                 ))
                 .child(card_action_btn(
                     "storage-eviction-purge-now-btn",
-                    &crate::t!("settings.storage.eviction_purge_now_btn"),
+                    &t!("settings.storage.eviction_purge_now_btn"),
                     26.0,
                     10.0,
                     9.5,
@@ -810,7 +809,7 @@ impl SettingsView {
                                 rt_done.notify_ui(UiEvent::HistoryUpdated);
                                 match result {
                                     Ok(purged) => {
-                                        let msg = crate::t!(
+                                        let msg = t!(
                                             "settings.storage.eviction_purged_msg",
                                             count = purged
                                         )
@@ -849,9 +848,9 @@ impl SettingsView {
 
         let has_passphrase = !self.storage.cbx_pass_input.read(cx).value().is_empty();
         let export_label = if has_passphrase {
-            crate::t!("settings.storage.cbx_export")
+            t!("settings.storage.cbx_export")
         } else {
-            crate::t!("settings.storage.cbx_export_plain")
+            t!("settings.storage.cbx_export_plain")
         };
 
         bento_subcard(
@@ -894,7 +893,7 @@ impl SettingsView {
                 ))
                 .child(card_action_btn(
                     "settings-cbx-import",
-                    &crate::t!("settings.storage.cbx_import"),
+                    &t!("settings.storage.cbx_import"),
                     27.0,
                     12.0,
                     10.0,
@@ -923,11 +922,11 @@ impl SettingsView {
         let is_importing = self.storage.ditto_importing;
 
         let title = if detected_ditto.is_some() {
-            crate::t!("settings.storage.ditto_detected_title").into_owned()
+            t!("settings.storage.ditto_detected_title").into_owned()
         } else {
-            crate::t!("settings.storage.ditto_title").into_owned()
+            t!("settings.storage.ditto_title").into_owned()
         };
-        let subtitle = crate::t!("settings.storage.ditto_short_sub");
+        let subtitle = t!("settings.storage.ditto_short_sub");
 
         bento_subcard(
             SettingsTypography::CARD_PAD_Y,
@@ -961,7 +960,7 @@ impl SettingsView {
                         .when_some(detected_ditto, |row, path| {
                             row.child(card_action_btn(
                                 "settings-ditto-quick-import",
-                                &crate::t!("settings.storage.ditto_quick_short_btn"),
+                                &t!("settings.storage.ditto_quick_short_btn"),
                                 25.0,
                                 9.0,
                                 9.5,
@@ -978,7 +977,7 @@ impl SettingsView {
                         })
                         .child(card_action_btn(
                             "settings-ditto-choose-import",
-                            &crate::t!("settings.storage.ditto_choose_short_btn"),
+                            &t!("settings.storage.ditto_choose_short_btn"),
                             25.0,
                             8.0,
                             9.5,
@@ -1072,7 +1071,7 @@ fn render_storage_usage_card(
             .gap(px(spx(s, 14.0)))
             .child(storage_legend_dot(
                 palette.accent_blue,
-                &crate::t!(
+                &t!(
                     "settings.storage.legend_db",
                     size = format_storage_bytes(usage.db_bytes)
                 ),
@@ -1081,7 +1080,7 @@ fn render_storage_usage_card(
             ))
             .child(storage_legend_dot(
                 palette.accent_purple,
-                &crate::t!(
+                &t!(
                     "settings.storage.legend_blobs",
                     size = format_storage_bytes(usage.blobs_bytes)
                 ),
@@ -1090,7 +1089,7 @@ fn render_storage_usage_card(
             ))
             .child(storage_legend_dot(
                 palette.accent_green,
-                &crate::t!(
+                &t!(
                     "settings.storage.legend_thumbs",
                     size = format_storage_bytes(usage.thumbs_bytes)
                 ),
@@ -1286,7 +1285,7 @@ fn format_eviction_restore_feedback(
 ) -> (String, bool) {
     match result {
         Ok(restored) => (
-            crate::t!("settings.storage.eviction_restored_msg", count = restored).into_owned(),
+            t!("settings.storage.eviction_restored_msg", count = restored).into_owned(),
             false,
         ),
         Err(err) => (err.to_string(), true),

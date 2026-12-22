@@ -109,7 +109,7 @@ impl SettingsView {
 
         let add_btn = sec_pill_btn(
             "app-rule-add-btn",
-            &crate::t!("settings.app_rules.add_btn"),
+            &cbx_runtime::t!("settings.app_rules.add_btn"),
             palette.bg_selected,
             palette.accent_blue,
             Some(bold),
@@ -145,7 +145,7 @@ impl SettingsView {
                 .text_size(px(spx(s, SettingsTypography::CARD_SUBTITLE_PX)))
                 .line_height(px(spx(s, SettingsTypography::CARD_SUBTITLE_LH)))
                 .text_color(palette.text_tertiary)
-                .child(crate::t!("settings.app_rules.subtitle").into_owned()),
+                .child(cbx_runtime::t!("settings.app_rules.subtitle").into_owned()),
         )
         .child(recessed_input_slot(
             "app-rule-input-shield",
@@ -170,7 +170,7 @@ impl SettingsView {
                         .text_size(px(spx(s, SettingsTypography::HINT_PX)))
                         .line_height(px(spx(s, SettingsTypography::HINT_LH)))
                         .text_color(palette.text_tertiary)
-                        .child(crate::t!("settings.app_rules.pick_running").into_owned()),
+                        .child(cbx_runtime::t!("settings.app_rules.pick_running").into_owned()),
                 );
 
             for (idx, app_name) in running_candidates.into_iter().enumerate() {
@@ -221,7 +221,7 @@ impl SettingsView {
                     .text_size(px(spx(s, SettingsTypography::CONTROL_LABEL_PX)))
                     .line_height(px(spx(s, SettingsTypography::CONTROL_LABEL_LH)))
                     .text_color(palette.text_tertiary)
-                    .child(crate::t!("settings.app_rules.empty_hint").into_owned()),
+                    .child(cbx_runtime::t!("settings.app_rules.empty_hint").into_owned()),
             );
         } else {
             let mut rows_col = div().w_full().flex().flex_col().gap(px(spx(s, 5.0)));
@@ -238,7 +238,7 @@ impl SettingsView {
             .flex_col()
             .gap(px(spx(s, 8.0)))
             .child(sec_head(
-                &crate::t!("settings.app_rules.section_title"),
+                &cbx_runtime::t!("settings.app_rules.section_title"),
                 Some(add_btn),
                 s,
                 palette,
@@ -351,7 +351,7 @@ impl SettingsView {
                     .gap(px(spx(s, 4.0)))
                     .child(rule_pill_btn(
                         format!("app-rule-fmt-{idx}"),
-                        crate::i18n::translate(fmt_mode.i18n_key()).into_owned(),
+                        cbx_runtime::i18n::translate(fmt_mode.i18n_key()).into_owned(),
                         fmt_bg,
                         fmt_fg,
                         SettingsTypography::BADGE_PX,
@@ -369,7 +369,7 @@ impl SettingsView {
                     ))
                     .child(rule_pill_btn(
                         format!("app-rule-key-{idx}"),
-                        crate::i18n::translate(key_mode.i18n_key()).into_owned(),
+                        cbx_runtime::i18n::translate(key_mode.i18n_key()).into_owned(),
                         key_bg,
                         key_fg,
                         SettingsTypography::BADGE_PX,
@@ -387,7 +387,8 @@ impl SettingsView {
                     ))
                     .child(rule_pill_btn(
                         format!("app-rule-delay-{idx}"),
-                        crate::t!("settings.app_rules.delay_label", ms = delay_ms).into_owned(),
+                        cbx_runtime::t!("settings.app_rules.delay_label", ms = delay_ms)
+                            .into_owned(),
                         palette.bg_control_secondary,
                         palette.text_tertiary,
                         SettingsTypography::BADGE_PX,

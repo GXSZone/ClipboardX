@@ -23,9 +23,7 @@ use gpui_kit::{
 };
 
 use crate::history::HistoryPanel;
-use crate::image_registry::CachedGpuImage;
 use crate::platform_bridge::{global_platform_bundle, window_shadow_margin};
-use crate::runtime::AppRuntime;
 use crate::settings::SettingsView;
 use crate::shell::capsule::{
     CAPSULE_IDLE_WIDTH, CAPSULE_PULSE_MS, capsule_liquid_glass_style_blended,
@@ -33,6 +31,8 @@ use crate::shell::capsule::{
 };
 use crate::shell::effect_executor::{BlindDragTracker, sync_native_shadow_region_scaled};
 use crate::shell::layout_transition::{PageTransition, ShellMorphAnim, ThemeTransition};
+use cbx_runtime::image_registry::CachedGpuImage;
+use cbx_runtime::runtime::AppRuntime;
 #[path = "workspace_render.rs"]
 mod workspace_render;
 #[path = "workspace_resize.rs"]

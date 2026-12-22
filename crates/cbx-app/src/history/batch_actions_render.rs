@@ -37,9 +37,9 @@ impl HistoryPanel {
             .multi_selection
             .are_all_unprotected_selected(&self.rows);
         let select_all_label = if all_unprotected_selected {
-            crate::t!("multi_select.deselect_all").to_string()
+            cbx_runtime::t!("multi_select.deselect_all").to_string()
         } else {
-            crate::t!("multi_select.select_all_unprotected").to_string()
+            cbx_runtime::t!("multi_select.select_all_unprotected").to_string()
         };
 
         Some(
@@ -81,7 +81,7 @@ impl HistoryPanel {
                                     palette.text_secondary
                                 })
                                 .child(
-                                    crate::t!("multi_select.selected_count", count = count)
+                                    cbx_runtime::t!("multi_select.selected_count", count = count)
                                         .to_string(),
                                 ),
                         ),
@@ -115,7 +115,7 @@ impl HistoryPanel {
                         ))
                         .child(batch_strip_chip(
                             "batch-clear-unpinned-btn",
-                            crate::t!("multi_select.clear_unprotected").to_string(),
+                            cbx_runtime::t!("multi_select.clear_unprotected").to_string(),
                             palette.accent_red_soft,
                             palette.accent_red,
                             ui_scale,
@@ -149,9 +149,9 @@ impl HistoryPanel {
         let btn_r = spx(ui_scale, 8.0);
 
         let del_label = if count > 0 {
-            crate::t!("multi_select.batch_delete_count", count = count).to_string()
+            cbx_runtime::t!("multi_select.batch_delete_count", count = count).to_string()
         } else {
-            crate::t!("multi_select.batch_delete").to_string()
+            cbx_runtime::t!("multi_select.batch_delete").to_string()
         };
 
         let left_group = div()
@@ -217,7 +217,7 @@ impl HistoryPanel {
                 if compact_dock {
                     String::new()
                 } else {
-                    crate::t!("multi_select.assign_group").to_string()
+                    cbx_runtime::t!("multi_select.assign_group").to_string()
                 },
                 has_sel,
                 btn_h,
@@ -237,7 +237,7 @@ impl HistoryPanel {
                     spx(ui_scale, 12.5),
                     palette.text_secondary,
                 )),
-                crate::t!("multi_select.merge_newline_short").to_string(),
+                cbx_runtime::t!("multi_select.merge_newline_short").to_string(),
                 has_sel,
                 btn_h,
                 btn_r,
@@ -260,7 +260,7 @@ impl HistoryPanel {
                 if compact_dock {
                     String::new()
                 } else {
-                    crate::t!("multi_select.enqueue_sequential").to_string()
+                    cbx_runtime::t!("multi_select.enqueue_sequential").to_string()
                 },
                 has_sel,
                 btn_h,
@@ -282,7 +282,7 @@ impl HistoryPanel {
         let right_exit = batch_dock_secondary_btn(
             "multi-cancel-btn",
             None,
-            crate::t!("multi_select.exit_manage").to_string(),
+            cbx_runtime::t!("multi_select.exit_manage").to_string(),
             true,
             btn_h,
             btn_r,
@@ -323,7 +323,8 @@ impl HistoryPanel {
             return None;
         }
         let count = self.multi_selection.len();
-        let title_str = crate::t!("multi_select.assign_group_title", count = count).to_string();
+        let title_str =
+            cbx_runtime::t!("multi_select.assign_group_title", count = count).to_string();
 
         let mut chips = div()
             .w_full()
@@ -352,7 +353,7 @@ impl HistoryPanel {
                             this.assign_multi_selected_group(None, win, cx);
                         }
                     }))
-                    .child(crate::t!("multi_select.remove_from_group").to_string()),
+                    .child(cbx_runtime::t!("multi_select.remove_from_group").to_string()),
             );
 
         for group in &self.groups {
@@ -445,7 +446,7 @@ impl HistoryPanel {
                 )
                 .child(modal_action_btn(
                     "batch-group-create-submit",
-                    crate::t!("multi_select.create_and_assign").to_string(),
+                    cbx_runtime::t!("multi_select.create_and_assign").to_string(),
                     28.0,
                     11.0,
                     10.5,

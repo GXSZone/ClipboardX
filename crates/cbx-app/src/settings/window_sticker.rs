@@ -44,9 +44,11 @@ impl SettingsView {
             ..SegmentedTrackSpec::settings_compact(s)
         };
         let delay_card = bento_horizontal_card(
-            &crate::t!("settings.general.capsule_collapse_delay"),
+            &cbx_runtime::t!("settings.general.capsule_collapse_delay"),
             None,
-            Some(&crate::t!("settings.general.capsule_collapse_delay_sub")),
+            Some(&cbx_runtime::t!(
+                "settings.general.capsule_collapse_delay_sub"
+            )),
             self.config_enum_segmented(
                 "capsule-delay-seg",
                 delay_spec,
@@ -70,8 +72,8 @@ impl SettingsView {
         let win_sw_row = two_col_row(
             self.config_switch_card(
                 "toggle-edge-snap",
-                &crate::t!("settings.general.capsule_snap_label"),
-                &crate::t!("settings.general.capsule_snap_sub"),
+                &cbx_runtime::t!("settings.general.capsule_snap_label"),
+                &cbx_runtime::t!("settings.general.capsule_snap_sub"),
                 cfg.portable.auto_edge_snap,
                 !capsule_supported,
                 s,
@@ -81,8 +83,8 @@ impl SettingsView {
             ),
             self.config_switch_card(
                 "toggle-hide-capsule-fullscreen",
-                &crate::t!("settings.general.capsule_fullscreen_label"),
-                &crate::t!("settings.general.capsule_fullscreen_short_sub"),
+                &cbx_runtime::t!("settings.general.capsule_fullscreen_label"),
+                &cbx_runtime::t!("settings.general.capsule_fullscreen_short_sub"),
                 cfg.portable.hide_capsule_in_fullscreen,
                 false,
                 s,
@@ -103,7 +105,7 @@ impl SettingsView {
             .flex_col()
             .gap(px(spx(s, 8.0)))
             .child(sec_head(
-                &crate::t!("settings.general.window_capsule_section_title"),
+                &cbx_runtime::t!("settings.general.window_capsule_section_title"),
                 None,
                 s,
                 palette,
@@ -114,7 +116,7 @@ impl SettingsView {
             .child(delay_card)
             .child(win_sw_row)
             .child(sec_head(
-                &crate::t!("settings.general.pin_sticker_title"),
+                &cbx_runtime::t!("settings.general.pin_sticker_title"),
                 None,
                 s,
                 palette,
@@ -137,17 +139,17 @@ impl SettingsView {
         let popup_sub = if cfg.portable.popup_position == WindowPopupPosition::FollowCaret {
             match caret_state {
                 CapabilityState::Supported => {
-                    crate::t!(cfg.portable.popup_position.desc_i18n_key()).into_owned()
+                    cbx_runtime::t!(cfg.portable.popup_position.desc_i18n_key()).into_owned()
                 }
                 CapabilityState::Degraded { reason } => {
-                    crate::i18n::translate(reason.locale_key()).into_owned()
+                    cbx_runtime::i18n::translate(reason.locale_key()).into_owned()
                 }
                 CapabilityState::Unsupported { .. } => {
-                    crate::t!("settings.general.popup_pos_caret_fallback_sub").into_owned()
+                    cbx_runtime::t!("settings.general.popup_pos_caret_fallback_sub").into_owned()
                 }
             }
         } else {
-            crate::t!(cfg.portable.popup_position.desc_i18n_key()).into_owned()
+            cbx_runtime::t!(cfg.portable.popup_position.desc_i18n_key()).into_owned()
         };
 
         let popup_spec = SegmentedTrackSpec {
@@ -164,12 +166,12 @@ impl SettingsView {
             WindowPopupPosition::ALL.iter().copied().map(|pos| {
                 let label = match pos {
                     WindowPopupPosition::FollowCaret => {
-                        crate::t!("settings.general.pos_caret_short").into_owned()
+                        cbx_runtime::t!("settings.general.pos_caret_short").into_owned()
                     }
                     WindowPopupPosition::RememberLast => {
-                        crate::t!("settings.general.pos_remember_short").into_owned()
+                        cbx_runtime::t!("settings.general.pos_remember_short").into_owned()
                     }
-                    _ => crate::t!(pos.i18n_key()).into_owned(),
+                    _ => cbx_runtime::t!(pos.i18n_key()).into_owned(),
                 };
                 (label, pos)
             }),
@@ -186,7 +188,7 @@ impl SettingsView {
         )
         .debug_selector(|| "popup-pos-card".to_owned())
         .child(title_subtitle_stack(
-            crate::t!("settings.general.popup_position").into_owned(),
+            cbx_runtime::t!("settings.general.popup_position").into_owned(),
             Some(popup_sub),
             SettingsTitleStyle::Card,
             true,
@@ -201,13 +203,13 @@ impl SettingsView {
         let follow_monitor_enabled =
             follow_locked_by_cursor_mode || cfg.portable.follow_cursor_monitor;
         let follow_monitor_sub = if follow_locked_by_cursor_mode {
-            crate::t!("settings.general.follow_cursor_monitor_locked_sub")
+            cbx_runtime::t!("settings.general.follow_cursor_monitor_locked_sub")
         } else {
-            crate::t!("settings.general.follow_cursor_monitor_sub")
+            cbx_runtime::t!("settings.general.follow_cursor_monitor_sub")
         };
         let follow_monitor_card = self.config_switch_card(
             "toggle-follow-cursor-monitor",
-            &crate::t!("settings.general.follow_cursor_monitor"),
+            &cbx_runtime::t!("settings.general.follow_cursor_monitor"),
             &follow_monitor_sub,
             follow_monitor_enabled,
             follow_locked_by_cursor_mode,
@@ -237,12 +239,12 @@ impl SettingsView {
         let effective_blur = cfg.effective_blur_behavior(&self.cached_capabilities);
         let rt_blur = Rc::clone(&self.runtime);
         let blur_title = if capsule_supported {
-            crate::t!("settings.general.blur_behavior").into_owned()
+            cbx_runtime::t!("settings.general.blur_behavior").into_owned()
         } else {
             format!(
                 "{} · {}",
-                crate::t!("settings.general.blur_behavior"),
-                crate::t!("settings.general.wayland_autohide_badge")
+                cbx_runtime::t!("settings.general.blur_behavior"),
+                cbx_runtime::t!("settings.general.wayland_autohide_badge")
             )
         };
         let blur_card = vertical_seg_subcard(
@@ -253,7 +255,7 @@ impl SettingsView {
                 bold,
                 vec![
                     (
-                        crate::t!("settings.general.blur_capsule_short").into_owned(),
+                        cbx_runtime::t!("settings.general.blur_capsule_short").into_owned(),
                         effective_blur == WindowBlurBehavior::DockRightCapsule,
                         Rc::new(cx.listener({
                             let rt = Rc::clone(&rt_blur);
@@ -269,7 +271,7 @@ impl SettingsView {
                         })) as SegmentClickHandler,
                     ),
                     (
-                        crate::t!("settings.general.blur_autohide_short").into_owned(),
+                        cbx_runtime::t!("settings.general.blur_autohide_short").into_owned(),
                         effective_blur == WindowBlurBehavior::AutoHide,
                         Rc::new(cx.listener(move |_, _, _, cx| {
                             rt_blur.update_config(|c| {
@@ -286,7 +288,7 @@ impl SettingsView {
         );
 
         let expand_card = vertical_seg_subcard(
-            &crate::t!("settings.general.capsule_trigger"),
+            &cbx_runtime::t!("settings.general.capsule_trigger"),
             self.config_enum_segmented(
                 "capsule-expand-seg",
                 full_seg_spec,
@@ -295,11 +297,11 @@ impl SettingsView {
                 cfg.portable.capsule_expand_trigger,
                 [
                     (
-                        crate::t!("settings.general.capsule_trigger_hover").into_owned(),
+                        cbx_runtime::t!("settings.general.capsule_trigger_hover").into_owned(),
                         CapsuleExpandTrigger::Hover,
                     ),
                     (
-                        crate::t!("settings.general.capsule_trigger_click").into_owned(),
+                        cbx_runtime::t!("settings.general.capsule_trigger_click").into_owned(),
                         CapsuleExpandTrigger::Click,
                     ),
                 ],
@@ -327,9 +329,9 @@ impl SettingsView {
             ..SegmentedTrackSpec::settings_compact(s)
         };
         let pin_opacity_card = bento_horizontal_card(
-            &crate::t!("settings.general.pin_default_opacity"),
+            &cbx_runtime::t!("settings.general.pin_default_opacity"),
             None,
-            Some(&crate::t!("settings.general.pin_default_opacity_sub")),
+            Some(&cbx_runtime::t!("settings.general.pin_default_opacity_sub")),
             self.config_enum_segmented(
                 "pin-opacity-seg",
                 opacity_spec,
@@ -353,8 +355,8 @@ impl SettingsView {
         let pin_sw_row = two_col_row(
             self.config_switch_card(
                 "toggle-pin-dblclick",
-                &crate::t!("settings.general.pin_dblclick_close"),
-                &crate::t!("settings.general.pin_dblclick_short_sub"),
+                &cbx_runtime::t!("settings.general.pin_dblclick_close"),
+                &cbx_runtime::t!("settings.general.pin_dblclick_short_sub"),
                 cfg.portable.pin_double_click_close,
                 false,
                 s,
@@ -364,8 +366,8 @@ impl SettingsView {
             ),
             self.config_switch_card(
                 "toggle-pin-hide-panel",
-                &crate::t!("settings.general.pin_hide_short_label"),
-                &crate::t!("settings.general.pin_hide_short_sub"),
+                &cbx_runtime::t!("settings.general.pin_hide_short_label"),
+                &cbx_runtime::t!("settings.general.pin_hide_short_sub"),
                 cfg.portable.pin_hide_panel_after_pin,
                 false,
                 s,
@@ -391,11 +393,11 @@ mod tests {
     use cbx_model::SettingsTab;
     use gpui_kit::{AppContext, Modifiers, TestAppContext, VisualTestContext, px, size};
 
-    use crate::headless_ui_tests::{
-        IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime, click_debug_selector,
-        redraw_headless,
-    };
+    use crate::headless_ui_tests::{click_debug_selector, redraw_headless};
     use crate::shell::AppWorkspaceView;
+    use cbx_runtime::test_support::{
+        IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime,
+    };
 
     use super::*;
 

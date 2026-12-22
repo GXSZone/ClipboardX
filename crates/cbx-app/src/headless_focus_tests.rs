@@ -10,11 +10,11 @@ use cbx_model::{PasteActionMode, SettingsTab};
 use cbx_shell_fsm::SearchFocusTrigger;
 use gpui_kit::{AppContext, Modifiers, Styled, TestAppContext, VisualTestContext, point, px, size};
 
-use crate::headless_ui_tests::{
-    IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime, click_debug_selector,
-    ingest_text, redraw_headless,
-};
+use crate::headless_ui_tests::{click_debug_selector, redraw_headless};
 use crate::shell::AppWorkspaceView;
+use cbx_runtime::test_support::{
+    IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime, ingest_text,
+};
 
 #[gpui_kit::test]
 fn counterexample_headless_search_opt_in_focus_capsule_hover_collapse_and_slim_context_anchor_lock(

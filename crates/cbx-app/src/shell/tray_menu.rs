@@ -17,8 +17,8 @@ use gpui_kit::{
 
 use crate::focus_driver::focus_raw_handle;
 use crate::platform_bridge::{ui_weight_bold, window_shadow_margin};
-use crate::t;
 use crate::view_ports::TrayMenuPort;
+use cbx_runtime::t;
 
 /// Actions dispatched from the custom GPUI tray context menu to `ShellController`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

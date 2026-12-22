@@ -731,7 +731,7 @@ pub(super) fn render_list_empty_state(
             "ERR",
             palette.accent_red_soft,
             palette.accent_red,
-            crate::t!("search.query_error_title").to_string(),
+            cbx_runtime::t!("search.query_error_title").to_string(),
             err.to_owned(),
         )
     } else if invalid_regex.is_some() {
@@ -739,24 +739,24 @@ pub(super) fn render_list_empty_state(
             "/RE/",
             palette.accent_amber_soft,
             palette.accent_amber_ink,
-            crate::t!("search.invalid_regex_title").to_string(),
-            crate::t!("search.invalid_regex_hint").to_string(),
+            cbx_runtime::t!("search.invalid_regex_title").to_string(),
+            cbx_runtime::t!("search.invalid_regex_hint").to_string(),
         )
     } else if is_accounts {
         (
             "KEY",
             palette.accent_amber_soft,
             palette.accent_amber_ink,
-            crate::t!("vault.empty_title").to_string(),
-            crate::t!("vault.empty_hint").to_string(),
+            cbx_runtime::t!("vault.empty_title").to_string(),
+            cbx_runtime::t!("vault.empty_hint").to_string(),
         )
     } else {
         (
             "CX",
             palette.accent_blue_soft,
             palette.accent_blue,
-            crate::t!("search.empty_title").to_string(),
-            crate::t!("search.empty_hint").to_string(),
+            cbx_runtime::t!("search.empty_title").to_string(),
+            cbx_runtime::t!("search.empty_hint").to_string(),
         )
     };
 

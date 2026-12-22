@@ -1,13 +1,13 @@
 //! Shell-side routing of drained [`UiEvent`] batches through the exhaustive [`UiEventRoute`] table.
 //!
 //! Keeping the match here (instead of ad-hoc `contains` checks) means a newly added [`UiEvent`]
-//! variant fails to compile in [`crate::runtime::classify_ui_event`] until it has an explicit route.
+//! variant fails to compile in [`cbx_runtime::runtime::classify_ui_event`] until it has an explicit route.
 
 use gpui_kit::App;
 
 use super::effect_executor::handle_worker_ui_events;
 use super::{ShellController, is_panel_visible_on_target_monitor};
-use crate::runtime::{UiEvent, UiEventRoute, classify_ui_event};
+use cbx_runtime::runtime::{UiEvent, UiEventRoute, classify_ui_event};
 
 /// Coalesced refresh flags produced by draining one UI event batch.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

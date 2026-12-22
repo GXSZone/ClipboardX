@@ -20,8 +20,9 @@ members = [
     "crates/cbx-shell-fsm",
     "crates/cbx-ipc",
 
-    # Lean UI primitives and desktop application host
+    # Lean UI primitives, non-UI runtime/host infrastructure, and desktop application host
     "crates/cbx-ui-primitives",
+    "crates/cbx-runtime",
     "crates/cbx-app",
 ]
 
@@ -62,6 +63,7 @@ cbx-engine = { path = "crates/cbx-engine" }
 cbx-shell-fsm = { path = "crates/cbx-shell-fsm" }
 cbx-ipc = { path = "crates/cbx-ipc" }
 cbx-ui-primitives = { path = "crates/cbx-ui-primitives" }
+cbx-runtime = { path = "crates/cbx-runtime" }
 
 # Concurrency & Lock-Free Snapshots
 arc-swap = "1.7"

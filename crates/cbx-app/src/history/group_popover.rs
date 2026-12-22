@@ -91,9 +91,11 @@ pub(crate) fn validate_group_popover_name(
 
 fn localized_validation_error(err: GroupNameValidationError) -> String {
     match err {
-        GroupNameValidationError::Empty => crate::t!("groups.empty_name_err").to_string(),
-        GroupNameValidationError::Invalid => crate::t!("groups.invalid_name_err").to_string(),
-        GroupNameValidationError::Duplicate => crate::t!("groups.duplicate_name_err").to_string(),
+        GroupNameValidationError::Empty => cbx_runtime::t!("groups.empty_name_err").to_string(),
+        GroupNameValidationError::Invalid => cbx_runtime::t!("groups.invalid_name_err").to_string(),
+        GroupNameValidationError::Duplicate => {
+            cbx_runtime::t!("groups.duplicate_name_err").to_string()
+        }
     }
 }
 
@@ -124,7 +126,7 @@ impl HistoryPanel {
         if was_editing {
             self.group_input.update(cx, |s, cx| {
                 s.set_placeholder(
-                    crate::t!("groups.create_placeholder").to_string(),
+                    cbx_runtime::t!("groups.create_placeholder").to_string(),
                     window,
                     cx,
                 );
@@ -157,7 +159,7 @@ impl HistoryPanel {
         self.group_popover.error_message = None;
         self.group_input.update(cx, |s, cx| {
             s.set_placeholder(
-                crate::t!("groups.create_inline_placeholder").to_string(),
+                cbx_runtime::t!("groups.create_inline_placeholder").to_string(),
                 window,
                 cx,
             );
@@ -186,7 +188,7 @@ impl HistoryPanel {
         self.group_popover.error_message = None;
         self.group_input.update(cx, |s, cx| {
             s.set_placeholder(
-                crate::t!("groups.rename_placeholder").to_string(),
+                cbx_runtime::t!("groups.rename_placeholder").to_string(),
                 window,
                 cx,
             );
@@ -226,7 +228,7 @@ impl HistoryPanel {
         if was_editing {
             self.group_input.update(cx, |s, cx| {
                 s.set_placeholder(
-                    crate::t!("groups.create_placeholder").to_string(),
+                    cbx_runtime::t!("groups.create_placeholder").to_string(),
                     window,
                     cx,
                 );
@@ -259,7 +261,7 @@ impl HistoryPanel {
                 self.group_popover.error_message = None;
                 self.group_input.update(cx, |s, cx| {
                     s.set_placeholder(
-                        crate::t!("groups.create_placeholder").to_string(),
+                        cbx_runtime::t!("groups.create_placeholder").to_string(),
                         window,
                         cx,
                     );
@@ -268,7 +270,7 @@ impl HistoryPanel {
                 self.focus_for_trigger(SearchFocusTrigger::SubmodalDismissed, window, cx);
                 self.refresh_items(cx);
                 self.show_toast(
-                    crate::t!("groups.created_toast", name = name).to_string(),
+                    cbx_runtime::t!("groups.created_toast", name = name).to_string(),
                     cx,
                 );
             }
@@ -314,7 +316,7 @@ impl HistoryPanel {
                 self.group_popover.error_message = None;
                 self.group_input.update(cx, |s, cx| {
                     s.set_placeholder(
-                        crate::t!("groups.create_placeholder").to_string(),
+                        cbx_runtime::t!("groups.create_placeholder").to_string(),
                         window,
                         cx,
                     );
@@ -324,7 +326,7 @@ impl HistoryPanel {
                 self.focus_for_trigger(SearchFocusTrigger::SubmodalDismissed, window, cx);
                 self.refresh_items(cx);
                 self.show_toast(
-                    crate::t!("groups.renamed_toast", name = renamed).to_string(),
+                    cbx_runtime::t!("groups.renamed_toast", name = renamed).to_string(),
                     cx,
                 );
             }
@@ -362,7 +364,7 @@ impl HistoryPanel {
         self.focus_for_trigger(SearchFocusTrigger::SubmodalDismissed, window, cx);
         if let Some(name) = deleted_name {
             self.show_toast(
-                crate::t!("groups.deleted_toast", name = name).to_string(),
+                cbx_runtime::t!("groups.deleted_toast", name = name).to_string(),
                 cx,
             );
         }
@@ -436,10 +438,10 @@ impl HistoryPanel {
                     .line_height(px(spx(ui_scale, 14.0)))
                     .font_weight(ui_weight_bold())
                     .text_color(palette.text_placeholder)
-                    .child(crate::t!("topbar.group_filter_title").to_string()),
+                    .child(cbx_runtime::t!("topbar.group_filter_title").to_string()),
             )
             .child(group_popover_all_row(
-                crate::t!("groups.all").to_string(),
+                cbx_runtime::t!("groups.all").to_string(),
                 snap.total_clip_count.max(all_clip_count as u64).to_string(),
                 palette.accent_blue,
                 all_active,
@@ -534,7 +536,7 @@ impl HistoryPanel {
                     .text_size(px(spx(ui_scale, 10.0)))
                     .line_height(px(spx(ui_scale, 14.0)))
                     .text_color(palette.text_placeholder)
-                    .child(crate::t!("groups.empty").to_string()),
+                    .child(cbx_runtime::t!("groups.empty").to_string()),
             );
         }
 
@@ -599,7 +601,7 @@ impl HistoryPanel {
             .on_click(cx.listener(|this, _, window, cx| {
                 this.begin_popover_group_create(window, cx);
             }))
-            .child(crate::t!("groups.new_btn").to_string())
+            .child(cbx_runtime::t!("groups.new_btn").to_string())
             .into_any_element()
     }
     #[expect(
@@ -972,7 +974,8 @@ fn render_inline_delete_confirm_row(
                         .text_color(palette.accent_red)
                         .truncate()
                         .child(
-                            crate::t!("groups.delete_confirm_title", name = group_name).to_string(),
+                            cbx_runtime::t!("groups.delete_confirm_title", name = group_name)
+                                .to_string(),
                         ),
                 )
                 .child(
@@ -980,7 +983,7 @@ fn render_inline_delete_confirm_row(
                         .text_size(px(spx(ui_scale, 9.5)))
                         .line_height(px(spx(ui_scale, 13.0)))
                         .text_color(palette.text_muted)
-                        .child(crate::t!("groups.delete_confirm_hint").to_string()),
+                        .child(cbx_runtime::t!("groups.delete_confirm_hint").to_string()),
                 ),
         )
         .child(
@@ -1009,7 +1012,7 @@ fn render_inline_delete_confirm_row(
                         .text_color(palette.text_secondary)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(on_cancel)
-                        .child(crate::t!("groups.cancel_btn").to_string()),
+                        .child(cbx_runtime::t!("groups.cancel_btn").to_string()),
                 )
                 .child(
                     div()
@@ -1030,7 +1033,7 @@ fn render_inline_delete_confirm_row(
                         .text_color(palette.accent_on_primary)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(on_confirm)
-                        .child(crate::t!("groups.delete_confirm_btn").to_string()),
+                        .child(cbx_runtime::t!("groups.delete_confirm_btn").to_string()),
                 ),
         )
         .into_any_element()

@@ -11,8 +11,8 @@ use cbx_shell_fsm::{
 use cbx_ui_primitives::reset_window_input_arbiter;
 use gpui_kit::App;
 
-use crate::image_registry::release_gpu_image;
 use crate::shell::effect_executor::bump_effect_gen;
+use cbx_runtime::image_registry::release_gpu_image;
 
 use super::ShellController;
 

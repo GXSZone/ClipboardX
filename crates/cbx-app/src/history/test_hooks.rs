@@ -166,9 +166,9 @@ mod regression_tests {
     use gpui_kit::{AppContext, Entity, VisualTestContext, px, size};
 
     use super::*;
-    use crate::headless_ui_tests::{IsolatedTestDir, acquire_headless_ui_test_lock, ingest_text};
     use crate::history::{ActiveOverlay, preview_text_fingerprint};
-    use crate::runtime::AppRuntime;
+    use cbx_runtime::runtime::AppRuntime;
+    use cbx_runtime::test_support::{IsolatedTestDir, acquire_headless_ui_test_lock, ingest_text};
 
     #[test]
     fn preview_text_fingerprint_is_content_addressed_not_pointer_addressed() {

@@ -109,7 +109,7 @@ impl SettingsView {
             }
             ParsedCustomHex::Invalid => {
                 self.appearance.custom_color_error =
-                    Some(crate::t!("settings.appearance.custom_hex_invalid").into_owned());
+                    Some(cbx_runtime::t!("settings.appearance.custom_hex_invalid").into_owned());
             }
         }
         cx.notify();
@@ -144,7 +144,7 @@ impl SettingsView {
         let preset_card = self.render_appearance_preset_card(cfg, s, bold, palette, cx);
 
         let wcag_badge = tone_badge(
-            crate::t!("settings.appearance.wcag_guard_badge").into_owned(),
+            cbx_runtime::t!("settings.appearance.wcag_guard_badge").into_owned(),
             palette.accent_green_soft,
             palette.accent_green_ink,
             SettingsTypography::BADGE_PX,
@@ -157,8 +157,8 @@ impl SettingsView {
             self.render_custom_color_card(
                 CustomColorCardSpec {
                     key: "surface",
-                    title: &crate::t!("settings.appearance.custom_surface_label"),
-                    subtitle: &crate::t!("settings.appearance.custom_surface_short_sub"),
+                    title: &cbx_runtime::t!("settings.appearance.custom_surface_label"),
+                    subtitle: &cbx_runtime::t!("settings.appearance.custom_surface_short_sub"),
                     presets: CUSTOM_SURFACE_SWATCHES,
                     active_hex: cfg.portable.custom_surface_hex.as_deref(),
                     input: &self.appearance.surface_hex_input,
@@ -171,8 +171,8 @@ impl SettingsView {
             self.render_custom_color_card(
                 CustomColorCardSpec {
                     key: "accent",
-                    title: &crate::t!("settings.appearance.custom_accent_label"),
-                    subtitle: &crate::t!("settings.appearance.custom_accent_short_sub"),
+                    title: &cbx_runtime::t!("settings.appearance.custom_accent_label"),
+                    subtitle: &cbx_runtime::t!("settings.appearance.custom_accent_short_sub"),
                     presets: CUSTOM_ACCENT_SWATCHES,
                     active_hex: cfg.portable.custom_accent_hex.as_deref(),
                     input: &self.appearance.accent_hex_input,
@@ -216,9 +216,9 @@ impl SettingsView {
             ..SegmentedTrackSpec::settings_compact(s)
         };
         let list_style_card = bento_horizontal_card(
-            &crate::t!("settings.appearance.row_style_title"),
+            &cbx_runtime::t!("settings.appearance.row_style_title"),
             Some(new_badge),
-            Some(&crate::t!("settings.appearance.row_style_sub")),
+            Some(&cbx_runtime::t!("settings.appearance.row_style_sub")),
             self.config_enum_segmented(
                 "list-item-style-seg",
                 row_style_spec,
@@ -228,7 +228,7 @@ impl SettingsView {
                 ListItemStyle::ALL
                     .iter()
                     .copied()
-                    .map(|style| (crate::t!(style.i18n_key()).into_owned(), style)),
+                    .map(|style| (cbx_runtime::t!(style.i18n_key()).into_owned(), style)),
                 |c, style| c.portable.list_item_style = style,
                 cx,
             ),
@@ -244,8 +244,8 @@ impl SettingsView {
         let motion_row = two_col_row(
             self.config_switch_card(
                 "toggle-vibrancy",
-                &crate::t!("settings.appearance.vibrancy_label"),
-                &crate::t!("settings.appearance.vibrancy_short_sub"),
+                &cbx_runtime::t!("settings.appearance.vibrancy_label"),
+                &cbx_runtime::t!("settings.appearance.vibrancy_short_sub"),
                 cfg.portable.window_vibrancy,
                 false,
                 s,
@@ -255,8 +255,8 @@ impl SettingsView {
             ),
             self.config_switch_card(
                 "toggle-smooth-morph",
-                &crate::t!("settings.appearance.smooth_fade_label"),
-                &crate::t!("settings.appearance.smooth_fade_sub"),
+                &cbx_runtime::t!("settings.appearance.smooth_fade_label"),
+                &cbx_runtime::t!("settings.appearance.smooth_fade_sub"),
                 cfg.portable.smooth_collapse_animation,
                 false,
                 s,
@@ -274,14 +274,14 @@ impl SettingsView {
             .flex_col()
             .gap(px(spx(s, 8.0)))
             .child(sec_head(
-                &crate::t!("settings.appearance.preset_section_title"),
+                &cbx_runtime::t!("settings.appearance.preset_section_title"),
                 None,
                 s,
                 palette,
             ))
             .child(preset_card)
             .child(sec_head(
-                &crate::t!("settings.appearance.custom_colors_title"),
+                &cbx_runtime::t!("settings.appearance.custom_colors_title"),
                 Some(wcag_badge),
                 s,
                 palette,
@@ -297,7 +297,7 @@ impl SettingsView {
                 ))
             })
             .child(sec_head(
-                &crate::t!("settings.appearance.density_section_title"),
+                &cbx_runtime::t!("settings.appearance.density_section_title"),
                 Some(live_dim),
                 s,
                 palette,
@@ -338,8 +338,8 @@ impl SettingsView {
                 .justify_between()
                 .gap(px(spx(s, 8.0)))
                 .child(title_subtitle_stack(
-                    crate::t!("settings.appearance.theme_mode").into_owned(),
-                    Some(crate::t!("settings.appearance.mode_follow_os_sub").into_owned()),
+                    cbx_runtime::t!("settings.appearance.theme_mode").into_owned(),
+                    Some(cbx_runtime::t!("settings.appearance.mode_follow_os_sub").into_owned()),
                     SettingsTitleStyle::Card,
                     false,
                     s,
@@ -353,15 +353,15 @@ impl SettingsView {
                     cfg.portable.theme_mode,
                     [
                         (
-                            crate::t!("settings.appearance.mode_system_short").into_owned(),
+                            cbx_runtime::t!("settings.appearance.mode_system_short").into_owned(),
                             ThemeMode::System,
                         ),
                         (
-                            crate::t!("settings.appearance.mode_dark_short").into_owned(),
+                            cbx_runtime::t!("settings.appearance.mode_dark_short").into_owned(),
                             ThemeMode::AlwaysDark,
                         ),
                         (
-                            crate::t!("settings.appearance.mode_light_short").into_owned(),
+                            cbx_runtime::t!("settings.appearance.mode_light_short").into_owned(),
                             ThemeMode::AlwaysLight,
                         ),
                     ],
@@ -384,22 +384,22 @@ impl SettingsView {
             (
                 ThemeId::MinimalLight,
                 std::borrow::Cow::Borrowed("Main V2 Light"),
-                crate::t!("settings.appearance.preset_light_default"),
+                cbx_runtime::t!("settings.appearance.preset_light_default"),
             ),
             (
                 ThemeId::CatppuccinLatte,
-                crate::t!("settings.appearance.preset_latte_name"),
-                crate::t!("settings.appearance.preset_light_alt"),
+                cbx_runtime::t!("settings.appearance.preset_latte_name"),
+                cbx_runtime::t!("settings.appearance.preset_light_alt"),
             ),
             (
                 ThemeId::ZedOneDark,
                 std::borrow::Cow::Borrowed("One Dark"),
-                crate::t!("settings.appearance.preset_dark_default"),
+                cbx_runtime::t!("settings.appearance.preset_dark_default"),
             ),
             (
                 ThemeId::CatppuccinMocha,
-                crate::t!("settings.appearance.preset_mocha_name"),
-                crate::t!("settings.appearance.preset_dark_alt"),
+                cbx_runtime::t!("settings.appearance.preset_mocha_name"),
+                cbx_runtime::t!("settings.appearance.preset_dark_alt"),
             ),
         ];
 
@@ -550,7 +550,7 @@ impl SettingsView {
                 )
                 .child(card_action_btn(
                     SharedString::from(format!("custom-hex-apply-{}", spec.key)),
-                    &crate::t!("settings.appearance.custom_apply"),
+                    &cbx_runtime::t!("settings.appearance.custom_apply"),
                     25.0,
                     8.5,
                     SettingsTypography::HINT_PX,
@@ -566,7 +566,7 @@ impl SettingsView {
                 ))
                 .child(card_action_btn(
                     SharedString::from(format!("custom-hex-reset-{}", spec.key)),
-                    &crate::t!("settings.appearance.custom_reset"),
+                    &cbx_runtime::t!("settings.appearance.custom_reset"),
                     25.0,
                     7.5,
                     SettingsTypography::HINT_PX,
@@ -688,9 +688,9 @@ impl SettingsView {
             .into_any_element();
 
         bento_horizontal_card(
-            &crate::t!("settings.appearance.ui_scale_label"),
+            &cbx_runtime::t!("settings.appearance.ui_scale_label"),
             None,
-            Some(&crate::t!("settings.appearance.ui_scale_sub")),
+            Some(&cbx_runtime::t!("settings.appearance.ui_scale_sub")),
             controls,
             SettingsTypography::CARD_PAD_Y,
             12.0,

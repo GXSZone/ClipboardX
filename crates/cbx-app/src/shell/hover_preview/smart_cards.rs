@@ -18,12 +18,12 @@ use gpui_kit::{
 use crate::history::preview::{
     compute_color_formats, format_unix_timestamp_with_offset, parse_url_parts, tokens_to_highlights,
 };
-use crate::i18n::current_locale;
 use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
 use crate::shell::hover_preview::HoverPreviewPopupView;
 use crate::shell::hover_preview::PreparedPreview;
 use crate::shell::hover_preview::view::HoverPreviewRenderParams;
-use crate::t;
+use cbx_runtime::i18n::current_locale;
+use cbx_runtime::t;
 
 impl HoverPreviewPopupView {
     pub(super) fn render_text_subtype_body(

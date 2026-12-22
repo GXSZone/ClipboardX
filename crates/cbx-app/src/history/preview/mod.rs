@@ -26,8 +26,8 @@ use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Entity, FontWeight, Pixels, Point, SharedString, Window, div, px};
 
-use crate::image_registry::CachedGpuImage;
 use crate::platform_bridge::ui_weight_bold;
+use cbx_runtime::image_registry::CachedGpuImage;
 
 pub(crate) use self::action_dock::estimate_text_action_dock_height_unscaled;
 use self::action_dock::render_clean_action_bar;
@@ -384,13 +384,13 @@ pub fn render_preview_card(
     let Some(item) = props.item else {
         let (title_text, hint_text) = if props.has_items {
             (
-                crate::t!("preview.idle_title").to_string(),
-                crate::t!("preview.idle_hint").to_string(),
+                cbx_runtime::t!("preview.idle_title").to_string(),
+                cbx_runtime::t!("preview.idle_hint").to_string(),
             )
         } else {
             (
-                crate::t!("search.empty_title").to_string(),
-                crate::t!("search.empty_hint").to_string(),
+                cbx_runtime::t!("search.empty_title").to_string(),
+                cbx_runtime::t!("search.empty_hint").to_string(),
             )
         };
         let empty_center = div()
@@ -622,7 +622,7 @@ pub fn format_relative_time(timestamp_ms: i64) -> String {
         .unwrap_or(timestamp_ms);
     let diff_secs = ((now_ms - timestamp_ms) / 1000).max(0);
     if diff_secs < 45 {
-        crate::t!("preview.just_now").to_string()
+        cbx_runtime::t!("preview.just_now").to_string()
     } else if diff_secs < 3600 {
         format!("{}m", (diff_secs / 60).max(1))
     } else if diff_secs < 86_400 {

@@ -4,12 +4,7 @@
 //! GPU swapchain, OS keyring, or global hotkey/tray hooks.
 
 use std::cell::RefCell;
-use std::fs;
-use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_engine::apply_text_transform;
 use cbx_model::{
@@ -18,85 +13,18 @@ use cbx_model::{
     MouseTriggerButton, OsKind, PasteActionMode, RgbColor, ScreenPixelGrid, SettingsTab,
     SmartSubtype, TextTransformKind, TrayAction, VaultCategory, VaultEntryDraft,
 };
+use cbx_runtime::runtime::AppRuntime;
+use cbx_runtime::test_support::{
+    IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime, ingest_text,
+};
 use cbx_shell_fsm::QueueAdvanceOutcome;
 use gpui_kit::{
     AppContext, Modifiers, MouseButton, Styled, TestAppContext, VisualTestContext, point, px, size,
 };
 use zeroize::Zeroizing;
 
-use crate::runtime::AppRuntime;
 use crate::shell::tray_menu::{TrayMenuCommand, TrayMenuView, tray_menu_scaled_size};
 use crate::shell::{AppWorkspaceView, window_shadow_margin};
-
-static HEADLESS_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
-static HEADLESS_UI_SERIAL_LOCK: Mutex<()> = Mutex::new(());
-
-/// Serializes headless GPUI tests that share process-wide `WindowInputArbiter`, global locale,
-/// and OS clipboard state, resetting transient input guards before each test begins.
-pub(crate) fn acquire_headless_ui_test_lock() -> MutexGuard<'static, ()> {
-    let guard = HEADLESS_UI_SERIAL_LOCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    cbx_ui_primitives::reset_window_input_arbiter();
-    crate::i18n::set_locale("zh-CN");
-    guard
-}
-
-pub(crate) struct IsolatedTestDir(PathBuf);
-
-impl IsolatedTestDir {
-    pub(crate) fn new(prefix: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seq = HEADLESS_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "cbx_headless_ui_{prefix}_{}_{nanos}_{seq}",
-            std::process::id()
-        ));
-        let _ = fs::create_dir_all(&path);
-        Self(path)
-    }
-
-    pub(crate) fn path(&self) -> PathBuf {
-        self.0.clone()
-    }
-}
-
-impl Drop for IsolatedTestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-pub(crate) fn build_test_runtime(dir: &IsolatedTestDir) -> Option<Rc<AppRuntime>> {
-    let res = AppRuntime::new_for_headless_ui_test(dir.path());
-    assert!(
-        res.is_ok(),
-        "failed to bootstrap isolated headless UI test runtime: {:?}",
-        res.err()
-    );
-    res.ok()
-}
-
-pub(crate) fn ingest_text(rt: &AppRuntime, text: &str, app_name: &str, ts_ms: i64) {
-    let event = CapturedClipboardEvent {
-        payload: ClipboardPayload::Text {
-            plain: text.to_owned(),
-        },
-        native_formats: Vec::new(),
-        source_app_name: Some(app_name.to_owned()),
-        source_app_id: None,
-        source_window_title: None,
-        captured_at_ms: ts_ms,
-    };
-    let res = rt.engine.ingest_event(event);
-    assert!(
-        res.is_ok(),
-        "ingest_event should succeed for test fixture: {res:?}"
-    );
-}
 
 fn open_tray_menu_for_test(
     cx: &mut TestAppContext,

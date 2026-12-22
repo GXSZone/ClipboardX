@@ -32,28 +32,31 @@ use cbx_platform_shared::{ShutdownFlushHook, ShutdownHookGuard};
 use cbx_shell_fsm::SequentialPasteQueue;
 use cbx_updater::prune_stale_updates_dir;
 
+use super::CHECK_UPDATE_ONCE_CLI_FLAG;
 use super::capsule_host::NativeCapsuleHost;
 use super::host_loop::DaemonLoopCtx;
-use super::state::{
+use super::worker_process::{
+    ActiveUiWorker, UiWorkerSpawnRequest, shutdown_worker_gracefully, spawn_ui_worker_process,
+};
+use cbx_ipc::ipc::{DaemonNotice, DaemonToWorkerMsg, WorkerToDaemonMsg};
+use cbx_runtime::daemon::paste_worker::PasteExecutor;
+use cbx_runtime::daemon::shared::ensure_runtime_dirs;
+use cbx_runtime::daemon::shared::resolve_sibling_ui_binary;
+use cbx_runtime::daemon::state::{
     DaemonUpdateCheckScheduler, DaemonVaultDekCache, RetentionPruneReason, RetentionPruneTracker,
     WorkerDispatchPlan, build_daemon_tray_labels, classify_worker_slot_state,
     decide_worker_dispatch, resolve_worker_env_overrides, run_daemon_sync_once_subprocess,
     terminate_all_retiring_workers,
 };
-use super::worker_process::{
-    ActiveUiWorker, UiWorkerSpawnRequest, shutdown_worker_gracefully, spawn_ui_worker_process,
-};
-use super::{CHECK_UPDATE_ONCE_CLI_FLAG, resolve_sibling_ui_binary};
-use crate::daemon::paste_worker::PasteExecutor;
-use crate::daemon::shared::ensure_runtime_dirs;
-use crate::host::background_workers::{
+use cbx_runtime::host::background_workers::{
     ClipboardWatcherDeps, LazyOcrWorker, OcrWorkerDeps, WorkerOwnedHotkeySubscription,
     prune_transient_disk_caches, start_background_clipboard_watcher,
 };
-use crate::host::confidential_scrubber::ConfidentialClipboardScrubber;
-use crate::host::noop_history_updated_hook;
-use crate::host::storage_worker::{SyncCredentialsStore, spawn_isolated_engine_actor_with_cap};
-use cbx_ipc::ipc::{DaemonNotice, DaemonToWorkerMsg, WorkerToDaemonMsg};
+use cbx_runtime::host::confidential_scrubber::ConfidentialClipboardScrubber;
+use cbx_runtime::host::noop_history_updated_hook;
+use cbx_runtime::host::storage_worker::{
+    SyncCredentialsStore, spawn_isolated_engine_actor_with_cap,
+};
 
 pub(super) const OTP_PURGE_INTERVAL: Duration = Duration::from_secs(5);
 pub(super) const VAULT_DEK_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
@@ -770,7 +773,7 @@ fn bootstrap_thin_daemon(
     let config_store = ConfigStore::new(paths.config_path.clone());
     let mut initial_config = config_store.load_or_default_for_os(caps.os_kind())?;
     initial_config.normalize_legacy_fields();
-    crate::i18n::set_locale(initial_config.portable.locale.code());
+    cbx_runtime::i18n::set_locale(initial_config.portable.locale.code());
 
     if !smoke_mode {
         let _ = prune_stale_updates_dir(&paths.updates_dir, Duration::from_secs(60 * 60));

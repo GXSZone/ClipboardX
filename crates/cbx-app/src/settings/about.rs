@@ -18,7 +18,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, FontWeight, Hsla, MouseButton, div, px};
 
 use crate::platform_bridge::ui_weight_bold;
-use crate::runtime::UpdateStatus;
+use cbx_runtime::runtime::UpdateStatus;
 
 use super::SettingsView;
 
@@ -79,8 +79,8 @@ impl SettingsView {
             .children(top_cards)
             .child(self.config_switch_card(
                 "toggle-bg-update",
-                &crate::t!("settings.about.bg_update"),
-                &crate::t!("settings.about.bg_update_sub"),
+                &cbx_runtime::t!("settings.about.bg_update"),
+                &cbx_runtime::t!("settings.about.bg_update_sub"),
                 cfg.local.background_auto_update,
                 false,
                 s,
@@ -136,7 +136,7 @@ impl SettingsView {
                     cx.notify();
                 }
             }))
-            .child(crate::t!("settings.about.credits_btn").into_owned())
+            .child(cbx_runtime::t!("settings.about.credits_btn").into_owned())
             .into_any_element()
     }
 
@@ -239,9 +239,9 @@ impl SettingsView {
             ..SegmentedTrackSpec::settings_compact(ui_scale)
         };
         bento_horizontal_card(
-            &crate::t!("settings.about.channel"),
+            &cbx_runtime::t!("settings.about.channel"),
             None,
-            Some(&crate::t!("settings.about.channel_sub")),
+            Some(&cbx_runtime::t!("settings.about.channel_sub")),
             self.config_enum_segmented(
                 "about-channel-seg",
                 chan_spec,
@@ -250,11 +250,11 @@ impl SettingsView {
                 cfg.local.update_channel,
                 [
                     (
-                        crate::t!("settings.about.channel_stable").into_owned(),
+                        cbx_runtime::t!("settings.about.channel_stable").into_owned(),
                         UpdateChannel::Stable,
                     ),
                     (
-                        crate::t!("settings.about.channel_beta").into_owned(),
+                        cbx_runtime::t!("settings.about.channel_beta").into_owned(),
                         UpdateChannel::Beta,
                     ),
                 ],
@@ -284,7 +284,7 @@ impl SettingsView {
             .gap(px(spx(s, 6.0)))
             .child(card_action_btn(
                 "about-copy-diagnostics-btn",
-                &crate::t!("settings.about.copy_diag_btn"),
+                &cbx_runtime::t!("settings.about.copy_diag_btn"),
                 26.0,
                 10.5,
                 SettingsTypography::CONTROL_LABEL_PX,
@@ -301,7 +301,7 @@ impl SettingsView {
             ))
             .child(card_action_btn(
                 "about-open-logs-btn",
-                &crate::t!("settings.about.open_logs_btn"),
+                &cbx_runtime::t!("settings.about.open_logs_btn"),
                 26.0,
                 10.5,
                 SettingsTypography::CONTROL_LABEL_PX,
@@ -319,9 +319,9 @@ impl SettingsView {
             .into_any_element();
 
         bento_horizontal_card(
-            &crate::t!("settings.about.diag_card_title"),
+            &cbx_runtime::t!("settings.about.diag_card_title"),
             None,
-            Some(&crate::t!("settings.about.diag_card_sub")),
+            Some(&cbx_runtime::t!("settings.about.diag_card_sub")),
             actions,
             SettingsTypography::CARD_PAD_Y,
             13.0,
@@ -348,28 +348,28 @@ impl SettingsView {
         let (badge_label, badge_bg, badge_fg, subtitle) = match status {
             DesktopCompanionBridgeStatus::NotApplicable => return None,
             DesktopCompanionBridgeStatus::NotInstalled => (
-                crate::t!("settings.about.companion_bridge_badge_missing").into_owned(),
+                cbx_runtime::t!("settings.about.companion_bridge_badge_missing").into_owned(),
                 palette.accent_amber_soft,
                 palette.accent_amber_ink,
-                crate::t!("settings.about.companion_bridge_sub_missing").into_owned(),
+                cbx_runtime::t!("settings.about.companion_bridge_sub_missing").into_owned(),
             ),
             DesktopCompanionBridgeStatus::InstalledOutdated => (
-                crate::t!("settings.about.companion_bridge_badge_outdated").into_owned(),
+                cbx_runtime::t!("settings.about.companion_bridge_badge_outdated").into_owned(),
                 palette.accent_amber_soft,
                 palette.accent_amber_ink,
-                crate::t!("settings.about.companion_bridge_sub_outdated").into_owned(),
+                cbx_runtime::t!("settings.about.companion_bridge_sub_outdated").into_owned(),
             ),
             DesktopCompanionBridgeStatus::InstalledInactive => (
-                crate::t!("settings.about.companion_bridge_badge_inactive").into_owned(),
+                cbx_runtime::t!("settings.about.companion_bridge_badge_inactive").into_owned(),
                 palette.bg_selected,
                 palette.accent_blue,
-                crate::t!("settings.about.companion_bridge_sub_inactive").into_owned(),
+                cbx_runtime::t!("settings.about.companion_bridge_sub_inactive").into_owned(),
             ),
             DesktopCompanionBridgeStatus::Active => (
-                crate::t!("settings.about.companion_bridge_badge_active").into_owned(),
+                cbx_runtime::t!("settings.about.companion_bridge_badge_active").into_owned(),
                 palette.accent_green_soft,
                 palette.accent_green_ink,
-                crate::t!("settings.about.companion_bridge_sub_active").into_owned(),
+                cbx_runtime::t!("settings.about.companion_bridge_sub_active").into_owned(),
             ),
         };
 
@@ -383,9 +383,9 @@ impl SettingsView {
         );
 
         let primary_label = if status == DesktopCompanionBridgeStatus::InstalledOutdated {
-            crate::t!("settings.about.companion_bridge_update_btn").into_owned()
+            cbx_runtime::t!("settings.about.companion_bridge_update_btn").into_owned()
         } else {
-            crate::t!("settings.about.companion_bridge_install_btn").into_owned()
+            cbx_runtime::t!("settings.about.companion_bridge_install_btn").into_owned()
         };
 
         let show_install_btn = status != DesktopCompanionBridgeStatus::Active;
@@ -417,16 +417,16 @@ impl SettingsView {
                         match res {
                             Ok(report) => {
                                 let toast = if report.status_after.is_active() {
-                                    crate::t!("settings.about.companion_bridge_toast_active")
+                                    cbx_runtime::t!("settings.about.companion_bridge_toast_active")
                                         .into_owned()
                                 } else if report.restart_session_recommended {
-                                    crate::t!(
+                                    cbx_runtime::t!(
                                         "settings.about.companion_bridge_toast_relogin",
                                         dir = report.install_dir.as_str()
                                     )
                                     .into_owned()
                                 } else {
-                                    crate::t!(
+                                    cbx_runtime::t!(
                                         "settings.about.companion_bridge_toast_installed",
                                         dir = report.install_dir.as_str()
                                     )
@@ -436,7 +436,7 @@ impl SettingsView {
                             }
                             Err(err) => {
                                 this.show_feedback_toast(
-                                    crate::t!(
+                                    cbx_runtime::t!(
                                         "settings.about.diag_action_failed_toast",
                                         error = err.to_string()
                                     )
@@ -451,7 +451,7 @@ impl SettingsView {
             })
             .child(card_action_btn(
                 "companion-bridge-recheck-btn",
-                &crate::t!("settings.about.recheck_btn"),
+                &cbx_runtime::t!("settings.about.recheck_btn"),
                 26.0,
                 10.5,
                 SettingsTypography::CONTROL_LABEL_PX,
@@ -464,7 +464,8 @@ impl SettingsView {
                 cx.listener(|this, _, _, cx| {
                     this.cached_capabilities = this.runtime.capabilities();
                     this.show_feedback_toast(
-                        crate::t!("settings.about.companion_bridge_toast_rechecked").into_owned(),
+                        cbx_runtime::t!("settings.about.companion_bridge_toast_rechecked")
+                            .into_owned(),
                         false,
                         cx,
                     );
@@ -473,7 +474,7 @@ impl SettingsView {
             .into_any_element();
 
         Some(bento_horizontal_card(
-            &crate::t!("settings.about.companion_bridge_title"),
+            &cbx_runtime::t!("settings.about.companion_bridge_title"),
             Some(badge.into_any_element()),
             Some(&subtitle),
             actions,
@@ -492,11 +493,13 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) {
         match res {
-            Ok(()) => {
-                self.show_feedback_toast(crate::i18n::translate(ok_key).into_owned(), false, cx)
-            }
+            Ok(()) => self.show_feedback_toast(
+                cbx_runtime::i18n::translate(ok_key).into_owned(),
+                false,
+                cx,
+            ),
             Err(err) => self.show_feedback_toast(
-                crate::t!(
+                cbx_runtime::t!(
                     "settings.about.diag_action_failed_toast",
                     error = err.to_string()
                 )
@@ -521,27 +524,27 @@ impl SettingsView {
             (
                 "GPUI & gpui-component",
                 "Apache-2.0 / MIT",
-                crate::t!("settings.about.credit_gpui"),
+                cbx_runtime::t!("settings.about.credit_gpui"),
             ),
             (
                 "SQLite 3 & rusqlite",
                 "Public Domain / MIT",
-                crate::t!("settings.about.credit_sqlite"),
+                cbx_runtime::t!("settings.about.credit_sqlite"),
             ),
             (
                 "RustCrypto (ChaCha20-Poly1305 / Argon2 / Ed25519)",
                 "Apache-2.0 / MIT",
-                crate::t!("settings.about.credit_rustcrypto"),
+                cbx_runtime::t!("settings.about.credit_rustcrypto"),
             ),
             (
                 "Inter & Fira Code & Noto Sans SC",
                 "SIL OFL 1.1",
-                crate::t!("settings.about.credit_fonts"),
+                cbx_runtime::t!("settings.about.credit_fonts"),
             ),
             (
                 "RapidOCR (ONNX Runtime Plugin)",
                 "Apache-2.0",
-                crate::t!("settings.about.credit_rapidocr"),
+                cbx_runtime::t!("settings.about.credit_rapidocr"),
             ),
         ];
 
@@ -606,13 +609,14 @@ impl SettingsView {
                                     .font_weight(bold)
                                     .text_color(palette.text_primary)
                                     .child(
-                                        crate::t!("settings.about.credits_heading").into_owned(),
+                                        cbx_runtime::t!("settings.about.credits_heading")
+                                            .into_owned(),
                                     ),
                             ),
                     )
                     .child(external_pill_btn(
                         "credits-license-external-btn",
-                        &crate::t!("settings.about.view_license_btn"),
+                        &cbx_runtime::t!("settings.about.view_license_btn"),
                         NOTICES_URL,
                         false,
                         system,
@@ -695,21 +699,21 @@ fn resolve_environment_capability_hint(
     let paste_state = caps.auto_paste_state();
     match watch_state {
         CapabilityState::Unsupported { reason } => {
-            Some(crate::i18n::translate(reason.locale_key()).into_owned())
+            Some(cbx_runtime::i18n::translate(reason.locale_key()).into_owned())
         }
         CapabilityState::Degraded { reason }
             if reason == CapabilityDegradeReason::RequiresClipboardAccessPermission =>
         {
-            Some(crate::i18n::translate(reason.locale_key()).into_owned())
+            Some(cbx_runtime::i18n::translate(reason.locale_key()).into_owned())
         }
         CapabilityState::Supported | CapabilityState::Degraded { .. } => {
             if let Some(reason_key) = paste_state.reason_locale_key() {
-                Some(crate::i18n::translate(reason_key).into_owned())
+                Some(cbx_runtime::i18n::translate(reason_key).into_owned())
             } else if let Some(reason_key) = watch_state.reason_locale_key() {
-                Some(crate::i18n::translate(reason_key).into_owned())
+                Some(cbx_runtime::i18n::translate(reason_key).into_owned())
             } else {
                 (!update_strategy.supports_in_app_update())
-                    .then(|| crate::t!("settings.about.readonly_install_hint").into_owned())
+                    .then(|| cbx_runtime::t!("settings.about.readonly_install_hint").into_owned())
             }
         }
     }

@@ -46,7 +46,7 @@ use gpui_kit::{
 
 use crate::focus_driver::focus_raw_handle;
 use crate::platform_bridge::platform_meta_key_label;
-use crate::runtime::{AppRuntime, HotkeySlot, StorageBreakdown};
+use cbx_runtime::runtime::{AppRuntime, HotkeySlot, StorageBreakdown};
 
 use self::privacy::push_unique_blacklist_app;
 use self::shared::{CloseCallback, set_input_placeholder, spx, subscribe_enter_submit};
@@ -127,42 +127,42 @@ fn build_settings_input_entities(
     };
 
     let blacklist_input = make_input(
-        crate::t!("settings.vault_privacy.blacklist_placeholder").into_owned(),
+        cbx_runtime::t!("settings.vault_privacy.blacklist_placeholder").into_owned(),
         None,
         false,
         window,
         cx,
     );
     let ignore_regex_input = make_input(
-        crate::t!("settings.vault_privacy.ignore_regex_placeholder").into_owned(),
+        cbx_runtime::t!("settings.vault_privacy.ignore_regex_placeholder").into_owned(),
         None,
         false,
         window,
         cx,
     );
     let ignore_title_input = make_input(
-        crate::t!("settings.vault_privacy.ignore_titles_placeholder").into_owned(),
+        cbx_runtime::t!("settings.vault_privacy.ignore_titles_placeholder").into_owned(),
         None,
         false,
         window,
         cx,
     );
     let cbx_pass_input = make_input(
-        crate::t!("settings.storage.cbx_pass_placeholder").into_owned(),
+        cbx_runtime::t!("settings.storage.cbx_pass_placeholder").into_owned(),
         None,
         true,
         window,
         cx,
     );
     let vault_old_pass_input = make_input(
-        crate::t!("settings.vault_privacy.old_pass_placeholder").into_owned(),
+        cbx_runtime::t!("settings.vault_privacy.old_pass_placeholder").into_owned(),
         None,
         true,
         window,
         cx,
     );
     let vault_new_pass_input = make_input(
-        crate::t!("settings.vault_privacy.new_pass_placeholder").into_owned(),
+        cbx_runtime::t!("settings.vault_privacy.new_pass_placeholder").into_owned(),
         None,
         true,
         window,
@@ -183,14 +183,14 @@ fn build_settings_input_entities(
         cx,
     );
     let external_editor_input = make_input(
-        crate::t!("settings.general.external_editor_placeholder").into_owned(),
+        cbx_runtime::t!("settings.general.external_editor_placeholder").into_owned(),
         Some(&cfg.local.external_editor_command),
         false,
         window,
         cx,
     );
     let app_rule_input = make_input(
-        crate::t!("settings.app_rules.input_placeholder").into_owned(),
+        cbx_runtime::t!("settings.app_rules.input_placeholder").into_owned(),
         None,
         false,
         window,
@@ -508,35 +508,35 @@ impl SettingsView {
         for (input, text) in [
             (
                 &self.privacy.blacklist_input,
-                crate::t!("settings.vault_privacy.blacklist_placeholder").into_owned(),
+                cbx_runtime::t!("settings.vault_privacy.blacklist_placeholder").into_owned(),
             ),
             (
                 &self.privacy.ignore_regex_input,
-                crate::t!("settings.vault_privacy.ignore_regex_placeholder").into_owned(),
+                cbx_runtime::t!("settings.vault_privacy.ignore_regex_placeholder").into_owned(),
             ),
             (
                 &self.privacy.ignore_title_input,
-                crate::t!("settings.vault_privacy.ignore_titles_placeholder").into_owned(),
+                cbx_runtime::t!("settings.vault_privacy.ignore_titles_placeholder").into_owned(),
             ),
             (
                 &self.storage.cbx_pass_input,
-                crate::t!("settings.storage.cbx_pass_placeholder").into_owned(),
+                cbx_runtime::t!("settings.storage.cbx_pass_placeholder").into_owned(),
             ),
             (
                 &self.vault.old_pass_input,
-                crate::t!("settings.vault_privacy.old_pass_placeholder").into_owned(),
+                cbx_runtime::t!("settings.vault_privacy.old_pass_placeholder").into_owned(),
             ),
             (
                 &self.vault.new_pass_input,
-                crate::t!("settings.vault_privacy.new_pass_placeholder").into_owned(),
+                cbx_runtime::t!("settings.vault_privacy.new_pass_placeholder").into_owned(),
             ),
             (
                 &self.external_editor_input,
-                crate::t!("settings.general.external_editor_placeholder").into_owned(),
+                cbx_runtime::t!("settings.general.external_editor_placeholder").into_owned(),
             ),
             (
                 &self.app_rule_input,
-                crate::t!("settings.app_rules.input_placeholder").into_owned(),
+                cbx_runtime::t!("settings.app_rules.input_placeholder").into_owned(),
             ),
         ] {
             set_input_placeholder(input, text, window, cx);
@@ -676,18 +676,21 @@ impl SettingsView {
                 self.hotkeys.error = None;
             }
             CapturedHotkeyEvent::MissingModifier => {
-                self.hotkeys.error =
-                    Some(crate::t!("settings.general.hotkey_err_missing_modifier").into_owned());
+                self.hotkeys.error = Some(
+                    cbx_runtime::t!("settings.general.hotkey_err_missing_modifier").into_owned(),
+                );
             }
             CapturedHotkeyEvent::ReservedBlocked(spec) => {
                 self.stop_hotkey_recording();
                 self.hotkeys.error = Some(
-                    crate::t!("settings.general.hotkey_err_reserved", hotkey = spec).into_owned(),
+                    cbx_runtime::t!("settings.general.hotkey_err_reserved", hotkey = spec)
+                        .into_owned(),
                 );
             }
             CapturedHotkeyEvent::Unsupported(raw) => {
                 self.hotkeys.error = Some(
-                    crate::t!("settings.general.hotkey_err_unsupported", key = raw).into_owned(),
+                    cbx_runtime::t!("settings.general.hotkey_err_unsupported", key = raw)
+                        .into_owned(),
                 );
             }
             CapturedHotkeyEvent::Captured(spec) => {
@@ -695,7 +698,7 @@ impl SettingsView {
                 self.stop_hotkey_recording();
                 if is_reserved_system_hotkey(&spec) {
                     self.hotkeys.error = Some(
-                        crate::t!("settings.general.hotkey_err_reserved", hotkey = spec)
+                        cbx_runtime::t!("settings.general.hotkey_err_reserved", hotkey = spec)
                             .into_owned(),
                     );
                     return;
@@ -706,7 +709,7 @@ impl SettingsView {
                     }
                     Err(err) => {
                         self.hotkeys.error = Some(
-                            crate::t!("settings.general.hotkey_err_conflict", reason = err)
+                            cbx_runtime::t!("settings.general.hotkey_err_conflict", reason = err)
                                 .into_owned(),
                         );
                     }
@@ -744,14 +747,15 @@ impl SettingsView {
                 }
                 RecordedHotkeyOutcome::MissingModifier => {
                     self.hotkeys.error = Some(
-                        crate::t!("settings.general.hotkey_err_missing_modifier").into_owned(),
+                        cbx_runtime::t!("settings.general.hotkey_err_missing_modifier")
+                            .into_owned(),
                     );
                     cx.notify();
                     cx.stop_propagation();
                 }
                 RecordedHotkeyOutcome::Unsupported(raw) => {
                     self.hotkeys.error = Some(
-                        crate::t!("settings.general.hotkey_err_unsupported", key = raw)
+                        cbx_runtime::t!("settings.general.hotkey_err_unsupported", key = raw)
                             .into_owned(),
                     );
                     cx.notify();
@@ -990,7 +994,10 @@ impl SettingsView {
                                                     })
                                                     .text_color(text_color)
                                                     .truncate()
-                                                    .child(crate::t!(tab.i18n_key()).into_owned()),
+                                                    .child(
+                                                        cbx_runtime::t!(tab.i18n_key())
+                                                            .into_owned(),
+                                                    ),
                                             ),
                                     )
                                     .when(show_dot, |el| {
@@ -1063,7 +1070,7 @@ impl SettingsView {
                     .text_color(palette.text_tertiary)
                     .truncate()
                     .child(
-                        crate::t!(
+                        cbx_runtime::t!(
                             "settings.nav.auto_saved_hint",
                             version = env!("CARGO_PKG_VERSION")
                         )

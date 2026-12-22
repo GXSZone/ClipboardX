@@ -8,7 +8,7 @@ use cbx_sync::WebDavSyncStatusRecord;
 use gpui_kit::component::input::InputState;
 use gpui_kit::{App, Entity, Window};
 
-use crate::runtime::{HotkeySlot, ModalDialogGuard, StorageBreakdown};
+use cbx_runtime::runtime::{HotkeySlot, ModalDialogGuard, StorageBreakdown};
 
 use super::sync_card::SyncBusyAction;
 
@@ -178,16 +178,16 @@ mod tests {
     use gpui_kit::{AppContext, VisualTestContext, px, size};
 
     use super::*;
-    use crate::runtime::AppRuntime;
     use crate::settings::SettingsView;
+    use cbx_runtime::runtime::AppRuntime;
 
     #[gpui_kit::test]
     fn counterexample_tab_switch_clears_color_error_tracks_all_inputs_and_lazy_loads_sync_secrets(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        let _lock = crate::headless_ui_tests::acquire_headless_ui_test_lock();
+        let _lock = cbx_runtime::test_support::acquire_headless_ui_test_lock();
         cx.update(gpui_kit::init);
-        let dir = crate::headless_ui_tests::IsolatedTestDir::new("settings_state");
+        let dir = cbx_runtime::test_support::IsolatedTestDir::new("settings_state");
         let root = dir.path();
         let paths = cbx_engine::AppPaths::from_root_with_meta(
             root.clone(),

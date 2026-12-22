@@ -287,6 +287,7 @@ fn business_and_ui_crates_forbid_os_family_cfg_and_implicit_platform_branching()
         "crates/cbx-sync",
         "crates/cbx-shell-fsm",
         "crates/cbx-ui-primitives",
+        "crates/cbx-runtime",
         "crates/cbx-app",
     ] {
         let mut files = Vec::new();
@@ -314,7 +315,11 @@ fn business_and_ui_crates_forbid_os_family_cfg_and_implicit_platform_branching()
 
     // 2. `cbx-app` and `cbx-shell-fsm` production code must stay 100% capability-driven with
     //    zero direct `.is_wayland()`, `.is_x11()`, or `OsKind::` branching.
-    for crate_dir in ["crates/cbx-app", "crates/cbx-shell-fsm"] {
+    for crate_dir in [
+        "crates/cbx-runtime",
+        "crates/cbx-app",
+        "crates/cbx-shell-fsm",
+    ] {
         let mut files = Vec::new();
         collect_rs_files(&root.join(crate_dir).join("src"), &mut files);
         for file in files {

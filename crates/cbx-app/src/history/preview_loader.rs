@@ -14,11 +14,11 @@ use gpui_kit::{Context, ListOffset, Window, px};
 
 use crate::history::preview::PreparedPreview;
 use crate::history::undo::UNDO_TTL;
-use crate::image_registry::{
+use crate::platform_bridge::supports_trusted_vault_keyring;
+use cbx_runtime::image_registry::{
     CachedGpuImage, FULL_GPU_MAX_EDGE, ImagePreviewLoadTier, THUMB_GPU_MAX_EDGE,
     resolve_image_preview_load_tier,
 };
-use crate::platform_bridge::supports_trusted_vault_keyring;
 
 pub(crate) use super::preview_cache::{
     MAX_SINGLE_CACHED_ITEM_BYTES, compute_centered_scroll_top_index,
@@ -932,7 +932,8 @@ impl HistoryPanel {
         };
         if !is_timeline_jump_within_fetch_ceiling(pos) {
             self.show_toast(
-                crate::t!("toast.timeline_jump_too_deep", limit = MAX_FETCH_LIMIT).to_string(),
+                cbx_runtime::t!("toast.timeline_jump_too_deep", limit = MAX_FETCH_LIMIT)
+                    .to_string(),
                 cx,
             );
             return false;

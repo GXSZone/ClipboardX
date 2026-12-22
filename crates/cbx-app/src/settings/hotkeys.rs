@@ -16,7 +16,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, FontWeight, MouseButton, Window, div, px};
 
 use crate::platform_bridge::ui_weight_bold;
-use crate::runtime::HotkeySlot;
+use cbx_runtime::runtime::HotkeySlot;
 
 use super::SettingsView;
 use super::shared::{
@@ -47,15 +47,15 @@ impl SettingsView {
                 .flex_col()
                 .gap(px(spx(s, 8.0)))
                 .child(sec_head(
-                    &crate::t!("settings.hotkeys.win_v_section_title"),
+                    &cbx_runtime::t!("settings.hotkeys.win_v_section_title"),
                     None,
                     s,
                     palette,
                 ))
                 .child(bento_switch_card(
                     "toggle-native-win-v",
-                    &crate::t!("settings.hotkeys.win_v_title"),
-                    &crate::t!("settings.hotkeys.win_v_sub"),
+                    &cbx_runtime::t!("settings.hotkeys.win_v_title"),
+                    &cbx_runtime::t!("settings.hotkeys.win_v_sub"),
                     win_v_active,
                     disabled,
                     s,
@@ -86,7 +86,7 @@ impl SettingsView {
                                         .update_hotkey(HotkeySlot::Toggle, spec.to_owned())
                                         .err()
                                         .map(|err| {
-                                            crate::t!(
+                                            cbx_runtime::t!(
                                                 "settings.general.hotkey_err_conflict",
                                                 reason = err
                                             )
@@ -104,7 +104,7 @@ impl SettingsView {
                 .when(win_v_active, |el| {
                     el.child(
                         status_banner(
-                            crate::t!("settings.hotkeys.win_v_active_hint").into_owned(),
+                            cbx_runtime::t!("settings.hotkeys.win_v_active_hint").into_owned(),
                             palette.accent_blue_soft,
                             palette.accent_blue,
                             s,
@@ -146,7 +146,7 @@ impl SettingsView {
                         .display_label(is_cmd_mod)
                         .map(str::to_owned)
                         .unwrap_or_else(|| {
-                            crate::t!("settings.hotkeys.quick_paste_off").into_owned()
+                            cbx_runtime::t!("settings.hotkeys.quick_paste_off").into_owned()
                         });
                     let handler: SegmentClickHandler =
                         Rc::new(cx.listener(move |this, _, _, cx| {
@@ -173,9 +173,9 @@ impl SettingsView {
                 .flex_col()
                 .gap(px(spx(s, 8.0)))
                 .child(bento_horizontal_card(
-                    &crate::t!("settings.hotkeys.quick_paste_title"),
+                    &cbx_runtime::t!("settings.hotkeys.quick_paste_title"),
                     None,
-                    Some(&crate::t!("settings.hotkeys.quick_paste_sub")),
+                    Some(&cbx_runtime::t!("settings.hotkeys.quick_paste_sub")),
                     segmented_track_bar("quick-paste-prefix-seg", qp_spec, bold, qp_items, palette),
                     10.5,
                     13.0,
@@ -186,7 +186,7 @@ impl SettingsView {
                 .when_some(high_conflict_chord, |el, chord| {
                     el.child(
                         status_banner(
-                            crate::t!(
+                            cbx_runtime::t!(
                                 "settings.hotkeys.quick_paste_high_conflict_hint",
                                 chord = chord,
                                 recommended = recommended_chord
@@ -204,7 +204,7 @@ impl SettingsView {
                 .into_any_element()
         } else {
             status_banner(
-                crate::t!("settings.hotkeys.quick_paste_wayland_hint").into_owned(),
+                cbx_runtime::t!("settings.hotkeys.quick_paste_wayland_hint").into_owned(),
                 palette.accent_blue_soft,
                 palette.accent_blue,
                 s,
@@ -280,13 +280,13 @@ impl SettingsView {
                 .gap(px(spx(s, 10.0)))
                 .child(cheat_sheet_cell(
                     k1,
-                    &crate::i18n::translate(d1),
+                    &cbx_runtime::i18n::translate(d1),
                     s,
                     palette,
                 ))
                 .child(cheat_sheet_cell(
                     k2,
-                    &crate::i18n::translate(d2),
+                    &cbx_runtime::i18n::translate(d2),
                     s,
                     palette,
                 ))
@@ -312,7 +312,7 @@ impl SettingsView {
         let reset_pill = (!disabled).then(|| {
             sec_pill_btn(
                 "settings-reset-hotkeys",
-                &crate::t!("settings.general.reset_hotkeys"),
+                &cbx_runtime::t!("settings.general.reset_hotkeys"),
                 palette.bg_subcard,
                 palette.text_tertiary,
                 None,
@@ -341,7 +341,7 @@ impl SettingsView {
             .flex_col()
             .gap(px(spx(s, 10.0)))
             .child(sec_head(
-                &crate::t!("settings.general.hotkey_global_section_title"),
+                &cbx_runtime::t!("settings.general.hotkey_global_section_title"),
                 reset_pill,
                 s,
                 palette,
@@ -376,13 +376,14 @@ impl SettingsView {
                         .line_height(px(spx(s, SettingsTypography::CONTROL_LABEL_LH)))
                         .text_color(palette.text_tertiary)
                         .child(
-                            crate::t!("settings.general.hotkey_system_hook_active").into_owned(),
+                            cbx_runtime::t!("settings.general.hotkey_system_hook_active")
+                                .into_owned(),
                         ),
                 )
             })
             .when_some(hotkey_state.reason_locale_key(), |el, reason_key| {
                 el.child(status_banner(
-                    crate::i18n::translate(reason_key).into_owned(),
+                    cbx_runtime::i18n::translate(reason_key).into_owned(),
                     palette.accent_amber_soft,
                     palette.accent_amber_ink,
                     s,
@@ -391,21 +392,21 @@ impl SettingsView {
             })
             .when_some(win_v_section, |el, sec| el.child(sec))
             .child(sec_head(
-                &crate::t!("settings.general.hotkey_mechanism_section_title"),
+                &cbx_runtime::t!("settings.general.hotkey_mechanism_section_title"),
                 None,
                 s,
                 palette,
             ))
             .child(trigger_card)
             .child(sec_head(
-                &crate::t!("settings.hotkeys.mouse_section_title"),
+                &cbx_runtime::t!("settings.hotkeys.mouse_section_title"),
                 None,
                 s,
                 palette,
             ))
             .child(mouse_trigger_card)
             .child(sec_head(
-                &crate::t!("settings.general.hotkey_cheatsheet_section_title"),
+                &cbx_runtime::t!("settings.general.hotkey_cheatsheet_section_title"),
                 None,
                 s,
                 palette,
@@ -450,7 +451,7 @@ impl SettingsView {
             .child(two_col_row(
                 slot_card(
                     "hotkey-row-toggle",
-                    &crate::t!("settings.general.hotkey_toggle_label"),
+                    &cbx_runtime::t!("settings.general.hotkey_toggle_label"),
                     &cfg.portable.toggle_hotkey,
                     true,
                     HotkeySlot::Toggle,
@@ -458,7 +459,7 @@ impl SettingsView {
                 ),
                 slot_card(
                     "hotkey-row-queue-advance",
-                    &crate::t!("settings.hotkeys.queue_advance_card"),
+                    &cbx_runtime::t!("settings.hotkeys.queue_advance_card"),
                     &cfg.portable.queue_paste_hotkey,
                     false,
                     HotkeySlot::QueueAdvance,
@@ -470,7 +471,7 @@ impl SettingsView {
             .child(two_col_row(
                 slot_card(
                     "hotkey-row-compact",
-                    &crate::t!("settings.general.hotkey_compact_label"),
+                    &cbx_runtime::t!("settings.general.hotkey_compact_label"),
                     &cfg.portable.compact_hotkey,
                     false,
                     HotkeySlot::Compact,
@@ -478,7 +479,7 @@ impl SettingsView {
                 ),
                 slot_card(
                     "hotkey-row-pause",
-                    &crate::t!("settings.general.hotkey_pause_label"),
+                    &cbx_runtime::t!("settings.general.hotkey_pause_label"),
                     &cfg.portable.pause_hotkey,
                     false,
                     HotkeySlot::Pause,
@@ -488,7 +489,7 @@ impl SettingsView {
                 s,
             ))
             .child(status_banner(
-                crate::t!(
+                cbx_runtime::t!(
                     "settings.hotkeys.queue_workflow_hint",
                     hotkey = cfg.portable.queue_paste_hotkey
                 )
@@ -516,9 +517,9 @@ impl SettingsView {
             ..SegmentedTrackSpec::settings_compact(s)
         };
         let trigger_card = bento_horizontal_card(
-            &crate::t!("settings.general.hotkey_mode"),
+            &cbx_runtime::t!("settings.general.hotkey_mode"),
             None,
-            Some(&crate::t!("settings.general.hotkey_mode_sub")),
+            Some(&cbx_runtime::t!("settings.general.hotkey_mode_sub")),
             self.config_enum_segmented(
                 "hotkey-trigger-seg",
                 trig_spec,
@@ -527,15 +528,15 @@ impl SettingsView {
                 cfg.portable.hotkey_trigger_mode,
                 [
                     (
-                        crate::t!("settings.general.mode_hybrid_short").into_owned(),
+                        cbx_runtime::t!("settings.general.mode_hybrid_short").into_owned(),
                         HotkeyTriggerMode::SmartHybrid,
                     ),
                     (
-                        crate::t!("settings.general.mode_hold_short").into_owned(),
+                        cbx_runtime::t!("settings.general.mode_hold_short").into_owned(),
                         HotkeyTriggerMode::HoldToPeek,
                     ),
                     (
-                        crate::t!("settings.general.mode_toggle_short").into_owned(),
+                        cbx_runtime::t!("settings.general.mode_toggle_short").into_owned(),
                         HotkeyTriggerMode::Toggle,
                     ),
                 ],
@@ -558,9 +559,9 @@ impl SettingsView {
             .w_full()
             .debug_selector(|| "mouse-trigger-card".to_owned())
             .child(bento_horizontal_card(
-                &crate::t!("settings.hotkeys.mouse_trigger_title"),
+                &cbx_runtime::t!("settings.hotkeys.mouse_trigger_title"),
                 None,
-                Some(&crate::t!("settings.hotkeys.mouse_trigger_sub")),
+                Some(&cbx_runtime::t!("settings.hotkeys.mouse_trigger_sub")),
                 self.config_enum_segmented(
                     "mouse-trigger-seg",
                     mouse_spec,
@@ -570,7 +571,7 @@ impl SettingsView {
                     MouseTriggerButton::ALL
                         .iter()
                         .copied()
-                        .map(|btn| (crate::t!(btn.i18n_key()).into_owned(), btn)),
+                        .map(|btn| (cbx_runtime::t!(btn.i18n_key()).into_owned(), btn)),
                     |c, btn| c.portable.mouse_trigger_button = btn,
                     cx,
                 ),
@@ -601,7 +602,7 @@ fn hotkey_record_card(
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let pill_text = if recording {
-        crate::t!("settings.general.hotkey_press_prompt").into_owned()
+        cbx_runtime::t!("settings.general.hotkey_press_prompt").into_owned()
     } else {
         format_hotkey_display(combo)
     };

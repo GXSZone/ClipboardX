@@ -63,13 +63,13 @@ use crate::history::preview_cache::{
     BoundedPreviewCache, ImageViewportState, search_placeholder_for_tab,
 };
 use crate::history::undo::DeletedClipUndoStack;
-use crate::image_registry::{
-    CachedGpuImage, ImagePreviewLoadTier, resolve_image_preview_load_tier,
-};
 use crate::platform_bridge::window_shadow_margin;
-use crate::runtime::AppRuntime;
 use crate::vault::VaultUiState;
 pub use crate::view_types::{HoverPreviewRequest, HoverPreviewTarget, PanelRequest};
+use cbx_runtime::image_registry::{
+    CachedGpuImage, ImagePreviewLoadTier, resolve_image_preview_load_tier,
+};
+use cbx_runtime::runtime::AppRuntime;
 
 pub(crate) use self::overlays::ContextMenuAction;
 
@@ -347,23 +347,24 @@ impl HistoryPanel {
         let focus_handle = cx.focus_handle();
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(crate::t!("search.placeholder_slim").to_string())
+                .placeholder(cbx_runtime::t!("search.placeholder_slim").to_string())
         });
         let alias_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(crate::t!("preview.alias_placeholder").to_string())
+                .placeholder(cbx_runtime::t!("preview.alias_placeholder").to_string())
         });
         let group_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(crate::t!("groups.create_placeholder").to_string())
+                .placeholder(cbx_runtime::t!("groups.create_placeholder").to_string())
         });
         let tag_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(crate::t!("tags.input_placeholder").to_string())
+            InputState::new(window, cx)
+                .placeholder(cbx_runtime::t!("tags.input_placeholder").to_string())
         });
         let content_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .soft_wrap(true)
-                .placeholder(crate::t!("editor.placeholder").to_string())
+                .placeholder(cbx_runtime::t!("editor.placeholder").to_string())
         });
         let preview_textarea = cx.new(|cx| TextareaState::new(window, cx).soft_wrap(true));
 
@@ -796,23 +797,31 @@ impl HistoryPanel {
         self.sync_search_placeholder_for_tab(true, window, cx);
         self.alias_input.update(cx, |s, cx| {
             s.set_placeholder(
-                crate::t!("preview.alias_placeholder").to_string(),
+                cbx_runtime::t!("preview.alias_placeholder").to_string(),
                 window,
                 cx,
             )
         });
         self.group_input.update(cx, |s, cx| {
             s.set_placeholder(
-                crate::t!("groups.create_placeholder").to_string(),
+                cbx_runtime::t!("groups.create_placeholder").to_string(),
                 window,
                 cx,
             )
         });
         self.tag_input.update(cx, |s, cx| {
-            s.set_placeholder(crate::t!("tags.input_placeholder").to_string(), window, cx)
+            s.set_placeholder(
+                cbx_runtime::t!("tags.input_placeholder").to_string(),
+                window,
+                cx,
+            )
         });
         self.content_input.update(cx, |s, cx| {
-            s.set_placeholder(crate::t!("editor.placeholder").to_string(), window, cx)
+            s.set_placeholder(
+                cbx_runtime::t!("editor.placeholder").to_string(),
+                window,
+                cx,
+            )
         });
         cx.notify();
     }

@@ -24,13 +24,11 @@ use gpui_kit::{
 
 use crate::history::HoverPreviewRequest;
 use crate::history::preview::PreparedPreview;
-use crate::image_registry::release_gpu_image;
 use crate::platform_bridge::{
     apply_borderless_window_chrome, bind_gpui_frame_window_role, bind_gpui_popup_window_role,
     extract_native_window_handle, hover_popup_canvas_size, hover_popup_shadow_margin,
     mount_borderless_window_root, resolve_window_role_app_id, window_shadow_margin,
 };
-use crate::runtime::UiEvent;
 use crate::shell::effect_executor::{
     MainWindowShowAction, bump_effect_gen, compute_initial_tray_menu_bounds,
     schedule_hover_popup_hide, schedule_main_window_placement, schedule_pin_sticker_window_bind,
@@ -49,7 +47,9 @@ use crate::shell::tray_menu::{TrayMenuCommand, TrayMenuView, tray_menu_scaled_si
 use crate::shell::{
     FloatingStage, HOVER_OPEN_DEBOUNCE_MS, HOVER_SCRUB_COALESCE_MS, ShellController,
 };
-use crate::t;
+use cbx_runtime::image_registry::release_gpu_image;
+use cbx_runtime::runtime::UiEvent;
+use cbx_runtime::t;
 
 /// Minimum interval between `is_fullscreen_app_active()` probes to keep standby polling cheap.
 const FULLSCREEN_CHECK_INTERVAL_MS: u64 = 500;

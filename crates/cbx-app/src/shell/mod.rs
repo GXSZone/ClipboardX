@@ -49,8 +49,6 @@ use cbx_ui_primitives::{
 use gpui_kit::{AnyWindowHandle, App, Entity};
 
 use crate::history::{HoverPreviewRequest, HoverPreviewTarget, PanelRequest};
-use crate::image_registry::release_gpu_image;
-use crate::runtime::{AppRuntime, UiEvent};
 use crate::shell::capsule::CAPSULE_IDLE_WIDTH;
 use crate::shell::effect_executor::{
     MainWindowPlacement, MainWindowShowAction, bump_effect_gen, can_exit_ephemeral_ui_worker,
@@ -60,6 +58,8 @@ use crate::shell::effect_executor::{
 use crate::shell::hover_preview::HoverPreviewPopupView;
 use crate::shell::pin_sticker::PinStickerView;
 use crate::shell::tray_menu::TrayMenuCommand;
+use cbx_runtime::image_registry::release_gpu_image;
+use cbx_runtime::runtime::{AppRuntime, UiEvent};
 
 pub(super) use effect_executor::{
     is_main_window_user_resizing, should_guard_oversized_capsule_render,

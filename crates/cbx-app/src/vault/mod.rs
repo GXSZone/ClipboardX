@@ -62,28 +62,32 @@ impl VaultUiState {
         let passphrase_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder(crate::t!("vault.passphrase_placeholder").into_owned())
+                .placeholder(cbx_runtime::t!("vault.passphrase_placeholder").into_owned())
         });
         let title_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(crate::t!("vault.title_label").into_owned())
+            InputState::new(window, cx)
+                .placeholder(cbx_runtime::t!("vault.title_label").into_owned())
         });
         let user_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(crate::t!("vault.username_label").into_owned())
+            InputState::new(window, cx)
+                .placeholder(cbx_runtime::t!("vault.username_label").into_owned())
         });
         let pass_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder(crate::t!("vault.password_label").into_owned())
+                .placeholder(cbx_runtime::t!("vault.password_label").into_owned())
         });
         let url_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(crate::t!("vault.url_placeholder").into_owned())
+            InputState::new(window, cx)
+                .placeholder(cbx_runtime::t!("vault.url_placeholder").into_owned())
         });
         let totp_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(crate::t!("vault.totp_secret_placeholder").into_owned())
+                .placeholder(cbx_runtime::t!("vault.totp_secret_placeholder").into_owned())
         });
         let note_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(crate::t!("vault.note_label").into_owned())
+            InputState::new(window, cx)
+                .placeholder(cbx_runtime::t!("vault.note_label").into_owned())
         });
 
         let sub_unlock =
@@ -387,7 +391,7 @@ pub const fn resolve_vault_right_pane_mode(
 }
 
 pub(super) fn is_english_locale() -> bool {
-    !crate::i18n::is_zh_locale()
+    !cbx_runtime::i18n::is_zh_locale()
 }
 
 /// Evaluates password strength into `(segments 0..=4, label)` based on length and character diversity.
@@ -520,7 +524,7 @@ fn render_empty_vault_island(ui_scale: f32, palette: &ThemePalette) -> AnyElemen
                 .line_height(px(spx(ui_scale, 18.0)))
                 .font_weight(ui_weight_bold())
                 .text_color(palette.text_primary)
-                .child(crate::t!("vault.empty_title").into_owned()),
+                .child(cbx_runtime::t!("vault.empty_title").into_owned()),
         )
         .child(
             div()
@@ -528,7 +532,7 @@ fn render_empty_vault_island(ui_scale: f32, palette: &ThemePalette) -> AnyElemen
                 .line_height(px(spx(ui_scale, 15.0)))
                 .text_color(palette.text_muted)
                 .text_center()
-                .child(crate::t!("vault.empty_hint").into_owned()),
+                .child(cbx_runtime::t!("vault.empty_hint").into_owned()),
         )
         .into_any_element()
 }

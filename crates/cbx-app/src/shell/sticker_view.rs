@@ -17,7 +17,6 @@ use gpui_kit::{
 
 use crate::focus_driver::focus_raw_handle;
 use crate::history::preview::{compute_color_formats, tokens_to_highlights};
-use crate::i18n::current_locale;
 use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
 use crate::shell::pin_sticker::{
     PIN_CARD_RADIUS, PIN_NOTE_CARD_PAD_BOTTOM, PIN_NOTE_CARD_PAD_TOP, PIN_NOTE_CARD_PAD_X,
@@ -26,7 +25,8 @@ use crate::shell::pin_sticker::{
     PinStickerView, compute_note_typography, derive_soft_tint_swatch, pin_close_button,
     pin_step_button, pin_sticker_shadows, pin_window_style_spec,
 };
-use crate::t;
+use cbx_runtime::i18n::current_locale;
+use cbx_runtime::t;
 
 /// Header content and visibility flags for an image sticker.
 struct ImageStickerHeaderInfo {

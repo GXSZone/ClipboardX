@@ -27,16 +27,16 @@ use gpui_kit::{
 use crate::focus_driver::focus_raw_handle;
 use crate::history::HoverPreviewContent;
 use crate::history::preview::PreparedPreview;
-use crate::image_registry::CachedGpuImage;
 use crate::platform_bridge::{
     hover_popup_canvas_size, hover_popup_shadow_margin, uses_custom_hover_popup_shadow,
     uses_fixed_hover_popup_canvas,
 };
-use crate::runtime::AppRuntime;
 use crate::shell::effect_executor::{
     schedule_hover_popup_activate, schedule_hover_popup_position,
     schedule_hover_popup_restore_main_focus,
 };
+use cbx_runtime::image_registry::CachedGpuImage;
+use cbx_runtime::runtime::AppRuntime;
 
 use self::spec::extract_hover_selectable_text;
 pub use self::spec::{
@@ -348,7 +348,7 @@ impl HoverPreviewPopupView {
         if let Err(err) = self.runtime.write_clipboard_with_copy_cue(&payload) {
             tracing::warn!(error = %err, "hover preview copy to clipboard failed");
             self.runtime.push_toast(
-                crate::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
+                cbx_runtime::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
             );
             return;
         }
