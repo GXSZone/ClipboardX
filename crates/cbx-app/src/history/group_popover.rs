@@ -560,27 +560,7 @@ impl HistoryPanel {
                 }),
             ));
         } else {
-            card = card.child(
-                div()
-                    .id("group-pop-new")
-                    .debug_selector(|| "group-pop-new".to_owned())
-                    .cursor_pointer()
-                    .w_full()
-                    .h(px(spx(ui_scale, 27.0)))
-                    .rounded(px(spx(ui_scale, 8.0)))
-                    .hover(|s| s.bg(palette.bg_hover))
-                    .px(px(spx(ui_scale, 8.0)))
-                    .flex()
-                    .items_center()
-                    .text_size(px(spx(ui_scale, 11.0)))
-                    .line_height(px(spx(ui_scale, 15.0)))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.accent_blue)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.begin_popover_group_create(window, cx);
-                    }))
-                    .child(crate::t!("groups.new_btn").to_string()),
-            );
+            card = card.child(self.render_group_popover_new_button(ui_scale, palette, cx));
         }
 
         Some(dismissible_popover_backdrop(
@@ -595,6 +575,33 @@ impl HistoryPanel {
         ))
     }
 
+    fn render_group_popover_new_button(
+        &self,
+        ui_scale: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        div()
+            .id("group-pop-new")
+            .debug_selector(|| "group-pop-new".to_owned())
+            .cursor_pointer()
+            .w_full()
+            .h(px(spx(ui_scale, 27.0)))
+            .rounded(px(spx(ui_scale, 8.0)))
+            .hover(|s| s.bg(palette.bg_hover))
+            .px(px(spx(ui_scale, 8.0)))
+            .flex()
+            .items_center()
+            .text_size(px(spx(ui_scale, 11.0)))
+            .line_height(px(spx(ui_scale, 15.0)))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette.accent_blue)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.begin_popover_group_create(window, cx);
+            }))
+            .child(crate::t!("groups.new_btn").to_string())
+            .into_any_element()
+    }
     #[expect(
         clippy::too_many_arguments,
         reason = "renders shared inline group input row for both creation and renaming with save/cancel actions and optional error feedback"
