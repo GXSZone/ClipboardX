@@ -17,7 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use cbx_engine::{AppPaths, ConfigStore, EngineWakeup};
+use cbx_engine::{AppPaths, ConfigStore, CoreEngineActor, EngineWakeup};
 use cbx_model::AutoWebDavSyncScheduler;
 use cbx_model::{
     AppConfig, ClipItemId, ClipboardXError, HotkeyEventKind, SettingsTab, SingleInstanceWakeup,
@@ -310,6 +310,102 @@ pub(super) fn register_daemon_hotkeys(
     }
 }
 
+/// Exercises the `--daemon-smoke` self-check: writes one storage item, launches and
+/// tears down an ephemeral UI worker, prints the idle RSS marker, and returns success.
+fn run_daemon_smoke_probe(
+    engine: &CoreEngineActor,
+    platform: &PlatformBundle,
+    data_dir: &Path,
+    event_tx: &Sender<DaemonEvent>,
+    event_rx: &Receiver<DaemonEvent>,
+    next_worker_id: u64,
+    tray: Option<Box<dyn TrayController>>,
+) -> Result<ExitCode, ClipboardXError> {
+    // Verify storage write, ephemeral UI worker full launch+teardown cycle, and post-exit RSS.
+    let _ = engine.create_text_item("ClipboardX thin daemon smoke item", "", None)?;
+    let smoke_worker_id = next_worker_id;
+    let smoke_env_overrides = resolve_worker_env_overrides(platform, false);
+    let msg_tx = event_tx.clone();
+    let exit_tx = event_tx.clone();
+    let mut worker = spawn_ui_worker_process(
+        UiWorkerSpawnRequest {
+            worker_id: smoke_worker_id,
+            data_dir_override: Some(data_dir),
+            isolated_secret: true,
+            initial_settings_tab: None,
+            env_overrides: &smoke_env_overrides,
+            desktop: Arc::clone(&platform.desktop),
+        },
+        move |worker_id, msg| {
+            let _ = msg_tx.send(DaemonEvent::WorkerMessage { worker_id, msg });
+        },
+        move |worker_id| {
+            let _ = exit_tx.send(DaemonEvent::WorkerExited { worker_id });
+        },
+    )
+    .ok_or_else(|| {
+        ClipboardXError::validation("daemon smoke test failed to spawn UI worker".to_owned())
+    })?;
+
+    let ready_deadline = Instant::now() + Duration::from_secs(18);
+    let mut worker_ready = false;
+    while Instant::now() < ready_deadline {
+        match event_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(DaemonEvent::WorkerMessage {
+                worker_id,
+                msg:
+                    WorkerToDaemonMsg::Notice {
+                        notice:
+                            DaemonNotice::Ready {
+                                app_version,
+                                protocol_version,
+                            },
+                    },
+            }) if worker_id == smoke_worker_id
+                && super::ipc::worker_ready_matches_daemon(
+                    &app_version,
+                    protocol_version,
+                    env!("CARGO_PKG_VERSION"),
+                    super::ipc::WORKER_IPC_PROTOCOL_VERSION,
+                ) =>
+            {
+                worker_ready = true;
+                break;
+            }
+            Ok(DaemonEvent::WorkerExited { worker_id }) if worker_id == smoke_worker_id => {
+                break;
+            }
+            _ => {}
+        }
+    }
+    shutdown_worker_gracefully(&mut worker);
+    if !worker_ready {
+        return Err(ClipboardXError::validation(
+            "ephemeral UI worker did not signal Ready within 18s during daemon smoke test"
+                .to_owned(),
+        ));
+    }
+
+    let _ = engine.shrink_memory();
+    platform.system.trim_process_working_set();
+    let pid = std::process::id();
+    let _ = writeln!(std::io::stderr(), "CLIPBOARDX_DAEMON_SMOKE_IDLE pid={pid}");
+    let _ = std::io::stderr().flush();
+    // Hold briefly so external Linux CI harness can sample live `/proc/<pid>/status` VmRSS.
+    let hold_ms = std::env::var("CLIPBOARDX_DAEMON_SMOKE_HOLD_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(200)
+        .min(10_000);
+    if hold_ms > 0 {
+        thread::sleep(Duration::from_millis(hold_ms));
+    }
+    drop(tray);
+    engine.checkpoint_wal_truncate();
+    engine.shutdown();
+    Ok(ExitCode::SUCCESS)
+}
+
 /// Runs the zero-GPU thin background daemon host loop.
 ///
 /// When `smoke_mode` is `true`, exercises clipboard storage, tray initialization, a full
@@ -495,89 +591,15 @@ pub fn run_thin_daemon(
     let mut gpu_affinity_disabled = false;
 
     if smoke_mode {
-        // Verify storage write, ephemeral UI worker full launch+teardown cycle, and post-exit RSS.
-        let _ = engine.create_text_item("ClipboardX thin daemon smoke item", "", None)?;
-        let smoke_worker_id = next_worker_id;
-        let smoke_env_overrides = resolve_worker_env_overrides(&platform, false);
-        let msg_tx = event_tx.clone();
-        let exit_tx = event_tx.clone();
-        let mut worker = spawn_ui_worker_process(
-            UiWorkerSpawnRequest {
-                worker_id: smoke_worker_id,
-                data_dir_override: Some(&paths.data_dir),
-                isolated_secret: true,
-                initial_settings_tab: None,
-                env_overrides: &smoke_env_overrides,
-                desktop: Arc::clone(&platform.desktop),
-            },
-            move |worker_id, msg| {
-                let _ = msg_tx.send(DaemonEvent::WorkerMessage { worker_id, msg });
-            },
-            move |worker_id| {
-                let _ = exit_tx.send(DaemonEvent::WorkerExited { worker_id });
-            },
-        )
-        .ok_or_else(|| {
-            ClipboardXError::validation("daemon smoke test failed to spawn UI worker".to_owned())
-        })?;
-
-        let ready_deadline = Instant::now() + Duration::from_secs(18);
-        let mut worker_ready = false;
-        while Instant::now() < ready_deadline {
-            match event_rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(DaemonEvent::WorkerMessage {
-                    worker_id,
-                    msg:
-                        WorkerToDaemonMsg::Notice {
-                            notice:
-                                DaemonNotice::Ready {
-                                    app_version,
-                                    protocol_version,
-                                },
-                        },
-                }) if worker_id == smoke_worker_id
-                    && super::ipc::worker_ready_matches_daemon(
-                        &app_version,
-                        protocol_version,
-                        env!("CARGO_PKG_VERSION"),
-                        super::ipc::WORKER_IPC_PROTOCOL_VERSION,
-                    ) =>
-                {
-                    worker_ready = true;
-                    break;
-                }
-                Ok(DaemonEvent::WorkerExited { worker_id }) if worker_id == smoke_worker_id => {
-                    break;
-                }
-                _ => {}
-            }
-        }
-        shutdown_worker_gracefully(&mut worker);
-        if !worker_ready {
-            return Err(ClipboardXError::validation(
-                "ephemeral UI worker did not signal Ready within 18s during daemon smoke test"
-                    .to_owned(),
-            ));
-        }
-
-        let _ = engine.shrink_memory();
-        platform.system.trim_process_working_set();
-        let pid = std::process::id();
-        let _ = writeln!(std::io::stderr(), "CLIPBOARDX_DAEMON_SMOKE_IDLE pid={pid}");
-        let _ = std::io::stderr().flush();
-        // Hold briefly so external Linux CI harness can sample live `/proc/<pid>/status` VmRSS.
-        let hold_ms = std::env::var("CLIPBOARDX_DAEMON_SMOKE_HOLD_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(200)
-            .min(10_000);
-        if hold_ms > 0 {
-            thread::sleep(Duration::from_millis(hold_ms));
-        }
-        drop(tray);
-        engine.checkpoint_wal_truncate();
-        engine.shutdown();
-        return Ok(ExitCode::SUCCESS);
+        return run_daemon_smoke_probe(
+            &engine,
+            &platform,
+            &paths.data_dir,
+            &event_tx,
+            &event_rx,
+            next_worker_id,
+            tray,
+        );
     }
 
     if !start_minimized {
