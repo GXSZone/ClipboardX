@@ -32,6 +32,107 @@ impl SettingsView {
         let s = cfg.ui_scale_factor();
         let bold = ui_weight_bold();
 
+        let (popup_pos_card, follow_monitor_card) =
+            self.render_popup_position_cards(cfg, s, bold, palette, cx);
+
+        let capsule_supported = self.cached_capabilities.edge_capsule_docking;
+        let win_seg_row = self.render_capsule_blur_and_trigger_row(cfg, s, bold, palette, cx);
+
+        let delay_spec = SegmentedTrackSpec {
+            pill_pad_y: 3.5,
+            pill_pad_x: 6.5,
+            ..SegmentedTrackSpec::settings_compact(s)
+        };
+        let delay_card = bento_horizontal_card(
+            &crate::t!("settings.general.capsule_collapse_delay"),
+            None,
+            Some(&crate::t!("settings.general.capsule_collapse_delay_sub")),
+            self.config_enum_segmented(
+                "capsule-delay-seg",
+                delay_spec,
+                bold,
+                palette,
+                cfg.portable.capsule_collapse_delay_ms,
+                AppConfig::CAPSULE_COLLAPSE_DELAY_PRESETS_MS
+                    .iter()
+                    .copied()
+                    .map(|ms| (format_collapse_delay_label(ms), ms)),
+                |c, ms| c.portable.capsule_collapse_delay_ms = ms,
+                cx,
+            ),
+            SettingsTypography::CARD_PAD_Y,
+            12.0,
+            11.0,
+            s,
+            palette,
+        );
+
+        let win_sw_row = two_col_row(
+            self.config_switch_card(
+                "toggle-edge-snap",
+                &crate::t!("settings.general.capsule_snap_label"),
+                &crate::t!("settings.general.capsule_snap_sub"),
+                cfg.portable.auto_edge_snap,
+                !capsule_supported,
+                s,
+                palette,
+                cx,
+                |c| c.portable.auto_edge_snap = !c.portable.auto_edge_snap,
+            ),
+            self.config_switch_card(
+                "toggle-hide-capsule-fullscreen",
+                &crate::t!("settings.general.capsule_fullscreen_label"),
+                &crate::t!("settings.general.capsule_fullscreen_short_sub"),
+                cfg.portable.hide_capsule_in_fullscreen,
+                false,
+                s,
+                palette,
+                cx,
+                |c| c.portable.hide_capsule_in_fullscreen = !c.portable.hide_capsule_in_fullscreen,
+            ),
+            8.0,
+            s,
+        );
+
+        let (pin_opacity_card, pin_sw_row) =
+            self.render_pin_opacity_and_switch_rows(cfg, s, bold, palette, cx);
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(spx(s, 8.0)))
+            .child(sec_head(
+                &crate::t!("settings.general.window_capsule_section_title"),
+                None,
+                s,
+                palette,
+            ))
+            .child(popup_pos_card)
+            .child(follow_monitor_card)
+            .child(win_seg_row)
+            .child(delay_card)
+            .child(win_sw_row)
+            .child(sec_head(
+                &crate::t!("settings.general.pin_sticker_title"),
+                None,
+                s,
+                palette,
+            ))
+            .child(pin_opacity_card)
+            .child(pin_sw_row)
+            .into_any_element()
+    }
+
+    /// Renders the popup-position selector card and follow-cursor-monitor switch card.
+    fn render_popup_position_cards(
+        &self,
+        cfg: &AppConfig,
+        s: f32,
+        bold: gpui_kit::FontWeight,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> (AnyElement, AnyElement) {
         let caret_state = self.cached_capabilities.foreground_caret_state();
         let popup_sub = if cfg.portable.popup_position == WindowPopupPosition::FollowCaret {
             match caret_state {
@@ -115,7 +216,18 @@ impl SettingsView {
             cx,
             |c| c.portable.follow_cursor_monitor = !c.portable.follow_cursor_monitor,
         );
+        (popup_pos_card, follow_monitor_card)
+    }
 
+    /// Renders the two-column edge capsule blur behavior and expand trigger cards.
+    fn render_capsule_blur_and_trigger_row(
+        &self,
+        cfg: &AppConfig,
+        s: f32,
+        bold: gpui_kit::FontWeight,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
         let full_seg_spec = SegmentedTrackSpec {
             pill_pad_y: 3.5,
             pill_pad_x: 7.0,
@@ -197,64 +309,18 @@ impl SettingsView {
             s,
             palette,
         );
-        let win_seg_row = two_col_row(blur_card, expand_card, 8.0, s);
+        two_col_row(blur_card, expand_card, 8.0, s)
+    }
 
-        let delay_spec = SegmentedTrackSpec {
-            pill_pad_y: 3.5,
-            pill_pad_x: 6.5,
-            ..SegmentedTrackSpec::settings_compact(s)
-        };
-        let delay_card = bento_horizontal_card(
-            &crate::t!("settings.general.capsule_collapse_delay"),
-            None,
-            Some(&crate::t!("settings.general.capsule_collapse_delay_sub")),
-            self.config_enum_segmented(
-                "capsule-delay-seg",
-                delay_spec,
-                bold,
-                palette,
-                cfg.portable.capsule_collapse_delay_ms,
-                AppConfig::CAPSULE_COLLAPSE_DELAY_PRESETS_MS
-                    .iter()
-                    .copied()
-                    .map(|ms| (format_collapse_delay_label(ms), ms)),
-                |c, ms| c.portable.capsule_collapse_delay_ms = ms,
-                cx,
-            ),
-            SettingsTypography::CARD_PAD_Y,
-            12.0,
-            11.0,
-            s,
-            palette,
-        );
-
-        let win_sw_row = two_col_row(
-            self.config_switch_card(
-                "toggle-edge-snap",
-                &crate::t!("settings.general.capsule_snap_label"),
-                &crate::t!("settings.general.capsule_snap_sub"),
-                cfg.portable.auto_edge_snap,
-                !capsule_supported,
-                s,
-                palette,
-                cx,
-                |c| c.portable.auto_edge_snap = !c.portable.auto_edge_snap,
-            ),
-            self.config_switch_card(
-                "toggle-hide-capsule-fullscreen",
-                &crate::t!("settings.general.capsule_fullscreen_label"),
-                &crate::t!("settings.general.capsule_fullscreen_short_sub"),
-                cfg.portable.hide_capsule_in_fullscreen,
-                false,
-                s,
-                palette,
-                cx,
-                |c| c.portable.hide_capsule_in_fullscreen = !c.portable.hide_capsule_in_fullscreen,
-            ),
-            8.0,
-            s,
-        );
-
+    /// Renders the pin default opacity selector card and pin behavior switch row.
+    fn render_pin_opacity_and_switch_rows(
+        &self,
+        cfg: &AppConfig,
+        s: f32,
+        bold: gpui_kit::FontWeight,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> (AnyElement, AnyElement) {
         let opacity_spec = SegmentedTrackSpec {
             pill_pad_y: 3.5,
             pill_pad_x: 7.0,
@@ -310,32 +376,7 @@ impl SettingsView {
             8.0,
             s,
         );
-
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(spx(s, 8.0)))
-            .child(sec_head(
-                &crate::t!("settings.general.window_capsule_section_title"),
-                None,
-                s,
-                palette,
-            ))
-            .child(popup_pos_card)
-            .child(follow_monitor_card)
-            .child(win_seg_row)
-            .child(delay_card)
-            .child(win_sw_row)
-            .child(sec_head(
-                &crate::t!("settings.general.pin_sticker_title"),
-                None,
-                s,
-                palette,
-            ))
-            .child(pin_opacity_card)
-            .child(pin_sw_row)
-            .into_any_element()
+        (pin_opacity_card, pin_sw_row)
     }
 }
 
