@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use cbx_engine::{UrlParts, compute_color_formats, parse_url_parts};
+use cbx_engine::{ColorFormats, UrlParts, compute_color_formats, parse_url_parts};
 use cbx_model::{ClipItem, ClipItemId, DsRadius, DsType};
 use cbx_ui_primitives::{
     ThemePalette, bento_subcard, contrasting_fg_for_hex, inter_font_family, mono_font_family,
@@ -146,47 +146,13 @@ pub(super) fn smart_card_secondary_btn(
         .into_any_element()
 }
 
-/// Renders the WCAG color swatch card with contrast ratio badge, three-column `RGB/HSL/OKLCH` grid,
-/// and quick copy / screen-pin actions.
-pub(super) fn render_color_main(
-    item_id: ClipItemId,
-    prep: &PreparedPreview,
+fn build_color_format_grid(
+    info: &ColorFormats,
     copied_badge: Option<&str>,
     ui_scale: f32,
     palette: &ThemePalette,
-    callbacks: &PreviewCallbacks,
+    on_copy_snippet: &SnippetCopyAction,
 ) -> AnyElement {
-    let zh = is_zh_locale();
-    let hex_str = &prep.color_hex;
-    let swatch_bg = parse_hex_str_hsla(hex_str).unwrap_or(palette.accent_blue);
-    let swatch_fg = contrasting_fg_for_hex(hex_str);
-    let info = prep
-        .color_formats
-        .clone()
-        .unwrap_or_else(|| compute_color_formats(hex_str));
-
-    let use_white_ink = info.vs_white >= info.vs_black;
-    let best_ratio = info.vs_white.max(info.vs_black);
-    let grade = if best_ratio >= 7.0 {
-        "AAA"
-    } else if best_ratio >= 4.5 {
-        "AA+"
-    } else {
-        "AA"
-    };
-    let wcag_pill_text = if zh {
-        let fg_word = if use_white_ink { "白字" } else { "黑字" };
-        format!("{fg_word} {best_ratio:.2}:1 {grade}")
-    } else {
-        let fg_word = if use_white_ink { "White" } else { "Black" };
-        format!("{fg_word} {best_ratio:.2}:1 {grade}")
-    };
-    let wcag_pill_bg = if use_white_ink {
-        hsla(0.0, 0.0, 1.0, 0.18)
-    } else {
-        hsla(0.0, 0.0, 0.0, 0.12)
-    };
-
     let grid_cells = [
         (
             "RGB",
@@ -219,7 +185,7 @@ pub(super) fn render_color_main(
         .gap(px(spx(ui_scale, 6.0)));
 
     for (idx, (tag, short_val, copy_val)) in grid_cells.into_iter().enumerate() {
-        let cb = Rc::clone(&callbacks.on_copy_snippet);
+        let cb = Rc::clone(on_copy_snippet);
         let cell_key = SharedString::from(format!("color-grid-{idx}"));
         let cell_key_click = cell_key.clone();
         let is_copied = copied_badge == Some(cell_key.as_ref());
@@ -280,6 +246,57 @@ pub(super) fn render_color_main(
                 ),
         );
     }
+    three_col_grid.into_any_element()
+}
+
+/// Renders the WCAG color swatch card with contrast ratio badge, three-column `RGB/HSL/OKLCH` grid,
+/// and quick copy / screen-pin actions.
+pub(super) fn render_color_main(
+    item_id: ClipItemId,
+    prep: &PreparedPreview,
+    copied_badge: Option<&str>,
+    ui_scale: f32,
+    palette: &ThemePalette,
+    callbacks: &PreviewCallbacks,
+) -> AnyElement {
+    let zh = is_zh_locale();
+    let hex_str = &prep.color_hex;
+    let swatch_bg = parse_hex_str_hsla(hex_str).unwrap_or(palette.accent_blue);
+    let swatch_fg = contrasting_fg_for_hex(hex_str);
+    let info = prep
+        .color_formats
+        .clone()
+        .unwrap_or_else(|| compute_color_formats(hex_str));
+
+    let use_white_ink = info.vs_white >= info.vs_black;
+    let best_ratio = info.vs_white.max(info.vs_black);
+    let grade = if best_ratio >= 7.0 {
+        "AAA"
+    } else if best_ratio >= 4.5 {
+        "AA+"
+    } else {
+        "AA"
+    };
+    let wcag_pill_text = if zh {
+        let fg_word = if use_white_ink { "白字" } else { "黑字" };
+        format!("{fg_word} {best_ratio:.2}:1 {grade}")
+    } else {
+        let fg_word = if use_white_ink { "White" } else { "Black" };
+        format!("{fg_word} {best_ratio:.2}:1 {grade}")
+    };
+    let wcag_pill_bg = if use_white_ink {
+        hsla(0.0, 0.0, 1.0, 0.18)
+    } else {
+        hsla(0.0, 0.0, 0.0, 0.12)
+    };
+
+    let three_col_grid = build_color_format_grid(
+        &info,
+        copied_badge,
+        ui_scale,
+        palette,
+        &callbacks.on_copy_snippet,
+    );
 
     let hex_copied = copied_badge == Some("color-btn-hex");
     let rgb_copied = copied_badge == Some("color-btn-rgb");
