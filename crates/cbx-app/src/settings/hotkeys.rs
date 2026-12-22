@@ -325,154 +325,9 @@ impl SettingsView {
             )
         });
 
-        let slot_card =
-            |id, label: &str, combo: &str, primary, slot, cx: &mut Context<'_, Self>| {
-                hotkey_record_card(
-                    id,
-                    label,
-                    combo,
-                    primary,
-                    self.hotkeys.recording_hotkey == Some(slot),
-                    disabled,
-                    s,
-                    palette,
-                    cx.listener(move |this, _, window, cx| {
-                        if !disabled {
-                            this.begin_hotkey_recording(slot, window, cx);
-                        }
-                    }),
-                )
-            };
-
-        let cards_grid = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(spx(s, 8.0)))
-            .child(two_col_row(
-                slot_card(
-                    "hotkey-row-toggle",
-                    &crate::t!("settings.general.hotkey_toggle_label"),
-                    &cfg.portable.toggle_hotkey,
-                    true,
-                    HotkeySlot::Toggle,
-                    cx,
-                ),
-                slot_card(
-                    "hotkey-row-queue-advance",
-                    &crate::t!("settings.hotkeys.queue_advance_card"),
-                    &cfg.portable.queue_paste_hotkey,
-                    false,
-                    HotkeySlot::QueueAdvance,
-                    cx,
-                ),
-                8.0,
-                s,
-            ))
-            .child(two_col_row(
-                slot_card(
-                    "hotkey-row-compact",
-                    &crate::t!("settings.general.hotkey_compact_label"),
-                    &cfg.portable.compact_hotkey,
-                    false,
-                    HotkeySlot::Compact,
-                    cx,
-                ),
-                slot_card(
-                    "hotkey-row-pause",
-                    &crate::t!("settings.general.hotkey_pause_label"),
-                    &cfg.portable.pause_hotkey,
-                    false,
-                    HotkeySlot::Pause,
-                    cx,
-                ),
-                8.0,
-                s,
-            ))
-            .child(status_banner(
-                crate::t!(
-                    "settings.hotkeys.queue_workflow_hint",
-                    hotkey = cfg.portable.queue_paste_hotkey
-                )
-                .into_owned(),
-                palette.bg_subcard,
-                palette.text_secondary,
-                s,
-                false,
-            ))
-            .into_any_element();
-
-        let trig_spec = SegmentedTrackSpec {
-            pill_pad_y: 3.5,
-            pill_pad_x: 7.5,
-            ..SegmentedTrackSpec::settings_compact(s)
-        };
-        let trigger_card = bento_horizontal_card(
-            &crate::t!("settings.general.hotkey_mode"),
-            None,
-            Some(&crate::t!("settings.general.hotkey_mode_sub")),
-            self.config_enum_segmented(
-                "hotkey-trigger-seg",
-                trig_spec,
-                bold,
-                palette,
-                cfg.portable.hotkey_trigger_mode,
-                [
-                    (
-                        crate::t!("settings.general.mode_hybrid_short").into_owned(),
-                        HotkeyTriggerMode::SmartHybrid,
-                    ),
-                    (
-                        crate::t!("settings.general.mode_hold_short").into_owned(),
-                        HotkeyTriggerMode::HoldToPeek,
-                    ),
-                    (
-                        crate::t!("settings.general.mode_toggle_short").into_owned(),
-                        HotkeyTriggerMode::Toggle,
-                    ),
-                ],
-                |c, mode| c.portable.hotkey_trigger_mode = mode,
-                cx,
-            ),
-            11.0,
-            13.0,
-            12.0,
-            s,
-            palette,
-        );
-
-        let mouse_spec = SegmentedTrackSpec {
-            pill_pad_y: 3.5,
-            pill_pad_x: 7.0,
-            ..SegmentedTrackSpec::settings_compact(s)
-        };
-        let mouse_trigger_card = div()
-            .w_full()
-            .debug_selector(|| "mouse-trigger-card".to_owned())
-            .child(bento_horizontal_card(
-                &crate::t!("settings.hotkeys.mouse_trigger_title"),
-                None,
-                Some(&crate::t!("settings.hotkeys.mouse_trigger_sub")),
-                self.config_enum_segmented(
-                    "mouse-trigger-seg",
-                    mouse_spec,
-                    bold,
-                    palette,
-                    cfg.portable.mouse_trigger_button,
-                    MouseTriggerButton::ALL
-                        .iter()
-                        .copied()
-                        .map(|btn| (crate::t!(btn.i18n_key()).into_owned(), btn)),
-                    |c, btn| c.portable.mouse_trigger_button = btn,
-                    cx,
-                ),
-                10.5,
-                13.0,
-                12.0,
-                s,
-                palette,
-            ))
-            .into_any_element();
+        let cards_grid = self.render_hotkey_cards_grid(cfg, disabled, s, palette, cx);
+        let (trigger_card, mouse_trigger_card) =
+            self.render_hotkey_mechanism_cards(cfg, s, bold, palette, cx);
 
         let win_v_section = self.render_hotkey_win_v_section(cfg, s, palette, cx);
 
@@ -557,6 +412,176 @@ impl SettingsView {
             ))
             .child(cheat_sheet)
             .into_any_element()
+    }
+
+    /// Renders the two-row grid of four global hotkey recording cards plus queue hint banner.
+    fn render_hotkey_cards_grid(
+        &self,
+        cfg: &AppConfig,
+        disabled: bool,
+        s: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let slot_card =
+            |id, label: &str, combo: &str, primary, slot, cx: &mut Context<'_, Self>| {
+                hotkey_record_card(
+                    id,
+                    label,
+                    combo,
+                    primary,
+                    self.hotkeys.recording_hotkey == Some(slot),
+                    disabled,
+                    s,
+                    palette,
+                    cx.listener(move |this, _, window, cx| {
+                        if !disabled {
+                            this.begin_hotkey_recording(slot, window, cx);
+                        }
+                    }),
+                )
+            };
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(spx(s, 8.0)))
+            .child(two_col_row(
+                slot_card(
+                    "hotkey-row-toggle",
+                    &crate::t!("settings.general.hotkey_toggle_label"),
+                    &cfg.portable.toggle_hotkey,
+                    true,
+                    HotkeySlot::Toggle,
+                    cx,
+                ),
+                slot_card(
+                    "hotkey-row-queue-advance",
+                    &crate::t!("settings.hotkeys.queue_advance_card"),
+                    &cfg.portable.queue_paste_hotkey,
+                    false,
+                    HotkeySlot::QueueAdvance,
+                    cx,
+                ),
+                8.0,
+                s,
+            ))
+            .child(two_col_row(
+                slot_card(
+                    "hotkey-row-compact",
+                    &crate::t!("settings.general.hotkey_compact_label"),
+                    &cfg.portable.compact_hotkey,
+                    false,
+                    HotkeySlot::Compact,
+                    cx,
+                ),
+                slot_card(
+                    "hotkey-row-pause",
+                    &crate::t!("settings.general.hotkey_pause_label"),
+                    &cfg.portable.pause_hotkey,
+                    false,
+                    HotkeySlot::Pause,
+                    cx,
+                ),
+                8.0,
+                s,
+            ))
+            .child(status_banner(
+                crate::t!(
+                    "settings.hotkeys.queue_workflow_hint",
+                    hotkey = cfg.portable.queue_paste_hotkey
+                )
+                .into_owned(),
+                palette.bg_subcard,
+                palette.text_secondary,
+                s,
+                false,
+            ))
+            .into_any_element()
+    }
+
+    /// Renders the trigger-mode selector card and stationary mouse-button trigger card.
+    fn render_hotkey_mechanism_cards(
+        &self,
+        cfg: &AppConfig,
+        s: f32,
+        bold: gpui_kit::FontWeight,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> (AnyElement, AnyElement) {
+        let trig_spec = SegmentedTrackSpec {
+            pill_pad_y: 3.5,
+            pill_pad_x: 7.5,
+            ..SegmentedTrackSpec::settings_compact(s)
+        };
+        let trigger_card = bento_horizontal_card(
+            &crate::t!("settings.general.hotkey_mode"),
+            None,
+            Some(&crate::t!("settings.general.hotkey_mode_sub")),
+            self.config_enum_segmented(
+                "hotkey-trigger-seg",
+                trig_spec,
+                bold,
+                palette,
+                cfg.portable.hotkey_trigger_mode,
+                [
+                    (
+                        crate::t!("settings.general.mode_hybrid_short").into_owned(),
+                        HotkeyTriggerMode::SmartHybrid,
+                    ),
+                    (
+                        crate::t!("settings.general.mode_hold_short").into_owned(),
+                        HotkeyTriggerMode::HoldToPeek,
+                    ),
+                    (
+                        crate::t!("settings.general.mode_toggle_short").into_owned(),
+                        HotkeyTriggerMode::Toggle,
+                    ),
+                ],
+                |c, mode| c.portable.hotkey_trigger_mode = mode,
+                cx,
+            ),
+            11.0,
+            13.0,
+            12.0,
+            s,
+            palette,
+        );
+
+        let mouse_spec = SegmentedTrackSpec {
+            pill_pad_y: 3.5,
+            pill_pad_x: 7.0,
+            ..SegmentedTrackSpec::settings_compact(s)
+        };
+        let mouse_trigger_card = div()
+            .w_full()
+            .debug_selector(|| "mouse-trigger-card".to_owned())
+            .child(bento_horizontal_card(
+                &crate::t!("settings.hotkeys.mouse_trigger_title"),
+                None,
+                Some(&crate::t!("settings.hotkeys.mouse_trigger_sub")),
+                self.config_enum_segmented(
+                    "mouse-trigger-seg",
+                    mouse_spec,
+                    bold,
+                    palette,
+                    cfg.portable.mouse_trigger_button,
+                    MouseTriggerButton::ALL
+                        .iter()
+                        .copied()
+                        .map(|btn| (crate::t!(btn.i18n_key()).into_owned(), btn)),
+                    |c, btn| c.portable.mouse_trigger_button = btn,
+                    cx,
+                ),
+                10.5,
+                13.0,
+                12.0,
+                s,
+                palette,
+            ))
+            .into_any_element();
+        (trigger_card, mouse_trigger_card)
     }
 }
 
