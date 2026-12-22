@@ -110,6 +110,13 @@ pub(crate) fn is_item_eligible_for_remote_sync(
         && !item_is_otp_for_sync(meta_json, derived_text)
 }
 
+/// Coalesced UUID entries, group events, and the max oplog seq for an export window.
+type SyncOplogWindow = (
+    BTreeMap<String, CoalescedOplogEntry>,
+    Vec<(i64, SyncBatchEvent)>,
+    i64,
+);
+
 impl SyncOplogRepo<'_> {
     /// Exports incremental synchronization events from `sync_oplog WHERE seq > after_seq` up to
     /// `limit` oplog rows, coalescing multiple mutations of the same `sync_uuid` into its latest
@@ -127,6 +134,76 @@ impl SyncOplogRepo<'_> {
         }
 
         let conn = self.lock_conn()?;
+        let (by_uuid, group_events, max_seq) =
+            self.query_sync_oplog_window(&conn, after_seq, limit)?;
+
+        if by_uuid.is_empty() && group_events.is_empty() {
+            return Ok((Vec::new(), max_seq));
+        }
+
+        let previously_synced_uuids = self.load_previously_synced_uuids(&conn, &by_uuid)?;
+
+        let mut ordered_entries: Vec<CoalescedOplogEntry> = by_uuid.into_values().collect();
+        ordered_entries.sort_by(|a, b| {
+            a.max_hlc
+                .cmp(&b.max_hlc)
+                .then_with(|| a.last_seq.cmp(&b.last_seq))
+        });
+
+        let mut stamped_events: Vec<(i64, SyncBatchEvent)> =
+            Vec::with_capacity(ordered_entries.len().saturating_add(group_events.len()));
+        stamped_events.extend(group_events);
+
+        let uuids: Vec<String> = ordered_entries
+            .iter()
+            .map(|entry| entry.sync_uuid.clone())
+            .collect();
+        let mut items_by_uuid = load_export_items_by_uuids_conn(&conn, &uuids)?;
+        let item_ids: Vec<i64> = items_by_uuid.values().map(|item| item.id).collect();
+        let mut tags_by_item = load_item_tags_by_ids_conn(&conn, &item_ids)?;
+        let mut formats_by_item = load_canonical_formats_by_ids_conn(&conn, &item_ids)?;
+
+        for entry in ordered_entries {
+            let maybe_item = items_by_uuid.remove(&entry.sync_uuid);
+            let item_id = maybe_item.as_ref().map(|item| item.id);
+            let tags = item_id
+                .and_then(|id| tags_by_item.remove(&id))
+                .unwrap_or_default();
+            let raw_formats = item_id
+                .and_then(|id| formats_by_item.remove(&id))
+                .unwrap_or_default();
+            let previously_synced = previously_synced_uuids
+                .get(&entry.sync_uuid)
+                .copied()
+                .unwrap_or(false);
+            if let Some(stamped) = self.build_stamped_event_for_item(
+                entry,
+                maybe_item,
+                tags,
+                raw_formats,
+                previously_synced,
+            )? {
+                stamped_events.push(stamped);
+            }
+        }
+
+        stamped_events.sort_by(|(seq_a, ev_a), (seq_b, ev_b)| {
+            ev_a.hlc_clock
+                .cmp(&ev_b.hlc_clock)
+                .then_with(|| seq_a.cmp(seq_b))
+        });
+        let events = stamped_events.into_iter().map(|(_, ev)| ev).collect();
+
+        Ok((events, max_seq))
+    }
+
+    /// Reads the `sync_oplog` window after `after_seq` and coalesces clip mutations per UUID.
+    fn query_sync_oplog_window(
+        &self,
+        conn: &Connection,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<SyncOplogWindow, StorageError> {
         let mut stmt = conn
             .prepare(
                 "SELECT seq, sync_uuid, op_kind, hlc_clock, payload_json, created_at
@@ -209,11 +286,15 @@ impl SyncOplogRepo<'_> {
                 }
             }
         }
+        Ok((by_uuid, group_events, max_seq))
+    }
 
-        if by_uuid.is_empty() && group_events.is_empty() {
-            return Ok((Vec::new(), max_seq));
-        }
-
+    /// Probes which coalesced UUIDs already had an upsert before the local push watermark.
+    fn load_previously_synced_uuids(
+        &self,
+        conn: &Connection,
+        by_uuid: &BTreeMap<String, CoalescedOplogEntry>,
+    ) -> Result<BTreeMap<String, bool>, StorageError> {
         // An item is "previously synced" only when an Upsert row for its `sync_uuid` was already
         // covered by the local push watermark in an earlier successful sync run. Later oplog rows
         // may carry only Metadata edits or an Upsert followed by OTP derivation, so we cannot rely
@@ -255,162 +336,130 @@ impl SyncOplogRepo<'_> {
                 previously_synced_uuids.insert(entry.sync_uuid.clone(), exists);
             }
         }
+        Ok(previously_synced_uuids)
+    }
 
-        let mut ordered_entries: Vec<CoalescedOplogEntry> = by_uuid.into_values().collect();
-        ordered_entries.sort_by(|a, b| {
-            a.max_hlc
-                .cmp(&b.max_hlc)
-                .then_with(|| a.last_seq.cmp(&b.last_seq))
-        });
-
-        let mut stamped_events: Vec<(i64, SyncBatchEvent)> =
-            Vec::with_capacity(ordered_entries.len().saturating_add(group_events.len()));
-        stamped_events.extend(group_events);
-
-        let uuids: Vec<String> = ordered_entries
-            .iter()
-            .map(|entry| entry.sync_uuid.clone())
-            .collect();
-        let mut items_by_uuid = load_export_items_by_uuids_conn(&conn, &uuids)?;
-        let item_ids: Vec<i64> = items_by_uuid.values().map(|item| item.id).collect();
-        let mut tags_by_item = load_item_tags_by_ids_conn(&conn, &item_ids)?;
-        let mut formats_by_item = load_canonical_formats_by_ids_conn(&conn, &item_ids)?;
-
-        for entry in ordered_entries {
-            let maybe_item = items_by_uuid.remove(&entry.sync_uuid);
-            match maybe_item {
-                None => {
-                    stamped_events.push((
-                        entry.last_seq,
-                        SyncBatchEvent {
-                            sync_uuid: entry.sync_uuid,
-                            op_kind: SyncOpKind::Tombstone,
-                            hlc_clock: entry.max_hlc,
-                            created_at_ms: entry.latest_created_at_ms,
-                            clip: None,
-                            group_op: None,
-                        },
-                    ));
-                }
-                Some(item) if item.lifecycle == ClipLifecycleState::Tombstone => {
-                    let effective_hlc = if item.hlc_clock > entry.max_hlc {
-                        item.hlc_clock
-                    } else {
-                        entry.max_hlc
-                    };
-                    stamped_events.push((
-                        entry.last_seq,
-                        SyncBatchEvent {
-                            sync_uuid: entry.sync_uuid,
-                            op_kind: SyncOpKind::Tombstone,
-                            hlc_clock: effective_hlc,
-                            created_at_ms: entry.latest_created_at_ms,
-                            clip: None,
-                            group_op: None,
-                        },
-                    ));
-                }
-                Some(item)
-                    if !is_item_eligible_for_remote_sync(
-                        item.kind,
-                        item.lifecycle,
-                        &item.meta_json,
-                        item.derived_text.as_deref(),
-                    ) =>
+    /// Builds the stamped outbound event (tombstone, retraction, or upsert/metadata) for one entry.
+    fn build_stamped_event_for_item(
+        &self,
+        entry: CoalescedOplogEntry,
+        maybe_item: Option<ExportItemRow>,
+        tags: Vec<String>,
+        raw_formats: Vec<NewFormatRecord>,
+        previously_synced: bool,
+    ) -> Result<Option<(i64, SyncBatchEvent)>, StorageError> {
+        match maybe_item {
+            None => Ok(Some((
+                entry.last_seq,
+                SyncBatchEvent {
+                    sync_uuid: entry.sync_uuid,
+                    op_kind: SyncOpKind::Tombstone,
+                    hlc_clock: entry.max_hlc,
+                    created_at_ms: entry.latest_created_at_ms,
+                    clip: None,
+                    group_op: None,
+                },
+            ))),
+            Some(item) if item.lifecycle == ClipLifecycleState::Tombstone => {
+                let effective_hlc = if item.hlc_clock > entry.max_hlc {
+                    item.hlc_clock
+                } else {
+                    entry.max_hlc
+                };
+                Ok(Some((
+                    entry.last_seq,
+                    SyncBatchEvent {
+                        sync_uuid: entry.sync_uuid,
+                        op_kind: SyncOpKind::Tombstone,
+                        hlc_clock: effective_hlc,
+                        created_at_ms: entry.latest_created_at_ms,
+                        clip: None,
+                        group_op: None,
+                    },
+                )))
+            }
+            Some(item)
+                if !is_item_eligible_for_remote_sync(
+                    item.kind,
+                    item.lifecycle,
+                    &item.meta_json,
+                    item.derived_text.as_deref(),
+                ) =>
+            {
+                // If a previously synced active clip was edited into an OTP code, emit a
+                // tombstone so peers retract the older non-OTP copy. Newly captured OTP items
+                // (their Upsert is at or after the push watermark) remain silently local.
+                // Retraction depends on prior export, not on `latest_op`/`saw_upsert`:
+                // in-place edits and re-copies emit Upsert and may be followed by Metadata.
+                if matches!(item.lifecycle, ClipLifecycleState::Active)
+                    && !matches!(item.kind, ClipKind::Files)
+                    && item_is_otp_for_sync(&item.meta_json, item.derived_text.as_deref())
+                    && previously_synced
                 {
-                    // If a previously synced active clip was edited into an OTP code, emit a
-                    // tombstone so peers retract the older non-OTP copy. Newly captured OTP items
-                    // (their Upsert is at or after the push watermark) remain silently local.
-                    // Retraction depends on prior export, not on `latest_op`/`saw_upsert`:
-                    // in-place edits and re-copies emit Upsert and may be followed by Metadata.
-                    let previously_synced = previously_synced_uuids
-                        .get(&entry.sync_uuid)
-                        .copied()
-                        .unwrap_or(false);
-                    if matches!(item.lifecycle, ClipLifecycleState::Active)
-                        && !matches!(item.kind, ClipKind::Files)
-                        && item_is_otp_for_sync(&item.meta_json, item.derived_text.as_deref())
-                        && previously_synced
-                    {
-                        let effective_hlc = if item.hlc_clock > entry.max_hlc {
-                            item.hlc_clock
-                        } else {
-                            entry.max_hlc
-                        };
-                        stamped_events.push((
-                            entry.last_seq,
-                            SyncBatchEvent {
-                                sync_uuid: entry.sync_uuid,
-                                op_kind: SyncOpKind::Tombstone,
-                                hlc_clock: effective_hlc,
-                                created_at_ms: entry.latest_created_at_ms,
-                                clip: None,
-                                group_op: None,
-                            },
-                        ));
-                    }
-                    continue;
-                }
-                Some(item) => {
-                    let tags = tags_by_item.remove(&item.id).unwrap_or_default();
-                    let formats = self.export_canonical_formats_for_rows(
-                        &item,
-                        formats_by_item.remove(&item.id).unwrap_or_default(),
-                    )?;
                     let effective_hlc = if item.hlc_clock > entry.max_hlc {
                         item.hlc_clock
                     } else {
                         entry.max_hlc
                     };
-                    let effective_op = if entry.saw_upsert || entry.latest_op == SyncOpKind::Upsert
-                    {
-                        SyncOpKind::Upsert
-                    } else {
-                        SyncOpKind::Metadata
-                    };
-
-                    stamped_events.push((
+                    return Ok(Some((
                         entry.last_seq,
                         SyncBatchEvent {
                             sync_uuid: entry.sync_uuid,
-                            op_kind: effective_op,
+                            op_kind: SyncOpKind::Tombstone,
                             hlc_clock: effective_hlc,
                             created_at_ms: entry.latest_created_at_ms,
-                            clip: Some(SyncClipEnvelope {
-                                kind: item.kind,
-                                content_hash: item.content_hash,
-                                subtype: item.subtype,
-                                detected_lang: item.detected_lang,
-                                preview_text: item.preview_text,
-                                search_text: item.search_text,
-                                pinyin_index: item.pinyin_index,
-                                ocr_text: item.ocr_text,
-                                alias: item.alias,
-                                derived_text: item.derived_text,
-                                group_name: item.group_name,
-                                tags,
-                                is_favorite: item.is_favorite,
-                                pin_order: item.pin_order,
-                                meta_json: sanitize_meta_json_for_sync(&item.meta_json),
-                                created_at: item.created_at,
-                                updated_at: item.updated_at,
-                                formats,
-                            }),
+                            clip: None,
                             group_op: None,
                         },
-                    ));
+                    )));
                 }
+                Ok(None)
+            }
+            Some(item) => {
+                let formats = self.export_canonical_formats_for_rows(&item, raw_formats)?;
+                let effective_hlc = if item.hlc_clock > entry.max_hlc {
+                    item.hlc_clock
+                } else {
+                    entry.max_hlc
+                };
+                let effective_op = if entry.saw_upsert || entry.latest_op == SyncOpKind::Upsert {
+                    SyncOpKind::Upsert
+                } else {
+                    SyncOpKind::Metadata
+                };
+
+                Ok(Some((
+                    entry.last_seq,
+                    SyncBatchEvent {
+                        sync_uuid: entry.sync_uuid,
+                        op_kind: effective_op,
+                        hlc_clock: effective_hlc,
+                        created_at_ms: entry.latest_created_at_ms,
+                        clip: Some(SyncClipEnvelope {
+                            kind: item.kind,
+                            content_hash: item.content_hash,
+                            subtype: item.subtype,
+                            detected_lang: item.detected_lang,
+                            preview_text: item.preview_text,
+                            search_text: item.search_text,
+                            pinyin_index: item.pinyin_index,
+                            ocr_text: item.ocr_text,
+                            alias: item.alias,
+                            derived_text: item.derived_text,
+                            group_name: item.group_name,
+                            tags,
+                            is_favorite: item.is_favorite,
+                            pin_order: item.pin_order,
+                            meta_json: sanitize_meta_json_for_sync(&item.meta_json),
+                            created_at: item.created_at,
+                            updated_at: item.updated_at,
+                            formats,
+                        }),
+                        group_op: None,
+                    },
+                )))
             }
         }
-
-        stamped_events.sort_by(|(seq_a, ev_a), (seq_b, ev_b)| {
-            ev_a.hlc_clock
-                .cmp(&ev_b.hlc_clock)
-                .then_with(|| seq_a.cmp(seq_b))
-        });
-        let events = stamped_events.into_iter().map(|(_, ev)| ev).collect();
-
-        Ok((events, max_seq))
     }
 
     fn export_canonical_formats_for_rows(
