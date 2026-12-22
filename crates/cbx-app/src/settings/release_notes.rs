@@ -43,8 +43,6 @@ impl SettingsView {
         let s = cfg.ui_scale_factor();
         let bold = ui_weight_bold();
         let update_state = self.runtime.update_status();
-        let is_downloading = matches!(update_state, UpdateStatus::Downloading(_));
-        let is_ready = matches!(update_state, UpdateStatus::ReadyToRestart { .. });
         let info_opt = update_state.release_info().cloned();
 
         let (target_ver, date_str, release_url, parsed) = match &info_opt {
@@ -86,7 +84,67 @@ impl SettingsView {
             )
         };
 
-        let header = div()
+        let header = self.render_release_notes_header(&target_ver, header_sub, s, palette, cx);
+        let markdown_body =
+            render_release_notes_markdown_body(parsed, cfg.portable.locale, s, palette);
+        let system_open = Arc::clone(&self.runtime.platform.system);
+        let left_actions = self.render_release_notes_left_actions(bold, s, palette, cx);
+
+        let bottom_bar = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(spx(s, 8.0)))
+            .child(left_actions)
+            .child(card_action_btn(
+                "about-full-notes-github-release-btn",
+                "GitHub Release ↗",
+                28.0,
+                11.0,
+                SettingsTypography::CONTROL_LABEL_PX,
+                palette.bg_subcard,
+                palette.accent_blue_ink,
+                FontWeight::MEDIUM,
+                false,
+                false,
+                s,
+                move |_, _, _| {
+                    let _ = system_open.open_external_url(&release_url);
+                },
+            ))
+            .into_any_element();
+
+        div()
+            .id("settings-release-notes-island")
+            .debug_selector(|| "settings-release-notes-island".to_owned())
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .rounded(px(spx(s, LayoutSpec::RIGHT_SURFACE_RADIUS)))
+            .bg(palette.bg_surface)
+            .py(px(spx(s, 13.0)))
+            .px(px(spx(s, 16.0)))
+            .flex()
+            .flex_col()
+            .gap(px(spx(s, 10.0)))
+            .overflow_hidden()
+            .child(header)
+            .child(markdown_body)
+            .child(bottom_bar)
+            .into_any_element()
+    }
+
+    /// Renders the island header with collapse button, version title/subtitle, and close button.
+    fn render_release_notes_header(
+        &self,
+        target_ver: &str,
+        header_sub: String,
+        s: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        div()
             .w_full()
             .flex()
             .items_center()
@@ -181,44 +239,26 @@ impl SettingsView {
                         }),
                     )),
             )
-            .into_any_element();
+            .into_any_element()
+    }
 
-        let mut body_stack = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(spx(s, 8.0)))
-            .pr(px(spx(s, 2.0)));
-
-        if let Some(quote) = parsed.summary_quote {
-            body_stack = body_stack.child(render_quote_callout_card(&quote, s, palette));
-        }
-
-        for section in parsed.sections {
-            body_stack = body_stack.child(render_full_notes_section_card(
-                section,
-                cfg.portable.locale,
-                s,
-                palette,
-            ));
-        }
-
-        let markdown_body = div()
-            .id("about-full-release-notes-scroll")
-            .debug_selector(|| "about-full-release-notes-scroll".to_owned())
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .child(body_stack)
-            .into_any_element();
-
-        let system_open = Arc::clone(&self.runtime.platform.system);
+    /// Renders the bottom-bar update actions (download/apply/later/ignore) or a back button.
+    fn render_release_notes_left_actions(
+        &self,
+        bold: FontWeight,
+        s: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let update_state = self.runtime.update_status();
+        let is_downloading = matches!(update_state, UpdateStatus::Downloading(_));
+        let is_ready = matches!(update_state, UpdateStatus::ReadyToRestart { .. });
+        let info_opt = update_state.release_info().cloned();
         let rt_apply = Rc::clone(&self.runtime);
         let rt_dl = Rc::clone(&self.runtime);
         let rt_ignore = Rc::clone(&self.runtime);
 
-        let left_actions: AnyElement = if let Some(info) = info_opt {
+        if let Some(info) = info_opt {
             let update_strategy = self.runtime.self_update_strategy();
             let is_external_manual = matches!(
                 update_strategy,
@@ -337,52 +377,41 @@ impl SettingsView {
                     cx.notify();
                 }),
             )
-        };
-
-        let bottom_bar = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(spx(s, 8.0)))
-            .child(left_actions)
-            .child(card_action_btn(
-                "about-full-notes-github-release-btn",
-                "GitHub Release ↗",
-                28.0,
-                11.0,
-                SettingsTypography::CONTROL_LABEL_PX,
-                palette.bg_subcard,
-                palette.accent_blue_ink,
-                FontWeight::MEDIUM,
-                false,
-                false,
-                s,
-                move |_, _, _| {
-                    let _ = system_open.open_external_url(&release_url);
-                },
-            ))
-            .into_any_element();
-
-        div()
-            .id("settings-release-notes-island")
-            .debug_selector(|| "settings-release-notes-island".to_owned())
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .rounded(px(spx(s, LayoutSpec::RIGHT_SURFACE_RADIUS)))
-            .bg(palette.bg_surface)
-            .py(px(spx(s, 13.0)))
-            .px(px(spx(s, 16.0)))
-            .flex()
-            .flex_col()
-            .gap(px(spx(s, 10.0)))
-            .overflow_hidden()
-            .child(header)
-            .child(markdown_body)
-            .child(bottom_bar)
-            .into_any_element()
+        }
     }
+}
+
+/// Renders the scrollable Markdown body with an optional quote callout and section cards.
+fn render_release_notes_markdown_body(
+    parsed: ParsedReleaseNotes,
+    locale: Locale,
+    s: f32,
+    palette: &ThemePalette,
+) -> AnyElement {
+    let mut body_stack = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(spx(s, 8.0)))
+        .pr(px(spx(s, 2.0)));
+
+    if let Some(quote) = parsed.summary_quote {
+        body_stack = body_stack.child(render_quote_callout_card(&quote, s, palette));
+    }
+
+    for section in parsed.sections {
+        body_stack = body_stack.child(render_full_notes_section_card(section, locale, s, palette));
+    }
+
+    div()
+        .id("about-full-release-notes-scroll")
+        .debug_selector(|| "about-full-release-notes-scroll".to_owned())
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scroll()
+        .child(body_stack)
+        .into_any_element()
 }
 
 /// Renders the compact structured Markdown changelog summary inside the About update card.
