@@ -753,8 +753,6 @@ impl SettingsView {
         let s = cfg.ui_scale_factor();
         let nav_width = cfg.scaled_settings_nav_width();
         let has_update_dot = self.runtime.update_status().has_actionable_update();
-        let rt_zh = Rc::clone(&self.runtime);
-        let rt_en = Rc::clone(&self.runtime);
 
         div()
             .id("settings-sidebar")
@@ -764,231 +762,264 @@ impl SettingsView {
             .flex()
             .flex_col()
             .justify_between()
+            .child(self.render_sidebar_top(has_update_dot, s, palette, cx))
+            .child(div().id("settings-nav-drag-spacer").flex_1().w_full())
+            .child(self.render_sidebar_footer(cfg, s, palette, cx))
+            .into_any_element()
+    }
+
+    /// Renders the sidebar top stack containing the brand header and navigation groups.
+    fn render_sidebar_top(
+        &self,
+        has_update_dot: bool,
+        s: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(spx(s, 9.0)))
+            // BrandHeader: Back button (24x24 r=7 bg_recessed) + AppIcon (20x20) + ClipboardX (12.5px Inter Bold)
+            .child(self.render_sidebar_brand(s, palette, cx))
+            // 3 semantic navigation groups (gap=6 between groups, gap=1.5 within group)
+            .child(self.render_sidebar_nav_groups(has_update_dot, s, palette, cx))
+            .into_any_element()
+    }
+
+    /// Renders the sidebar brand header with back button, app icon, and product name.
+    fn render_sidebar_brand(
+        &self,
+        s: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        div()
+            .id("settings-nav-brand-drag")
+            .w_full()
+            .h(px(spx(s, 24.0)))
+            .flex()
+            .items_center()
+            .gap(px(spx(s, 7.0)))
             .child(
                 div()
-                    .w_full()
+                    .id("settings-sidebar-back-btn")
+                    .cursor_pointer()
+                    .size(px(spx(s, 24.0)))
+                    .rounded(px(spx(s, 7.0)))
+                    .bg(palette.bg_recessed)
+                    .hover(|st| st.bg(palette.bg_control_secondary))
                     .flex()
-                    .flex_col()
-                    .gap(px(spx(s, 9.0)))
-                    // BrandHeader: Back button (24x24 r=7 bg_recessed) + AppIcon (20x20) + ClipboardX (12.5px Inter Bold)
-                    .child(
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                        reset_blind_drag_click_guard();
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if !was_blind_drag_consumed() {
+                            this.close_settings(window, cx);
+                        }
+                    }))
+                    .child(kit_icon(
+                        KitIcon::ChevronLeft,
+                        spx(s, 12.0),
+                        palette.text_tertiary,
+                    )),
+            )
+            .child(brand_app_icon(spx(s, 20.0)))
+            .child(
+                div()
+                    .font_family(inter_font_family())
+                    .text_size(px(spx(s, 12.5)))
+                    .line_height(px(spx(s, 15.0)))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(palette.text_primary)
+                    .truncate()
+                    .child("ClipboardX"),
+            )
+            .into_any_element()
+    }
+
+    /// Renders the three semantic navigation groups with active highlight and update dot.
+    fn render_sidebar_nav_groups(
+        &self,
+        has_update_dot: bool,
+        s: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(spx(s, 6.0)))
+            .children(
+                SettingsTab::GROUPS
+                    .iter()
+                    .enumerate()
+                    .map(|(group_idx, group)| {
                         div()
-                            .id("settings-nav-brand-drag")
-                            .w_full()
-                            .h(px(spx(s, 24.0)))
-                            .flex()
-                            .items_center()
-                            .gap(px(spx(s, 7.0)))
-                            .child(
-                                div()
-                                    .id("settings-sidebar-back-btn")
-                                    .cursor_pointer()
-                                    .size(px(spx(s, 24.0)))
-                                    .rounded(px(spx(s, 7.0)))
-                                    .bg(palette.bg_recessed)
-                                    .hover(|st| st.bg(palette.bg_control_secondary))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .flex_shrink_0()
-                                    .on_mouse_down(MouseButton::Left, |_, _, _| {
-                                        reset_blind_drag_click_guard();
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if !was_blind_drag_consumed() {
-                                            this.close_settings(window, cx);
-                                        }
-                                    }))
-                                    .child(kit_icon(
-                                        KitIcon::ChevronLeft,
-                                        spx(s, 12.0),
-                                        palette.text_tertiary,
-                                    )),
-                            )
-                            .child(brand_app_icon(spx(s, 20.0)))
-                            .child(
-                                div()
-                                    .font_family(inter_font_family())
-                                    .text_size(px(spx(s, 12.5)))
-                                    .line_height(px(spx(s, 15.0)))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(palette.text_primary)
-                                    .truncate()
-                                    .child("ClipboardX"),
-                            ),
-                    )
-                    // 3 semantic navigation groups (gap=6 between groups, gap=1.5 within group)
-                    .child(
-                        div()
+                            .id(SharedString::from(format!(
+                                "settings-nav-group-{group_idx}"
+                            )))
                             .w_full()
                             .flex()
                             .flex_col()
-                            .gap(px(spx(s, 6.0)))
-                            .children(SettingsTab::GROUPS.iter().enumerate().map(
-                                |(group_idx, group)| {
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "settings-nav-group-{group_idx}"
-                                        )))
-                                        .w_full()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(spx(s, 1.5)))
-                                        .children(group.iter().copied().map(|tab| {
-                                            let active = self.active_tab == tab;
-                                            let show_dot =
-                                                tab == SettingsTab::AboutUpdates && has_update_dot;
-                                            let icon_color = if active {
-                                                palette.accent_blue
-                                            } else {
-                                                palette.text_tertiary
-                                            };
-                                            let text_color = if active {
-                                                palette.accent_blue
-                                            } else {
-                                                palette.text_secondary
-                                            };
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "settings-nav-{}",
-                                                    tab.i18n_key()
-                                                )))
-                                                .cursor_pointer()
-                                                .w_full()
-                                                .h(px(spx(s, SettingsTypography::NAV_ITEM_HEIGHT)))
-                                                .rounded(px(spx(s, 7.0)))
-                                                .bg(if active {
-                                                    palette.bg_selected
-                                                } else {
-                                                    gpui_kit::transparent_black()
-                                                })
-                                                .hover(|st| {
-                                                    if active {
-                                                        st
+                            .gap(px(spx(s, 1.5)))
+                            .children(group.iter().copied().map(|tab| {
+                                let active = self.active_tab == tab;
+                                let show_dot = tab == SettingsTab::AboutUpdates && has_update_dot;
+                                let icon_color = if active {
+                                    palette.accent_blue
+                                } else {
+                                    palette.text_tertiary
+                                };
+                                let text_color = if active {
+                                    palette.accent_blue
+                                } else {
+                                    palette.text_secondary
+                                };
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "settings-nav-{}",
+                                        tab.i18n_key()
+                                    )))
+                                    .cursor_pointer()
+                                    .w_full()
+                                    .h(px(spx(s, SettingsTypography::NAV_ITEM_HEIGHT)))
+                                    .rounded(px(spx(s, 7.0)))
+                                    .bg(if active {
+                                        palette.bg_selected
+                                    } else {
+                                        gpui_kit::transparent_black()
+                                    })
+                                    .hover(|st| if active { st } else { st.bg(palette.bg_hover) })
+                                    .pl(px(spx(s, 9.0)))
+                                    .pr(px(spx(s, 8.0)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(spx(s, 7.0)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                        reset_blind_drag_click_guard();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !was_blind_drag_consumed()
+                                            && (this.active_tab != tab
+                                                || this.release_notes_expanded)
+                                        {
+                                            this.select_tab(tab, cx);
+                                        }
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(spx(s, 7.5)))
+                                            .child(render_nav_tab_icon(
+                                                tab,
+                                                spx(s, 13.0),
+                                                icon_color,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(px(spx(
+                                                        s,
+                                                        SettingsTypography::NAV_ITEM_PX,
+                                                    )))
+                                                    .line_height(px(spx(
+                                                        s,
+                                                        SettingsTypography::NAV_ITEM_LH,
+                                                    )))
+                                                    .font_weight(if active {
+                                                        FontWeight::SEMIBOLD
                                                     } else {
-                                                        st.bg(palette.bg_hover)
-                                                    }
-                                                })
-                                                .pl(px(spx(s, 9.0)))
-                                                .pr(px(spx(s, 8.0)))
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(px(spx(s, 7.0)))
-                                                .on_mouse_down(MouseButton::Left, |_, _, _| {
-                                                    reset_blind_drag_click_guard();
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if !was_blind_drag_consumed()
-                                                        && (this.active_tab != tab
-                                                            || this.release_notes_expanded)
-                                                    {
-                                                        this.select_tab(tab, cx);
-                                                    }
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(spx(s, 7.5)))
-                                                        .child(render_nav_tab_icon(
-                                                            tab,
-                                                            spx(s, 13.0),
-                                                            icon_color,
-                                                        ))
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(spx(
-                                                                    s,
-                                                                    SettingsTypography::NAV_ITEM_PX,
-                                                                )))
-                                                                .line_height(px(spx(
-                                                                    s,
-                                                                    SettingsTypography::NAV_ITEM_LH,
-                                                                )))
-                                                                .font_weight(if active {
-                                                                    FontWeight::SEMIBOLD
-                                                                } else {
-                                                                    FontWeight::MEDIUM
-                                                                })
-                                                                .text_color(text_color)
-                                                                .truncate()
-                                                                .child(
-                                                                    crate::t!(tab.i18n_key())
-                                                                        .into_owned(),
-                                                                ),
-                                                        ),
-                                                )
-                                                .when(show_dot, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .size(px(spx(s, 5.5)))
-                                                            .rounded(px(999.0))
-                                                            .bg(palette.accent_green)
-                                                            .flex_shrink_0(),
-                                                    )
-                                                })
-                                        }))
-                                },
-                            )),
-                    ),
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(text_color)
+                                                    .truncate()
+                                                    .child(crate::t!(tab.i18n_key()).into_owned()),
+                                            ),
+                                    )
+                                    .when(show_dot, |el| {
+                                        el.child(
+                                            div()
+                                                .size(px(spx(s, 5.5)))
+                                                .rounded(px(999.0))
+                                                .bg(palette.accent_green)
+                                                .flex_shrink_0(),
+                                        )
+                                    })
+                            }))
+                    }),
             )
-            .child(div().id("settings-nav-drag-spacer").flex_1().w_full())
-            // SidebarFooter: bilingual segmented track (168x23 r=7) + version auto-save hint
+            .into_any_element()
+    }
+
+    /// Renders the bilingual locale segmented control and auto-save version hint.
+    fn render_sidebar_footer(
+        &self,
+        cfg: &AppConfig,
+        s: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let rt_zh = Rc::clone(&self.runtime);
+        let rt_en = Rc::clone(&self.runtime);
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(spx(s, 5.5)))
             .child(
                 div()
                     .w_full()
+                    .h(px(spx(s, 23.0)))
+                    .rounded(px(spx(s, 7.0)))
+                    .bg(palette.bg_surface)
+                    .p(px(spx(s, 2.0)))
                     .flex()
-                    .flex_col()
-                    .gap(px(spx(s, 5.5)))
+                    .items_center()
+                    .gap(px(spx(s, 2.0)))
+                    .child(sidebar_locale_seg(
+                        "lang-zh",
+                        "中文",
+                        cfg.portable.locale == Locale::ZhCn,
+                        s,
+                        palette,
+                        cx.listener(move |this, _, win, cx| {
+                            rt_zh.update_config(|c| c.portable.locale = Locale::ZhCn);
+                            this.refresh_locale_placeholders(win, cx);
+                        }),
+                    ))
+                    .child(sidebar_locale_seg(
+                        "lang-en",
+                        "EN",
+                        cfg.portable.locale == Locale::EnUs,
+                        s,
+                        palette,
+                        cx.listener(move |this, _, win, cx| {
+                            rt_en.update_config(|c| c.portable.locale = Locale::EnUs);
+                            this.refresh_locale_placeholders(win, cx);
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(spx(s, SettingsTypography::HINT_PX)))
+                    .line_height(px(spx(s, SettingsTypography::HINT_LH)))
+                    .text_color(palette.text_tertiary)
+                    .truncate()
                     .child(
-                        div()
-                            .w_full()
-                            .h(px(spx(s, 23.0)))
-                            .rounded(px(spx(s, 7.0)))
-                            .bg(palette.bg_surface)
-                            .p(px(spx(s, 2.0)))
-                            .flex()
-                            .items_center()
-                            .gap(px(spx(s, 2.0)))
-                            .child(sidebar_locale_seg(
-                                "lang-zh",
-                                "中文",
-                                cfg.portable.locale == Locale::ZhCn,
-                                s,
-                                palette,
-                                cx.listener(move |this, _, win, cx| {
-                                    rt_zh.update_config(|c| c.portable.locale = Locale::ZhCn);
-                                    this.refresh_locale_placeholders(win, cx);
-                                }),
-                            ))
-                            .child(sidebar_locale_seg(
-                                "lang-en",
-                                "EN",
-                                cfg.portable.locale == Locale::EnUs,
-                                s,
-                                palette,
-                                cx.listener(move |this, _, win, cx| {
-                                    rt_en.update_config(|c| c.portable.locale = Locale::EnUs);
-                                    this.refresh_locale_placeholders(win, cx);
-                                }),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(spx(s, SettingsTypography::HINT_PX)))
-                            .line_height(px(spx(s, SettingsTypography::HINT_LH)))
-                            .text_color(palette.text_tertiary)
-                            .truncate()
-                            .child(
-                                crate::t!(
-                                    "settings.nav.auto_saved_hint",
-                                    version = env!("CARGO_PKG_VERSION")
-                                )
-                                .into_owned(),
-                            ),
+                        crate::t!(
+                            "settings.nav.auto_saved_hint",
+                            version = env!("CARGO_PKG_VERSION")
+                        )
+                        .into_owned(),
                     ),
             )
             .into_any_element()
