@@ -46,6 +46,9 @@ pub(crate) struct BuiltClipRecord {
     pub(crate) exact_plain_for_merge: Option<String>,
 }
 
+/// Built clip record plus plain-text hashes used for progressive same-plain merges.
+type BuiltClipParts = (NewClipRecord, Option<String>, Option<String>);
+
 /// Stages a single canonical MIME representation either inline (`<= 64 KiB`) or in CAS blobs.
 pub(crate) fn stage_canonical_bytes(
     blobs: &dyn BlobStorePort,
@@ -195,50 +198,21 @@ pub(crate) fn build_clip_record(
 
     let (mut record, plain_sha256, exact_plain_for_merge) = match payload {
         ClipboardPayload::Text { plain } => {
-            if plain.trim().is_empty() {
-                return Ok(None);
-            }
-            let byte_size = plain.len() as u64;
-            if max_item_bytes.is_some_and(|cap| byte_size > cap) {
-                return Ok(None);
-            }
-
-            let hash = sha256_hex(plain.as_bytes());
-            let inspected = run_isolated_parser("ingest_text_inspector", || inspect_text(&plain))?;
-            let preview = truncate_preview(&plain);
-            let indexed_text = truncate_utf8_bytes(&plain, SEARCH_TEXT_INDEX_LIMIT_BYTES);
-            let pinyin_idx = build_pinyin_index(indexed_text);
-            let canonical_fmt =
-                stage_canonical_bytes(blobs, CANONICAL_MIME_TEXT_PLAIN, plain.as_bytes())?;
-
-            let mut formats = vec![canonical_fmt];
-            formats.extend(stage_native_formats(blobs, native_formats)?);
-
-            let mut meta = Map::new();
-            meta.insert("chars".to_owned(), json!(plain.chars().count()));
-            meta.insert("lines".to_owned(), json!(plain.lines().count().max(1)));
-            meta.insert("color_hex".to_owned(), json!(inspected.color_hex));
-            attach_semantic_meta(&mut meta, &inspected.insights);
-            let mask_title = mask_sensitive_title && inspected.insights.sensitive.is_some();
-            attach_source_window_title_meta(&mut meta, source_window_title, src_app, mask_title);
-
-            let rec = NewClipRecord {
-                content_hash: hash.clone(),
-                kind: ClipKind::Text,
-                subtype: inspected.subtype,
-                detected_lang: inspected.detected_lang,
-                preview_text: preview,
-                search_text: indexed_text.to_owned(),
-                pinyin_index: pinyin_idx,
-                thumb_ref: None,
-                meta_json: Value::Object(meta).to_string(),
+            let Some(built) = build_text_clip_record(
+                blobs,
+                plain,
+                native_formats,
                 source_app_name,
                 source_app_id,
-                byte_size,
+                source_window_title,
                 timestamp_ms,
-                formats,
+                max_item_bytes,
+                mask_sensitive_title,
+            )?
+            else {
+                return Ok(None);
             };
-            (rec, Some(hash), Some(plain))
+            built
         }
         ClipboardPayload::RichText { plain, html, rtf } => {
             let plain = if plain.trim().is_empty() {
@@ -330,106 +304,38 @@ pub(crate) fn build_clip_record(
             width,
             height,
         } => {
-            let raw_size = png_bytes.len() as u64;
-            if raw_size == 0 || max_item_bytes.is_some_and(|cap| raw_size > cap) {
-                return Ok(None);
-            }
-            let hash = sha256_hex(&png_bytes);
-            let (blob_ref, stored_size, format_tag, thumb_ref) = if optimize_images {
-                run_isolated_parser("ingest_image_optimize_and_thumb", || {
-                    blobs.put_optimized_image_with_thumbnail(&png_bytes)
-                })??
-            } else {
-                let href = blobs.put_bytes(&png_bytes)?;
-                let thumb = run_isolated_parser("import_image_thumbnail", || {
-                    blobs.put_image_thumbnail(&png_bytes)
-                })
-                .ok()
-                .and_then(Result::ok);
-                (href, raw_size, "PNG", thumb)
-            };
-
-            let mut formats = vec![NewFormatRecord::canonical_blob(
-                CANONICAL_MIME_IMAGE_PNG,
-                blob_ref,
-                stored_size,
-            )];
-            formats.extend(stage_native_formats(blobs, native_formats)?);
-
-            let preview = format!("截图 {width}×{height} · {}", format_bytes(stored_size));
-            let mut meta = Map::new();
-            meta.insert("width".to_owned(), json!(width));
-            meta.insert("height".to_owned(), json!(height));
-            meta.insert("format".to_owned(), json!(format_tag));
-            meta.insert("original_bytes".to_owned(), json!(raw_size));
-            attach_source_window_title_meta(&mut meta, source_window_title, src_app, false);
-
-            let rec = NewClipRecord {
-                content_hash: hash,
-                kind: ClipKind::Image,
-                subtype: SmartSubtype::Plain,
-                detected_lang: None,
-                preview_text: preview,
-                search_text: format!("image {width}x{height}"),
-                pinyin_index: String::new(),
-                thumb_ref,
-                meta_json: Value::Object(meta).to_string(),
+            let Some(built) = build_image_clip_record(
+                blobs,
+                png_bytes,
+                width,
+                height,
+                native_formats,
                 source_app_name,
                 source_app_id,
-                byte_size: stored_size,
+                source_window_title,
                 timestamp_ms,
-                formats,
+                max_item_bytes,
+                optimize_images,
+            )?
+            else {
+                return Ok(None);
             };
-            (rec, None, None)
+            built
         }
         ClipboardPayload::Files { paths } => {
-            if paths.is_empty() {
-                return Ok(None);
-            }
-            let joined = paths.join("\n");
-            let serialized = serde_json::to_string(&paths)
-                .map_err(|err| ClipboardXError::validation(err.to_string()))?;
-            let hash = sha256_hex(serialized.as_bytes());
-            let first_name = Path::new(&paths[0])
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&paths[0]);
-            let preview = if paths.len() == 1 {
-                first_name.to_owned()
-            } else {
-                format!("{} 个文件 · {first_name}", paths.len())
-            };
-            let indexed_text = truncate_utf8_bytes(&joined, SEARCH_TEXT_INDEX_LIMIT_BYTES);
-            let pinyin_idx = build_pinyin_index(indexed_text);
-            let mut meta = Map::new();
-            meta.insert("file_count".to_owned(), json!(paths.len()));
-            meta.insert("paths".to_owned(), json!(paths));
-            attach_source_window_title_meta(&mut meta, source_window_title, src_app, false);
-
-            let mut formats = vec![stage_canonical_bytes(
+            let Some(built) = build_files_record(
                 blobs,
-                CANONICAL_MIME_URI_LIST,
-                joined.as_bytes(),
-            )?];
-            formats.extend(stage_native_formats(blobs, native_formats)?);
-
-            let rec = NewClipRecord {
-                content_hash: hash,
-                kind: ClipKind::Files,
-                subtype: SmartSubtype::Plain,
-                detected_lang: None,
-                preview_text: preview,
-                search_text: indexed_text.to_owned(),
-                pinyin_index: pinyin_idx,
-                thumb_ref: None,
-                meta_json: Value::Object(meta).to_string(),
+                paths,
+                native_formats,
                 source_app_name,
                 source_app_id,
-                byte_size: 0,
+                source_window_title,
                 timestamp_ms,
-                formats,
+            )?
+            else {
+                return Ok(None);
             };
-            (rec, None, None)
+            built
         }
     };
 
@@ -441,6 +347,196 @@ pub(crate) fn build_clip_record(
     }))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stages the image payload builder inputs for one clipboard ingestion"
+)]
+fn build_image_clip_record(
+    blobs: &dyn BlobStorePort,
+    png_bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    native_formats: Vec<CapturedNativeFormat>,
+    source_app_name: Option<String>,
+    source_app_id: Option<String>,
+    source_window_title: Option<&str>,
+    timestamp_ms: i64,
+    max_item_bytes: Option<u64>,
+    optimize_images: bool,
+) -> Result<Option<BuiltClipParts>, ClipboardXError> {
+    let src_app = source_app_name.as_deref();
+    let raw_size = png_bytes.len() as u64;
+    if raw_size == 0 || max_item_bytes.is_some_and(|cap| raw_size > cap) {
+        return Ok(None);
+    }
+    let hash = sha256_hex(&png_bytes);
+    let (blob_ref, stored_size, format_tag, thumb_ref) = if optimize_images {
+        run_isolated_parser("ingest_image_optimize_and_thumb", || {
+            blobs.put_optimized_image_with_thumbnail(&png_bytes)
+        })??
+    } else {
+        let href = blobs.put_bytes(&png_bytes)?;
+        let thumb = run_isolated_parser("import_image_thumbnail", || {
+            blobs.put_image_thumbnail(&png_bytes)
+        })
+        .ok()
+        .and_then(Result::ok);
+        (href, raw_size, "PNG", thumb)
+    };
+
+    let mut formats = vec![NewFormatRecord::canonical_blob(
+        CANONICAL_MIME_IMAGE_PNG,
+        blob_ref,
+        stored_size,
+    )];
+    formats.extend(stage_native_formats(blobs, native_formats)?);
+
+    let preview = format!("截图 {width}×{height} · {}", format_bytes(stored_size));
+    let mut meta = Map::new();
+    meta.insert("width".to_owned(), json!(width));
+    meta.insert("height".to_owned(), json!(height));
+    meta.insert("format".to_owned(), json!(format_tag));
+    meta.insert("original_bytes".to_owned(), json!(raw_size));
+    attach_source_window_title_meta(&mut meta, source_window_title, src_app, false);
+
+    let rec = NewClipRecord {
+        content_hash: hash,
+        kind: ClipKind::Image,
+        subtype: SmartSubtype::Plain,
+        detected_lang: None,
+        preview_text: preview,
+        search_text: format!("image {width}x{height}"),
+        pinyin_index: String::new(),
+        thumb_ref,
+        meta_json: Value::Object(meta).to_string(),
+        source_app_name,
+        source_app_id,
+        byte_size: stored_size,
+        timestamp_ms,
+        formats,
+    };
+    Ok(Some((rec, None, None)))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stages the text payload builder inputs for one clipboard ingestion"
+)]
+fn build_text_clip_record(
+    blobs: &dyn BlobStorePort,
+    plain: String,
+    native_formats: Vec<CapturedNativeFormat>,
+    source_app_name: Option<String>,
+    source_app_id: Option<String>,
+    source_window_title: Option<&str>,
+    timestamp_ms: i64,
+    max_item_bytes: Option<u64>,
+    mask_sensitive_title: bool,
+) -> Result<Option<BuiltClipParts>, ClipboardXError> {
+    let src_app = source_app_name.as_deref();
+    if plain.trim().is_empty() {
+        return Ok(None);
+    }
+    let byte_size = plain.len() as u64;
+    if max_item_bytes.is_some_and(|cap| byte_size > cap) {
+        return Ok(None);
+    }
+
+    let hash = sha256_hex(plain.as_bytes());
+    let inspected = run_isolated_parser("ingest_text_inspector", || inspect_text(&plain))?;
+    let preview = truncate_preview(&plain);
+    let indexed_text = truncate_utf8_bytes(&plain, SEARCH_TEXT_INDEX_LIMIT_BYTES);
+    let pinyin_idx = build_pinyin_index(indexed_text);
+    let canonical_fmt = stage_canonical_bytes(blobs, CANONICAL_MIME_TEXT_PLAIN, plain.as_bytes())?;
+
+    let mut formats = vec![canonical_fmt];
+    formats.extend(stage_native_formats(blobs, native_formats)?);
+
+    let mut meta = Map::new();
+    meta.insert("chars".to_owned(), json!(plain.chars().count()));
+    meta.insert("lines".to_owned(), json!(plain.lines().count().max(1)));
+    meta.insert("color_hex".to_owned(), json!(inspected.color_hex));
+    attach_semantic_meta(&mut meta, &inspected.insights);
+    let mask_title = mask_sensitive_title && inspected.insights.sensitive.is_some();
+    attach_source_window_title_meta(&mut meta, source_window_title, src_app, mask_title);
+
+    let rec = NewClipRecord {
+        content_hash: hash.clone(),
+        kind: ClipKind::Text,
+        subtype: inspected.subtype,
+        detected_lang: inspected.detected_lang,
+        preview_text: preview,
+        search_text: indexed_text.to_owned(),
+        pinyin_index: pinyin_idx,
+        thumb_ref: None,
+        meta_json: Value::Object(meta).to_string(),
+        source_app_name,
+        source_app_id,
+        byte_size,
+        timestamp_ms,
+        formats,
+    };
+    Ok(Some((rec, Some(hash), Some(plain))))
+}
+
+fn build_files_record(
+    blobs: &dyn BlobStorePort,
+    paths: Vec<String>,
+    native_formats: Vec<CapturedNativeFormat>,
+    source_app_name: Option<String>,
+    source_app_id: Option<String>,
+    source_window_title: Option<&str>,
+    timestamp_ms: i64,
+) -> Result<Option<BuiltClipParts>, ClipboardXError> {
+    let src_app = source_app_name.as_deref();
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let joined = paths.join("\n");
+    let serialized = serde_json::to_string(&paths)
+        .map_err(|err| ClipboardXError::validation(err.to_string()))?;
+    let hash = sha256_hex(serialized.as_bytes());
+    let first_name = Path::new(&paths[0])
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&paths[0]);
+    let preview = if paths.len() == 1 {
+        first_name.to_owned()
+    } else {
+        format!("{} 个文件 · {first_name}", paths.len())
+    };
+    let indexed_text = truncate_utf8_bytes(&joined, SEARCH_TEXT_INDEX_LIMIT_BYTES);
+    let pinyin_idx = build_pinyin_index(indexed_text);
+    let mut meta = Map::new();
+    meta.insert("file_count".to_owned(), json!(paths.len()));
+    meta.insert("paths".to_owned(), json!(paths));
+    attach_source_window_title_meta(&mut meta, source_window_title, src_app, false);
+
+    let mut formats = vec![stage_canonical_bytes(
+        blobs,
+        CANONICAL_MIME_URI_LIST,
+        joined.as_bytes(),
+    )?];
+    formats.extend(stage_native_formats(blobs, native_formats)?);
+
+    let rec = NewClipRecord {
+        content_hash: hash,
+        kind: ClipKind::Files,
+        subtype: SmartSubtype::Plain,
+        detected_lang: None,
+        preview_text: preview,
+        search_text: indexed_text.to_owned(),
+        pinyin_index: pinyin_idx,
+        thumb_ref: None,
+        meta_json: Value::Object(meta).to_string(),
+        source_app_name,
+        source_app_id,
+        byte_size: 0,
+        timestamp_ms,
+        formats,
+    };
+    Ok(Some((rec, None, None)))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
