@@ -21,6 +21,7 @@ use crate::history::preview::{
 use crate::i18n::current_locale;
 use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
 use crate::shell::hover_preview::HoverPreviewPopupView;
+use crate::shell::hover_preview::PreparedPreview;
 use crate::shell::hover_preview::view::HoverPreviewRenderParams;
 use crate::t;
 
@@ -43,243 +44,8 @@ impl HoverPreviewPopupView {
         let ui_s = self.effective_ui_scale();
 
         match item.summary.subtype {
-            SmartSubtype::Color => {
-                let hex_str = &prep.color_hex;
-                let swatch_bg = parse_hex_str_hsla(hex_str).unwrap_or(palette.accent_blue);
-                let swatch_fg = contrasting_fg_for_hex(hex_str);
-                let info = prep
-                    .color_formats
-                    .clone()
-                    .unwrap_or_else(|| compute_color_formats(hex_str));
-                let use_white = info.vs_white >= info.vs_black;
-                let best_ratio = info.vs_white.max(info.vs_black);
-                let grade = if best_ratio >= 7.0 {
-                    "AAA"
-                } else if best_ratio >= 4.5 {
-                    "AA+"
-                } else if best_ratio >= 3.0 {
-                    "AA"
-                } else {
-                    "LOW"
-                };
-                let fg_prefix = if is_zh {
-                    if use_white { "白字" } else { "黑字" }
-                } else if use_white {
-                    "White"
-                } else {
-                    "Dark"
-                };
-                let wcag_label = format!("{fg_prefix} {best_ratio:.2}:1 {grade}");
+            SmartSubtype::Color => self.render_color_subtype_body(prep, copied_key, palette, cx),
 
-                let cells = [
-                    (
-                        "RGB",
-                        compact_color_value(&info.rgb, "rgb("),
-                        info.rgb.clone(),
-                    ),
-                    ("HSL", compact_color_value(&info.hsl, "hsl("), info.hsl),
-                    (
-                        "OKLCH",
-                        compact_color_value(&info.oklch, "oklch("),
-                        info.oklch,
-                    ),
-                ];
-                let mut grid = div().w_full().flex().items_center().gap(px(spx(ui_s, 6.0)));
-                for (idx, (label, short_val, copy_val)) in cells.into_iter().enumerate() {
-                    let key_id = SharedString::from(format!("hov-clr-{idx}"));
-                    let key_click = key_id.clone();
-                    let is_copied = copied_key == Some(key_id.as_ref());
-                    grid = grid.child(
-                        div()
-                            .id(key_id)
-                            .cursor_pointer()
-                            .flex_1()
-                            .min_w_0()
-                            .rounded(px(spx(ui_s, 8.0)))
-                            .bg(if is_copied {
-                                palette.accent_green_soft
-                            } else {
-                                palette.bg_control_secondary
-                            })
-                            .hover(|s| if is_copied { s } else { s.bg(palette.bg_hover) })
-                            .px(px(spx(ui_s, 8.0)))
-                            .py(px(spx(ui_s, 6.0)))
-                            .flex()
-                            .flex_col()
-                            .gap(px(spx(ui_s, 2.0)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.copy_text_with_feedback(
-                                    key_click.clone(),
-                                    copy_val.clone(),
-                                    cx,
-                                );
-                            }))
-                            .child(
-                                div()
-                                    .font_family(inter_font_family())
-                                    .text_size(px(spx(ui_s, 8.5)))
-                                    .line_height(px(spx(ui_s, 11.0)))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if is_copied {
-                                        palette.accent_green
-                                    } else {
-                                        palette.text_muted
-                                    })
-                                    .child(if is_copied {
-                                        format!("{label} ✓")
-                                    } else {
-                                        label.to_owned()
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .font_family(mono_font_family())
-                                    .text_size(px(spx(ui_s, 9.5)))
-                                    .line_height(px(spx(ui_s, 13.0)))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text_primary)
-                                    .truncate()
-                                    .child(short_val),
-                            ),
-                    );
-                }
-
-                let hex_copy = info.hex.clone();
-                let rgb_copy = info.rgb;
-                let hex_copied = copied_key == Some("hov-clr-btn-hex");
-                let rgb_copied = copied_key == Some("hov-clr-btn-rgb");
-
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .justify_between()
-                    .gap(px(spx(ui_s, 8.0)))
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(spx(ui_s, 42.0)))
-                            .flex_shrink_0()
-                            .rounded(px(spx(ui_s, 10.0)))
-                            .bg(swatch_bg)
-                            .px(px(spx(ui_s, 12.0)))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .font_family(mono_font_family())
-                                    .text_size(px(spx(ui_s, 17.0)))
-                                    .line_height(px(spx(ui_s, 22.0)))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(swatch_fg)
-                                    .child(info.hex),
-                            )
-                            .child(
-                                div()
-                                    .px(px(spx(ui_s, 7.0)))
-                                    .py(px(spx(ui_s, 2.5)))
-                                    .rounded(px(spx(ui_s, 5.0)))
-                                    .bg(hsla(swatch_fg.h, swatch_fg.s, swatch_fg.l, 0.18))
-                                    .text_size(px(spx(ui_s, 9.0)))
-                                    .line_height(px(spx(ui_s, 13.0)))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(swatch_fg)
-                                    .child(wcag_label),
-                            ),
-                    )
-                    .child(grid)
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .gap(px(spx(ui_s, 6.0)))
-                            .child(
-                                div()
-                                    .id("hov-clr-btn-hex")
-                                    .cursor_pointer()
-                                    .h(px(spx(ui_s, 26.0)))
-                                    .px(px(spx(ui_s, 10.0)))
-                                    .rounded(px(spx(ui_s, 8.0)))
-                                    .bg(if hex_copied {
-                                        palette.accent_green
-                                    } else {
-                                        palette.accent_blue
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(spx(ui_s, 10.0)))
-                                    .line_height(px(spx(ui_s, 14.0)))
-                                    .font_weight(ui_weight_bold())
-                                    .text_color(palette.accent_on_primary)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.copy_text_with_feedback(
-                                            "hov-clr-btn-hex",
-                                            hex_copy.clone(),
-                                            cx,
-                                        );
-                                    }))
-                                    .child(if hex_copied {
-                                        format!("{} ✓", t!("preview.copied"))
-                                    } else if is_zh {
-                                        "复制 HEX".to_owned()
-                                    } else {
-                                        "Copy HEX".to_owned()
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("hov-clr-btn-rgb")
-                                    .cursor_pointer()
-                                    .h(px(spx(ui_s, 26.0)))
-                                    .px(px(spx(ui_s, 9.0)))
-                                    .rounded(px(spx(ui_s, 8.0)))
-                                    .bg(if rgb_copied {
-                                        palette.accent_green_soft
-                                    } else {
-                                        palette.bg_control_secondary
-                                    })
-                                    .hover(|s| {
-                                        if rgb_copied {
-                                            s
-                                        } else {
-                                            s.bg(palette.bg_hover)
-                                        }
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(spx(ui_s, 10.0)))
-                                    .line_height(px(spx(ui_s, 14.0)))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if rgb_copied {
-                                        palette.accent_green
-                                    } else {
-                                        palette.text_secondary
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.copy_text_with_feedback(
-                                            "hov-clr-btn-rgb",
-                                            rgb_copy.clone(),
-                                            cx,
-                                        );
-                                    }))
-                                    .child(if rgb_copied {
-                                        format!("{} ✓", t!("preview.copied"))
-                                    } else if is_zh {
-                                        "复制 RGB".to_owned()
-                                    } else {
-                                        "Copy RGB".to_owned()
-                                    }),
-                            ),
-                    )
-                    .into_any_element()
-            }
             SmartSubtype::Url => {
                 let raw_url = item.full_text.trim();
                 let parsed = prep
@@ -659,6 +425,266 @@ impl HoverPreviewPopupView {
                     .into_any_element()
             }
         }
+    }
+
+    fn render_color_subtype_body(
+        &self,
+        prep: &PreparedPreview,
+        copied_key: Option<&str>,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let is_zh = current_locale().to_ascii_lowercase().starts_with("zh");
+        let ui_s = self.effective_ui_scale();
+
+        let hex_str = &prep.color_hex;
+        let swatch_bg = parse_hex_str_hsla(hex_str).unwrap_or(palette.accent_blue);
+        let swatch_fg = contrasting_fg_for_hex(hex_str);
+        let info = prep
+            .color_formats
+            .clone()
+            .unwrap_or_else(|| compute_color_formats(hex_str));
+        let use_white = info.vs_white >= info.vs_black;
+        let best_ratio = info.vs_white.max(info.vs_black);
+        let grade = if best_ratio >= 7.0 {
+            "AAA"
+        } else if best_ratio >= 4.5 {
+            "AA+"
+        } else if best_ratio >= 3.0 {
+            "AA"
+        } else {
+            "LOW"
+        };
+        let fg_prefix = if is_zh {
+            if use_white { "白字" } else { "黑字" }
+        } else if use_white {
+            "White"
+        } else {
+            "Dark"
+        };
+        let wcag_label = format!("{fg_prefix} {best_ratio:.2}:1 {grade}");
+
+        let grid = self.render_color_subtype_grid(prep, copied_key, palette, cx, ui_s);
+
+        let hex_copy = info.hex.clone();
+        let rgb_copy = info.rgb;
+        let hex_copied = copied_key == Some("hov-clr-btn-hex");
+        let rgb_copied = copied_key == Some("hov-clr-btn-rgb");
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .gap(px(spx(ui_s, 8.0)))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(spx(ui_s, 42.0)))
+                    .flex_shrink_0()
+                    .rounded(px(spx(ui_s, 10.0)))
+                    .bg(swatch_bg)
+                    .px(px(spx(ui_s, 12.0)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_family(mono_font_family())
+                            .text_size(px(spx(ui_s, 17.0)))
+                            .line_height(px(spx(ui_s, 22.0)))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(swatch_fg)
+                            .child(info.hex),
+                    )
+                    .child(
+                        div()
+                            .px(px(spx(ui_s, 7.0)))
+                            .py(px(spx(ui_s, 2.5)))
+                            .rounded(px(spx(ui_s, 5.0)))
+                            .bg(hsla(swatch_fg.h, swatch_fg.s, swatch_fg.l, 0.18))
+                            .text_size(px(spx(ui_s, 9.0)))
+                            .line_height(px(spx(ui_s, 13.0)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(swatch_fg)
+                            .child(wcag_label),
+                    ),
+            )
+            .child(grid)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(spx(ui_s, 6.0)))
+                    .child(
+                        div()
+                            .id("hov-clr-btn-hex")
+                            .cursor_pointer()
+                            .h(px(spx(ui_s, 26.0)))
+                            .px(px(spx(ui_s, 10.0)))
+                            .rounded(px(spx(ui_s, 8.0)))
+                            .bg(if hex_copied {
+                                palette.accent_green
+                            } else {
+                                palette.accent_blue
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(spx(ui_s, 10.0)))
+                            .line_height(px(spx(ui_s, 14.0)))
+                            .font_weight(ui_weight_bold())
+                            .text_color(palette.accent_on_primary)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.copy_text_with_feedback(
+                                    "hov-clr-btn-hex",
+                                    hex_copy.clone(),
+                                    cx,
+                                );
+                            }))
+                            .child(if hex_copied {
+                                format!("{} ✓", t!("preview.copied"))
+                            } else if is_zh {
+                                "复制 HEX".to_owned()
+                            } else {
+                                "Copy HEX".to_owned()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("hov-clr-btn-rgb")
+                            .cursor_pointer()
+                            .h(px(spx(ui_s, 26.0)))
+                            .px(px(spx(ui_s, 9.0)))
+                            .rounded(px(spx(ui_s, 8.0)))
+                            .bg(if rgb_copied {
+                                palette.accent_green_soft
+                            } else {
+                                palette.bg_control_secondary
+                            })
+                            .hover(|s| {
+                                if rgb_copied {
+                                    s
+                                } else {
+                                    s.bg(palette.bg_hover)
+                                }
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(spx(ui_s, 10.0)))
+                            .line_height(px(spx(ui_s, 14.0)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if rgb_copied {
+                                palette.accent_green
+                            } else {
+                                palette.text_secondary
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.copy_text_with_feedback(
+                                    "hov-clr-btn-rgb",
+                                    rgb_copy.clone(),
+                                    cx,
+                                );
+                            }))
+                            .child(if rgb_copied {
+                                format!("{} ✓", t!("preview.copied"))
+                            } else if is_zh {
+                                "复制 RGB".to_owned()
+                            } else {
+                                "Copy RGB".to_owned()
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_color_subtype_grid(
+        &self,
+        prep: &PreparedPreview,
+        copied_key: Option<&str>,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+        ui_s: f32,
+    ) -> AnyElement {
+        let hex_str = &prep.color_hex;
+        let info = prep
+            .color_formats
+            .clone()
+            .unwrap_or_else(|| compute_color_formats(hex_str));
+        let cells = [
+            (
+                "RGB",
+                compact_color_value(&info.rgb, "rgb("),
+                info.rgb.clone(),
+            ),
+            ("HSL", compact_color_value(&info.hsl, "hsl("), info.hsl),
+            (
+                "OKLCH",
+                compact_color_value(&info.oklch, "oklch("),
+                info.oklch,
+            ),
+        ];
+        let mut grid = div().w_full().flex().items_center().gap(px(spx(ui_s, 6.0)));
+        for (idx, (label, short_val, copy_val)) in cells.into_iter().enumerate() {
+            let key_id = SharedString::from(format!("hov-clr-{idx}"));
+            let key_click = key_id.clone();
+            let is_copied = copied_key == Some(key_id.as_ref());
+            grid = grid.child(
+                div()
+                    .id(key_id)
+                    .cursor_pointer()
+                    .flex_1()
+                    .min_w_0()
+                    .rounded(px(spx(ui_s, 8.0)))
+                    .bg(if is_copied {
+                        palette.accent_green_soft
+                    } else {
+                        palette.bg_control_secondary
+                    })
+                    .hover(|s| if is_copied { s } else { s.bg(palette.bg_hover) })
+                    .px(px(spx(ui_s, 8.0)))
+                    .py(px(spx(ui_s, 6.0)))
+                    .flex()
+                    .flex_col()
+                    .gap(px(spx(ui_s, 2.0)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.copy_text_with_feedback(key_click.clone(), copy_val.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .font_family(inter_font_family())
+                            .text_size(px(spx(ui_s, 8.5)))
+                            .line_height(px(spx(ui_s, 11.0)))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if is_copied {
+                                palette.accent_green
+                            } else {
+                                palette.text_muted
+                            })
+                            .child(if is_copied {
+                                format!("{label} ✓")
+                            } else {
+                                label.to_owned()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono_font_family())
+                            .text_size(px(spx(ui_s, 9.5)))
+                            .line_height(px(spx(ui_s, 13.0)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.text_primary)
+                            .truncate()
+                            .child(short_val),
+                    ),
+            );
+        }
+        grid.into_any_element()
     }
 
     pub(super) fn render_vault_hover_card(
