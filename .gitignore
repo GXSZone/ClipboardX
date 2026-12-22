@@ -18,6 +18,7 @@ Cargo.lock
 
 # ClipboardX local runtime data, keys & logs (NEVER commit user secrets or local DBs)
 *.db
+!crates/**/tests/fixtures/**/*.db
 *.db-wal
 *.db-shm
 *.db-journal
@@ -45,14 +46,26 @@ Thumbs.db
 ehthumbs.db
 Desktop.ini
 
-# Editors & IDEs
+# Editors, IDEs & AI agent local workspaces
 .vscode/
 !.vscode/extensions.json
 .idea/
+/.openidea/
+.trae/
+.cursor/
+.claude/
+.windsurf/
+.codex/
+.aider*
 *.iml
 *.swp
 *.swo
 *~
+
+# Local temporary scratch & screenshots
+/.screenshots/
+/tmp/
+*.tmp
 
 # Python cache
 __pycache__/
@@ -62,9 +75,8 @@ __pycache__/
 /review/
 /docs/superpowers/
 **/superpowers/
-/docs/subsystems/clipboard-benchmarks.md
-
+/docs/architecture/
+/docs/arch-v2/
 
 # Official website (Astro, deployed to Cloudflare Pages; kept out of the app repo)
 /website/
-/.openidea/
