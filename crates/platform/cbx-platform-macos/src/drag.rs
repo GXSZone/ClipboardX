@@ -386,9 +386,7 @@ mod macos_impl {
                 let url_cls = cls(c"NSURL");
                 let ws = shared_workspace();
                 let alloc_sel = sel(c"alloc");
-                let init_sel = sel(c"init");
                 let autorelease_sel = sel(c"autorelease");
-                let set_str_sel = sel(c"setString:forType:");
                 let init_writer_sel = sel(c"initWithPasteboardWriter:");
                 let set_frame_sel = sel(c"setDraggingFrame:contents:");
                 let add_obj_sel = sel(c"addObject:");
@@ -396,39 +394,15 @@ mod macos_impl {
 
                 match data {
                     NativeDragData::Text(text) => {
-                        MACOS_DRAG_IS_FILES.store(false, Ordering::Release);
-                        let pb_item = msg_ptr0(
-                            msg_ptr0(msg_ptr0(pb_item_cls, alloc_sel), init_sel),
-                            autorelease_sel,
-                        );
-                        if pb_item.is_null() {
-                            return NativeDragOutcome::Unsupported;
-                        }
-                        if let (Some(ns_text), Some(uti_text)) = (
-                            rust_to_nsstring(text),
-                            rust_to_nsstring("public.utf8-plain-text"),
+                        if !append_macos_text_drag_item(
+                            text,
+                            items,
+                            drag_frame,
+                            badge_nsimage.unwrap_or(null_mut()),
+                            pb_item_cls,
+                            drag_item_cls,
                         ) {
-                            let _ = msg_bool2_ptr_ptr(pb_item, set_str_sel, ns_text, uti_text);
-                        }
-                        let trimmed = text.trim();
-                        if is_http_url(trimmed)
-                            && let (Some(ns_url_str), Some(uti_url)) =
-                                (rust_to_nsstring(trimmed), rust_to_nsstring("public.url"))
-                        {
-                            let _ = msg_bool2_ptr_ptr(pb_item, set_str_sel, ns_url_str, uti_url);
-                        }
-                        let drag_item = msg_ptr0(
-                            msg_ptr1_ptr(
-                                msg_ptr0(drag_item_cls, alloc_sel),
-                                init_writer_sel,
-                                pb_item.cast_const(),
-                            ),
-                            autorelease_sel,
-                        );
-                        if !drag_item.is_null() {
-                            let contents = badge_nsimage.unwrap_or(null_mut());
-                            msg_set_dragging_frame(drag_item, set_frame_sel, drag_frame, contents);
-                            msg_void1_ptr(items, add_obj_sel, drag_item);
+                            return NativeDragOutcome::Unsupported;
                         }
                     }
                     NativeDragData::Files(paths) => {
@@ -506,6 +480,63 @@ mod macos_impl {
                     NativeDragOutcome::Dropped
                 }
             }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    /// Appends a text/URL pasteboard item to the macOS drag item array; returns false on failure.
+    unsafe fn append_macos_text_drag_item(
+        text: &str,
+        items: *mut c_void,
+        drag_frame: CgRect,
+        badge_nsimage: *mut c_void,
+        pb_item_cls: *mut c_void,
+        drag_item_cls: *mut c_void,
+    ) -> bool {
+        // SAFETY: Caller guarantees ObjC classes and array/item pointers are valid in the drag pool.
+        unsafe {
+            let alloc_sel = sel(c"alloc");
+            let init_sel = sel(c"init");
+            let autorelease_sel = sel(c"autorelease");
+            let set_str_sel = sel(c"setString:forType:");
+            let init_writer_sel = sel(c"initWithPasteboardWriter:");
+            let set_frame_sel = sel(c"setDraggingFrame:contents:");
+            let add_obj_sel = sel(c"addObject:");
+            MACOS_DRAG_IS_FILES.store(false, Ordering::Release);
+            let pb_item = msg_ptr0(
+                msg_ptr0(msg_ptr0(pb_item_cls, alloc_sel), init_sel),
+                autorelease_sel,
+            );
+            if pb_item.is_null() {
+                return false;
+            }
+            if let (Some(ns_text), Some(uti_text)) = (
+                rust_to_nsstring(text),
+                rust_to_nsstring("public.utf8-plain-text"),
+            ) {
+                let _ = msg_bool2_ptr_ptr(pb_item, set_str_sel, ns_text, uti_text);
+            }
+            let trimmed = text.trim();
+            if is_http_url(trimmed)
+                && let (Some(ns_url_str), Some(uti_url)) =
+                    (rust_to_nsstring(trimmed), rust_to_nsstring("public.url"))
+            {
+                let _ = msg_bool2_ptr_ptr(pb_item, set_str_sel, ns_url_str, uti_url);
+            }
+            let drag_item = msg_ptr0(
+                msg_ptr1_ptr(
+                    msg_ptr0(drag_item_cls, alloc_sel),
+                    init_writer_sel,
+                    pb_item.cast_const(),
+                ),
+                autorelease_sel,
+            );
+            if !drag_item.is_null() {
+                let contents = badge_nsimage;
+                msg_set_dragging_frame(drag_item, set_frame_sel, drag_frame, contents);
+                msg_void1_ptr(items, add_obj_sel, drag_item);
+            }
+
+            true
         }
     }
 }
