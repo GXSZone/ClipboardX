@@ -15,6 +15,7 @@ mod popup_coordinator;
 mod sticker_view;
 mod transient_slot;
 pub mod tray_menu;
+mod ui_event_dispatch;
 pub mod workspace_view;
 
 pub use crate::platform_bridge::window_shadow_margin;
@@ -53,9 +54,8 @@ use crate::runtime::{AppRuntime, UiEvent};
 use crate::shell::capsule::CAPSULE_IDLE_WIDTH;
 use crate::shell::effect_executor::{
     MainWindowPlacement, MainWindowShowAction, bump_effect_gen, can_exit_ephemeral_ui_worker,
-    compute_initial_popup_window_bounds, handle_worker_ui_events,
-    handoff_and_exit_ephemeral_ui_worker, is_cross_monitor_cursor_summon,
-    is_panel_visible_on_target_monitor, passive_panel_show_action,
+    compute_initial_popup_window_bounds, handoff_and_exit_ephemeral_ui_worker,
+    is_cross_monitor_cursor_summon, is_panel_visible_on_target_monitor, passive_panel_show_action,
     resolve_and_sync_panel_placement, resolve_panel_placement_with_platform,
     schedule_main_window_hide, schedule_main_window_placement, sync_native_shadow_region,
     sync_passive_overlay_for_summon,
@@ -1312,33 +1312,19 @@ impl ShellController {
 
         let updates = self.runtime.drain_ui_events();
         if !updates.is_empty() {
-            if updates.contains(&UiEvent::ShutdownAndRelaunch)
-                || updates.contains(&UiEvent::WorkerShutdown)
-            {
-                self.shutdown_and_quit(cx);
+            let outcome = ui_event_dispatch::dispatch_ui_events(
+                self,
+                &updates,
+                cfg.portable.follow_cursor_monitor,
+                cx,
+            );
+            if outcome.shutdown_requested {
                 return;
             }
-            let worker_state_changed = handle_worker_ui_events(self, &updates, cx);
-            for ev in &updates {
-                if let UiEvent::QuickPasteSlotFromCli(slot) = *ev {
-                    self.trigger_quick_paste_slot(slot, cx);
-                }
-            }
-            if updates.contains(&UiEvent::TogglePanelFromCli) {
-                if is_panel_visible_on_target_monitor(self, cfg.portable.follow_cursor_monitor, cx)
-                {
-                    self.dismiss_panel_explicitly(360, cx);
-                } else {
-                    self.show_panel(cx);
-                }
-            } else if updates.contains(&UiEvent::ActivateExistingInstance) {
-                self.show_panel(cx);
-            }
-            let config_changed = updates.contains(&UiEvent::ConfigUpdated);
-            let history_changed =
-                updates.contains(&UiEvent::HistoryUpdated) || worker_state_changed;
-            let update_changed = updates.contains(&UiEvent::UpdateStateChanged);
-            let toast_changed = updates.contains(&UiEvent::ToastUpdated);
+            let config_changed = outcome.config_changed;
+            let history_changed = outcome.history_changed;
+            let update_changed = outcome.update_changed;
+            let toast_changed = outcome.toast_changed;
             if config_changed {
                 let latest_cfg = self.runtime.snapshot_config();
                 let mut is_favorite = false;

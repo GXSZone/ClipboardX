@@ -12,6 +12,7 @@ pub(crate) mod paste_executor;
 mod paste_queue_runtime;
 pub(crate) mod services;
 mod sync_worker;
+mod ui_event_routes;
 mod update_worker;
 mod worker_supervisor;
 
@@ -58,6 +59,7 @@ use self::maintenance_worker::{MaintenanceDeps, MaintenanceSignal, MaintenanceWo
 use self::paste_executor::PasteExecutor;
 pub use self::services::{LoadedSyncCredentials, RuntimeEventSink};
 use self::sync_worker::{AutoSyncWorkerHandle, PeriodicWebDavSyncDeps};
+pub use self::ui_event_routes::{UiEventRoute, classify_ui_event};
 pub(crate) use self::update_worker::{load_fresh_pending_update, save_or_clear_pending_update};
 pub(crate) use crate::host::background_workers::prune_transient_disk_caches;
 use crate::host::background_workers::{
