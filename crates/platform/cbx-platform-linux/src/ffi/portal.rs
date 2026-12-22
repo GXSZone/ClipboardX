@@ -696,6 +696,74 @@ mod linux_imp {
         active_session_path: &'a Mutex<Option<String>>,
     }
 
+    fn build_portal_shortcuts_arg<'a>(
+        toggle_trig: &'a str,
+        compact_trig: &'a str,
+        pause_trig: &'a str,
+        queue_trig: Option<&'a str>,
+    ) -> Vec<(&'static str, HashMap<&'static str, Value<'a>>)> {
+        fn build_entry<'a>(desc: &'static str, trig: &'a str) -> HashMap<&'static str, Value<'a>> {
+            let mut m = HashMap::new();
+            m.insert("description", Value::from(desc));
+            m.insert("preferred_trigger", Value::from(trig));
+            m
+        }
+        let mut shortcuts_arg = vec![
+            (
+                PORTAL_SHORTCUT_ID_TOGGLE,
+                build_entry("Toggle ClipboardX Panel", toggle_trig),
+            ),
+            (
+                PORTAL_SHORTCUT_ID_COMPACT,
+                build_entry("Toggle Compact Mode", compact_trig),
+            ),
+            (
+                PORTAL_SHORTCUT_ID_PAUSE,
+                build_entry("Pause or Resume Capture", pause_trig),
+            ),
+        ];
+        if let Some(queue_trig) = queue_trig {
+            shortcuts_arg.push((
+                PORTAL_SHORTCUT_ID_QUEUE,
+                build_entry("Advance Paste Queue", queue_trig),
+            ));
+        }
+        shortcuts_arg
+    }
+
+    fn build_requested_portal_shortcuts<'a>(
+        toggle_spec: &'a str,
+        compact_spec: &'a str,
+        pause_spec: &'a str,
+        queue_spec: Option<&'a str>,
+    ) -> Vec<(&'static str, HotkeyEventKind, &'a str)> {
+        let mut requested_table = vec![
+            (
+                PORTAL_SHORTCUT_ID_TOGGLE,
+                HotkeyEventKind::TogglePanelPressed,
+                toggle_spec,
+            ),
+            (
+                PORTAL_SHORTCUT_ID_COMPACT,
+                HotkeyEventKind::ToggleCompactPressed,
+                compact_spec,
+            ),
+            (
+                PORTAL_SHORTCUT_ID_PAUSE,
+                HotkeyEventKind::TogglePausePressed,
+                pause_spec,
+            ),
+        ];
+        if let Some(queue_spec) = queue_spec {
+            requested_table.push((
+                PORTAL_SHORTCUT_ID_QUEUE,
+                HotkeyEventKind::AdvancePasteQueuePressed,
+                queue_spec,
+            ));
+        }
+        requested_table
+    }
+
     fn try_create_and_bind_portal_session(
         ctx: PortalSessionBindCtx<'_>,
     ) -> Result<(String, Vec<HotkeyRegistrationIssue>), HotkeyRegistrationIssue> {
@@ -813,32 +881,12 @@ mod linux_imp {
             *g = Some(exp_bind);
         }
 
-        fn build_entry<'a>(desc: &'static str, trig: &'a str) -> HashMap<&'static str, Value<'a>> {
-            let mut m = HashMap::new();
-            m.insert("description", Value::from(desc));
-            m.insert("preferred_trigger", Value::from(trig));
-            m
-        }
-        let mut shortcuts_arg = vec![
-            (
-                PORTAL_SHORTCUT_ID_TOGGLE,
-                build_entry("Toggle ClipboardX Panel", toggle_trig),
-            ),
-            (
-                PORTAL_SHORTCUT_ID_COMPACT,
-                build_entry("Toggle Compact Mode", compact_trig),
-            ),
-            (
-                PORTAL_SHORTCUT_ID_PAUSE,
-                build_entry("Pause or Resume Capture", pause_trig),
-            ),
-        ];
-        if let Some((_, queue_trig)) = queue {
-            shortcuts_arg.push((
-                PORTAL_SHORTCUT_ID_QUEUE,
-                build_entry("Advance Paste Queue", queue_trig),
-            ));
-        }
+        let shortcuts_arg = build_portal_shortcuts_arg(
+            toggle_trig,
+            compact_trig,
+            pause_trig,
+            queue.map(|(_, trig)| trig.as_str()),
+        );
         let mut bind_opts: HashMap<&str, Value<'_>> = HashMap::new();
         bind_opts.insert("handle_token", Value::from(bind_token.as_str()));
 
@@ -881,30 +929,12 @@ mod linux_imp {
             *g = None;
         }
 
-        let mut requested_table = vec![
-            (
-                PORTAL_SHORTCUT_ID_TOGGLE,
-                HotkeyEventKind::TogglePanelPressed,
-                toggle_spec.as_str(),
-            ),
-            (
-                PORTAL_SHORTCUT_ID_COMPACT,
-                HotkeyEventKind::ToggleCompactPressed,
-                compact_spec.as_str(),
-            ),
-            (
-                PORTAL_SHORTCUT_ID_PAUSE,
-                HotkeyEventKind::TogglePausePressed,
-                pause_spec.as_str(),
-            ),
-        ];
-        if let Some((queue_spec, _)) = queue {
-            requested_table.push((
-                PORTAL_SHORTCUT_ID_QUEUE,
-                HotkeyEventKind::AdvancePasteQueuePressed,
-                queue_spec.as_str(),
-            ));
-        }
+        let requested_table = build_requested_portal_shortcuts(
+            toggle_spec.as_str(),
+            compact_spec.as_str(),
+            pause_spec.as_str(),
+            queue.map(|(spec, _)| spec.as_str()),
+        );
 
         match bind_outcome {
             Ok((code, results)) => {
