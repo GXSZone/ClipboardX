@@ -266,6 +266,35 @@ pub(super) struct ThemeTransition {
     pub(super) duration_ms: f32,
 }
 
+/// Sampled shell morph tuple `(x, y, w, h, radius, opacity, fade)`.
+type ShellMorphSample = (f32, f32, f32, f32, f32, f32, bool);
+/// In-flight morph animation paired with its sample at the toggle timestamp.
+type InterruptedShellMorph = (ShellMorphAnim, ShellMorphSample);
+
+/// Snapshot of physical and logical panel metrics shared by compact toggle helpers.
+struct ToggleCompactMetrics {
+    now: Instant,
+    cur_h: f32,
+    scale: f32,
+    edge_margin_phys: i32,
+    dual_w: f32,
+    slim_w: f32,
+    r: f32,
+}
+
+/// Resolved dual-pane and slim bounds used to commit the compact collapse transition.
+struct SlimCollapsePrep {
+    cur_origin: Option<(i32, i32)>,
+    target_origin: Option<(i32, i32)>,
+    to_x: f32,
+    to_y: f32,
+    phys_dual_w: i32,
+    phys_cur_h: i32,
+    start_dual_w: f32,
+    phys_slim_w: i32,
+    phys_h: i32,
+}
+
 impl AppWorkspaceView {
     pub(super) fn has_active_animations(&self) -> bool {
         self.shell_morph.is_some()
@@ -418,50 +447,221 @@ impl AppWorkspaceView {
         let target_slim = !self.history.read(cx).is_slim();
 
         let cfg = self.runtime.snapshot_config();
-        let cur_h = self.current_visual_height(window);
-        let scale = window.scale_factor().max(0.5);
-        let edge_margin_phys = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
-        let dual_w = self.dual_width();
-        let slim_w = self.slim_width();
-        let r = LayoutSpec::WINDOW_RADIUS;
+        let metrics = ToggleCompactMetrics {
+            now,
+            cur_h: self.current_visual_height(window),
+            scale: window.scale_factor().max(0.5),
+            edge_margin_phys: 0,
+            dual_w: self.dual_width(),
+            slim_w: self.slim_width(),
+            r: LayoutSpec::WINDOW_RADIUS,
+        };
+        let metrics = ToggleCompactMetrics {
+            edge_margin_phys: (DOCK_MARGIN_LOGICAL * metrics.scale).round() as i32,
+            ..metrics
+        };
 
+        if self.try_toggle_compact_reversal(target_slim, interrupted_morph, &metrics, window, cx) {
+            return;
+        }
+
+        let geom_token = self.cancel_pending_geometry();
+        self.history
+            .update(cx, |h, cx| h.set_drawer_transition(None, cx));
+
+        if !target_slim {
+            self.expand_from_slim_to_dual(
+                geom_token,
+                &metrics,
+                cfg.portable.smooth_collapse_animation,
+                window,
+                cx,
+            );
+            return;
+        }
+
+        let prep = self.prepare_slim_collapse(&metrics, window, cx);
+        if !cfg.portable.smooth_collapse_animation {
+            self.spawn_instant_slim_collapse(geom_token, &prep, &metrics, window, cx);
+            return;
+        }
+
+        let (from_rect, from_open, duration_ms, inherited_vel) = match interrupted_morph {
+            Some((m, (mx, my, mw, mh, mr, _, _)))
+                if !m.hold_at_start && matches!(m.completion, MorphCompletion::None) =>
+            {
+                let total_span = (prep.start_dual_w - metrics.slim_w).abs().max(1.0);
+                let remaining_span = (mw - metrics.slim_w).abs().max(1.0);
+                let remaining_ratio = (remaining_span / total_span).clamp(0.38, 1.0);
+                let cur_open = m.sample_drawer_visual(now).map_or(0.5, |d| d.open);
+                let old_span = (m.to_w - m.from_w).abs();
+                let vel = (-m.current_velocity(now) * old_span / remaining_span).clamp(-12.0, 12.0);
+                (
+                    (mx, my, mw, mh, mr),
+                    cur_open,
+                    (MotionSpec::DRAWER_COLLAPSE_MS * remaining_ratio).max(70.0),
+                    vel,
+                )
+            }
+            _ => (
+                (0.0, 0.0, prep.start_dual_w, metrics.cur_h, metrics.r),
+                1.0,
+                MotionSpec::DRAWER_COLLAPSE_MS,
+                0.0,
+            ),
+        };
+
+        let morph = ShellMorphAnim::new(
+            from_rect,
+            (
+                prep.to_x,
+                prep.to_y,
+                metrics.slim_w,
+                metrics.cur_h,
+                metrics.r,
+            ),
+            (prep.start_dual_w, metrics.cur_h),
+            now,
+            duration_ms,
+        )
+        .with_drawer(FluidDrawerSpec {
+            from_open,
+            to_open: 0.0,
+            slim_w: metrics.slim_w,
+            dual_w: prep.start_dual_w,
+        })
+        .with_completion(MorphCompletion::ShrinkToPanel {
+            target_origin: prep.target_origin,
+            target_width: metrics.slim_w,
+            target_height: metrics.cur_h,
+        })
+        .with_spring(SpringState::with_velocity(
+            0.0,
+            1.0,
+            inherited_vel,
+            SpringConfig::drawer(),
+        ));
+        let initial_vis = morph.sample_drawer_visual(now);
+        self.history
+            .update(cx, |h, cx| h.set_drawer_transition(initial_vis, cx));
+        self.shell_morph = Some(morph);
+        self.schedule_animation_frame(window, cx);
+        cx.notify();
+    }
+
+    /// Reverses an in-flight drawer shrink back to dual-pane without restarting from rest.
+    fn try_toggle_compact_reversal(
+        &mut self,
+        target_slim: bool,
+        interrupted_morph: Option<InterruptedShellMorph>,
+        m: &ToggleCompactMetrics,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
         // Fast-path seamless reversal when clicking toggle mid-shrink (`is_slim` was already
         // committed to `true` at frame 0, so `!target_slim` reverses smoothly back to dual-pane).
-        if !target_slim
-            && let Some((m, (mx, my, mw, mh, mr, _, _))) = interrupted_morph
-            && !m.hold_at_start
-            && matches!(m.completion, MorphCompletion::ShrinkToPanel { .. })
+        if target_slim
+            || !interrupted_morph.is_some_and(|(morph, _)| {
+                !morph.hold_at_start
+                    && matches!(morph.completion, MorphCompletion::ShrinkToPanel { .. })
+            })
         {
-            let _ = self.cancel_pending_geometry();
-            let target_w = m.from_w.max(mw);
-            let total_span = (target_w - m.to_w).abs().max(1.0);
-            let remaining_span = (target_w - mw).abs().max(1.0);
-            let remaining_ratio = (remaining_span / total_span).clamp(0.38, 1.0);
-            let from_open = m.sample_drawer_visual(now).map_or(0.5, |d| d.open);
-            let spec_slim_w = m.fluid_drawer.map_or(slim_w, |f| f.slim_w);
-            let old_span = (m.to_w - m.from_w).abs();
-            let inherited_vel =
-                (-m.current_velocity(now) * old_span / remaining_span).clamp(-12.0, 12.0);
+            return false;
+        }
+        let Some((morph, (mx, my, mw, mh, mr, _, _))) = interrupted_morph else {
+            return false;
+        };
+        let _ = self.cancel_pending_geometry();
+        let target_w = morph.from_w.max(mw);
+        let total_span = (target_w - morph.to_w).abs().max(1.0);
+        let remaining_span = (target_w - mw).abs().max(1.0);
+        let remaining_ratio = (remaining_span / total_span).clamp(0.38, 1.0);
+        let from_open = morph.sample_drawer_visual(m.now).map_or(0.5, |d| d.open);
+        let spec_slim_w = morph.fluid_drawer.map_or(m.slim_w, |f| f.slim_w);
+        let old_span = (morph.to_w - morph.from_w).abs();
+        let inherited_vel =
+            (-morph.current_velocity(m.now) * old_span / remaining_span).clamp(-12.0, 12.0);
+        let next_morph = ShellMorphAnim::new(
+            (mx, my, mw, mh, mr),
+            (0.0, 0.0, target_w, m.cur_h, m.r),
+            (morph.inner_w, m.cur_h),
+            m.now,
+            (MotionSpec::DRAWER_EXPAND_MS * remaining_ratio).max(70.0),
+        )
+        .with_drawer(FluidDrawerSpec {
+            from_open,
+            to_open: 1.0,
+            slim_w: spec_slim_w,
+            dual_w: target_w,
+        })
+        .with_spring(SpringState::with_velocity(
+            0.0,
+            1.0,
+            inherited_vel,
+            SpringConfig::drawer(),
+        ));
+        let initial_vis = next_morph.sample_drawer_visual(m.now);
+        self.history.update(cx, |h, cx| {
+            h.apply_slim_mode(false, window, cx);
+            h.set_drawer_transition(initial_vis, cx);
+        });
+        self.shell_morph = Some(next_morph);
+        self.schedule_animation_frame(window, cx);
+        cx.notify();
+        true
+    }
+
+    /// Expands the compact slim drawer to dual-pane via morph animation or atomic placement.
+    fn expand_from_slim_to_dual(
+        &mut self,
+        geom_token: u64,
+        m: &ToggleCompactMetrics,
+        smooth_collapse: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let platform = Arc::clone(&self.runtime.platform);
+        let (pre_origin, phys_start_w, phys_start_h, start_slim_w) =
+            Self::current_physical_visual_metrics(window, m.slim_w, m.cur_h, m.scale);
+        let phys_w = (m.dual_w * m.scale).round() as i32;
+        let work_area = platform.display.main_window_monitor_work_area();
+
+        if m.dual_w < start_slim_w - 0.5 && smooth_collapse {
+            let (target_origin, to_x, to_y) = if let Some(cur_origin) = pre_origin {
+                let (tx, ty, lx, ly) = compute_slim_collapse_target(
+                    cur_origin,
+                    None,
+                    None,
+                    work_area,
+                    (phys_start_w, phys_w, phys_start_h, m.edge_margin_phys),
+                    m.scale,
+                );
+                (Some((tx, ty)), lx, ly)
+            } else {
+                (None, 0.0, 0.0)
+            };
+            self.pre_expand_origin = pre_origin;
+            self.expanded_settled_origin = target_origin;
             let morph = ShellMorphAnim::new(
-                (mx, my, mw, mh, mr),
-                (0.0, 0.0, target_w, cur_h, r),
-                (m.inner_w, cur_h),
-                now,
-                (MotionSpec::DRAWER_EXPAND_MS * remaining_ratio).max(70.0),
+                (0.0, 0.0, start_slim_w, m.cur_h, m.r),
+                (to_x, to_y, m.dual_w, m.cur_h, m.r),
+                (start_slim_w, m.cur_h),
+                m.now,
+                MotionSpec::DRAWER_EXPAND_MS,
             )
             .with_drawer(FluidDrawerSpec {
-                from_open,
+                from_open: 0.0,
                 to_open: 1.0,
-                slim_w: spec_slim_w,
-                dual_w: target_w,
+                slim_w: start_slim_w,
+                dual_w: m.dual_w,
             })
-            .with_spring(SpringState::with_velocity(
-                0.0,
-                1.0,
-                inherited_vel,
-                SpringConfig::drawer(),
-            ));
-            let initial_vis = morph.sample_drawer_visual(now);
+            .with_completion(MorphCompletion::ShrinkToPanel {
+                target_origin,
+                target_width: m.dual_w,
+                target_height: m.cur_h,
+            })
+            .with_spring(SpringState::new(0.0, 1.0, SpringConfig::drawer()));
+            let initial_vis = morph.sample_drawer_visual(m.now);
             self.history.update(cx, |h, cx| {
                 h.apply_slim_mode(false, window, cx);
                 h.set_drawer_transition(initial_vis, cx);
@@ -472,234 +672,154 @@ impl AppWorkspaceView {
             return;
         }
 
-        let geom_token = self.cancel_pending_geometry();
-        self.history
-            .update(cx, |h, cx| h.set_drawer_transition(None, cx));
+        self.spawn_atomic_drawer_expand(
+            geom_token,
+            m.cur_h,
+            AtomicDrawerExpandTarget::HistoryDual {
+                animate: smooth_collapse,
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Commits slim state and computes collapse target vertices for the dual -> slim path.
+    fn prepare_slim_collapse(
+        &mut self,
+        m: &ToggleCompactMetrics,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> SlimCollapsePrep {
         let platform = Arc::clone(&self.runtime.platform);
-
-        if !target_slim {
-            let (pre_origin, phys_start_w, phys_start_h, start_slim_w) =
-                Self::current_physical_visual_metrics(window, slim_w, cur_h, scale);
-            let phys_w = (dual_w * scale).round() as i32;
-            let work_area = platform.display.main_window_monitor_work_area();
-
-            if dual_w < start_slim_w - 0.5 && cfg.portable.smooth_collapse_animation {
-                let (target_origin, to_x, to_y) = if let Some(cur_origin) = pre_origin {
-                    let (tx, ty, lx, ly) = compute_slim_collapse_target(
-                        cur_origin,
-                        None,
-                        None,
-                        work_area,
-                        (phys_start_w, phys_w, phys_start_h, edge_margin_phys),
-                        scale,
-                    );
-                    (Some((tx, ty)), lx, ly)
-                } else {
-                    (None, 0.0, 0.0)
-                };
-                self.pre_expand_origin = pre_origin;
-                self.expanded_settled_origin = target_origin;
-                let morph = ShellMorphAnim::new(
-                    (0.0, 0.0, start_slim_w, cur_h, r),
-                    (to_x, to_y, dual_w, cur_h, r),
-                    (start_slim_w, cur_h),
-                    now,
-                    MotionSpec::DRAWER_EXPAND_MS,
-                )
-                .with_drawer(FluidDrawerSpec {
-                    from_open: 0.0,
-                    to_open: 1.0,
-                    slim_w: start_slim_w,
-                    dual_w,
-                })
-                .with_completion(MorphCompletion::ShrinkToPanel {
-                    target_origin,
-                    target_width: dual_w,
-                    target_height: cur_h,
-                })
-                .with_spring(SpringState::new(0.0, 1.0, SpringConfig::drawer()));
-                let initial_vis = morph.sample_drawer_visual(now);
-                self.history.update(cx, |h, cx| {
-                    h.apply_slim_mode(false, window, cx);
-                    h.set_drawer_transition(initial_vis, cx);
-                });
-                self.shell_morph = Some(morph);
-                self.schedule_animation_frame(window, cx);
-                cx.notify();
-                return;
-            }
-
-            self.spawn_atomic_drawer_expand(
-                geom_token,
-                cur_h,
-                AtomicDrawerExpandTarget::HistoryDual {
-                    animate: cfg.portable.smooth_collapse_animation,
-                },
-                window,
-                cx,
+        let (cur_origin, phys_dual_w, phys_cur_h, start_dual_w) =
+            Self::current_physical_visual_metrics(window, m.dual_w, m.cur_h, m.scale);
+        let phys_slim_w = (m.slim_w * m.scale).round() as i32;
+        let phys_h = (m.cur_h * m.scale).round() as i32;
+        let work_area = platform.display.main_window_monitor_work_area();
+        let (target_origin, to_x, to_y) = if let Some(origin) = cur_origin {
+            let (tx, ty, lx, ly) = compute_slim_collapse_target(
+                origin,
+                self.expanded_settled_origin,
+                self.pre_expand_origin,
+                work_area,
+                (phys_dual_w, phys_slim_w, phys_cur_h, m.edge_margin_phys),
+                m.scale,
             );
+            (Some((tx, ty)), lx, ly)
         } else {
-            let win_handle = window.window_handle();
-            let (cur_origin, phys_dual_w, phys_cur_h, start_dual_w) =
-                Self::current_physical_visual_metrics(window, dual_w, cur_h, scale);
-            let phys_slim_w = (slim_w * scale).round() as i32;
-            let phys_h = (cur_h * scale).round() as i32;
-            let work_area = platform.display.main_window_monitor_work_area();
-            let (target_origin, to_x, to_y) = if let Some(origin) = cur_origin {
-                let (tx, ty, lx, ly) = compute_slim_collapse_target(
-                    origin,
-                    self.expanded_settled_origin,
-                    self.pre_expand_origin,
-                    work_area,
-                    (phys_dual_w, phys_slim_w, phys_cur_h, edge_margin_phys),
-                    scale,
-                );
-                (Some((tx, ty)), lx, ly)
-            } else {
-                (None, 0.0, 0.0)
-            };
-            self.pre_expand_origin = None;
-            self.expanded_settled_origin = None;
+            (None, 0.0, 0.0)
+        };
+        self.pre_expand_origin = None;
+        self.expanded_settled_origin = None;
 
-            // Commit slim domain state and persisted compact flag synchronously at frame 0 so
-            // collapsing into the mini-capsule mid-animation never loses the slim transition.
-            self.history
-                .update(cx, |h, cx| h.apply_slim_mode(true, window, cx));
+        // Commit slim domain state and persisted compact flag synchronously at frame 0 so
+        // collapsing into the mini-capsule mid-animation never loses the slim transition.
+        self.history
+            .update(cx, |h, cx| h.apply_slim_mode(true, window, cx));
 
-            if !cfg.portable.smooth_collapse_animation {
-                self.pending_stage_transition = true;
-                let needs_curtain = to_x.abs() > 0.5
-                    || to_y.abs() > 0.5
-                    || cur_origin
-                        .zip(target_origin)
-                        .is_some_and(|((cx0, cy0), (tx, ty))| {
-                            (cx0 - tx).abs() > 1 || (cy0 - ty).abs() > 1
-                        });
-                self.window_geom_task = Some(cx.spawn(async move |this, cx| {
-                    let still_valid = this
-                        .read_with(cx, |ws, _| ws.geom_gen == geom_token)
-                        .unwrap_or(false);
-                    if !still_valid {
-                        return;
-                    }
-                    let transition_guard = if needs_curtain {
-                        cur_origin.map(|(cx0, cy0)| {
-                            platform.enter_atomic_window_transition(
-                                cx0,
-                                cy0,
-                                phys_dual_w,
-                                phys_cur_h,
-                                false,
-                            )
-                        })
-                    } else {
-                        None
-                    };
-                    let has_active_curtain =
-                        transition_guard.as_ref().is_some_and(|g| g.is_active());
-                    let mut post_resize_baseline = 0u64;
-                    let _ = win_handle.update(cx, |_, window, cx| {
-                        let _ = this.update(cx, |ws, cx| {
-                            if ws.geom_gen == geom_token {
-                                post_resize_baseline = ws.render_count;
-                                cx.notify();
-                            }
-                        });
-                        if has_active_curtain {
-                            window.refresh();
-                        }
-                    });
-                    if !place_panel_and_wait(
-                        &this,
-                        win_handle,
-                        platform.as_ref(),
-                        PanelPlaceSpec {
-                            geom_token,
-                            baseline_render: post_resize_baseline,
-                            scale,
-                            exact_origin: target_origin,
-                            fallback_origin: target_origin,
-                            phys_size: (phys_slim_w, phys_h),
-                            logical_size: (slim_w, cur_h),
-                            edge_margin_phys,
-                        },
-                        cx,
-                    )
-                    .await
-                    {
-                        return;
-                    }
-                    if let Some(guard) = transition_guard {
-                        guard.finish_after_paint();
-                    }
-                    let _ = win_handle.update(cx, |_, _, cx| {
-                        let _ = this.update(cx, |ws, _| {
-                            if ws.geom_gen == geom_token {
-                                ws.pending_stage_transition = false;
-                            }
-                        });
-                    });
-                }));
+        SlimCollapsePrep {
+            cur_origin,
+            target_origin,
+            to_x,
+            to_y,
+            phys_dual_w,
+            phys_cur_h,
+            start_dual_w,
+            phys_slim_w,
+            phys_h,
+        }
+    }
+
+    /// Spawns the non-animated dual -> slim resize/placement task with optional freeze curtain.
+    fn spawn_instant_slim_collapse(
+        &mut self,
+        geom_token: u64,
+        prep: &SlimCollapsePrep,
+        m: &ToggleCompactMetrics,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let platform = Arc::clone(&self.runtime.platform);
+        let win_handle = window.window_handle();
+        let (cur_origin, target_origin, to_x, to_y) =
+            (prep.cur_origin, prep.target_origin, prep.to_x, prep.to_y);
+        let (phys_dual_w, phys_cur_h) = (prep.phys_dual_w, prep.phys_cur_h);
+        let (phys_slim_w, phys_h) = (prep.phys_slim_w, prep.phys_h);
+        let scale = m.scale;
+        let edge_margin_phys = m.edge_margin_phys;
+        let slim_w = m.slim_w;
+        let cur_h = m.cur_h;
+
+        self.pending_stage_transition = true;
+        let needs_curtain = to_x.abs() > 0.5
+            || to_y.abs() > 0.5
+            || cur_origin
+                .zip(target_origin)
+                .is_some_and(|((cx0, cy0), (tx, ty))| (cx0 - tx).abs() > 1 || (cy0 - ty).abs() > 1);
+        self.window_geom_task = Some(cx.spawn(async move |this, cx| {
+            let still_valid = this
+                .read_with(cx, |ws, _| ws.geom_gen == geom_token)
+                .unwrap_or(false);
+            if !still_valid {
                 return;
             }
-
-            let (from_rect, from_open, duration_ms, inherited_vel) = match interrupted_morph {
-                Some((m, (mx, my, mw, mh, mr, _, _)))
-                    if !m.hold_at_start && matches!(m.completion, MorphCompletion::None) =>
-                {
-                    let total_span = (start_dual_w - slim_w).abs().max(1.0);
-                    let remaining_span = (mw - slim_w).abs().max(1.0);
-                    let remaining_ratio = (remaining_span / total_span).clamp(0.38, 1.0);
-                    let cur_open = m.sample_drawer_visual(now).map_or(0.5, |d| d.open);
-                    let old_span = (m.to_w - m.from_w).abs();
-                    let vel =
-                        (-m.current_velocity(now) * old_span / remaining_span).clamp(-12.0, 12.0);
-                    (
-                        (mx, my, mw, mh, mr),
-                        cur_open,
-                        (MotionSpec::DRAWER_COLLAPSE_MS * remaining_ratio).max(70.0),
-                        vel,
+            let transition_guard = if needs_curtain {
+                cur_origin.map(|(cx0, cy0)| {
+                    platform.enter_atomic_window_transition(
+                        cx0,
+                        cy0,
+                        phys_dual_w,
+                        phys_cur_h,
+                        false,
                     )
-                }
-                _ => (
-                    (0.0, 0.0, start_dual_w, cur_h, r),
-                    1.0,
-                    MotionSpec::DRAWER_COLLAPSE_MS,
-                    0.0,
-                ),
+                })
+            } else {
+                None
             };
-
-            let morph = ShellMorphAnim::new(
-                from_rect,
-                (to_x, to_y, slim_w, cur_h, r),
-                (start_dual_w, cur_h),
-                now,
-                duration_ms,
+            let has_active_curtain = transition_guard.as_ref().is_some_and(|g| g.is_active());
+            let mut post_resize_baseline = 0u64;
+            let _ = win_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |ws, cx| {
+                    if ws.geom_gen == geom_token {
+                        post_resize_baseline = ws.render_count;
+                        cx.notify();
+                    }
+                });
+                if has_active_curtain {
+                    window.refresh();
+                }
+            });
+            if !place_panel_and_wait(
+                &this,
+                win_handle,
+                platform.as_ref(),
+                PanelPlaceSpec {
+                    geom_token,
+                    baseline_render: post_resize_baseline,
+                    scale,
+                    exact_origin: target_origin,
+                    fallback_origin: target_origin,
+                    phys_size: (phys_slim_w, phys_h),
+                    logical_size: (slim_w, cur_h),
+                    edge_margin_phys,
+                },
+                cx,
             )
-            .with_drawer(FluidDrawerSpec {
-                from_open,
-                to_open: 0.0,
-                slim_w,
-                dual_w: start_dual_w,
-            })
-            .with_completion(MorphCompletion::ShrinkToPanel {
-                target_origin,
-                target_width: slim_w,
-                target_height: cur_h,
-            })
-            .with_spring(SpringState::with_velocity(
-                0.0,
-                1.0,
-                inherited_vel,
-                SpringConfig::drawer(),
-            ));
-            let initial_vis = morph.sample_drawer_visual(now);
-            self.history
-                .update(cx, |h, cx| h.set_drawer_transition(initial_vis, cx));
-            self.shell_morph = Some(morph);
-            self.schedule_animation_frame(window, cx);
-            cx.notify();
-        }
+            .await
+            {
+                return;
+            }
+            if let Some(guard) = transition_guard {
+                guard.finish_after_paint();
+            }
+            let _ = win_handle.update(cx, |_, _, cx| {
+                let _ = this.update(cx, |ws, _| {
+                    if ws.geom_gen == geom_token {
+                        ws.pending_stage_transition = false;
+                    }
+                });
+            });
+        }));
     }
 
     pub(super) fn start_page_transition(&mut self, to_settings: bool, cx: &mut Context<'_, Self>) {
