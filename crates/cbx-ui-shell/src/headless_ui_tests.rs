@@ -62,6 +62,10 @@ fn open_tray_menu_for_test(
     Some((vcx, any_handle))
 }
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn tray_menu_headless_layout_click_actions_shadow_outside_and_escape(cx: &mut TestAppContext) {
     let _serial_guard = acquire_headless_ui_test_lock();
@@ -239,6 +243,10 @@ fn tray_menu_headless_layout_click_actions_shadow_outside_and_escape(cx: &mut Te
     runtime.engine.shutdown();
 }
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn workspace_headless_renders_history_filters_search_and_settings(cx: &mut TestAppContext) {
     let _serial_guard = acquire_headless_ui_test_lock();
@@ -585,6 +593,10 @@ fn verify_general_settings_controls(
     );
 }
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn workspace_headless_general_settings_and_lossless_derived_edit_restore_cycle(
     cx: &mut TestAppContext,
@@ -1070,6 +1082,10 @@ fn verify_hotkey_and_mouse_trigger_settings(
     );
 }
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut TestAppContext) {
     let _serial_guard = acquire_headless_ui_test_lock();
@@ -1142,6 +1158,10 @@ fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut
     runtime.engine.shutdown();
 }
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn workspace_headless_word_explode_color_picker_tags_and_eviction_pool(cx: &mut TestAppContext) {
     let _serial_guard = acquire_headless_ui_test_lock();
@@ -1333,6 +1353,10 @@ fn workspace_headless_word_explode_color_picker_tags_and_eviction_pool(cx: &mut 
     runtime.engine.shutdown();
 }
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn headless_hotkeys_settings_quick_paste_prefix_selector_and_conflict_banner(
     cx: &mut TestAppContext,

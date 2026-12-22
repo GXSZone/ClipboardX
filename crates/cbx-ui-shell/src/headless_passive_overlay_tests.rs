@@ -52,6 +52,10 @@ fn verify_native_replay_focuses_without_raw_insert(
     );
 }
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn counterexample_issue63_headless_passive_overlay_routes_navigation_and_avoids_split_brain(
     cx: &mut TestAppContext,

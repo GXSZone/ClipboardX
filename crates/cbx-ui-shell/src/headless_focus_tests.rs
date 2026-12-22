@@ -16,6 +16,10 @@ use cbx_runtime::test_support::{
 };
 use cbx_ui_core::test_support::{click_debug_selector, redraw_headless};
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn counterexample_headless_search_opt_in_focus_capsule_hover_collapse_and_slim_context_anchor_lock(
     cx: &mut TestAppContext,
@@ -473,6 +477,10 @@ fn counterexample_headless_ctrl_t_pins_to_screen_ctrl_p_pins_top_and_ctrl_s_favo
     runtime.engine.shutdown();
 }
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn counterexample_headless_passive_overlay_active_input_promotion_and_type_to_search(
     cx: &mut TestAppContext,
@@ -646,6 +654,10 @@ fn counterexample_headless_dual_to_slim_then_immediate_capsule_collapse_preserve
     runtime.engine.shutdown();
 }
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn counterexample_headless_brand_pin_slot_hovers_pins_unpins_and_resets_on_escape_with_two_right_buttons(
     cx: &mut TestAppContext,
@@ -785,6 +797,10 @@ fn counterexample_headless_brand_pin_slot_hovers_pins_unpins_and_resets_on_escap
     runtime.engine.shutdown();
 }
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn counterexample_headless_passive_overlay_batch_mode_never_flashes_away_and_clears_624_items_async(
     cx: &mut TestAppContext,
@@ -911,6 +927,10 @@ fn counterexample_headless_passive_overlay_batch_mode_never_flashes_away_and_cle
     runtime.engine.shutdown();
 }
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn counterexample_headless_tab_shortcuts_cycle_filter_tabs_preserve_search_and_yield_to_subforms(
     cx: &mut TestAppContext,
@@ -1276,6 +1296,10 @@ fn counterexample_headless_cmd_ctrl_enter_copies_without_auto_paste_and_dismisse
     runtime.engine.shutdown();
 }
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn counterexample_headless_topbar_icon_buttons_show_hover_tooltips_inside_viewport_without_blocking_clicks(
     cx: &mut TestAppContext,

@@ -515,6 +515,10 @@ mod tests {
         cbx_runtime::i18n::set_locale("zh-CN");
     }
 
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "GPUI debug selectors stripped in release"
+    )]
     #[gpui_kit::test]
     fn headless_storage_data_dir_card_renders_actions_by_data_dir_source(
         cx: &mut gpui_kit::TestAppContext,

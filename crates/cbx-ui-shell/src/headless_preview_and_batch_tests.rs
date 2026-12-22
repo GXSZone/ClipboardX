@@ -13,6 +13,10 @@ use cbx_runtime::test_support::{
 };
 use cbx_ui_core::test_support::{click_debug_selector, redraw_headless};
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn counterexample_slim_topbar_image_zoom_credits_and_settings_width_invariants(
     cx: &mut TestAppContext,
@@ -178,6 +182,10 @@ fn counterexample_slim_topbar_image_zoom_credits_and_settings_width_invariants(
     runtime.engine.shutdown();
 }
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn headless_dual_pane_batch_manage_select_delete_undo_and_slim_isolation(cx: &mut TestAppContext) {
     let _serial_guard = acquire_headless_ui_test_lock();
@@ -270,6 +278,10 @@ fn headless_dual_pane_batch_manage_select_delete_undo_and_slim_isolation(cx: &mu
     runtime.engine.shutdown();
 }
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn counterexample_slim_mode_toolbox_and_shortcut_open_group_popover(cx: &mut TestAppContext) {
     let _serial_guard = acquire_headless_ui_test_lock();

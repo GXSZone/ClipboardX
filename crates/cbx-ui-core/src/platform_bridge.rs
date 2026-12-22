@@ -223,6 +223,10 @@ mod tests {
         assert!(x11_opts.titlebar.is_none());
     }
 
+    #[cfg_attr(
+        not(debug_assertions),
+        ignore = "GPUI debug selectors stripped in release"
+    )]
     #[gpui_kit::test]
     fn counterexample_borderless_window_root_keeps_zero_client_inset_without_window_border(
         cx: &mut gpui_kit::TestAppContext,

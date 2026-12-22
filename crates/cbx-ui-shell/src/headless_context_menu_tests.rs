@@ -66,6 +66,10 @@ fn find_menu_item(menu: &BuiltContextMenu, id: &str) -> Option<ContextMenuItem> 
     })
 }
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn counterexample_headless_dual_pane_right_click_keeps_context_menu_disabled(
     cx: &mut TestAppContext,
@@ -151,6 +155,10 @@ fn counterexample_headless_dual_pane_right_click_keeps_context_menu_disabled(
     runtime.engine.shutdown();
 }
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn counterexample_headless_slim_mode_right_click_keeps_external_popup_routing_without_inline_overlap(
     cx: &mut TestAppContext,
@@ -319,6 +327,10 @@ fn property_timeline_jump_policy_limit_and_centering_invariants() {
     }
 }
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn counterexample_headless_dual_pane_jump_to_timeline_from_search_loads_deep_history_and_hides_in_all(
     cx: &mut TestAppContext,
@@ -571,6 +583,10 @@ fn counterexample_headless_slim_mode_context_menu_jump_to_timeline_and_filter_vi
     runtime.engine.shutdown();
 }
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn counterexample_headless_source_window_title_renders_only_in_right_preview_and_hover_card(
     cx: &mut TestAppContext,
@@ -1225,6 +1241,10 @@ fn counterexample_headless_group_popover_supports_inline_create_rename_conflict_
     runtime.engine.shutdown();
 }
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn counterexample_headless_narrow_dual_pane_dock_and_clean_popover_stay_within_bounds(
     cx: &mut TestAppContext,

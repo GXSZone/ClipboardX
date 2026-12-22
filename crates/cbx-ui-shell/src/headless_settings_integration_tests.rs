@@ -13,6 +13,10 @@ use gpui_kit::{AppContext, Modifiers, TestAppContext, VisualTestContext, px, siz
 
 use crate::AppWorkspaceView;
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn headless_release_notes_summary_and_full_island_render_structured_markdown(
     cx: &mut TestAppContext,
@@ -115,6 +119,10 @@ fn headless_release_notes_summary_and_full_island_render_structured_markdown(
     runtime.engine.shutdown();
 }
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn window_sticker_settings_switches_screen_center_and_follow_cursor_monitor(
     cx: &mut TestAppContext,

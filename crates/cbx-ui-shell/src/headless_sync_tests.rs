@@ -371,6 +371,10 @@ fn verify_lan_drop_ttl_and_panel_hide(
     }
 }
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn headless_lan_drop_modal_lifecycle_http_ingest_and_immediate_port_release(
     cx: &mut TestAppContext,
@@ -898,6 +902,10 @@ fn verify_e2ee_device_b_pull_and_settings_summary(
     assert!(!runtime_b.snapshot_config().local.webdav_pull_on_summon);
 }
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plaintext(
     cx: &mut TestAppContext,
@@ -998,6 +1006,10 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
     runtime_b.engine.shutdown();
 }
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn headless_main_panel_webdav_sync_entry_respects_visibility_dual_and_slim_modes(
     cx: &mut TestAppContext,

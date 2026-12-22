@@ -35,6 +35,10 @@ impl Render for SwitchHarness {
     }
 }
 
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "GPUI debug selectors stripped in release"
+)]
 #[gpui_kit::test]
 fn counterexample_bento_switch_card_activates_from_keyboard_enter_and_space(
     cx: &mut TestAppContext,
