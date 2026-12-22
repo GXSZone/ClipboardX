@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use cbx_model::{ClipKind, SmartSubtype};
+use cbx_model::{ClipItemId, ClipKind, SmartSubtype};
 use cbx_ui_primitives::{
     SelectableTextSpec, ThemePalette, contrasting_fg_for_hex, mono_font_family, parse_hex_str_hsla,
     render_selectable_text_box, selected_textarea_snippet, ui_font_family,
@@ -27,6 +27,29 @@ use crate::shell::pin_sticker::{
     pin_step_button, pin_sticker_shadows, pin_window_style_spec,
 };
 use crate::t;
+
+/// Header content and visibility flags for an image sticker.
+struct ImageStickerHeaderInfo {
+    is_zh: bool,
+    scale_pct: u32,
+    toast: Option<String>,
+    ocr_text_top: String,
+    has_ocr: bool,
+    item_id: ClipItemId,
+}
+
+/// Hover toolbar state and labels for an image sticker.
+struct ImageStickerToolbarModel {
+    compact_bar: bool,
+    scale_pct: u32,
+    opacity_pct: u32,
+    toast: Option<String>,
+    ocr_text: String,
+    has_ocr: bool,
+    item_id: ClipItemId,
+    can_zoom_out: bool,
+    can_zoom_in: bool,
+}
 
 impl PinStickerView {
     /// Builds the compact borderless zoom/opacity stepper bar shared by note and color stickers.
@@ -157,20 +180,103 @@ impl PinStickerView {
         let compact_bar = w < 268.0;
         let can_zoom_out = self.scale > PIN_SCALE_MIN + 0.001;
         let can_zoom_in = self.scale < PIN_SCALE_MAX - 0.001;
-        let copy_label = t!("pin.copy");
 
-        let (badge_label, badge_bg, badge_fg) = if let Some(msg) = &toast {
+        let header_info = ImageStickerHeaderInfo {
+            is_zh,
+            scale_pct,
+            toast: toast.clone(),
+            ocr_text_top,
+            has_ocr,
+            item_id,
+        };
+        let header = self.render_image_sticker_header(&header_info, palette, cx);
+
+        let media = if let Some(image) = &self.payload.image {
+            img(image.clone().into_image_source())
+                .size_full()
+                .rounded(px(PIN_SLOT_RADIUS))
+                .object_fit(ObjectFit::Contain)
+                .into_any_element()
+        } else {
+            div()
+                .text_size(px(9.5))
+                .text_color(palette.text_tertiary)
+                .child(if is_zh {
+                    "双击关闭 · Ctrl+滚轮调透明".to_owned()
+                } else {
+                    t!("preview.image_loading").into_owned()
+                })
+                .into_any_element()
+        };
+
+        let mut slot = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .rounded(px(PIN_SLOT_RADIUS))
+            .overflow_hidden()
+            .bg(palette.bg_surface)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(media);
+
+        if self.is_image_toolbar_visible() {
+            let model = ImageStickerToolbarModel {
+                compact_bar,
+                scale_pct,
+                opacity_pct,
+                toast,
+                ocr_text,
+                has_ocr,
+                item_id,
+                can_zoom_out,
+                can_zoom_in,
+            };
+            slot = slot.child(self.render_image_sticker_hover_bar(&model, palette, cx));
+        }
+
+        div()
+            .id("pin-image-body")
+            .w(px(w))
+            .h(px(h))
+            .rounded(px(PIN_CARD_RADIUS))
+            .overflow_hidden()
+            .bg(palette.bg_window)
+            .pt(px(PIN_NOTE_CARD_PAD_TOP))
+            .px(px(PIN_NOTE_CARD_PAD_X))
+            .pb(px(PIN_NOTE_CARD_PAD_BOTTOM))
+            .flex()
+            .flex_col()
+            .gap(px(PIN_NOTE_GAP))
+            .child(header)
+            .child(slot)
+            .into_any_element()
+    }
+
+    /// Renders the image sticker header badge and OCR/close action buttons.
+    fn render_image_sticker_header(
+        &self,
+        info: &ImageStickerHeaderInfo,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let (badge_label, badge_bg, badge_fg) = if let Some(msg) = &info.toast {
             (msg.clone(), palette.accent_green_soft, palette.accent_green)
         } else {
-            let text = if is_zh {
-                format!("置顶图片 · {scale_pct}%")
+            let text = if info.is_zh {
+                format!("置顶图片 · {}%", info.scale_pct)
             } else {
-                format!("Pinned Image · {scale_pct}%")
+                format!("Pinned Image · {}%", info.scale_pct)
             };
             (text, palette.accent_blue_soft, palette.accent_blue)
         };
+        let ocr_text_top = info.ocr_text_top.clone();
+        let has_ocr = info.has_ocr;
+        let item_id = info.item_id;
 
-        let header = div()
+        div()
             .w_full()
             .h(px(18.0))
             .flex_shrink_0()
@@ -232,185 +338,153 @@ impl PinStickerView {
                         palette,
                         cx.listener(|this, _, win, cx| this.close_self(win, cx)),
                     )),
-            );
+            )
+            .into_any_element()
+    }
 
-        let media = if let Some(image) = &self.payload.image {
-            img(image.clone().into_image_source())
-                .size_full()
-                .rounded(px(PIN_SLOT_RADIUS))
-                .object_fit(ObjectFit::Contain)
-                .into_any_element()
-        } else {
-            div()
-                .text_size(px(9.5))
-                .text_color(palette.text_tertiary)
-                .child(if is_zh {
-                    "双击关闭 · Ctrl+滚轮调透明".to_owned()
-                } else {
-                    t!("preview.image_loading").into_owned()
-                })
-                .into_any_element()
-        };
+    /// Renders the floating hover toolbar anchored at the bottom of the image sticker slot.
+    fn render_image_sticker_hover_bar(
+        &self,
+        model: &ImageStickerToolbarModel,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let compact_bar = model.compact_bar;
+        let scale_pct = model.scale_pct;
+        let opacity_pct = model.opacity_pct;
+        let can_zoom_out = model.can_zoom_out;
+        let can_zoom_in = model.can_zoom_in;
+        let has_ocr = model.has_ocr;
+        let item_id = model.item_id;
+        let ocr_text = model.ocr_text.clone();
+        let copy_label = t!("pin.copy");
 
-        let mut slot = div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .rounded(px(PIN_SLOT_RADIUS))
-            .overflow_hidden()
-            .bg(palette.bg_surface)
+        let mut bar = div()
+            .id("pin-image-hover-bar")
+            .occlude()
+            .px(px(6.0))
+            .py(px(4.0))
+            .rounded(px(999.0))
+            .bg(palette.bg_window)
+            .shadow(palette.popover_shadows())
             .flex()
             .items_center()
-            .justify_center()
-            .child(media);
-
-        if self.is_image_toolbar_visible() {
-            let mut bar = div()
-                .id("pin-image-hover-bar")
-                .occlude()
-                .px(px(6.0))
-                .py(px(4.0))
-                .rounded(px(999.0))
-                .bg(palette.bg_window)
-                .shadow(palette.popover_shadows())
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                    if this.toolbar_hovered != *hovered {
-                        this.toolbar_hovered = *hovered;
-                        cx.notify();
-                    }
-                }))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-
-            if let Some(msg) = toast {
-                bar = bar.child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(999.0))
-                        .bg(palette.accent_green_soft)
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
-                        .font_weight(ui_weight_bold())
-                        .text_color(palette.accent_green)
-                        .child(msg),
-                );
-            } else {
-                if !compact_bar {
-                    let fg = if can_zoom_out {
-                        palette.text_primary
-                    } else {
-                        palette.text_muted
-                    };
-                    bar = bar.child(pin_action_chip(
-                        "pin-img-zoom-out",
-                        "−",
-                        fg,
-                        true,
-                        palette,
-                        cx.listener(|this, _, win, cx| this.adjust_scale(-1.0, win, cx)),
-                    ));
+            .gap(px(4.0))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if this.toolbar_hovered != *hovered {
+                    this.toolbar_hovered = *hovered;
+                    cx.notify();
                 }
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        if let Some(msg) = model.toast.clone() {
+            bar = bar.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(px(999.0))
+                    .bg(palette.accent_green_soft)
+                    .text_size(px(10.0))
+                    .line_height(px(13.0))
+                    .font_weight(ui_weight_bold())
+                    .text_color(palette.accent_green)
+                    .child(msg),
+            );
+        } else {
+            if !compact_bar {
+                let fg = if can_zoom_out {
+                    palette.text_primary
+                } else {
+                    palette.text_muted
+                };
                 bar = bar.child(pin_action_chip(
-                    "pin-img-zoom-reset",
-                    &format!("{scale_pct}%"),
-                    palette.text_primary,
+                    "pin-img-zoom-out",
+                    "−",
+                    fg,
                     true,
                     palette,
-                    cx.listener(|this, _, win, cx| this.reset_view(win, cx)),
+                    cx.listener(|this, _, win, cx| this.adjust_scale(-1.0, win, cx)),
                 ));
-                if !compact_bar {
-                    let fg = if can_zoom_in {
-                        palette.text_primary
-                    } else {
-                        palette.text_muted
-                    };
-                    bar = bar.child(pin_action_chip(
-                        "pin-img-zoom-in",
-                        "+",
-                        fg,
-                        true,
-                        palette,
-                        cx.listener(|this, _, win, cx| this.adjust_scale(1.0, win, cx)),
-                    ));
-                }
-                let opacity_color = if (self.opacity - 1.0).abs() > 0.001 {
-                    palette.accent_purple
-                } else {
-                    palette.text_secondary
-                };
-                bar = bar
-                    .child(pin_action_chip(
-                        "pin-img-opacity",
-                        &format!("{opacity_pct}%"),
-                        opacity_color,
-                        true,
-                        palette,
-                        cx.listener(|this, _, _, cx| this.cycle_opacity(cx)),
-                    ))
-                    .child(pin_action_chip(
-                        "pin-act-ocr",
-                        "OCR",
-                        palette.accent_purple,
-                        true,
-                        palette,
-                        cx.listener(move |this, _, _, cx| {
-                            if has_ocr {
-                                this.copy_plain_snippet(ocr_text.clone(), cx);
-                            } else {
-                                this.runtime.trigger_ocr_now(item_id);
-                                this.set_copied_toast(t!("pin.ocr_triggered").into_owned(), cx);
-                            }
-                        }),
-                    ))
-                    .child(pin_action_chip(
-                        "pin-act-copy",
-                        copy_label.as_ref(),
-                        palette.accent_blue,
-                        false,
-                        palette,
-                        cx.listener(|this, _, _, cx| this.copy_primary_content(cx)),
-                    ))
-                    .child(pin_action_chip(
-                        "pin-act-close",
-                        "×",
-                        palette.accent_red,
-                        false,
-                        palette,
-                        cx.listener(|this, _, win, cx| this.close_self(win, cx)),
-                    ));
             }
-
-            slot = slot.child(
-                div()
-                    .absolute()
-                    .bottom(px(8.0))
-                    .left_0()
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .child(bar),
-            );
+            bar = bar.child(pin_action_chip(
+                "pin-img-zoom-reset",
+                &format!("{scale_pct}%"),
+                palette.text_primary,
+                true,
+                palette,
+                cx.listener(|this, _, win, cx| this.reset_view(win, cx)),
+            ));
+            if !compact_bar {
+                let fg = if can_zoom_in {
+                    palette.text_primary
+                } else {
+                    palette.text_muted
+                };
+                bar = bar.child(pin_action_chip(
+                    "pin-img-zoom-in",
+                    "+",
+                    fg,
+                    true,
+                    palette,
+                    cx.listener(|this, _, win, cx| this.adjust_scale(1.0, win, cx)),
+                ));
+            }
+            let opacity_color = if (self.opacity - 1.0).abs() > 0.001 {
+                palette.accent_purple
+            } else {
+                palette.text_secondary
+            };
+            bar = bar
+                .child(pin_action_chip(
+                    "pin-img-opacity",
+                    &format!("{opacity_pct}%"),
+                    opacity_color,
+                    true,
+                    palette,
+                    cx.listener(|this, _, _, cx| this.cycle_opacity(cx)),
+                ))
+                .child(pin_action_chip(
+                    "pin-act-ocr",
+                    "OCR",
+                    palette.accent_purple,
+                    true,
+                    palette,
+                    cx.listener(move |this, _, _, cx| {
+                        if has_ocr {
+                            this.copy_plain_snippet(ocr_text.clone(), cx);
+                        } else {
+                            this.runtime.trigger_ocr_now(item_id);
+                            this.set_copied_toast(t!("pin.ocr_triggered").into_owned(), cx);
+                        }
+                    }),
+                ))
+                .child(pin_action_chip(
+                    "pin-act-copy",
+                    copy_label.as_ref(),
+                    palette.accent_blue,
+                    false,
+                    palette,
+                    cx.listener(|this, _, _, cx| this.copy_primary_content(cx)),
+                ))
+                .child(pin_action_chip(
+                    "pin-act-close",
+                    "×",
+                    palette.accent_red,
+                    false,
+                    palette,
+                    cx.listener(|this, _, win, cx| this.close_self(win, cx)),
+                ));
         }
 
         div()
-            .id("pin-image-body")
-            .w(px(w))
-            .h(px(h))
-            .rounded(px(PIN_CARD_RADIUS))
-            .overflow_hidden()
-            .bg(palette.bg_window)
-            .pt(px(PIN_NOTE_CARD_PAD_TOP))
-            .px(px(PIN_NOTE_CARD_PAD_X))
-            .pb(px(PIN_NOTE_CARD_PAD_BOTTOM))
+            .absolute()
+            .bottom(px(8.0))
+            .left_0()
+            .right_0()
             .flex()
-            .flex_col()
-            .gap(px(PIN_NOTE_GAP))
-            .child(header)
-            .child(slot)
+            .justify_center()
+            .child(bar)
             .into_any_element()
     }
 
