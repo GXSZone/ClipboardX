@@ -75,6 +75,81 @@ impl TrayMenuView {
         (self.on_action)(action);
         window.remove_window();
     }
+    /// Renders the tray menu brand header with the live capture status indicator.
+    fn render_tray_menu_header(
+        &self,
+        ui_scale: f32,
+        palette: &ThemePalette,
+        is_paused: bool,
+        ignore_next_armed: bool,
+    ) -> AnyElement {
+        let status_dot = if is_paused || ignore_next_armed {
+            palette.accent_amber
+        } else {
+            palette.accent_green
+        };
+        let status_text = if is_paused {
+            t!("footer.paused").into_owned()
+        } else if ignore_next_armed {
+            t!("tray.ignore_next_short").into_owned()
+        } else {
+            t!("topbar.listening_active").into_owned()
+        };
+        div()
+            .w_full()
+            .min_w_0()
+            .px(px(spx(ui_scale, 8.0)))
+            .pt(px(spx(ui_scale, 4.0)))
+            .pb(px(spx(ui_scale, 6.0)))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(spx(ui_scale, 8.0)))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(spx(ui_scale, 6.0)))
+                    .child(brand_app_icon(spx(ui_scale, 18.0)))
+                    .child(
+                        div()
+                            .text_size(px(spx(ui_scale, 11.5)))
+                            .line_height(px(spx(ui_scale, 14.0)))
+                            .font_weight(ui_weight_bold())
+                            .text_color(palette.text_primary)
+                            .child("ClipboardX"),
+                    ),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "tray-menu-status".to_owned())
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(spx(ui_scale, 4.0)))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .size(px(spx(ui_scale, 5.5)))
+                            .rounded(px(999.0))
+                            .bg(status_dot),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(spx(ui_scale, 9.5)))
+                            .line_height(px(spx(ui_scale, 12.0)))
+                            .text_color(palette.text_muted)
+                            .truncate()
+                            .child(status_text),
+                    ),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for TrayMenuView {
@@ -110,18 +185,6 @@ impl Render for TrayMenuView {
             t!("tray.ignore_next_copy_armed").into_owned()
         } else {
             t!("tray.ignore_next_copy").into_owned()
-        };
-        let status_dot = if is_paused || ignore_next_armed {
-            palette.accent_amber
-        } else {
-            palette.accent_green
-        };
-        let status_text = if is_paused {
-            t!("footer.paused").into_owned()
-        } else if ignore_next_armed {
-            t!("tray.ignore_next_short").into_owned()
-        } else {
-            t!("topbar.listening_active").into_owned()
         };
         let show_hide_label = t!("tray.show_hide");
         let settings_label = t!("tray.settings");
@@ -165,61 +228,12 @@ impl Render for TrayMenuView {
                     .flex_col()
                     .gap(px(spx(ui_scale, 2.0)))
                     // Borderless brand and live capture status header
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .px(px(spx(ui_scale, 8.0)))
-                            .pt(px(spx(ui_scale, 4.0)))
-                            .pb(px(spx(ui_scale, 6.0)))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(spx(ui_scale, 8.0)))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(spx(ui_scale, 6.0)))
-                                    .child(brand_app_icon(spx(ui_scale, 18.0)))
-                                    .child(
-                                        div()
-                                            .text_size(px(spx(ui_scale, 11.5)))
-                                            .line_height(px(spx(ui_scale, 14.0)))
-                                            .font_weight(ui_weight_bold())
-                                            .text_color(palette.text_primary)
-                                            .child("ClipboardX"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .debug_selector(|| "tray-menu-status".to_owned())
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .flex()
-                                    .items_center()
-                                    .justify_end()
-                                    .gap(px(spx(ui_scale, 4.0)))
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .size(px(spx(ui_scale, 5.5)))
-                                            .rounded(px(999.0))
-                                            .bg(status_dot),
-                                    )
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .text_size(px(spx(ui_scale, 9.5)))
-                                            .line_height(px(spx(ui_scale, 12.0)))
-                                            .text_color(palette.text_muted)
-                                            .truncate()
-                                            .child(status_text),
-                                    ),
-                            ),
-                    )
+                    .child(self.render_tray_menu_header(
+                        ui_scale,
+                        &palette,
+                        is_paused,
+                        ignore_next_armed,
+                    ))
                     .child(tray_menu_row(
                         TrayRowSpec {
                             id: "tray-item-show",
