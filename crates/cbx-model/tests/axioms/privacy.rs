@@ -37,7 +37,7 @@ fn vault_session_gate_is_sole_accessor_and_legacy_plaintext_apis_are_removed() {
 #[test]
 fn vault_secret_clipboard_writes_and_totp_renders_use_guarded_channels() {
     let root = workspace_root();
-    let right_pane = fs::read_to_string(root.join("crates/cbx-app/src/history/right_pane.rs"))
+    let right_pane = fs::read_to_string(root.join("crates/cbx-ui-history/src/right_pane.rs"))
         .unwrap_or_default();
     assert!(
         right_pane.contains("load_vault_secret_passive("),
@@ -140,6 +140,11 @@ fn production_app_forbids_cas_thumb_bytes_as_sync_barrier() {
     let root = workspace_root();
     let mut files = Vec::new();
     collect_rs_files(&root.join("crates/cbx-app/src"), &mut files);
+    collect_rs_files(&root.join("crates/cbx-ui-core/src"), &mut files);
+    collect_rs_files(&root.join("crates/cbx-ui-vault/src"), &mut files);
+    collect_rs_files(&root.join("crates/cbx-ui-history/src"), &mut files);
+    collect_rs_files(&root.join("crates/cbx-ui-settings/src"), &mut files);
+    collect_rs_files(&root.join("crates/cbx-ui-shell/src"), &mut files);
     collect_rs_files(&root.join("crates/cbx-runtime/src"), &mut files);
     collect_rs_files(&root.join("crates/cbx-daemon/src"), &mut files);
 

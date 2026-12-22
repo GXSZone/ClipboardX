@@ -8,31 +8,6 @@
 #[global_allocator]
 static GLOBAL_ALLOCATOR: cbx_platform::PlatformAllocator = cbx_platform::platform_allocator();
 
-pub mod focus_driver;
-#[cfg(test)]
-mod headless_context_menu_tests;
-#[cfg(test)]
-mod headless_focus_tests;
-#[cfg(test)]
-mod headless_passive_overlay_tests;
-#[cfg(test)]
-mod headless_preview_and_batch_tests;
-#[cfg(test)]
-mod headless_preview_loader_tests;
-#[cfg(test)]
-mod headless_switch_tests;
-#[cfg(test)]
-mod headless_sync_tests;
-#[cfg(test)]
-mod headless_ui_tests;
-pub mod history;
-pub mod platform_bridge;
-pub mod settings;
-pub mod shell;
-pub mod vault;
-mod view_ports;
-pub mod view_types;
-
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -41,18 +16,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crate::platform_bridge::{
-    apply_borderless_window_chrome, global_platform_bundle, mount_borderless_window_root,
-    resolve_window_role_app_id, should_remember_window_on_launch, window_shadow_margin,
-};
-use crate::shell::{AppWorkspaceView, ShellController};
 use cbx_daemon::daemon;
 use cbx_daemon::daemon::launch;
 use cbx_engine::{AppPaths, ConfigStore};
 use cbx_model::{CapturedClipboardEvent, ClipboardPayload, LayoutSpec, UpdateClient, WindowRole};
 use cbx_runtime::logging;
 use cbx_runtime::runtime::AppRuntime;
+use cbx_ui_core::platform_bridge::{
+    apply_borderless_window_chrome, global_platform_bundle, mount_borderless_window_root,
+    resolve_window_role_app_id, should_remember_window_on_launch, window_shadow_margin,
+};
 use cbx_ui_primitives::{AppAssets, ensure_embedded_fonts_registered, init_gpui_kit_with_fonts};
+use cbx_ui_shell::{AppWorkspaceView, ShellController};
 use cbx_updater::{GitHubUpdateClient, begin_startup_session, handle_updater_cli_args};
 use gpui_kit::{AppContext, Bounds, QuitMode, WindowBounds, WindowOptions, point, px, size};
 
@@ -317,7 +292,7 @@ fn smoke_window_options(compositor: &str) -> WindowOptions {
             app_id: resolve_window_role_app_id(compositor, WindowRole::Main),
             focus: false,
             show: true,
-            kind: crate::platform_bridge::main_panel_window_kind(),
+            kind: cbx_ui_core::platform_bridge::main_panel_window_kind(),
             is_movable: false,
             is_resizable: false,
             is_minimizable: false,
@@ -349,7 +324,7 @@ fn spawn_smoke_window_lifecycle(
         let first_task = cx.update(|cx| {
             ensure_embedded_fonts_registered(cx);
             cx.open_window(smoke_window_options(&compositor), move |window, cx| {
-                native_first.set(crate::platform_bridge::bind_gpui_frame_window_role(
+                native_first.set(cbx_ui_core::platform_bridge::bind_gpui_frame_window_role(
                     &rt_first.platform,
                     WindowRole::Main,
                     window,
@@ -434,7 +409,7 @@ fn spawn_smoke_window_lifecycle(
             let native_second = Rc::clone(&native_for_cycle);
             let comp = cx.compositor_name().to_owned();
             cx.open_window(smoke_window_options(&comp), move |window, cx| {
-                native_second.set(crate::platform_bridge::bind_gpui_frame_window_role(
+                native_second.set(cbx_ui_core::platform_bridge::bind_gpui_frame_window_role(
                     &rt_second.platform,
                     WindowRole::Main,
                     window,

@@ -1,0 +1,1048 @@
+//! Pooled hover-preview popup positioning, Safe Hover Triangle corridor coordination,
+//! custom GPUI tray menu lifecycle, tray backoff recovery, fullscreen capsule auto-hide,
+//! and independent desktop pin-sticker windows.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use cbx_model::{
+    AppConfig, ClipItemId, ClipKind, HoverPopupPlacement, SmartSubtype, TrayAction,
+    WindowBlurBehavior, WindowRole,
+};
+use cbx_platform_shared::NativeWindowHandle;
+use cbx_shell_fsm::{
+    FullscreenCapsuleAction, HoverBridgeAction, HoverPopupLayoutInput, PanelFocusMode,
+    evaluate_fullscreen_capsule_action, next_hover_bridge_action,
+};
+use cbx_ui_primitives::is_blind_dragging;
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext, Bounds, Entity, WindowBounds, WindowKind, WindowOptions,
+    point, px, size,
+};
+
+use crate::effect_executor::{
+    MainWindowShowAction, bump_effect_gen, compute_initial_tray_menu_bounds,
+    schedule_hover_popup_hide, schedule_main_window_placement, schedule_pin_sticker_window_bind,
+    schedule_transient_tray_popup_config,
+};
+use crate::hover_preview::{
+    HOVER_CARD_GAP, HOVER_POPUP_CANVAS_HEIGHT, HOVER_POPUP_CANVAS_WIDTH,
+    compute_spec_geometry_for_scale, resolve_hover_zoom_steps_for_content,
+};
+use crate::pin_sticker::{
+    PinStickerPayload, PinStickerView, compute_pin_base_size, decode_sticker_data_uri_image,
+    next_cascade_offset, pin_window_total_size, scale_pin_base_size_for_ui_scale,
+};
+use crate::popup_hover_open::HoverPreviewOpenCtx;
+use crate::tray_menu::{TrayMenuCommand, TrayMenuView, tray_menu_scaled_size};
+use crate::{FloatingStage, HOVER_OPEN_DEBOUNCE_MS, HOVER_SCRUB_COALESCE_MS, ShellController};
+use cbx_runtime::image_registry::release_gpu_image;
+use cbx_runtime::runtime::UiEvent;
+use cbx_runtime::t;
+use cbx_ui_core::platform_bridge::{
+    apply_borderless_window_chrome, bind_gpui_frame_window_role, bind_gpui_popup_window_role,
+    extract_native_window_handle, hover_popup_canvas_size, hover_popup_shadow_margin,
+    mount_borderless_window_root, resolve_window_role_app_id, window_shadow_margin,
+};
+use cbx_ui_history::HoverPreviewRequest;
+use cbx_ui_history::preview::PreparedPreview;
+
+/// Minimum interval between `is_fullscreen_app_active()` probes to keep standby polling cheap.
+const FULLSCREEN_CHECK_INTERVAL_MS: u64 = 500;
+
+impl ShellController {
+    /// Reconciles `cfg.show_tray_icon` and runs bounded exponential-backoff recovery when startup
+    /// tray registration failed while the OS desktop notification area was still initializing.
+    pub(super) fn sync_tray_visibility_and_retry(
+        &mut self,
+        show_tray_icon: bool,
+        now: Instant,
+        cx: &mut App,
+    ) {
+        if !show_tray_icon {
+            if self.runtime.has_tray() {
+                self.close_tray_menu(cx);
+                self.runtime.destroy_tray();
+            }
+            self.tray_retry.reset();
+            return;
+        }
+
+        if self.runtime.has_tray() {
+            self.tray_retry.reset();
+            let ignore_armed = self.runtime.is_ignore_next_copy_armed();
+            if ignore_armed != self.last_tray_ignore_next_armed {
+                self.last_tray_ignore_next_armed = ignore_armed;
+                self.runtime.sync_tray_labels();
+            }
+            return;
+        }
+
+        if self.tray_retry.should_retry(now) {
+            let ok = self.runtime.ensure_tray_created();
+            if ok {
+                self.last_tray_ignore_next_armed = self.runtime.is_ignore_next_copy_armed();
+            }
+            self.tray_retry.record_attempt(now, ok);
+        }
+    }
+
+    /// Automatically hides the docked mini-capsule while a fullscreen game or video owns the
+    /// screen and restores it once the fullscreen session ends.
+    pub(super) fn sync_fullscreen_capsule_visibility(
+        &mut self,
+        cfg: &AppConfig,
+        now: Instant,
+        cx: &mut App,
+    ) {
+        let is_capsule_idle = !self.main_window_hidden
+            && self
+                .active_window
+                .as_ref()
+                .is_some_and(|(_, view)| view.read(cx).is_quiet_capsule_idle());
+
+        let effective_blur = cbx_ui_core::platform_bridge::effective_blur_behavior(cfg);
+        if !self.capsule_hidden_for_fullscreen
+            && (!cfg.portable.hide_capsule_in_fullscreen
+                || effective_blur != WindowBlurBehavior::DockRightCapsule
+                || !is_capsule_idle)
+        {
+            return;
+        }
+
+        if self.last_fullscreen_check_at.is_some_and(|last| {
+            now.saturating_duration_since(last)
+                < Duration::from_millis(FULLSCREEN_CHECK_INTERVAL_MS)
+        }) {
+            return;
+        }
+        self.last_fullscreen_check_at = Some(now);
+
+        let fullscreen_active = if cfg.portable.hide_capsule_in_fullscreen
+            && effective_blur == WindowBlurBehavior::DockRightCapsule
+        {
+            self.runtime
+                .platform
+                .window_focus
+                .is_fullscreen_app_active()
+        } else {
+            false
+        };
+
+        match evaluate_fullscreen_capsule_action(
+            cfg.portable.hide_capsule_in_fullscreen,
+            effective_blur,
+            is_capsule_idle,
+            self.capsule_hidden_for_fullscreen,
+            fullscreen_active,
+        ) {
+            FullscreenCapsuleAction::None => {}
+            FullscreenCapsuleAction::HideCapsule => {
+                self.transition_machine(cbx_shell_fsm::ShellInput::FullscreenHidden);
+                self.hide_panel(cx);
+            }
+            FullscreenCapsuleAction::RestoreCapsule => {
+                self.restore_capsule_from_fullscreen(cx);
+            }
+        }
+    }
+
+    /// Silently restores the docked mini-capsule in-place without expanding to `FullPanel` or
+    /// stealing OS foreground focus after a fullscreen session or screen-capture overlay exits.
+    pub(super) fn restore_capsule_from_fullscreen(&mut self, cx: &mut App) {
+        self.transition_machine(cbx_shell_fsm::ShellInput::FullscreenRestored);
+        self.close_hover_preview(cx);
+        self.close_external_context_menu(cx);
+        self.runtime.platform.input.disarm_passive_overlay_capture();
+        self.panel_focus_mode = PanelFocusMode::PassiveOverlay;
+        self.passive_anchor_target = None;
+        self.last_window_focused = false;
+        self.awaiting_initial_focus = false;
+        self.panel_opened_at = None;
+        self.blur_started_at = None;
+        self.suppress_focus_expand_until = Some(Instant::now() + Duration::from_millis(600));
+
+        if let Some((handle, view)) = self.active_window.as_ref().cloned() {
+            let cursor_pos = self.runtime.platform.display.cursor_screen_pos();
+            let hide_capture = self
+                .runtime
+                .snapshot_config()
+                .portable
+                .hide_from_screen_capture;
+            let platform = Arc::clone(&self.runtime.platform);
+            let mut capsule_bounds = None;
+            let mut refreshed_native = self.main_native_handle;
+            let alive = handle
+                .update(cx, |_, window, cx| {
+                    if let Some(h) =
+                        bind_gpui_frame_window_role(&platform, WindowRole::Main, window)
+                    {
+                        refreshed_native = Some(h);
+                    }
+                    let _ = platform
+                        .window_frame
+                        .set_main_window_capture_protection(hide_capture);
+                    let was_hidden = self.main_window_hidden;
+                    capsule_bounds = view.update(cx, |ws, cx| {
+                        if was_hidden {
+                            ws.history_snapshot_dirty = true;
+                        }
+                        ws.prepare_silent_capsule_restore(cursor_pos, window, cx)
+                    });
+                })
+                .is_ok();
+            if alive {
+                self.main_native_handle = refreshed_native;
+                self.main_window_hidden = false;
+                self.pending_open_standby = false;
+                schedule_main_window_placement(
+                    &self.window_bounds_gen,
+                    &self.window_focus_gen,
+                    capsule_bounds,
+                    Some(MainWindowShowAction::ShowNoActivate {
+                        keep_topmost: true,
+                        passive_epoch: 0,
+                        main_native_handle: self.main_native_handle,
+                    }),
+                    cx,
+                );
+                return;
+            }
+            self.active_window = None;
+            self.main_window_hidden = false;
+            self.unbind_main_window_handle();
+        }
+
+        self.park_initial_capsule_standby(cx);
+    }
+
+    pub(super) fn close_tray_menu(&mut self, cx: &mut App) {
+        self.release_transient_popup_slot(cbx_shell_fsm::TransientPopupSlotKind::TrayMenu);
+        let _ = bump_effect_gen(&self.tray_menu_gen);
+        self.tray_menu_opening = false;
+        if let Some((handle, _)) = self.tray_menu_window.take() {
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+        }
+        self.unbind_tray_menu_handle();
+    }
+
+    pub(super) fn handle_tray_command(&mut self, command: TrayMenuCommand, cx: &mut App) {
+        match command {
+            TrayMenuCommand::Platform(action) => self.handle_tray_action(action, cx),
+            TrayMenuCommand::IgnoreNextCopy => {
+                self.handle_tray_action(TrayAction::IgnoreNextCopy, cx);
+            }
+        }
+    }
+
+    pub(super) fn handle_tray_action(&mut self, action: TrayAction, cx: &mut App) {
+        match action {
+            TrayAction::ShowOrHide => {
+                self.close_tray_menu(cx);
+                let is_full_visible_and_active = !self.main_window_hidden
+                    && (self.last_window_focused || self.awaiting_initial_focus)
+                    && self
+                        .active_window
+                        .as_ref()
+                        .is_some_and(|(_, view)| view.read(cx).stage == FloatingStage::FullPanel);
+                if is_full_visible_and_active {
+                    self.dismiss_panel_explicitly(360, cx);
+                } else {
+                    self.show_panel(cx);
+                }
+            }
+            TrayAction::OpenMenu { x, y } => {
+                self.open_tray_menu(x, y, cx);
+            }
+            TrayAction::TogglePause => {
+                self.close_tray_menu(cx);
+                let _ = self.runtime.toggle_pause();
+                self.runtime.notify_ui(UiEvent::HistoryUpdated);
+            }
+            TrayAction::IgnoreNextCopy => {
+                self.close_tray_menu(cx);
+                self.runtime.ignore_next_copy();
+                self.last_tray_ignore_next_armed = true;
+                self.runtime
+                    .push_toast(t!("toast.ignore_next_copy_armed").into_owned());
+                self.runtime.notify_ui(UiEvent::HistoryUpdated);
+            }
+            TrayAction::OpenSettings => {
+                self.show_settings_inline(cx);
+            }
+            TrayAction::Quit => {
+                self.runtime.request_daemon_quit();
+                self.shutdown_and_quit(cx);
+            }
+        }
+    }
+
+    pub(super) fn is_pointer_over_hover_preview(&self, cx: &App) -> bool {
+        if !self.hover_preview_visible {
+            return false;
+        }
+        if self
+            .hover_preview_window
+            .as_ref()
+            .is_some_and(|(_, view)| view.read(cx).is_resize_guard_active())
+        {
+            return true;
+        }
+        if let Some(over) = self
+            .runtime
+            .platform
+            .window_focus
+            .is_cursor_over_hover_preview()
+        {
+            return over;
+        }
+        self.hover_preview_window
+            .as_ref()
+            .is_some_and(|(_, view)| view.read(cx).is_pointer_inside())
+    }
+
+    /// Hides the pooled hover preview popup without destroying its OS window or GPU swapchain
+    /// when native visual bounds are active so hovering the next row displays instantaneously.
+    pub(super) fn close_hover_preview(&mut self, cx: &mut App) {
+        self.hover_preview_active_target = None;
+        self.hover_preview_last_req = None;
+        self.hover_preview_pending = None;
+        self.hover_preview_aim_deferred = false;
+        self.hover_preview_leave_at = None;
+        self.hover_preview_keyboard_pinned = false;
+        self.hover_aim.clear();
+        if let Some((handle, view)) = &self.hover_preview_window {
+            let view = view.clone();
+            let _ = handle.update(cx, |_, _, cx| {
+                view.update(cx, |v, _| v.clear_pointer_inside());
+            });
+        }
+        if !self.hover_preview_visible {
+            if self.hover_preview_opening {
+                let _ = bump_effect_gen(&self.hover_op_gen);
+            }
+            return;
+        }
+        self.hover_preview_visible = false;
+        if self
+            .runtime
+            .platform
+            .window_frame
+            .main_window_visual_rect()
+            .is_some()
+        {
+            schedule_hover_popup_hide(&self.hover_op_gen, cx);
+        } else {
+            let _ = bump_effect_gen(&self.hover_op_gen);
+            if let Some((handle, _)) = self.hover_preview_window.take() {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+            }
+            self.unbind_hover_preview_handle();
+        }
+    }
+
+    /// Scrubs cached preview text, vault metadata, and GPU image textures held by the pooled
+    /// hidden hover preview window without destroying its OS window handle.
+    pub(super) fn scrub_pooled_hover_preview_for_standby_or_lock(&mut self, cx: &mut App) {
+        if let Some((handle, view)) = &self.hover_preview_window {
+            let view = view.clone();
+            let _ = handle.update(cx, |_, window, cx| {
+                if let Some(img) = view.update(cx, |v, cx| v.clear_for_standby_or_lock(window, cx))
+                {
+                    release_gpu_image(img, Some(window), cx);
+                }
+                self.runtime.flush_evicted_gpu_images(Some(window), cx);
+            });
+        }
+    }
+
+    /// Immediately hides and scrubs all auxiliary popups (hover preview and external context
+    /// menu) whenever the vault locks so no decrypted metadata or preview stays resident.
+    pub(super) fn on_vault_locked_cleanup(&mut self, cx: &mut App) {
+        self.last_vault_unlocked = false;
+        self.close_hover_preview(cx);
+        self.scrub_pooled_hover_preview_for_standby_or_lock(cx);
+        self.close_external_context_menu(cx);
+    }
+
+    /// Triggers vault popup cleanup on unlock->lock edge transitions or whenever a pooled hover
+    /// preview still retains vault metadata while the vault is locked, without disturbing ordinary
+    /// clipboard previews during normal locked-vault browsing.
+    pub(super) fn sync_vault_lock_transition(&mut self, currently_unlocked: bool, cx: &mut App) {
+        let locked_edge = self.last_vault_unlocked && !currently_unlocked;
+        let stale_vault_hover = !currently_unlocked
+            && self
+                .hover_preview_window
+                .as_ref()
+                .is_some_and(|(_, view)| view.read(cx).holds_vault_content());
+        if locked_edge || stale_vault_hover {
+            self.on_vault_locked_cleanup(cx);
+        } else {
+            self.last_vault_unlocked = currently_unlocked;
+        }
+    }
+
+    /// Permanently tears down the cached hover preview popup window on exit or deep standby.
+    pub(super) fn destroy_hover_preview(&mut self, cx: &mut App) {
+        let _ = bump_effect_gen(&self.hover_op_gen);
+        self.hover_preview_opening = false;
+        self.hover_preview_active_target = None;
+        self.hover_preview_last_req = None;
+        self.hover_preview_pending = None;
+        self.hover_preview_aim_deferred = false;
+        self.hover_preview_leave_at = None;
+        self.hover_preview_keyboard_pinned = false;
+        self.hover_preview_visible = false;
+        self.hover_aim.clear();
+        if let Some((handle, view)) = self.hover_preview_window.take() {
+            let _ = handle.update(cx, |_, window, cx| {
+                if let Some(img) = view.update(cx, |v, cx| v.clear_for_standby_or_lock(window, cx))
+                {
+                    release_gpu_image(img, Some(window), cx);
+                }
+                window.remove_window();
+            });
+        }
+        self.unbind_hover_preview_handle();
+    }
+
+    pub(super) fn request_hover_preview(
+        &mut self,
+        req_opt: Option<HoverPreviewRequest>,
+        cx: &mut App,
+    ) {
+        if self.context_popup_window.is_some()
+            || self.context_popup_opening
+            || self.context_hover_tracker.is_active()
+        {
+            self.hover_preview_pending = None;
+            self.hover_preview_aim_deferred = false;
+            let next_hover = req_opt.filter(|r| !r.immediate);
+            self.context_hovered_preview_req = next_hover;
+            if let Some(req) = next_hover
+                && !self.context_popup_opening
+            {
+                let cursor_pos = self.runtime.platform.display.cursor_screen_pos();
+                let over_popup = self
+                    .runtime
+                    .platform
+                    .window_focus
+                    .is_cursor_over_tray_menu()
+                    .or_else(|| {
+                        self.context_hover_tracker
+                            .is_cursor_over_menu_card(cursor_pos)
+                    })
+                    .unwrap_or(false);
+                if let Some(cbx_shell_fsm::ExternalContextHoverAction::DismissAndPreviewRow {
+                    target_row,
+                }) = self.context_hover_tracker.observe_and_decide(
+                    Some(req.row_index),
+                    over_popup,
+                    cursor_pos,
+                    Instant::now(),
+                ) {
+                    self.dismiss_context_menu_and_switch_hover(target_row, cx);
+                }
+            }
+            return;
+        }
+        match req_opt {
+            Some(req) => {
+                self.hover_preview_leave_at = None;
+                self.hover_preview_keyboard_pinned = req.immediate;
+                if self.hover_preview_visible
+                    && self.hover_preview_active_target == Some(req.target)
+                    && self.hover_preview_last_req.is_some_and(|prev| {
+                        (prev.row_visual_center_y - req.row_visual_center_y).abs() < 1.0
+                    })
+                {
+                    return;
+                }
+                if req.immediate {
+                    self.hover_preview_pending = None;
+                    self.hover_preview_aim_deferred = false;
+                    self.show_hover_preview_now(req, cx);
+                } else if self.hover_preview_visible {
+                    let now = Instant::now();
+                    let cursor = self.runtime.platform.display.cursor_screen_pos();
+                    // Safe Hover Triangle corridor: defer switching rows while the pointer travels
+                    // diagonally toward the active preview card.
+                    if self.hover_preview_active_target != Some(req.target)
+                        && self.hover_aim.should_defer_row_switch(cursor, now)
+                    {
+                        self.hover_preview_pending = Some((req, now));
+                        self.hover_preview_aim_deferred = true;
+                        return;
+                    }
+                    self.hover_preview_aim_deferred = false;
+                    let cooled_down = self.hover_preview_last_shown_at.is_none_or(|last| {
+                        now.saturating_duration_since(last)
+                            >= Duration::from_millis(HOVER_SCRUB_COALESCE_MS)
+                    });
+                    if cooled_down {
+                        self.hover_preview_pending = None;
+                        self.show_hover_preview_now(req, cx);
+                    } else {
+                        self.hover_preview_pending = Some((req, now));
+                    }
+                } else {
+                    self.hover_preview_aim_deferred = false;
+                    self.hover_preview_pending = Some((req, Instant::now()));
+                }
+            }
+            None => {
+                self.hover_preview_pending = None;
+                self.hover_preview_aim_deferred = false;
+                if self.hover_preview_visible && !self.is_pointer_over_hover_preview(cx) {
+                    self.hover_preview_keyboard_pinned = false;
+                    self.hover_preview_leave_at = Some(Instant::now());
+                }
+            }
+        }
+    }
+
+    pub(super) fn poll_hover_preview_lifecycle(&mut self, now: Instant, cx: &mut App) {
+        if is_blind_dragging() {
+            self.close_hover_preview(cx);
+            return;
+        }
+        if self.hover_preview_visible {
+            if self.is_pointer_over_hover_preview(cx) {
+                if self.hover_preview_aim_deferred {
+                    self.hover_preview_pending = None;
+                    self.hover_preview_aim_deferred = false;
+                }
+            } else if let Some(cur_pos) = self.runtime.platform.display.cursor_screen_pos() {
+                if self.hover_preview_aim_deferred {
+                    if !self.hover_aim.should_defer_row_switch(Some(cur_pos), now)
+                        && let Some((req, _)) = self.hover_preview_pending.take()
+                    {
+                        self.hover_preview_aim_deferred = false;
+                        self.show_hover_preview_now(req, cx);
+                        return;
+                    }
+                } else {
+                    self.hover_aim.observe_pointer(cur_pos, now);
+                }
+            }
+        }
+
+        let pending_delay_ms = if self.hover_preview_visible {
+            HOVER_SCRUB_COALESCE_MS
+        } else {
+            HOVER_OPEN_DEBOUNCE_MS
+        };
+        if !self.hover_preview_aim_deferred
+            && let Some((req, queued_at)) = self.hover_preview_pending
+            && now.saturating_duration_since(queued_at) >= Duration::from_millis(pending_delay_ms)
+        {
+            self.hover_preview_pending = None;
+            self.show_hover_preview_now(req, cx);
+            return;
+        }
+        if !self.hover_preview_visible {
+            if self.hover_preview_opening {
+                let _ = bump_effect_gen(&self.hover_op_gen);
+            }
+            return;
+        }
+        let over_preview = self.is_pointer_over_hover_preview(cx);
+        if over_preview {
+            self.hover_preview_leave_at = None;
+            self.hover_preview_keyboard_pinned = false;
+            return;
+        }
+        let over_main = self
+            .runtime
+            .platform
+            .window_focus
+            .is_cursor_over_main_window()
+            .unwrap_or(true);
+        let action = next_hover_bridge_action(
+            self.hover_preview_leave_at,
+            self.hover_preview_keyboard_pinned,
+            over_preview,
+            over_main,
+            now,
+        );
+        match action {
+            HoverBridgeAction::KeepOpen => {
+                if over_main {
+                    // Returning to the main panel cancels the pending leave deadline.
+                    self.hover_preview_leave_at = None;
+                }
+            }
+            HoverBridgeAction::ArmGraceTimer(at) => {
+                self.hover_preview_leave_at = Some(at);
+            }
+            HoverBridgeAction::CloseNow => {
+                self.close_hover_preview(cx);
+            }
+        }
+    }
+
+    pub(super) fn show_hover_preview_now(&mut self, req: HoverPreviewRequest, cx: &mut App) {
+        if self.tray_menu_window.is_some()
+            || self.context_popup_window.is_some()
+            || self.context_popup_opening
+        {
+            return;
+        }
+        let Some((main_handle, ws_entity)) = self.active_window.as_ref().cloned() else {
+            self.close_hover_preview(cx);
+            return;
+        };
+
+        let mut scale = 1.0_f32;
+        let mut main_bounds_opt: Option<Bounds<gpui_kit::Pixels>> = None;
+        let mut content_opt = None;
+        let mut blocked = false;
+        let ok = main_handle
+            .update(cx, |_, win, cx| {
+                scale = win.scale_factor();
+                main_bounds_opt = Some(win.bounds());
+                ws_entity.update(cx, |ws, cx| {
+                    if ws.is_morphing_or_locked()
+                        || ws.is_on_settings()
+                        || ws.stage != FloatingStage::FullPanel
+                        || !ws.history.read(cx).is_slim()
+                    {
+                        blocked = true;
+                        return;
+                    }
+                    content_opt = ws
+                        .history
+                        .update(cx, |h, _| h.resolve_hover_preview_content(req.target));
+                });
+            })
+            .is_ok();
+        if !ok || blocked {
+            self.close_hover_preview(cx);
+            return;
+        }
+        let Some(content) = content_opt else {
+            self.close_hover_preview(cx);
+            return;
+        };
+
+        let cfg = self.runtime.snapshot_config();
+        let active_zoom_steps = resolve_hover_zoom_steps_for_content(
+            &content,
+            cfg.window.hover_image_zoom_steps,
+            cfg.window.hover_text_zoom_steps,
+        );
+        let global_ui_scale = cfg.ui_scale_factor();
+        let geom = compute_spec_geometry_for_scale(&content, global_ui_scale, active_zoom_steps);
+        let platform = Arc::clone(&self.runtime.platform);
+        let main_rect_opt = platform.window_frame.main_window_visual_rect();
+        let work_area_opt = platform.display.main_window_monitor_work_area();
+
+        let row_center_y = if let Some((_, main_t, _, main_b)) = main_rect_opt {
+            let computed = main_t + (req.row_visual_center_y * scale).round() as i32;
+            computed.clamp(main_t + 20, (main_b - 20).max(main_t + 20))
+        } else {
+            platform.display.cursor_screen_y().unwrap_or(300)
+        };
+
+        let (canvas_w, canvas_h) = hover_popup_canvas_size(
+            geom.card_w,
+            geom.card_h,
+            HOVER_POPUP_CANVAS_WIDTH,
+            HOVER_POPUP_CANVAS_HEIGHT,
+        );
+        let hover_shadow = hover_popup_shadow_margin();
+        let placement = HoverPopupPlacement {
+            phys_canvas_w: (canvas_w * scale).round() as i32,
+            phys_canvas_h: (canvas_h * scale).round() as i32,
+            phys_card_w: (geom.card_w * scale).round() as i32,
+            phys_card_h: (geom.card_h * scale).round() as i32,
+            phys_card_radius: (geom.card_radius * scale).round() as i32,
+            phys_shadow_margin: (hover_shadow * scale).round() as i32,
+            phys_row_center_y: row_center_y,
+            gap_phys: (HOVER_CARD_GAP * scale).round() as i32,
+        };
+        let layout_input = HoverPopupLayoutInput::from(placement);
+
+        let pad = hover_shadow * 2.0;
+        let ctx = HoverPreviewOpenCtx {
+            content,
+            geom,
+            placement,
+            layout_input,
+            row_center_y,
+            scale,
+            main_bounds_opt,
+            main_rect_opt,
+            work_area_opt,
+            canvas_w,
+            canvas_h,
+            hover_shadow,
+            total_w: canvas_w + pad,
+            total_h: canvas_h + pad,
+        };
+        if self.try_update_existing_hover_preview(req, &ctx, cx) {
+            return;
+        }
+        self.open_hover_preview_window(req, ctx, cx);
+    }
+
+    pub(super) fn open_tray_menu(&mut self, anchor_x: i32, anchor_y: i32, cx: &mut App) {
+        self.close_hover_preview(cx);
+        self.close_tray_menu(cx);
+        self.claim_transient_popup_slot(cbx_shell_fsm::TransientPopupSlotKind::TrayMenu, cx);
+        self.tray_menu_opening = true;
+
+        let pad = window_shadow_margin() * 2.0;
+        let ui_scale = self.runtime.snapshot_config().ui_scale_factor();
+        let (menu_w, menu_h) = tray_menu_scaled_size(ui_scale);
+        let platform = Arc::clone(&self.runtime.platform);
+        let work_area = platform
+            .display
+            .cursor_monitor_work_area()
+            .or_else(|| platform.display.main_window_monitor_work_area());
+        let scale_est = self.estimated_target_scale(work_area, cx);
+        let bounds =
+            compute_initial_tray_menu_bounds(anchor_x, anchor_y, work_area, scale_est, ui_scale)
+                .map(WindowBounds::Windowed)
+                .unwrap_or_else(|| {
+                    WindowBounds::centered(None, size(px(menu_w + pad), px(menu_h + pad)), cx)
+                });
+        let compositor = cx.compositor_name();
+        let options = apply_borderless_window_chrome(
+            WindowOptions {
+                window_bounds: Some(bounds),
+                app_id: resolve_window_role_app_id(compositor, WindowRole::TrayMenu),
+                focus: true,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                ..Default::default()
+            },
+            compositor,
+        );
+
+        let (tray_gen, tray_token) = bump_effect_gen(&self.tray_menu_gen);
+        let runtime = Rc::clone(&self.runtime);
+        let tx = self.tray_menu_tx.clone();
+        let wake_tray = Rc::clone(&self.wake_drain);
+        let plat_register = Arc::clone(&platform);
+        let opened_native_slot: Rc<Cell<Option<NativeWindowHandle>>> = Rc::new(Cell::new(None));
+        let opened_native_writer = Rc::clone(&opened_native_slot);
+        cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
+        let open_task = cx.open_window(options, move |window, cx| {
+            opened_native_writer.set(bind_gpui_popup_window_role(
+                &plat_register,
+                WindowRole::TrayMenu,
+                window,
+            ));
+            let scale = window.scale_factor();
+            let phys_w = (menu_w * scale).round() as i32;
+            let phys_h = (menu_h * scale).round() as i32;
+            let phys_margin = (window_shadow_margin() * scale).round() as i32;
+            schedule_transient_tray_popup_config(
+                anchor_x,
+                anchor_y,
+                phys_w,
+                phys_h,
+                phys_margin,
+                cx,
+            );
+
+            let view = cx.new(|cx| {
+                TrayMenuView::new(
+                    runtime,
+                    Rc::new(move |act| {
+                        let _ = tx.send(act);
+                        wake_tray();
+                    }),
+                    window,
+                    cx,
+                )
+            });
+            mount_borderless_window_root(view, 12.0, window, cx)
+        });
+
+        let weak_ctrl = self.weak_self.clone();
+        cx.spawn(async move |cx| {
+            let opened = open_task.await;
+            let opened_native = opened_native_slot.get();
+            cx.update(|cx| {
+                let Some(ctrl) = weak_ctrl.upgrade() else {
+                    if let Ok(handle) = opened {
+                        let any: AnyWindowHandle = handle.into();
+                        let _ = any.update(cx, |_, window, _| {
+                            window.remove_window();
+                        });
+                    }
+                    if let Some(h) = opened_native {
+                        platform
+                            .window_focus
+                            .unbind_popup_window_role(WindowRole::TrayMenu, Some(h));
+                    }
+                    return;
+                };
+                let mut shell = ctrl.borrow_mut();
+                if tray_gen.get() != tray_token {
+                    if let Ok(handle) = opened {
+                        let any: AnyWindowHandle = handle.into();
+                        let _ = any.update(cx, |_, window, _| {
+                            window.remove_window();
+                        });
+                    }
+                    if let Some(h) = opened_native {
+                        platform
+                            .window_focus
+                            .unbind_popup_window_role(WindowRole::TrayMenu, Some(h));
+                    }
+                    return;
+                }
+                shell.tray_menu_opening = false;
+                match opened {
+                    Ok(handle) => {
+                        if let Some(h) = opened_native {
+                            platform
+                                .window_focus
+                                .bind_popup_window_role(WindowRole::TrayMenu, h);
+                        }
+                        shell.tray_menu_native_handle = opened_native;
+                        shell.last_any_mouse_down = platform.input.is_any_mouse_button_down();
+                        shell.tray_menu_window = Some((handle.into(), Instant::now()));
+                    }
+                    Err(err) => {
+                        if let Some(h) = opened_native {
+                            platform
+                                .window_focus
+                                .unbind_popup_window_role(WindowRole::TrayMenu, Some(h));
+                        }
+                        tracing::warn!(error = %err, "failed to open custom tray context menu");
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_pin_sticker(&mut self, item_id: ClipItemId, cx: &mut App) {
+        self.close_hover_preview(cx);
+        let Ok(item) = self.runtime.engine.load_cold_clip(item_id) else {
+            return;
+        };
+        let prepared = PreparedPreview::from_item(&item);
+
+        let (image, image_dims) = if item.summary.kind == ClipKind::Image {
+            let dims = (prepared.image_dims.0 as u32, prepared.image_dims.1 as u32);
+            if let Some(full) = self.runtime.get_or_load_image_full(item_id) {
+                let resolved_dims = if dims.0 > 0 && dims.1 > 0 {
+                    dims
+                } else {
+                    (full.orig_w, full.orig_h)
+                };
+                (Some(full.image), resolved_dims)
+            } else {
+                (None, dims)
+            }
+        } else if item.summary.subtype == SmartSubtype::Base64 {
+            match decode_sticker_data_uri_image(&item) {
+                Some((img, w, h)) => (Some(img), (w, h)),
+                None => (None, (0, 0)),
+            }
+        } else {
+            (None, (0, 0))
+        };
+
+        let (raw_w, raw_h) = compute_pin_base_size(&item, &prepared, image_dims);
+        let ui_scale = self.runtime.snapshot_config().ui_scale_factor();
+        let (base_w, base_h) = scale_pin_base_size_for_ui_scale(raw_w, raw_h, ui_scale);
+        let (total_w, total_h) = pin_window_total_size(base_w, base_h);
+
+        let sticker_id = self.pin_sticker_seq;
+        self.pin_sticker_seq = self.pin_sticker_seq.wrapping_add(1);
+        let (dx, dy) = next_cascade_offset(sticker_id);
+
+        let active_display_id = self.active_window.as_ref().and_then(|(handle, _)| {
+            handle
+                .update(cx, |_, window, cx| window.display(cx).map(|d| d.id()))
+                .ok()
+                .flatten()
+        });
+        let base_bounds = WindowBounds::centered(active_display_id, size(total_w, total_h), cx);
+        let cascaded_bounds = match base_bounds {
+            WindowBounds::Windowed(b) => WindowBounds::Windowed(Bounds::new(
+                point(b.origin.x + px(dx), b.origin.y + px(dy)),
+                b.size,
+            )),
+            other => other,
+        };
+
+        let compositor = cx.compositor_name();
+        let options = apply_borderless_window_chrome(
+            WindowOptions {
+                window_bounds: Some(cascaded_bounds),
+                app_id: resolve_window_role_app_id(compositor, WindowRole::PinSticker),
+                focus: true,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: true,
+                is_resizable: false,
+                is_minimizable: false,
+                ..Default::default()
+            },
+            compositor,
+        );
+
+        let payload = PinStickerPayload {
+            sticker_id,
+            item: Rc::new(item),
+            prepared: Rc::new(prepared),
+            image,
+            base_w,
+            base_h,
+        };
+
+        let runtime = Rc::clone(&self.runtime);
+        let platform = Arc::clone(&self.runtime.platform);
+        let close_tx = self.pin_close_tx.clone();
+        let wake = Rc::clone(&self.wake_drain);
+        let built_view_slot: Rc<RefCell<Option<Entity<PinStickerView>>>> =
+            Rc::new(RefCell::new(None));
+        let built_view_capture = Rc::clone(&built_view_slot);
+        let opened_native_slot: Rc<Cell<Option<NativeWindowHandle>>> = Rc::new(Cell::new(None));
+        let opened_native_writer = Rc::clone(&opened_native_slot);
+
+        cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
+        let open_task = cx.open_window(options, move |window, cx| {
+            let native = extract_native_window_handle(window);
+            opened_native_writer.set(native);
+            schedule_pin_sticker_window_bind(native, cx);
+            let on_close = Rc::new(move |sid: u64, _cx: &mut App| {
+                let _ = close_tx.send(sid);
+                wake();
+            });
+            let view = cx.new(|cx| PinStickerView::new(runtime, payload, on_close, window, cx));
+            *built_view_capture.borrow_mut() = Some(view.clone());
+            mount_borderless_window_root(view, cbx_model::LayoutSpec::WINDOW_RADIUS, window, cx)
+        });
+
+        let weak_ctrl = self.weak_self.clone();
+        cx.spawn(async move |cx| {
+            let opened = open_task.await;
+            let built_view = built_view_slot.borrow_mut().take();
+            let opened_native = opened_native_slot.get();
+            cx.update(|cx| {
+                let Some(ctrl) = weak_ctrl.upgrade() else {
+                    if let Ok(handle) = opened {
+                        let any: AnyWindowHandle = handle.into();
+                        let _ = any.update(cx, |_, window, _| {
+                            window.remove_window();
+                        });
+                    }
+                    if let Some(h) = opened_native {
+                        platform
+                            .window_frame
+                            .unbind_window_role(WindowRole::PinSticker, Some(h));
+                    }
+                    return;
+                };
+                let mut shell = ctrl.borrow_mut();
+                match (opened, built_view) {
+                    (Ok(handle), Some(view)) => {
+                        shell
+                            .pin_stickers
+                            .push((sticker_id, handle.into(), opened_native, view));
+                        schedule_pin_sticker_window_bind(opened_native, cx);
+                        if shell.runtime.snapshot_config().portable.pin_hide_panel_after_pin {
+                            shell.handle_after_paste(cx);
+                        }
+                    }
+                    (Err(err), _) => {
+                        if let Some(h) = opened_native {
+                            platform
+                                .window_frame
+                                .unbind_window_role(WindowRole::PinSticker, Some(h));
+                        }
+                        tracing::warn!(error = %err, "failed to open pinned desktop sticker window");
+                    }
+                    (Ok(_), None) => {
+                        if let Some(h) = opened_native {
+                            platform
+                                .window_frame
+                                .unbind_window_role(WindowRole::PinSticker, Some(h));
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn sync_pin_stickers_theme(&mut self, cx: &mut App) {
+        let platform = Arc::clone(&self.runtime.platform);
+        self.pin_stickers.retain(|(_, handle, native, view)| {
+            let view = view.clone();
+            let alive = handle
+                .update(cx, |_, window, cx| {
+                    view.update(cx, |v, cx| v.sync_theme(window, cx));
+                })
+                .is_ok();
+            if !alive && let Some(h) = *native {
+                platform
+                    .window_frame
+                    .unbind_window_role(WindowRole::PinSticker, Some(h));
+            }
+            alive
+        });
+    }
+
+    /// Re-syncs all open desktop pin stickers from storage when history or background OCR updates.
+    pub(super) fn refresh_pin_stickers_from_storage(&mut self, cx: &mut App) {
+        if self.pin_stickers.is_empty() {
+            return;
+        }
+        let runtime = Rc::clone(&self.runtime);
+        self.pin_stickers.retain(|(_, handle, native, view)| {
+            let item_id = view.read(cx).item_id();
+            let alive = if let Ok(latest) = runtime.engine.load_cold_clip(item_id) {
+                let view = view.clone();
+                handle
+                    .update(cx, |_, window, cx| {
+                        view.update(cx, |v, cx| {
+                            let _ = v.refresh_from_item(latest, window, cx);
+                        });
+                    })
+                    .is_ok()
+            } else {
+                handle.update(cx, |_, _, _| {}).is_ok()
+            };
+            if !alive && let Some(h) = *native {
+                runtime
+                    .platform
+                    .window_frame
+                    .unbind_window_role(WindowRole::PinSticker, Some(h));
+            }
+            alive
+        });
+    }
+
+    pub(super) fn close_all_pin_stickers(&mut self, cx: &mut App) {
+        for (_, handle, native, view) in self.pin_stickers.drain(..) {
+            let _ = handle.update(cx, |_, window, cx| {
+                view.update(cx, |v, cx| v.release_gpu_resources(Some(window), cx));
+                window.remove_window();
+            });
+            if let Some(h) = native {
+                self.runtime
+                    .platform
+                    .window_frame
+                    .unbind_window_role(WindowRole::PinSticker, Some(h));
+            }
+        }
+    }
+}

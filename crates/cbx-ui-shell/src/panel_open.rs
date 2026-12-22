@@ -1,0 +1,701 @@
+//! Panel summon path for `ShellController`: restores an existing borderless floating window
+//! in place or performs the first deferred window open with post-open placement.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use cbx_model::{
+    AppConfig, LayoutSpec, PlatformCapabilities, WindowBlurBehavior, WindowPopupPosition,
+    WindowRole,
+};
+use cbx_platform::PlatformBundle;
+use cbx_platform_shared::NativeWindowHandle;
+use cbx_shell_fsm::{
+    PanelFocusMode, SearchFocusTrigger, ShellInput, initial_panel_focus_mode,
+    resolve_visible_panel_topmost,
+};
+use cbx_ui_primitives::ensure_embedded_fonts_registered;
+use gpui_kit::{AnyWindowHandle, App, AppContext, Entity, WindowBounds, WindowOptions, px, size};
+
+use crate::capsule::CAPSULE_IDLE_WIDTH;
+use crate::effect_executor::{
+    MainWindowShowAction, compute_initial_popup_window_bounds, is_cross_monitor_cursor_summon,
+    passive_panel_show_action, resolve_and_sync_panel_placement,
+    resolve_panel_placement_with_platform, sync_native_shadow_region,
+    sync_passive_overlay_for_summon,
+};
+use crate::transient_slot::{FloatingStage, SettingsOpenTarget};
+use crate::{AppWorkspaceView, ShellController, build_main_window_placement};
+use cbx_ui_core::platform_bridge::{
+    apply_borderless_window_chrome, bind_gpui_frame_window_role, effective_blur_behavior,
+    is_panel_initially_focused, main_panel_window_kind, mount_borderless_window_root,
+    resolve_window_role_app_id, static_capabilities, window_shadow_margin,
+};
+
+/// Call-site parameters describing which panel state the summon requested.
+struct PanelOpenRequest {
+    settings_target: Option<SettingsOpenTarget>,
+    cursor_summon_override: Option<(i32, i32)>,
+    open_settings_immediately: bool,
+}
+
+/// Config and platform snapshot shared by the existing-window and fresh-open paths.
+struct PanelOpenEnv {
+    cfg: Arc<AppConfig>,
+    effective_popup_mode: WindowPopupPosition,
+    platform: Arc<PlatformBundle>,
+    caps: &'static PlatformCapabilities,
+    primary_logical: Option<(f32, f32)>,
+}
+
+/// Presentation facts gathered while re-showing an existing window before placement runs.
+struct ExistingPresentation {
+    view: Entity<AppWorkspaceView>,
+    is_favorite: bool,
+    was_hidden: bool,
+    was_capsule_standby: bool,
+    reposition_to_cursor: bool,
+    live_scale: f32,
+    focus_mode: PanelFocusMode,
+    use_passive_key_hook: bool,
+    passive_epoch: u64,
+    currently_on_settings: bool,
+    desired_visual_w: f32,
+}
+
+/// Owned inputs carried into the async settlement of a freshly opened window.
+struct OpenedWindowEnv {
+    platform: Arc<PlatformBundle>,
+    caps: &'static PlatformCapabilities,
+    open_settings_immediately: bool,
+    cursor_summon_override: Option<(i32, i32)>,
+    primary_logical: Option<(f32, f32)>,
+}
+
+/// Window handle and view produced by the asynchronous first open.
+struct OpenedWindow {
+    handle: AnyWindowHandle,
+    view: Entity<AppWorkspaceView>,
+    native: Option<NativeWindowHandle>,
+    latest_settings: Option<SettingsOpenTarget>,
+    should_standby: bool,
+}
+
+impl ShellController {
+    pub(super) fn ensure_window(
+        &mut self,
+        settings_target: Option<SettingsOpenTarget>,
+        cursor_summon_override: Option<(i32, i32)>,
+        cx: &mut App,
+    ) {
+        let open_settings_immediately = settings_target.is_some();
+        self.runtime.remember_foreground_window();
+        self.transition_machine(ShellInput::PanelShown);
+        self.quiet_idle_since = None;
+        self.standby_background_dirty_since = None;
+        self.close_hover_preview(cx);
+        self.close_tray_menu(cx);
+        self.close_external_context_menu(cx);
+        self.suppress_blur_until = Some(Instant::now() + Duration::from_millis(380));
+        self.blur_started_at = None;
+
+        let cfg = self.runtime.snapshot_config();
+        let effective_popup_mode = if cursor_summon_override.is_some() {
+            WindowPopupPosition::FollowCursor
+        } else {
+            cfg.portable.popup_position
+        };
+        let primary_logical = cx.primary_display().map(|d| {
+            let b = d.bounds();
+            (f32::from(b.size.width), f32::from(b.size.height))
+        });
+        let env = PanelOpenEnv {
+            cfg,
+            effective_popup_mode,
+            platform: Arc::clone(&self.runtime.platform),
+            caps: static_capabilities(),
+            primary_logical,
+        };
+        let request = PanelOpenRequest {
+            settings_target,
+            cursor_summon_override,
+            open_settings_immediately,
+        };
+        if self.active_window.is_some() && self.present_existing_window(&request, &env, cx) {
+            return;
+        }
+        self.open_fresh_window(&request, &env, cx);
+    }
+
+    /// Re-shows the resident window; returns `false` when the update failed and the caller must
+    /// fall through to a fresh open.
+    fn present_existing_window(
+        &mut self,
+        req: &PanelOpenRequest,
+        env: &PanelOpenEnv,
+        cx: &mut App,
+    ) -> bool {
+        let Some((handle, view)) = self.active_window.as_ref() else {
+            return false;
+        };
+        let handle = *handle;
+        let view = view.clone();
+        let platform = Arc::clone(&env.platform);
+        let caps = env.caps;
+        let cfg = &env.cfg;
+        let was_hidden = self.main_window_hidden;
+        let reposition_to_cursor = req.cursor_summon_override.is_some();
+        self.main_window_hidden = false;
+        self.pending_open_standby = false;
+        let mut is_favorite = false;
+        let mut was_capsule_standby = false;
+        let mut live_scale = 1.0_f32;
+        let mut refreshed_native = self.main_native_handle;
+        let plat_in_win = Arc::clone(&platform);
+        let hide_capture = cfg.portable.hide_from_screen_capture;
+        let currently_on_settings = view.read(cx).is_on_settings();
+        let focus_mode =
+            initial_panel_focus_mode(req.open_settings_immediately || currently_on_settings);
+        let use_passive_key_hook = focus_mode == PanelFocusMode::PassiveOverlay
+            && caps.supports_passive_overlay_key_hook();
+        self.panel_focus_mode = focus_mode;
+        self.passive_anchor_target = if focus_mode == PanelFocusMode::PassiveOverlay {
+            self.runtime.current_foreground_target()
+        } else {
+            None
+        };
+        platform
+            .window_frame
+            .set_main_window_no_activate_click(use_passive_key_hook);
+        let passive_epoch = sync_passive_overlay_for_summon(&platform, use_passive_key_hook);
+        let desired_visual_w = if req.open_settings_immediately
+            || currently_on_settings
+            || !cfg.window.is_compact_mode
+        {
+            cfg.effective_dual_width()
+        } else {
+            cfg.effective_slim_width()
+        };
+
+        // Flush deferred snapshots before updating UI so waking from hidden/capsule never renders stale data.
+        self.runtime.engine.set_ui_visible(true);
+        self.runtime.notify_panel_summoned_for_sync();
+        // Defer window resize/activate outside `handle.update` so Win32 DPI callbacks never re-enter GPUI.
+        let res = handle.update(cx, |_, window, cx| {
+            live_scale = window.scale_factor().max(0.5);
+            view.update(cx, |ws, cx| {
+                is_favorite = ws.is_window_pinned();
+                let started_in_capsule = ws.stage != FloatingStage::FullPanel;
+                if reposition_to_cursor && started_in_capsule {
+                    let _ = ws.cancel_pending_geometry();
+                    ws.stage = FloatingStage::FullPanel;
+                }
+                was_capsule_standby = !was_hidden && !reposition_to_cursor && started_in_capsule;
+                if was_capsule_standby && let Some(target) = req.settings_target {
+                    ws.prepare_settings_target_for_capsule_expand(target, window, cx);
+                    ws.restore_full_panel(true, false, window, cx);
+                } else {
+                    ws.restore_full_panel(true, false, window, cx);
+                    if let Some(target) = req.settings_target {
+                        ws.open_settings_target(target, window, cx);
+                    } else {
+                        if (was_hidden || started_in_capsule) && !was_capsule_standby {
+                            ws.reset_history_for_panel_summon(cx);
+                        } else if ws.history_snapshot_dirty && !was_capsule_standby {
+                            ws.history_snapshot_dirty = false;
+                            ws.history.update(cx, |h, cx| h.refresh_items(cx));
+                        }
+                        if (was_hidden || reposition_to_cursor)
+                            && !ws.is_on_settings()
+                            && !use_passive_key_hook
+                        {
+                            ws.history.update(cx, |h, cx| {
+                                h.focus_for_trigger(
+                                    SearchFocusTrigger::PanelSummonOrRestore,
+                                    window,
+                                    cx,
+                                )
+                            });
+                        }
+                    }
+                }
+                if use_passive_key_hook {
+                    ws.is_focused = false;
+                }
+            });
+            if let Some(h) = bind_gpui_frame_window_role(&plat_in_win, WindowRole::Main, window) {
+                refreshed_native = Some(h);
+            }
+            let _ = plat_in_win
+                .window_frame
+                .set_main_window_capture_protection(hide_capture);
+            if !was_capsule_standby {
+                sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
+            }
+        });
+        if res.is_ok() {
+            self.finish_existing_presentation(
+                ExistingPresentation {
+                    view,
+                    is_favorite,
+                    was_hidden,
+                    was_capsule_standby,
+                    reposition_to_cursor,
+                    live_scale,
+                    focus_mode,
+                    use_passive_key_hook,
+                    passive_epoch,
+                    currently_on_settings,
+                    desired_visual_w,
+                },
+                refreshed_native,
+                req,
+                env,
+                cx,
+            );
+            return true;
+        }
+        self.active_window = None;
+        self.unbind_main_window_handle();
+        false
+    }
+
+    /// Applies show action, placement, and focus bookkeeping after the resident window update.
+    fn finish_existing_presentation(
+        &mut self,
+        presentation: ExistingPresentation,
+        refreshed_native: Option<NativeWindowHandle>,
+        req: &PanelOpenRequest,
+        env: &PanelOpenEnv,
+        cx: &mut App,
+    ) {
+        let cfg = &env.cfg;
+        let platform = &env.platform;
+        let caps = env.caps;
+        self.main_native_handle = refreshed_native;
+        let target_on_settings =
+            req.open_settings_immediately || presentation.currently_on_settings;
+        let keep_topmost = resolve_visible_panel_topmost(
+            target_on_settings,
+            self.runtime.has_active_modal_dialog(),
+            presentation.is_favorite,
+        );
+        self.last_applied_topmost = Some(keep_topmost);
+        let show_act = match presentation.focus_mode {
+            PanelFocusMode::ActiveInput => MainWindowShowAction::Activate {
+                keep_topmost,
+                replay_search_char: None,
+            },
+            PanelFocusMode::PassiveOverlay | PanelFocusMode::PinnedBystander => {
+                passive_panel_show_action(
+                    keep_topmost,
+                    false,
+                    presentation.passive_epoch,
+                    self.main_native_handle,
+                )
+            }
+        };
+        let relocate_to_cursor = !presentation.was_hidden
+            && !presentation.was_capsule_standby
+            && !presentation.reposition_to_cursor
+            && is_cross_monitor_cursor_summon(
+                platform.as_ref(),
+                cfg.portable.follow_cursor_monitor,
+            );
+        if presentation.was_hidden || presentation.reposition_to_cursor || relocate_to_cursor {
+            let placement = resolve_and_sync_panel_placement(
+                platform.as_ref(),
+                &presentation.view,
+                env.effective_popup_mode,
+                cfg.portable.follow_cursor_monitor,
+                cfg.window.remembered_window_origin,
+                presentation.desired_visual_w,
+                cfg.effective_window_height(),
+                req.cursor_summon_override,
+                presentation.live_scale,
+                env.primary_logical,
+                cx,
+            );
+            let target_is_dual = req.open_settings_immediately
+                || presentation.currently_on_settings
+                || !cfg.window.is_compact_mode;
+            let restore_min = Some(AppWorkspaceView::stage_min_visual_size_for_slim(
+                false,
+                target_is_dual,
+                cfg.effective_slim_width(),
+            ));
+            let target_bounds = build_main_window_placement(placement, keep_topmost, restore_min);
+            self.schedule_placement(target_bounds, Some(show_act), cx);
+        } else if !presentation.was_capsule_standby {
+            self.schedule_placement(None, Some(show_act), cx);
+        } else {
+            self.schedule_placement(
+                None,
+                Some(MainWindowShowAction::TopmostOnly(keep_topmost)),
+                cx,
+            );
+        }
+        if presentation.use_passive_key_hook {
+            self.last_window_focused = false;
+            self.awaiting_initial_focus = false;
+        } else if presentation.focus_mode == PanelFocusMode::PassiveOverlay
+            && caps.supports_non_activating_panel_summon()
+        {
+            self.last_window_focused = true;
+            self.awaiting_initial_focus = false;
+        } else {
+            let focused_now = is_panel_initially_focused(
+                platform.window_focus.is_own_process_foreground(),
+                platform.window_frame.main_window_visual_rect().is_some(),
+            );
+            self.last_window_focused = focused_now;
+            self.awaiting_initial_focus = !focused_now;
+        }
+        self.panel_opened_at = Some(Instant::now());
+        if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
+            sm.mark_shown();
+        }
+    }
+
+    /// Opens the first borderless floating window and defers placement until the view exists.
+    fn open_fresh_window(&mut self, req: &PanelOpenRequest, env: &PanelOpenEnv, cx: &mut App) {
+        if self.main_window_opening {
+            self.pending_open_settings = req.settings_target;
+            self.pending_open_standby = false;
+            return;
+        }
+
+        let platform = Arc::clone(&env.platform);
+        let caps = env.caps;
+        let cfg = &env.cfg;
+        self.runtime.remember_foreground_window();
+        let initial_focus_mode = initial_panel_focus_mode(req.open_settings_immediately);
+        let initial_passive_key_hook = initial_focus_mode == PanelFocusMode::PassiveOverlay
+            && caps.supports_passive_overlay_key_hook();
+        self.panel_focus_mode = initial_focus_mode;
+        self.passive_anchor_target = if initial_focus_mode == PanelFocusMode::PassiveOverlay {
+            self.runtime.current_foreground_target()
+        } else {
+            None
+        };
+        platform
+            .window_frame
+            .set_main_window_no_activate_click(initial_passive_key_hook);
+        let _ = sync_passive_overlay_for_summon(&platform, initial_passive_key_hook);
+        self.main_window_opening = true;
+        self.pending_open_settings = req.settings_target;
+        self.pending_open_standby = false;
+
+        let visual_w = if req.open_settings_immediately || !cfg.window.is_compact_mode {
+            cfg.effective_dual_width()
+        } else {
+            cfg.effective_slim_width()
+        };
+        let initial_placement = resolve_panel_placement_with_platform(
+            platform.as_ref(),
+            env.effective_popup_mode,
+            cfg.portable.follow_cursor_monitor,
+            cfg.window.remembered_window_origin,
+            visual_w,
+            cfg.effective_window_height(),
+            req.cursor_summon_override,
+            1.0,
+            env.primary_logical,
+        );
+        let pad = window_shadow_margin() * 2.0;
+        let bounds = compute_initial_popup_window_bounds(initial_placement)
+            .map(WindowBounds::Windowed)
+            .unwrap_or_else(|| {
+                WindowBounds::centered(
+                    None,
+                    size(
+                        px(initial_placement.logical_w + pad),
+                        px(initial_placement.logical_h + pad),
+                    ),
+                    cx,
+                )
+            });
+        let compositor = cx.compositor_name();
+        let request_toolkit_focus = initial_focus_mode == PanelFocusMode::ActiveInput
+            || !caps.supports_non_activating_panel_summon();
+        let options = apply_borderless_window_chrome(
+            WindowOptions {
+                window_bounds: Some(bounds),
+                app_id: resolve_window_role_app_id(compositor, WindowRole::Main),
+                focus: request_toolkit_focus,
+                show: true,
+                kind: main_panel_window_kind(),
+                is_movable: true,
+                is_resizable: true,
+                is_minimizable: false,
+                inactive_frame_interval: None,
+                window_min_size: Some(size(
+                    px(CAPSULE_IDLE_WIDTH + pad),
+                    px(CAPSULE_IDLE_WIDTH + pad),
+                )),
+                ..Default::default()
+            },
+            compositor,
+        );
+
+        let runtime = Rc::clone(&self.runtime);
+        let tx = self.action_tx.clone();
+        let wake_actions = Rc::clone(&self.wake_drain);
+        let plat_open = Arc::clone(&platform);
+        let built_view_slot: Rc<RefCell<Option<Entity<AppWorkspaceView>>>> =
+            Rc::new(RefCell::new(None));
+        let built_view_capture = Rc::clone(&built_view_slot);
+        let opened_native_slot: Rc<Cell<Option<NativeWindowHandle>>> = Rc::new(Cell::new(None));
+        let opened_native_writer = Rc::clone(&opened_native_slot);
+        ensure_embedded_fonts_registered(cx);
+        let settings_target = req.settings_target;
+        let open_task = cx.open_window(options, move |window, cx| {
+            opened_native_writer.set(bind_gpui_frame_window_role(
+                &plat_open,
+                WindowRole::Main,
+                window,
+            ));
+            sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
+            let rt = Rc::clone(&runtime);
+            let act_tx = tx.clone();
+            let wake = Rc::clone(&wake_actions);
+            let view = cx.new(|cx| {
+                let mut ws = AppWorkspaceView::new(
+                    rt,
+                    Rc::new(move |act| {
+                        let _ = act_tx.send(act);
+                        wake();
+                    }),
+                    window,
+                    cx,
+                );
+                if let Some(target) = settings_target {
+                    ws.open_settings_target(target, window, cx);
+                }
+                ws
+            });
+            *built_view_capture.borrow_mut() = Some(view.clone());
+            mount_borderless_window_root(view, LayoutSpec::WINDOW_RADIUS, window, cx)
+        });
+
+        let opened_env = OpenedWindowEnv {
+            platform: Arc::clone(&platform),
+            caps,
+            open_settings_immediately: req.open_settings_immediately,
+            cursor_summon_override: req.cursor_summon_override,
+            primary_logical: env.primary_logical,
+        };
+        let weak_ctrl = self.weak_self.clone();
+        cx.spawn(async move |cx| {
+            let opened = open_task.await;
+            let built_view = built_view_slot.borrow_mut().take();
+            let opened_native = opened_native_slot.get();
+            cx.update(|cx| {
+                let Some(ctrl) = weak_ctrl.upgrade() else {
+                    if let Ok(handle) = opened {
+                        let any: AnyWindowHandle = handle.into();
+                        let _ = any.update(cx, |_, window, _| {
+                            window.remove_window();
+                        });
+                    }
+                    if let Some(h) = opened_native {
+                        opened_env
+                            .platform
+                            .window_frame
+                            .unbind_window_role(WindowRole::Main, Some(h));
+                    }
+                    return;
+                };
+                let mut shell = ctrl.borrow_mut();
+                shell.main_window_opening = false;
+                let latest_settings = shell.pending_open_settings.take();
+                let should_standby = shell.pending_open_standby;
+                shell.pending_open_standby = false;
+
+                match (opened, built_view) {
+                    (Ok(handle), Some(view)) => {
+                        let any_handle: AnyWindowHandle = handle.into();
+                        shell.settle_opened_window(
+                            OpenedWindow {
+                                handle: any_handle,
+                                view,
+                                native: opened_native,
+                                latest_settings,
+                                should_standby,
+                            },
+                            &opened_env,
+                            cx,
+                        );
+                    }
+                    (Err(err), _) => {
+                        if let Some(h) = opened_native {
+                            opened_env
+                                .platform
+                                .window_frame
+                                .unbind_window_role(WindowRole::Main, Some(h));
+                        }
+                        opened_env.platform.input.disarm_passive_overlay_capture();
+                        tracing::error!(error = %err, "failed to open ClipboardX floating panel");
+                    }
+                    (Ok(_), None) => {
+                        if let Some(h) = opened_native {
+                            opened_env
+                                .platform
+                                .window_frame
+                                .unbind_window_role(WindowRole::Main, Some(h));
+                        }
+                        opened_env.platform.input.disarm_passive_overlay_capture();
+                        tracing::error!(
+                            "floating panel opened without constructing workspace view"
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Binds the freshly opened window, applies deferred settings focus, and schedules placement.
+    fn settle_opened_window(&mut self, opened: OpenedWindow, env: &OpenedWindowEnv, cx: &mut App) {
+        let OpenedWindow {
+            handle: any_handle,
+            view,
+            native: opened_native,
+            latest_settings,
+            should_standby,
+        } = opened;
+        let platform = &env.platform;
+        let caps = env.caps;
+        let latest_cfg = self.runtime.snapshot_config();
+        if let Some(h) = opened_native {
+            platform.window_frame.bind_window_role(WindowRole::Main, h);
+        }
+        self.main_native_handle = opened_native;
+        let _ = platform
+            .window_frame
+            .set_main_window_capture_protection(latest_cfg.portable.hide_from_screen_capture);
+        let settled_focus_mode =
+            initial_panel_focus_mode(latest_settings.is_some() || env.open_settings_immediately);
+        let settled_passive_key_hook = settled_focus_mode == PanelFocusMode::PassiveOverlay
+            && caps.supports_passive_overlay_key_hook();
+        self.panel_focus_mode = settled_focus_mode;
+        if settled_focus_mode == PanelFocusMode::ActiveInput {
+            self.passive_anchor_target = None;
+        }
+        platform
+            .window_frame
+            .set_main_window_no_activate_click(settled_passive_key_hook);
+        let settled_epoch = sync_passive_overlay_for_summon(platform, settled_passive_key_hook);
+        let mut scale = 1.0_f32;
+        let _ = any_handle.update(cx, |_, window, cx| {
+            scale = window.scale_factor().max(0.5);
+            sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
+            if let Some(target) = latest_settings {
+                view.update(cx, |ws, cx| ws.open_settings_target(target, window, cx));
+            } else {
+                view.update(cx, |ws, cx| {
+                    if settled_passive_key_hook {
+                        ws.is_focused = false;
+                    }
+                    ws.history
+                        .update(cx, |h, cx| h.focus_panel_host(window, cx));
+                });
+            }
+        });
+        self.active_window = Some((any_handle, view));
+        self.main_window_hidden = false;
+
+        if should_standby {
+            platform.input.disarm_passive_overlay_capture();
+            if effective_blur_behavior(&latest_cfg) == WindowBlurBehavior::DockRightCapsule {
+                self.restore_capsule_from_fullscreen(cx);
+            } else {
+                self.hide_panel(cx);
+            }
+            return;
+        }
+
+        let effective_w = if latest_settings.is_some()
+            || env.open_settings_immediately
+            || !latest_cfg.window.is_compact_mode
+        {
+            latest_cfg.effective_dual_width()
+        } else {
+            latest_cfg.effective_slim_width()
+        };
+        let post_open_mode = if env.cursor_summon_override.is_some() {
+            WindowPopupPosition::FollowCursor
+        } else {
+            latest_cfg.portable.popup_position
+        };
+        let settled_placement = resolve_panel_placement_with_platform(
+            platform.as_ref(),
+            post_open_mode,
+            latest_cfg.portable.follow_cursor_monitor,
+            latest_cfg.window.remembered_window_origin,
+            effective_w,
+            latest_cfg.effective_window_height(),
+            env.cursor_summon_override,
+            scale,
+            env.primary_logical,
+        );
+        let target_on_settings = latest_settings.is_some() || env.open_settings_immediately;
+        let keep_topmost = resolve_visible_panel_topmost(
+            target_on_settings,
+            self.runtime.has_active_modal_dialog(),
+            false,
+        );
+        self.last_applied_topmost = Some(keep_topmost);
+        let show_act = match settled_focus_mode {
+            PanelFocusMode::ActiveInput => MainWindowShowAction::Activate {
+                keep_topmost,
+                replay_search_char: None,
+            },
+            PanelFocusMode::PassiveOverlay | PanelFocusMode::PinnedBystander => {
+                passive_panel_show_action(
+                    keep_topmost,
+                    false,
+                    settled_epoch,
+                    self.main_native_handle,
+                )
+            }
+        };
+        let target_is_dual = latest_settings.is_some()
+            || env.open_settings_immediately
+            || !latest_cfg.window.is_compact_mode;
+        let restore_min = Some(AppWorkspaceView::stage_min_visual_size_for_slim(
+            false,
+            target_is_dual,
+            latest_cfg.effective_slim_width(),
+        ));
+        let target_bounds =
+            build_main_window_placement(settled_placement, keep_topmost, restore_min);
+        self.schedule_placement(target_bounds, Some(show_act), cx);
+        if settled_passive_key_hook {
+            self.last_window_focused = false;
+            self.awaiting_initial_focus = false;
+        } else if settled_focus_mode == PanelFocusMode::PassiveOverlay
+            && caps.supports_non_activating_panel_summon()
+        {
+            self.last_window_focused = true;
+            self.awaiting_initial_focus = false;
+        } else {
+            let focused_now = is_panel_initially_focused(
+                platform.window_focus.is_own_process_foreground(),
+                platform.window_frame.main_window_visual_rect().is_some(),
+            );
+            self.last_window_focused = focused_now;
+            self.awaiting_initial_focus = !focused_now;
+        }
+        self.panel_opened_at = Some(Instant::now());
+        self.startup_trim_at = Some(Instant::now() + Duration::from_millis(900));
+        if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
+            sm.mark_shown();
+        }
+        if self.runtime.is_ephemeral_ui_worker() {
+            self.runtime.signal_worker_ready_once();
+        }
+    }
+}

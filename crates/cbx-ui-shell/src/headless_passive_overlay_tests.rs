@@ -1,0 +1,232 @@
+//! Headless GPUI counterexample regression tests for Issue #63:
+//! deterministic `NativeWindowHandle` extraction, zero split-brain 3-state `PanelFocusMode`
+//! (`PassiveOverlay` / `ActiveInput` / `PinnedBystander`), and residual summon-modifier
+//! passive keyboard navigation + type-to-search promotion.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use cbx_model::{
+    PassivePanelKeyEvent, PasteActionMode, ShortcutAction,
+    classify_passive_overlay_key_with_residual,
+};
+use cbx_shell_fsm::{
+    PassiveOverlayPollDecision, PassiveOverlayPollInput, evaluate_passive_overlay_poll,
+};
+use gpui_kit::{AppContext, Modifiers, Styled, TestAppContext, VisualTestContext, px, size};
+
+use crate::AppWorkspaceView;
+use cbx_runtime::test_support::{
+    IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime, ingest_text,
+};
+use cbx_ui_core::platform_bridge::extract_native_window_handle;
+use cbx_ui_core::test_support::{click_debug_selector, redraw_headless};
+
+fn verify_native_replay_focuses_without_raw_insert(
+    vcx: &mut VisualTestContext,
+    history: &gpui_kit::Entity<cbx_ui_history::HistoryPanel>,
+) {
+    // 5. Native replay path focuses the search input without hard-inserting the captured
+    // character; the replayed OS key then arrives through normal text input (e.g. IME composition).
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            assert!(h.focus_search_for_native_key_replay('x', window, cx));
+        });
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_search_query_str().to_owned()),
+        "b",
+        "focusing for native replay must not insert the captured character directly"
+    );
+    vcx.simulate_input("x");
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        history.update(cx, |h, cx| {
+            let _ = h.flush_pending_search(cx);
+        });
+    });
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_search_query_str().to_owned()),
+        "bx"
+    );
+}
+
+#[gpui_kit::test]
+fn counterexample_issue63_headless_passive_overlay_routes_navigation_and_avoids_split_brain(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("issue63_passive_overlay_authority");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    runtime.update_config(|c| {
+        c.window.is_compact_mode = false;
+        c.portable.paste_mode = PasteActionMode::CopyOnly;
+        c.portable.smooth_collapse_animation = false;
+    });
+
+    ingest_text(&runtime, "clip-alpha", "Edge", 1_700_100_001_000);
+    ingest_text(&runtime, "clip-beta", "Edge", 1_700_100_002_000);
+    ingest_text(&runtime, "clip-gamma", "Edge", 1_700_100_003_000);
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let probe_ran = Rc::new(Cell::new(false));
+    let probe_ran_cap = Rc::clone(&probe_ran);
+    let handle = cx.open_window(size(px(860.0), px(560.0)), move |window, cx| {
+        assert_eq!(
+            extract_native_window_handle(window),
+            None,
+            "virtual TestAppContext window carries no OS window handle and must return None cleanly"
+        );
+        probe_ran_cap.set(true);
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    assert!(probe_ran.get());
+
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+
+    // 1. Default summon starts in passive non-search-focused state with 3 visible items.
+    assert!(!vcx.update(|window, cx| history.read(cx).test_is_search_focused(window, cx)));
+    assert_eq!(vcx.read(|cx| history.read(cx).test_visible_clip_count()), 3);
+
+    // 2. Residual summon-chord modifiers (e.g. Win still held after Win+V, or Ctrl+Shift still
+    //    held after Ctrl+Shift+V) must classify Down/Up/Enter as passive navigation actions and
+    //    advance selection inside HistoryPanel without leaking to Edge.
+    let down_ev = classify_passive_overlay_key_with_residual(
+        "down", false, false, false, true, false, false, false, true,
+    );
+    assert_eq!(
+        down_ev,
+        Some(PassivePanelKeyEvent::Action(ShortcutAction::SelectNext))
+    );
+
+    let up_ev = classify_passive_overlay_key_with_residual(
+        "up", true, true, false, false, true, true, false, false,
+    );
+    assert_eq!(
+        up_ev,
+        Some(PassivePanelKeyEvent::Action(ShortcutAction::SelectPrev))
+    );
+
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            let _ = h.dispatch_shortcut_action(ShortcutAction::SelectNext, false, true, window, cx);
+        });
+    });
+    redraw_headless(&mut vcx);
+
+    // 3. Transient in-panel exemptions (such as batch-clear confirmation modal while unpinned)
+    //    must set `is_transient_hold_exempt == true` while `is_window_pinned == false`, so
+    //    `evaluate_passive_overlay_poll` returns `KeepPassiveHooked` (never disarming keyboard capture!).
+    click_debug_selector(&mut vcx, "topbar-toolbox-btn", Modifiers::none());
+    redraw_headless(&mut vcx);
+    click_debug_selector(&mut vcx, "topbar-batch-manage-btn", Modifiers::none());
+    redraw_headless(&mut vcx);
+    click_debug_selector(&mut vcx, "batch-clear-unpinned-btn", Modifiers::none());
+    redraw_headless(&mut vcx);
+
+    let (pinned, transient_exempt) = vcx.read(|cx| {
+        let ws = workspace.read(cx);
+        (
+            ws.is_effectively_window_pinned(cx),
+            ws.is_transient_hold_exempt(cx),
+        )
+    });
+    assert!(!pinned);
+    assert!(
+        transient_exempt,
+        "confirmation modal must mark transient hold exemption without pinning window"
+    );
+
+    let transient_decision = evaluate_passive_overlay_poll(PassiveOverlayPollInput {
+        in_capsule: false,
+        closing_to_idle: false,
+        hover_expanded: false,
+        window_pinned: pinned,
+        transient_blur_exempt: transient_exempt,
+        on_settings: false,
+        in_open_blur_suppress_window: false,
+        clicked_outside: true,
+        outside_click_grace_elapsed: true,
+        has_anchor_target: true,
+        anchor_still_foreground: false,
+        anchor_switch_grace_elapsed: true,
+    });
+    assert_eq!(
+        transient_decision,
+        PassiveOverlayPollDecision::KeepPassiveHooked,
+        "unpinned transient modal must never silently disarm passive keyboard capture"
+    );
+
+    // Dismiss modal via Esc cascade, then exit batch mode via HideOrClearSearch and verify
+    // explicit window pin transitions to PinnedBystander.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            assert!(h.handle_escape_cascade(window, cx));
+            assert!(!h.handle_escape_cascade(window, cx));
+            let _ = h.dispatch_shortcut_action(
+                ShortcutAction::HideOrClearSearch,
+                false,
+                true,
+                window,
+                cx,
+            );
+        });
+    });
+    redraw_headless(&mut vcx);
+
+    click_debug_selector(&mut vcx, "topbar-brand-pin-btn", Modifiers::none());
+    redraw_headless(&mut vcx);
+    assert!(vcx.read(|cx| workspace.read(cx).is_effectively_window_pinned(cx)));
+
+    let pinned_decision = evaluate_passive_overlay_poll(PassiveOverlayPollInput {
+        in_capsule: false,
+        closing_to_idle: false,
+        hover_expanded: false,
+        window_pinned: true,
+        transient_blur_exempt: false,
+        on_settings: false,
+        in_open_blur_suppress_window: false,
+        clicked_outside: true,
+        outside_click_grace_elapsed: true,
+        has_anchor_target: true,
+        anchor_still_foreground: false,
+        anchor_switch_grace_elapsed: true,
+    });
+    assert_eq!(
+        pinned_decision,
+        PassiveOverlayPollDecision::YieldPinnedToBystander
+    );
+
+    // 4. Passive TypeToSearch promotes search focus and inserts typed query characters cleanly.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.promote_and_type_into_search('b', window, cx);
+        });
+    });
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert!(vcx.update(|window, cx| history.read(cx).test_is_search_focused(window, cx)));
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_search_query_str().to_owned()),
+        "b"
+    );
+
+    verify_native_replay_focuses_without_raw_insert(&mut vcx, &history);
+
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}

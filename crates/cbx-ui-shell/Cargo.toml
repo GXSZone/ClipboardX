@@ -1,0 +1,49 @@
+[package]
+name = "cbx-ui-shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+test-support = [
+    "cbx-runtime/test-support",
+    "cbx-ui-core/test-support",
+    "cbx-ui-history/test-support",
+    "cbx-ui-settings/test-support",
+    "cbx-ui-vault/test-support",
+]
+
+[lints]
+workspace = true
+
+[dependencies]
+cbx-engine.workspace = true
+cbx-model.workspace = true
+cbx-platform.workspace = true
+cbx-platform-shared.workspace = true
+cbx-runtime.workspace = true
+cbx-shell-fsm.workspace = true
+cbx-storage.workspace = true
+cbx-sync.workspace = true
+cbx-ui-core.workspace = true
+cbx-ui-history.workspace = true
+cbx-ui-primitives.workspace = true
+cbx-ui-settings.workspace = true
+cbx-ui-vault.workspace = true
+crossbeam-channel.workspace = true
+gpui-kit.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+cbx-runtime = { workspace = true, features = ["test-support"] }
+cbx-ui-core = { workspace = true, features = ["test-support"] }
+cbx-ui-history = { workspace = true, features = ["test-support"] }
+cbx-ui-settings = { workspace = true, features = ["test-support"] }
+cbx-ui-vault = { workspace = true, features = ["test-support"] }
+gpui-kit = { workspace = true, features = ["test-support"] }
+image.workspace = true
+zeroize.workspace = true

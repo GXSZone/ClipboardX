@@ -9,7 +9,8 @@
 - [SequentialPasteQueue](../../crates/cbx-shell-fsm/src/paste_queue.rs) 使用 `peek` 读取待贴项，满载时可回收已消费前缀；`retain_items` 稳定过滤并修正游标；停止已耗尽的录制后，下次从空队列开始。
 - [AppRuntime](../../crates/cbx-runtime/src/runtime/paste_queue_runtime.rs) 是唯一消费方。后台捕获可追加并回收已消费前缀；加载与剪贴板写入期间释放队列锁，写入与派发确认成功并复核队首后再推进游标。`advance_sequential_paste_queue` 通过 `Result` 返回失败，加载或写入失败时保留重试位置。
 - `reconcile_paste_queue` 必须经 [CoreEngineActor::missing_clip_ids](../../crates/cbx-engine/src/actor.rs) 确认记录缺失才清理；搜索结果不可见、分页截断或引擎不可用均不能作为条目已删除的依据。
-- 跨进程 IPC 的写帧等待（500ms）超时不等同于未送达：帧已进入有界写队列，仍可能被 writer 线程刷出并被执行。send_command 与 elaunch_daemon 在写超时后继续等待关联 ACK（总预算不变），否则返回 AckUncertain，避免顺序粘贴队列在 daemon 稍后执行同一命令时重复粘贴。ActiveUiWorker::send 仅在管道真正断开时返回 false，短暂队列满按背压有限重试，不退休健康 worker。
+- 跨进程 IPC 的写帧等待（500ms）超时不等同于未送达：帧已进入有界写队列，仍可能被 writer 线程刷出并被执行。send_command 与 
+elaunch_daemon 在写超时后继续等待关联 ACK（总预算不变），否则返回 AckUncertain，避免顺序粘贴队列在 daemon 稍后执行同一命令时重复粘贴。ActiveUiWorker::send 仅在管道真正断开时返回 false，短暂队列满按背压有限重试，不退休健康 worker。
 
 ---
 
@@ -25,7 +26,7 @@
 
 ## 3. 预览缓存与展示层动态脱敏
 
-- [ClipSummary::same_persisted_state](../../crates/cbx-model/src/clip.rs) 通过穷举字段解构校验全部持久化摘要字段（仅排除查询期瞬态 `match_snippet`），防止新增字段漏判缓存失效；[ImageViewportState](../../crates/cbx-app/src/history/preview_cache.rs) 绑定 `(ClipItemId, content_hash)`，保证列表后台刷新和元数据变更不重置大图 1:1 缩放与平移，仅在切换条目或内容哈希变更时归零。
+- [ClipSummary::same_persisted_state](../../crates/cbx-model/src/clip.rs) 通过穷举字段解构校验全部持久化摘要字段（仅排除查询期瞬态 `match_snippet`），防止新增字段漏判缓存失效；[ImageViewportState](../../crates/cbx-ui-history/src/preview_cache.rs) 绑定 `(ClipItemId, content_hash)`，保证列表后台刷新和元数据变更不重置大图 1:1 缩放与平移，仅在切换条目或内容哈希变更时归零。
 - [LayeredPreviewRedactor](../../crates/cbx-engine/src/redaction.rs) 将敏感内容脱敏解耦至展示层：入库与编辑始终在 `clip_items.preview_text` 持久化干净摘要，旧库固化的 `masked_preview` 通过 [search_texts_by_id](../../crates/cbx-storage/src/history_queries.rs) 在读取路径按需无损还原而不改写历史库。默认 Layer 1（`DeterministicSpanDetector`）零依赖同步执行 Span 级局部打码，同步覆盖列表行标题与搜索片段 `match_snippet`，并预留 `SensitiveDetector`（Layer 2）供可选沙箱插件叠加。
 
 ---

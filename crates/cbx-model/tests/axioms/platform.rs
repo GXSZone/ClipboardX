@@ -287,6 +287,11 @@ fn business_and_ui_crates_forbid_os_family_cfg_and_implicit_platform_branching()
         "crates/cbx-sync",
         "crates/cbx-shell-fsm",
         "crates/cbx-ui-primitives",
+        "crates/cbx-ui-core",
+        "crates/cbx-ui-vault",
+        "crates/cbx-ui-history",
+        "crates/cbx-ui-settings",
+        "crates/cbx-ui-shell",
         "crates/cbx-runtime",
         "crates/cbx-daemon",
         "crates/cbx-app",
@@ -321,6 +326,11 @@ fn business_and_ui_crates_forbid_os_family_cfg_and_implicit_platform_branching()
         "crates/cbx-daemon",
         "crates/cbx-app",
         "crates/cbx-shell-fsm",
+        "crates/cbx-ui-core",
+        "crates/cbx-ui-vault",
+        "crates/cbx-ui-history",
+        "crates/cbx-ui-settings",
+        "crates/cbx-ui-shell",
     ] {
         let mut files = Vec::new();
         collect_rs_files(&root.join(crate_dir).join("src"), &mut files);

@@ -13,7 +13,11 @@ gui = [
     "dep:gpui-kit",
     "dep:raw-window-handle",
     "dep:cbx-ui-primitives",
-    "dep:image",
+    "dep:cbx-ui-core",
+    "dep:cbx-ui-vault",
+    "dep:cbx-ui-history",
+    "dep:cbx-ui-settings",
+    "dep:cbx-ui-shell",
     "dep:cbx-sync",
     "cbx-runtime/gui",
     "cbx-ocr/network",
@@ -38,26 +42,21 @@ workspace = true
 cbx-model.workspace = true
 cbx-platform.workspace = true
 cbx-platform-shared.workspace = true
-cbx-storage.workspace = true
 cbx-ocr = { workspace = true, default-features = false }
 cbx-updater = { workspace = true, default-features = false }
 cbx-sync = { workspace = true, optional = true }
 cbx-engine = { workspace = true, default-features = false }
-cbx-shell-fsm.workspace = true
 cbx-runtime = { workspace = true, default-features = false }
 cbx-daemon.workspace = true
 cbx-ui-primitives = { workspace = true, optional = true }
-crossbeam-channel.workspace = true
+cbx-ui-core = { workspace = true, optional = true }
+cbx-ui-vault = { workspace = true, optional = true }
+cbx-ui-history = { workspace = true, optional = true }
+cbx-ui-settings = { workspace = true, optional = true }
+cbx-ui-shell = { workspace = true, optional = true }
 gpui-kit = { workspace = true, optional = true }
 raw-window-handle = { workspace = true, optional = true }
-image = { workspace = true, optional = true }
 tracing.workspace = true
-serde_json.workspace = true
-zeroize.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 winresource.workspace = true
-
-[dev-dependencies]
-cbx-runtime = { workspace = true, default-features = false, features = ["test-support"] }
-gpui-kit = { workspace = true, features = ["test-support"] }

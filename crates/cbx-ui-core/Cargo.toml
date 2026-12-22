@@ -1,0 +1,29 @@
+[package]
+name = "cbx-ui-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+test-support = ["gpui-kit/test-support"]
+
+[lints]
+workspace = true
+
+[dependencies]
+cbx-model.workspace = true
+cbx-platform-shared.workspace = true
+cbx-runtime.workspace = true
+cbx-shell-fsm.workspace = true
+cbx-sync.workspace = true
+cbx-ui-primitives.workspace = true
+gpui-kit.workspace = true
+raw-window-handle.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+proptest.workspace = true

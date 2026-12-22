@@ -121,7 +121,7 @@ fn design_system_text_transforms_and_thin_stroke_svg_invariants() {
 
 #[test]
 fn counterexample_settings_sources_enforce_minimum_readable_font_size_floor() {
-    let settings_dir = workspace_root().join("crates/cbx-app/src/settings");
+    let settings_dir = workspace_root().join("crates/cbx-ui-settings/src");
     let entries = fs::read_dir(&settings_dir).unwrap_or_else(|e| {
         panic!(
             "failed to read settings directory `{}`: {e}",

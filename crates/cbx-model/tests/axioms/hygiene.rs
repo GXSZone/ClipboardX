@@ -395,6 +395,11 @@ fn cbx_app_forbids_discarded_thread_spawns() {
     let root = workspace_root();
     let mut files = Vec::new();
     collect_rs_files(&root.join("crates/cbx-app/src"), &mut files);
+    collect_rs_files(&root.join("crates/cbx-ui-core/src"), &mut files);
+    collect_rs_files(&root.join("crates/cbx-ui-vault/src"), &mut files);
+    collect_rs_files(&root.join("crates/cbx-ui-history/src"), &mut files);
+    collect_rs_files(&root.join("crates/cbx-ui-settings/src"), &mut files);
+    collect_rs_files(&root.join("crates/cbx-ui-shell/src"), &mut files);
     collect_rs_files(&root.join("crates/cbx-runtime/src"), &mut files);
     collect_rs_files(&root.join("crates/cbx-daemon/src"), &mut files);
 
@@ -544,10 +549,10 @@ fn find_discarded_let(line: &str) -> Option<usize> {
 fn ui_modules_forbid_discarding_critical_write_results() {
     let root = workspace_root();
     let ui_dirs = [
-        "crates/cbx-app/src/history",
-        "crates/cbx-app/src/settings",
-        "crates/cbx-app/src/vault",
-        "crates/cbx-app/src/shell",
+        "crates/cbx-ui-history/src",
+        "crates/cbx-ui-settings/src",
+        "crates/cbx-ui-vault/src",
+        "crates/cbx-ui-shell/src",
     ];
     let forbidden_ops = [
         "execute_paste(",
@@ -577,6 +582,13 @@ fn ui_modules_forbid_discarding_critical_write_results() {
         let mut files = Vec::new();
         collect_rs_files(&dir, &mut files);
         for file in files {
+            let file_name = file
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            if file_name.ends_with("_tests.rs") || file_name == "tests.rs" {
+                continue;
+            }
             let content = fs::read_to_string(&file).unwrap_or_default();
             let prod = strip_production_code(&content);
             let stripped = strip_rust_comments_and_strings(&prod);

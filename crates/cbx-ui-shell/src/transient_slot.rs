@@ -1,0 +1,255 @@
+//! Production bridge binding [`ShellController`] to [`ShellMachine`], explicit per-role
+//! [`NativeWindowHandle`] CAS teardown helpers, mutually exclusive transient popup slot
+//! ownership, and the unified geometry pipeline.
+
+use std::time::{Duration, Instant};
+
+use cbx_model::{SettingsTab, WindowRole};
+use cbx_shell_fsm::{
+    PanelFocusMode, ShellEffect, ShellInput, ShellLifecycle, TransientPopupSlotKind,
+};
+use cbx_ui_primitives::reset_window_input_arbiter;
+use gpui_kit::App;
+
+use crate::effect_executor::bump_effect_gen;
+use cbx_runtime::image_registry::release_gpu_image;
+
+use super::ShellController;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsOpenTarget {
+    Default,
+    Tab(SettingsTab),
+    ReleaseNotesExpanded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActivePage {
+    History,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FloatingStage {
+    FullPanel,
+    MiniCapsuleIdle,
+}
+
+/// Single entry point encapsulating geometry guard decisions shared between `AppWorkspaceView`
+/// and `ShellController`.
+pub(super) struct WindowGeometryPipeline;
+
+impl WindowGeometryPipeline {
+    /// Returns `true` when an idle capsule frame renders against a full-panel viewport and must
+    /// reconcile back to `FullPanel` without erasing an active user resize.
+    pub(super) fn should_heal_oversized_capsule(
+        stage: FloatingStage,
+        morph_active: bool,
+        locked_shell_rect: bool,
+        pending_stage_transition: bool,
+        user_resizing_now: bool,
+        live_visual_size: (f32, f32),
+        os_visual_size: Option<(f32, f32)>,
+    ) -> bool {
+        super::should_guard_oversized_capsule_render(
+            stage,
+            morph_active,
+            locked_shell_rect,
+            pending_stage_transition,
+            user_resizing_now,
+            live_visual_size,
+            os_visual_size,
+        )
+    }
+}
+
+impl ShellController {
+    /// Advances the authoritative [`cbx_shell_fsm::ShellMachine`] and mirrors its derived lifecycle
+    /// flags back onto `ShellController`.
+    pub(super) fn transition_machine(&mut self, input: ShellInput) {
+        let effects = self.machine.step(input);
+        self.capsule_hidden_for_fullscreen = matches!(
+            self.machine.lifecycle(),
+            ShellLifecycle::DockedCapsuleIdle {
+                hidden_for_fullscreen: true
+            }
+        );
+        for effect in effects {
+            match effect {
+                ShellEffect::ReclaimTierChanged(tier) => {
+                    self.idle_reclaim_tier = tier;
+                }
+            }
+        }
+    }
+
+    /// CAS-unbinds the tracked main window [`NativeWindowHandle`] without disturbing any newer
+    /// successor window handle.
+    pub(super) fn unbind_main_window_handle(&mut self) {
+        if let Some(expected) = self.main_native_handle.take() {
+            self.runtime
+                .platform
+                .window_frame
+                .unbind_window_role(WindowRole::Main, Some(expected));
+        }
+    }
+
+    /// CAS-unbinds the tracked pooled hover-preview [`NativeWindowHandle`].
+    pub(super) fn unbind_hover_preview_handle(&mut self) {
+        if let Some(expected) = self.hover_preview_native_handle.take() {
+            self.runtime
+                .platform
+                .window_focus
+                .unbind_popup_window_role(WindowRole::HoverPreview, Some(expected));
+        }
+    }
+
+    /// CAS-unbinds the tracked custom tray-menu [`NativeWindowHandle`].
+    pub(super) fn unbind_tray_menu_handle(&mut self) {
+        if let Some(expected) = self.tray_menu_native_handle.take() {
+            self.runtime
+                .platform
+                .window_focus
+                .unbind_popup_window_role(WindowRole::TrayMenu, Some(expected));
+        }
+    }
+
+    /// CAS-unbinds the tracked external context-popup [`NativeWindowHandle`].
+    pub(super) fn unbind_context_popup_handle(&mut self) {
+        if let Some(expected) = self.context_popup_native_handle.take() {
+            self.runtime
+                .platform
+                .window_focus
+                .unbind_popup_window_role(WindowRole::ContextPopup, Some(expected));
+        }
+    }
+
+    /// CAS-unbinds the tracked screen color-loupe [`NativeWindowHandle`].
+    pub(super) fn unbind_color_loupe_handle(&mut self) {
+        if let Some(expected) = self.color_loupe_native_handle.take() {
+            self.runtime
+                .platform
+                .window_focus
+                .unbind_popup_window_role(WindowRole::ColorLoupe, Some(expected));
+        }
+    }
+
+    /// Claims the single shared native transient popup slot for `kind`, closing any different
+    /// transient popup that previously occupied it.
+    pub(super) fn claim_transient_popup_slot(
+        &mut self,
+        kind: TransientPopupSlotKind,
+        cx: &mut App,
+    ) {
+        if let Some(evicted) = self.machine.claim_transient_popup(kind) {
+            match evicted {
+                TransientPopupSlotKind::TrayMenu => self.close_tray_menu(cx),
+                TransientPopupSlotKind::ContextMenu => self.close_external_context_menu(cx),
+                TransientPopupSlotKind::ColorLoupe => self.close_color_loupe_picker(cx),
+            }
+        }
+    }
+
+    /// Releases `kind`'s ownership of the shared native transient popup slot when it closes.
+    pub(super) fn release_transient_popup_slot(&mut self, kind: TransientPopupSlotKind) {
+        self.machine.release_transient_popup(kind);
+    }
+
+    /// Creates the resident floating window directly parked in non-activating `MiniCapsuleIdle`
+    /// standby (used for `--minimized` login autostart and Wayland fullscreen capsule remapping).
+    pub(super) fn park_initial_capsule_standby(&mut self, cx: &mut App) {
+        self.last_window_focused = false;
+        self.last_applied_topmost = None;
+        self.awaiting_initial_focus = false;
+        self.panel_opened_at = None;
+        self.suppress_focus_expand_until = Some(Instant::now() + Duration::from_millis(800));
+        if self.active_window.is_some() {
+            self.restore_capsule_from_fullscreen(cx);
+            return;
+        }
+        self.show_panel(cx);
+        self.pending_open_standby = true;
+        self.transition_machine(ShellInput::CapsuleParked);
+    }
+
+    pub(super) fn trigger_advance_paste_queue(&mut self, cx: &mut App) {
+        if !self.runtime.paste_queue_snapshot().has_pending_items() {
+            let _ = self.runtime.advance_sequential_paste_queue();
+            if !self.is_full_panel_visible(cx) {
+                self.show_panel(cx);
+            }
+            return;
+        }
+        if self.is_full_panel_visible(cx) {
+            self.close_hover_preview(cx);
+            self.runtime.restore_foreground_now();
+            let is_favorite = !self.main_window_hidden
+                && self
+                    .active_window
+                    .as_ref()
+                    .is_some_and(|(_, view)| view.read(cx).is_window_pinned());
+            if !is_favorite {
+                self.dismiss_panel_explicitly(420, cx);
+            } else {
+                self.enter_pinned_bystander();
+            }
+        }
+        let _ = self.runtime.advance_sequential_paste_queue();
+    }
+
+    /// Permanently tears down the resident main window on application exit.
+    pub(super) fn destroy_main_window(&mut self, cx: &mut App) {
+        let _ = bump_effect_gen(&self.window_bounds_gen);
+        let _ = bump_effect_gen(&self.window_focus_gen);
+        self.main_window_opening = false;
+        self.pending_open_standby = false;
+        self.main_window_hidden = false;
+        reset_window_input_arbiter();
+        let mut full_images = self.runtime.drain_full_image_cache();
+        full_images.extend(self.runtime.take_evicted_gpu_images());
+        if let Some((handle, view)) = self.active_window.take() {
+            let _ = handle.update(cx, |_, window, cx| {
+                if let Some(extra) = view.update(cx, |ws, cx| ws.release_full_preview_image(cx)) {
+                    full_images.push(extra);
+                }
+                for image in full_images.drain(..) {
+                    release_gpu_image(image, Some(window), cx);
+                }
+                window.remove_window();
+            });
+        }
+        for image in full_images {
+            release_gpu_image(image, None, cx);
+        }
+        self.unbind_main_window_handle();
+        self.panel_focus_mode = PanelFocusMode::PassiveOverlay;
+        self.passive_anchor_target = None;
+        self.runtime.platform.input.disarm_passive_overlay_capture();
+        self.runtime
+            .platform
+            .window_frame
+            .set_main_window_no_activate_click(false);
+        self.last_window_focused = false;
+        self.last_applied_topmost = None;
+        self.awaiting_initial_focus = false;
+        self.panel_opened_at = None;
+        self.blur_started_at = None;
+        if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
+            sm.mark_hidden();
+        }
+    }
+
+    /// Gracefully closes all auxiliary windows, flushes pending config writes, checkpoints both
+    /// SQLite WAL journals, releases OS hotkey and tray handles, and exits the GPUI application.
+    pub(super) fn shutdown_and_quit(&mut self, cx: &mut App) {
+        self.runtime.platform.input.set_passive_overlay_wakeup(None);
+        self.close_all_pin_stickers(cx);
+        self.destroy_hover_preview(cx);
+        self.close_tray_menu(cx);
+        self.close_external_context_menu(cx);
+        self.close_color_loupe_picker(cx);
+        self.destroy_main_window(cx);
+        self.runtime.shutdown_gracefully();
+        cx.quit();
+    }
+}

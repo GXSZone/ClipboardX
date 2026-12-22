@@ -53,4 +53,4 @@ cargo test --release -p cbx-engine --test perf_benchmarks perf_hot_mutations -- 
 - [webdav.rs](../../crates/cbx-sync/src/webdav.rs) 不保留进程期 `ensured_dirs` 缓存跳过 `MKCOL`，远端目录被清空后可重新建立；`test_connection` 执行真实写探测并清理；`extract_child_filename_from_href` 校验父级目录段等于 `current_dir_leaf`。
 - [verify_existing_repository_meta](../../crates/cbx-sync/src/engine.rs) 在 `repo_meta.json` 存在但 `key_check.cxs` 缺失时，先对已有加密仓库对象（`manifest.cxs` 或节点清单）认证以证明口令，再以 `put_bytes_if_absent` 补写 verifier；口令不符返回 `InvalidPassphrase` 且不写入任何对象。
 - `compact_local_batches_if_needed` 的错误必须向上传播，不得静默吞错。
-- [sync_card.rs](../../crates/cbx-app/src/settings/sync_card.rs) 在连接测试或手动同步成功后，将当前实际使用的 WebDAV 密码与有效 E2EE 主口令写回凭据存储并通知后台 worker 重新加载；连接测试时若表单 E2EE 主口令为空则保留已保存值；未变化的凭据不重复写入；成功提示明确区分凭据已保存与保存失败。
+- [sync_card.rs](../../crates/cbx-ui-settings/src/sync_card.rs) 在连接测试或手动同步成功后，将当前实际使用的 WebDAV 密码与有效 E2EE 主口令写回凭据存储并通知后台 worker 重新加载；连接测试时若表单 E2EE 主口令为空则保留已保存值；未变化的凭据不重复写入；成功提示明确区分凭据已保存与保存失败。

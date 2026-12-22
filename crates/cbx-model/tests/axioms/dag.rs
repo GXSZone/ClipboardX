@@ -1,5 +1,5 @@
-//! 17-crate workspace convergence, strict DAG edges, lean dependency hygiene,
-//! single focus/storage boundaries in `cbx-app`, and thin-daemon zero-UI/GPU isolation.
+//! 22-crate workspace convergence, strict DAG edges, lean dependency hygiene,
+//! single focus/storage boundaries across UI crates, and thin-daemon zero-UI/GPU isolation.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -10,7 +10,7 @@ use crate::{
 };
 
 #[test]
-fn workspace_converges_to_exact_17_crates_with_zero_legacy_crates() {
+fn workspace_converges_to_exact_22_crates_with_zero_legacy_crates() {
     let root = workspace_root();
     let members = parse_workspace_members(&root);
     let expected: BTreeSet<&str> = BTreeSet::from([
@@ -28,6 +28,11 @@ fn workspace_converges_to_exact_17_crates_with_zero_legacy_crates() {
         "crates/cbx-shell-fsm",
         "crates/cbx-ipc",
         "crates/cbx-ui-primitives",
+        "crates/cbx-ui-core",
+        "crates/cbx-ui-vault",
+        "crates/cbx-ui-history",
+        "crates/cbx-ui-settings",
+        "crates/cbx-ui-shell",
         "crates/cbx-runtime",
         "crates/cbx-daemon",
         "crates/cbx-app",
@@ -35,8 +40,8 @@ fn workspace_converges_to_exact_17_crates_with_zero_legacy_crates() {
     let actual: BTreeSet<&str> = members.iter().map(String::as_str).collect();
     assert_eq!(
         members.len(),
-        17,
-        "workspace must contain exactly 17 crates, found {}: {:?}",
+        22,
+        "workspace must contain exactly 22 crates, found {}: {:?}",
         members.len(),
         members
     );
@@ -77,7 +82,7 @@ fn workspace_converges_to_exact_17_crates_with_zero_legacy_crates() {
 }
 
 #[test]
-fn strict_17_crate_dag_and_zero_cross_os_platform_dependencies() {
+fn strict_22_crate_dag_and_zero_cross_os_platform_dependencies() {
     let root = workspace_root();
     let members = parse_workspace_members(&root);
     let mut manifests: BTreeMap<String, (String, CrateManifest)> = BTreeMap::new();
@@ -97,7 +102,7 @@ fn strict_17_crate_dag_and_zero_cross_os_platform_dependencies() {
     }
 
     let internal_names: BTreeSet<String> = manifests.keys().cloned().collect();
-    assert_eq!(internal_names.len(), 17);
+    assert_eq!(internal_names.len(), 22);
 
     let os_impl_names = BTreeSet::from([
         "cbx-platform-win".to_owned(),
@@ -161,6 +166,60 @@ fn strict_17_crate_dag_and_zero_cross_os_platform_dependencies() {
                 "cbx-updater" => BTreeSet::from(["cbx-model", "cbx-platform-shared"]),
                 "cbx-sync" => BTreeSet::from(["cbx-model", "cbx-storage"]),
                 "cbx-engine" => BTreeSet::from(["cbx-model", "cbx-storage", "cbx-sync"]),
+                "cbx-ui-core" => BTreeSet::from([
+                    "cbx-model",
+                    "cbx-platform-shared",
+                    "cbx-runtime",
+                    "cbx-shell-fsm",
+                    "cbx-sync",
+                    "cbx-ui-primitives",
+                ]),
+                "cbx-ui-vault" => BTreeSet::from([
+                    "cbx-model",
+                    "cbx-runtime",
+                    "cbx-storage",
+                    "cbx-ui-core",
+                    "cbx-ui-primitives",
+                ]),
+                "cbx-ui-history" => BTreeSet::from([
+                    "cbx-engine",
+                    "cbx-model",
+                    "cbx-platform",
+                    "cbx-platform-shared",
+                    "cbx-runtime",
+                    "cbx-shell-fsm",
+                    "cbx-storage",
+                    "cbx-ui-core",
+                    "cbx-ui-primitives",
+                    "cbx-ui-vault",
+                ]),
+                "cbx-ui-settings" => BTreeSet::from([
+                    "cbx-engine",
+                    "cbx-model",
+                    "cbx-ocr",
+                    "cbx-platform",
+                    "cbx-platform-shared",
+                    "cbx-runtime",
+                    "cbx-storage",
+                    "cbx-sync",
+                    "cbx-ui-core",
+                    "cbx-ui-primitives",
+                ]),
+                "cbx-ui-shell" => BTreeSet::from([
+                    "cbx-engine",
+                    "cbx-model",
+                    "cbx-platform",
+                    "cbx-platform-shared",
+                    "cbx-runtime",
+                    "cbx-shell-fsm",
+                    "cbx-storage",
+                    "cbx-sync",
+                    "cbx-ui-core",
+                    "cbx-ui-history",
+                    "cbx-ui-primitives",
+                    "cbx-ui-settings",
+                    "cbx-ui-vault",
+                ]),
                 "cbx-runtime" => BTreeSet::from([
                     "cbx-model",
                     "cbx-platform",
@@ -197,6 +256,11 @@ fn strict_17_crate_dag_and_zero_cross_os_platform_dependencies() {
                     "cbx-shell-fsm",
                     "cbx-ipc",
                     "cbx-ui-primitives",
+                    "cbx-ui-core",
+                    "cbx-ui-vault",
+                    "cbx-ui-history",
+                    "cbx-ui-settings",
+                    "cbx-ui-shell",
                     "cbx-runtime",
                     "cbx-daemon",
                 ]),
@@ -365,7 +429,7 @@ fn cbx_app_enforces_single_focus_driver_single_storage_boundary_and_binary_name(
 
     let mut settings_files = Vec::new();
     collect_rs_files(
-        &root.join("crates/cbx-app/src/settings"),
+        &root.join("crates/cbx-ui-settings/src"),
         &mut settings_files,
     );
     let mut combined_settings = String::new();
@@ -387,14 +451,14 @@ fn cbx_app_enforces_single_focus_driver_single_storage_boundary_and_binary_name(
         );
     }
 
-    let effect_exec = fs::read_to_string(root.join("crates/cbx-app/src/shell/effect_executor.rs"))
+    let effect_exec = fs::read_to_string(root.join("crates/cbx-ui-shell/src/effect_executor.rs"))
         .unwrap_or_default();
     assert!(
         effect_exec.contains("set_main_window_visible(false)"),
         "effect_executor.rs must hide the resident main window via `set_main_window_visible(false)`"
     );
 
-    let focus_ctrl = fs::read_to_string(root.join("crates/cbx-app/src/shell/focus_controller.rs"))
+    let focus_ctrl = fs::read_to_string(root.join("crates/cbx-ui-shell/src/focus_controller.rs"))
         .unwrap_or_default();
     let after_paste_start = focus_ctrl.find("fn handle_after_paste").unwrap_or(0);
     let after_paste_body = &focus_ctrl[after_paste_start..];
@@ -406,7 +470,7 @@ fn cbx_app_enforces_single_focus_driver_single_storage_boundary_and_binary_name(
     );
 
     let history_actions =
-        fs::read_to_string(root.join("crates/cbx-app/src/history/actions.rs")).unwrap_or_default();
+        fs::read_to_string(root.join("crates/cbx-ui-history/src/actions.rs")).unwrap_or_default();
     assert!(
         history_actions.contains("is_composing()"),
         "history/actions.rs must guard key handling with `InputState::is_composing()`"
@@ -417,14 +481,14 @@ fn cbx_app_enforces_single_focus_driver_single_storage_boundary_and_binary_name(
     );
 
     let history_overlays =
-        fs::read_to_string(root.join("crates/cbx-app/src/history/overlays.rs")).unwrap_or_default();
+        fs::read_to_string(root.join("crates/cbx-ui-history/src/overlays.rs")).unwrap_or_default();
     assert!(
         history_overlays.contains("ShortcutAction::") && !history_overlays.contains("fn mod_key("),
         "history/overlays.rs must source context-menu shortcut badges exclusively from `cbx_model::ShortcutAction`"
     );
 
     let settings_hotkeys =
-        fs::read_to_string(root.join("crates/cbx-app/src/settings/hotkeys.rs")).unwrap_or_default();
+        fs::read_to_string(root.join("crates/cbx-ui-settings/src/hotkeys.rs")).unwrap_or_default();
     assert!(
         settings_hotkeys.contains("ShortcutAction::"),
         "settings/hotkeys.rs cheat-sheet must source keycap labels from `cbx_model::ShortcutAction`"
@@ -443,27 +507,39 @@ fn cbx_app_enforces_single_focus_driver_single_storage_boundary_and_binary_name(
         );
     }
 
-    let app_src = root.join("crates/cbx-app/src");
     let mut app_files = Vec::new();
-    collect_rs_files(&app_src, &mut app_files);
+    for src_dir in [
+        "crates/cbx-app/src",
+        "crates/cbx-ui-core/src",
+        "crates/cbx-ui-vault/src",
+        "crates/cbx-ui-history/src",
+        "crates/cbx-ui-settings/src",
+        "crates/cbx-ui-shell/src",
+    ] {
+        collect_rs_files(&root.join(src_dir), &mut app_files);
+    }
 
     for file in app_files {
         let rel = file
-            .strip_prefix(&app_src)
+            .strip_prefix(&root)
             .unwrap_or(&file)
             .to_string_lossy()
             .replace('\\', "/");
+        let is_headless = rel
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with("headless_"));
         let code = strip_rust_comments_and_strings(&fs::read_to_string(&file).unwrap_or_default());
 
         for (idx, line) in code.lines().enumerate() {
-            if rel != "focus_driver.rs" {
+            if rel != "crates/cbx-ui-core/src/focus_driver.rs" {
                 assert!(
                     !line.contains("window.focus(") && !line.contains(".focus(window,"),
                     "focus transfer outside `focus_driver.rs` is forbidden at {rel}:{}",
                     idx + 1
                 );
             }
-            if rel != "host/storage_worker.rs" {
+            if rel != "crates/cbx-runtime/src/host/storage_worker.rs" {
                 for store_ctor in [
                     "HistoryStore::open",
                     "VaultStore::new",
@@ -477,7 +553,7 @@ fn cbx_app_enforces_single_focus_driver_single_storage_boundary_and_binary_name(
                     );
                 }
             }
-            if !rel.starts_with("headless_") {
+            if !is_headless {
                 assert!(
                     !line.contains("request_decorations(WindowDecorations::Server)"),
                     "requesting Wayland server decorations reintroduces KWin titlebars/borders at {rel}:{}",
@@ -522,11 +598,28 @@ fn thin_daemon_host_forbids_gpu_and_ui_toolkit_imports() {
                 .contains("cbx-runtime = { workspace = true, default-features = false }"),
         "cbx-daemon must exclude HTTP/TLS/engine-sync/runtime-gui features by default"
     );
+    for ui_dep in [
+        "cbx-ui-core = { workspace = true, optional = true }",
+        "cbx-ui-vault = { workspace = true, optional = true }",
+        "cbx-ui-history = { workspace = true, optional = true }",
+        "cbx-ui-settings = { workspace = true, optional = true }",
+        "cbx-ui-shell = { workspace = true, optional = true }",
+    ] {
+        assert!(
+            app_cargo.contains(ui_dep),
+            "cbx-app shall gate UI crate `{ui_dep}` as optional so the zero-GPU daemon closure excludes it"
+        );
+    }
     let daemon_manifest = parse_crate_manifest(&root.join("crates/cbx-daemon"));
     for forbidden in [
         "gpui-kit",
         "gpui",
         "cbx-ui-primitives",
+        "cbx-ui-core",
+        "cbx-ui-vault",
+        "cbx-ui-history",
+        "cbx-ui-settings",
+        "cbx-ui-shell",
         "mimalloc",
         "cbx-sync",
         "raw-window-handle",

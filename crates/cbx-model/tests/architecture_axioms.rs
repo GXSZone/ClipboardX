@@ -1,4 +1,4 @@
-//! Workspace-wide architecture axiom gates enforcing the consolidated 16-crate strict DAG,
+//! Workspace-wide architecture axiom gates enforcing the consolidated 22-crate strict DAG,
 //! three-layer OS platform isolation, zero lateral sibling capability references,
 //! capability-driven business layers, unsafe-code quarantine, zero-clippy-allow discipline,
 //! lean dependencies, high-cohesion file line budget, bilingual locale symmetry, and

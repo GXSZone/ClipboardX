@@ -2,7 +2,7 @@
 
 > 本文档把 `LESSONS.md` 第 5 条（持 GPUI `&mut App` / `&mut Context` / `&mut Window` 借用期间严禁同步调用会触发 Win32 模态循环或同步 `WndProc`/AppKit 主线程回调的原生 API）沉淀为可评审的规则与已知点清单。
 > 该约束目前是**评审规则 + 静态清单**，尚未做成自动公理门禁（需要跨函数调用图分析，误报/漏报成本高）；后续若引入自动检查，应以本文清单为正例基线。
-> 改动 `cbx-app/src/shell/` 或 `platform_bridge.rs` 中与原生窗口帧、可见性、拖拽、阴影区同步相关的代码时，必须逐条对照本文。
+> 改动 `crates/cbx-ui-shell/src/` 或 `crates/cbx-ui-core/src/platform_bridge.rs` 中与原生窗口帧、可见性、拖拽、阴影区同步相关的代码时，必须逐条对照本文。
 
 ---
 
@@ -23,14 +23,14 @@
 
 | 位置 | API | 延后机制 |
 | :--- | :--- | :--- |
-| `crates/cbx-app/src/shell/effect_main_window.rs` `schedule_main_window_placement` | `set_main_window_min_visual_size`、`sync_native_shadow_region_scaled`、`apply_main_window_visual_bounds`、`set_main_window_topmost` 等 | `cx.spawn(async move ...)` + `bounds_gen`/`focus_gen` 令牌 |
-| `crates/cbx-app/src/shell/effect_executor.rs` `schedule_main_window_hide` | `set_main_window_visible(false)` | `cx.spawn` + 令牌，Wayland 回退 `window.remove_window()` |
-| `crates/cbx-app/src/shell/effect_executor.rs` `finish_shrink_to_panel`、`place_panel_and_wait`、`schedule_clamped_resize`、`spawn_atomic_drawer_expand` | `sync_native_shadow_region_scaled`、`apply_main_window_visual_bounds` | `cx.spawn` + `geom_gen` 令牌 |
-| `crates/cbx-app/src/shell/effect_blind_drag.rs` `BlindDragTracker::on_mouse_move` | `move_main_window_visual_to`、`begin_native_window_drag`、`window.start_window_move` | `cx.spawn` + `move_gen` 令牌（`start_window_move` 仅 Wayland 路径） |
-| `crates/cbx-app/src/shell/layout_transition.rs` `step_animations`（`move_main_window_visual_to` 调用点） | `move_main_window_visual_to` | `cx.spawn` 异步动画帧 |
-| `crates/cbx-app/src/shell/workspace_view.rs` `finish_blind_drag` | `sync_native_shadow_region_scaled`、`apply_main_window_visual_bounds`、`move_main_window_visual_to` | `cx.spawn(async move ...)` + `geom_gen`/`move_gen` |
-| `crates/cbx-app/src/shell/capsule_morph.rs` `finish_shrink_to_capsule_idle` 的非原子/原子收缩分支、`restore_full_panel` | `sync_native_shadow_region_scaled`、`apply_main_window_visual_bounds` | `window_geom_task = cx.spawn` 异步顶层（位于 `win_handle.update` 闭包之后） |
-| `crates/cbx-app/src/shell/workspace_render.rs` `prepare_render_frame` 的过大胶囊自愈分支 | `sync_native_shadow_region_scaled`、`set_main_window_min_visual_size`、`set_main_window_max_visual_size` | `cx.spawn` 延后执行；自愈阴影同步携带 `geom_gen` 令牌确认状态仍有效，渲染路径不再同步触碰原生窗口 API |
+| `crates/cbx-ui-shell/src/effect_main_window.rs` `schedule_main_window_placement` | `set_main_window_min_visual_size`、`sync_native_shadow_region_scaled`、`apply_main_window_visual_bounds`、`set_main_window_topmost` 等 | `cx.spawn(async move ...)` + `bounds_gen`/`focus_gen` 令牌 |
+| `crates/cbx-ui-shell/src/effect_executor.rs` `schedule_main_window_hide` | `set_main_window_visible(false)` | `cx.spawn` + 令牌，Wayland 回退 `window.remove_window()` |
+| `crates/cbx-ui-shell/src/effect_executor.rs` `finish_shrink_to_panel`、`place_panel_and_wait`、`schedule_clamped_resize`、`spawn_atomic_drawer_expand` | `sync_native_shadow_region_scaled`、`apply_main_window_visual_bounds` | `cx.spawn` + `geom_gen` 令牌 |
+| `crates/cbx-ui-shell/src/effect_blind_drag.rs` `BlindDragTracker::on_mouse_move` | `move_main_window_visual_to`、`begin_native_window_drag`、`window.start_window_move` | `cx.spawn` + `move_gen` 令牌（`start_window_move` 仅 Wayland 路径） |
+| `crates/cbx-ui-shell/src/layout_transition.rs` `step_animations`（`move_main_window_visual_to` 调用点） | `move_main_window_visual_to` | `cx.spawn` 异步动画帧 |
+| `crates/cbx-ui-shell/src/workspace_view.rs` `finish_blind_drag` | `sync_native_shadow_region_scaled`、`apply_main_window_visual_bounds`、`move_main_window_visual_to` | `cx.spawn(async move ...)` + `geom_gen`/`move_gen` |
+| `crates/cbx-ui-shell/src/capsule_morph.rs` `finish_shrink_to_capsule_idle` 的非原子/原子收缩分支、`restore_full_panel` | `sync_native_shadow_region_scaled`、`apply_main_window_visual_bounds` | `window_geom_task = cx.spawn` 异步顶层（位于 `win_handle.update` 闭包之后） |
+| `crates/cbx-ui-shell/src/workspace_render.rs` `prepare_render_frame` 的过大胶囊自愈分支 | `sync_native_shadow_region_scaled`、`set_main_window_min_visual_size`、`set_main_window_max_visual_size` | `cx.spawn` 延后执行；自愈阴影同步携带 `geom_gen` 令牌确认状态仍有效，渲染路径不再同步触碰原生窗口 API |
 
 ### 2.2 已静态复核的同步调用（受控例外）
 
@@ -44,13 +44,13 @@
 
 | 位置 | 函数 | API | 复核结论与保留原因 |
 | :--- | :--- | :--- | :--- |
-| `crates/cbx-app/src/shell/capsule_morph.rs` `prepare_silent_capsule_restore` | `restore_capsule_from_fullscreen` 的 `handle.update` 闭包、`enter_mini_capsule_idle` 同步路径 | `sync_native_shadow_region_scaled` | 仅记录胶囊半径；有工作区时返回的 `MainWindowPlacement` 还会由 `schedule_main_window_placement` 在异步任务中再次同步；直接调用用于无工作区回退和即时 chrome 状态 |
-| `crates/cbx-app/src/shell/capsule_morph.rs` `open_settings_target`、`exit_settings` 的同步分支 | 设置页切换同步分支 | `sync_native_shadow_region` | 分支不改变窗口尺寸，圆角已为 `LayoutSpec::WINDOW_RADIUS`，保留为防御性重同步；包含 Linux 客户端圆角设置，需保留 `Window` 借用 |
-| `crates/cbx-app/src/shell/panel_open.rs` `open_fresh_window` 的 `cx.open_window` 创建回调 | 主窗口创建回调 | `sync_native_shadow_region` | 在 `bind_gpui_frame_window_role` 之后调用，保证首帧前建立无边框阴影与客户端圆角；延后会导致首帧闪烁 |
-| `crates/cbx-app/src/shell/panel_open.rs` `present_existing_window` | 主窗口恢复显隐同步分支（`handle.update` 闭包） | `sync_native_shadow_region`、`set_main_window_capture_protection` | 先绑定窗口角色再同步，Windows 下 subclass 已安装；需要在下一次展示前更新阴影与捕获保护 |
-| `crates/cbx-app/src/shell/panel_open.rs` `settle_opened_window` | `any_handle.update(cx, ...)` 回调 | `sync_native_shadow_region` | 新窗口首次展示前同步圆角/阴影；先经 `bind_window_role` 完成 Windows subclass 安装 |
-| `crates/cbx-app/src/shell/effect_executor.rs` `sync_native_shadow_region` | 同步辅助函数本身 | `window.set_client_inset`、`set_client_corner_radii`、`sync_native_shadow_region_scaled` | 纯 `scaled` 变体已由异步任务在借用外调用；含 `&mut Window` 客户区设置的重载仅允许用于上述创建/切换/恢复路径 |
-| `crates/cbx-app/src/platform_bridge.rs` `start_sticker_window_drag`（由 `pin_sticker.rs` 鼠标按下回调调用） | 贴纸窗口拖拽 | `window.start_window_move()` | 仅 Wayland 路径；必须在用户鼠标按下手势中同步启动 OS 移动循环 |
+| `crates/cbx-ui-shell/src/capsule_morph.rs` `prepare_silent_capsule_restore` | `restore_capsule_from_fullscreen` 的 `handle.update` 闭包、`enter_mini_capsule_idle` 同步路径 | `sync_native_shadow_region_scaled` | 仅记录胶囊半径；有工作区时返回的 `MainWindowPlacement` 还会由 `schedule_main_window_placement` 在异步任务中再次同步；直接调用用于无工作区回退和即时 chrome 状态 |
+| `crates/cbx-ui-shell/src/capsule_morph.rs` `open_settings_target`、`exit_settings` 的同步分支 | 设置页切换同步分支 | `sync_native_shadow_region` | 分支不改变窗口尺寸，圆角已为 `LayoutSpec::WINDOW_RADIUS`，保留为防御性重同步；包含 Linux 客户端圆角设置，需保留 `Window` 借用 |
+| `crates/cbx-ui-shell/src/panel_open.rs` `open_fresh_window` 的 `cx.open_window` 创建回调 | 主窗口创建回调 | `sync_native_shadow_region` | 在 `bind_gpui_frame_window_role` 之后调用，保证首帧前建立无边框阴影与客户端圆角；延后会导致首帧闪烁 |
+| `crates/cbx-ui-shell/src/panel_open.rs` `present_existing_window` | 主窗口恢复显隐同步分支（`handle.update` 闭包） | `sync_native_shadow_region`、`set_main_window_capture_protection` | 先绑定窗口角色再同步，Windows 下 subclass 已安装；需要在下一次展示前更新阴影与捕获保护 |
+| `crates/cbx-ui-shell/src/panel_open.rs` `settle_opened_window` | `any_handle.update(cx, ...)` 回调 | `sync_native_shadow_region` | 新窗口首次展示前同步圆角/阴影；先经 `bind_window_role` 完成 Windows subclass 安装 |
+| `crates/cbx-ui-shell/src/effect_executor.rs` `sync_native_shadow_region` | 同步辅助函数本身 | `window.set_client_inset`、`set_client_corner_radii`、`sync_native_shadow_region_scaled` | 纯 `scaled` 变体已由异步任务在借用外调用；含 `&mut Window` 客户区设置的重载仅允许用于上述创建/切换/恢复路径 |
+| `crates/cbx-ui-core/src/platform_bridge.rs` `start_sticker_window_drag`（由 `pin_sticker.rs` 鼠标按下回调调用） | 贴纸窗口拖拽 | `window.start_window_move()` | 仅 Wayland 路径；必须在用户鼠标按下手势中同步启动 OS 移动循环 |
 
 注：`sync_native_shadow_region_scaled` 最终调用 `WindowFrameBackend::configure_custom_shadow_window`。本文档以符号名而非易漂移的行号定位调用点；移动代码后请同步检查符号是否仍存在且延后机制未变。
 

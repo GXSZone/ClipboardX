@@ -527,10 +527,10 @@ fn counterexample_file_size_ratchet_flags_growth_and_new_large_files_only() {
 
 /// UI-layer directories whose production code must not add new `Rc<AppRuntime>` occurrences.
 const UI_HOST_COUPLING_DIRS: &[&str] = &[
-    "crates/cbx-app/src/history",
-    "crates/cbx-app/src/shell",
-    "crates/cbx-app/src/settings",
-    "crates/cbx-app/src/vault",
+    "crates/cbx-ui-history/src",
+    "crates/cbx-ui-shell/src",
+    "crates/cbx-ui-settings/src",
+    "crates/cbx-ui-vault/src",
 ];
 
 /// Counts `Rc<AppRuntime>` occurrences in stripped production code.
@@ -610,14 +610,14 @@ fn app_runtime_field_count(root: &std::path::Path) -> usize {
 
 /// Registered `Rc<AppRuntime>` occurrences per UI-layer production file; only shrink.
 const UI_HOST_COUPLING_BASELINE: &[(&str, usize)] = &[
-    ("crates/cbx-app/src/history/mod.rs", 2),
-    ("crates/cbx-app/src/settings/mod.rs", 2),
-    ("crates/cbx-app/src/shell/context_popup.rs", 2),
-    ("crates/cbx-app/src/shell/hover_preview/mod.rs", 2),
-    ("crates/cbx-app/src/shell/mod.rs", 1),
-    ("crates/cbx-app/src/shell/startup.rs", 2),
-    ("crates/cbx-app/src/shell/pin_sticker.rs", 2),
-    ("crates/cbx-app/src/shell/workspace_view.rs", 3),
+    ("crates/cbx-ui-history/src/lib.rs", 2),
+    ("crates/cbx-ui-settings/src/lib.rs", 2),
+    ("crates/cbx-ui-shell/src/context_popup.rs", 2),
+    ("crates/cbx-ui-shell/src/hover_preview/mod.rs", 2),
+    ("crates/cbx-ui-shell/src/lib.rs", 1),
+    ("crates/cbx-ui-shell/src/startup.rs", 2),
+    ("crates/cbx-ui-shell/src/pin_sticker.rs", 2),
+    ("crates/cbx-ui-shell/src/workspace_view.rs", 3),
 ];
 
 /// Registered `AppRuntime` struct field count; must never grow.
