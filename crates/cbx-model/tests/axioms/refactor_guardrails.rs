@@ -447,7 +447,6 @@ const FILE_SIZE_RATCHET_BASELINE: &[(&str, usize)] = &[
     ("crates/cbx-app/src/shell/effect_executor.rs", 1409),
     ("crates/platform/cbx-platform-macos/src/window.rs", 1474),
     ("crates/platform/cbx-platform-win/src/input.rs", 1467),
-    ("crates/cbx-app/src/shell/mod.rs", 1451),
     ("crates/cbx-app/src/history/list_view.rs", 1458),
     ("crates/platform/cbx-platform-win/src/ffi/ole.rs", 1453),
     ("crates/cbx-app/src/shell/workspace_view.rs", 1451),
@@ -652,7 +651,8 @@ const UI_HOST_COUPLING_BASELINE: &[(&str, usize)] = &[
     ("crates/cbx-app/src/settings/mod.rs", 2),
     ("crates/cbx-app/src/shell/context_popup.rs", 2),
     ("crates/cbx-app/src/shell/hover_preview/mod.rs", 2),
-    ("crates/cbx-app/src/shell/mod.rs", 3),
+    ("crates/cbx-app/src/shell/mod.rs", 1),
+    ("crates/cbx-app/src/shell/startup.rs", 2),
     ("crates/cbx-app/src/shell/pin_sticker.rs", 2),
     ("crates/cbx-app/src/shell/workspace_view.rs", 3),
 ];
