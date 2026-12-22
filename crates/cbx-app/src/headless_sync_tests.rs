@@ -305,6 +305,72 @@ fn handle_stub_webdav_conn(stream: &mut TcpStream, files: &Arc<Mutex<BTreeMap<St
     }
 }
 
+fn verify_lan_drop_ttl_and_panel_hide(
+    cx: &mut TestAppContext,
+    vcx: &mut VisualTestContext,
+    history: &gpui_kit::Entity<crate::history::HistoryPanel>,
+    workspace: &gpui_kit::Entity<crate::shell::AppWorkspaceView>,
+) {
+    // 8. Verify short-TTL session auto-closes modal and releases TCP port when countdown expires.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_open_lan_drop_with_config(
+                LanDropConfig {
+                    bind_ip: "127.0.0.1".to_owned(),
+                    port: 0,
+                    advertise_host: None,
+                    ttl: Duration::from_millis(80),
+                    qr_module_px: 8,
+                },
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    let ttl_port = vcx
+        .read(|cx| history.read(cx).test_lan_drop_session_info())
+        .map(|(_, p, _, _)| p);
+    assert!(ttl_port.is_some());
+
+    thread::sleep(Duration::from_millis(120));
+    cx.executor().advance_clock(Duration::from_millis(300));
+    redraw(vcx);
+    assert!(!vcx.read(|cx| history.read(cx).test_is_lan_drop_running()));
+    assert!(vcx.debug_bounds("lan-drop-modal").is_none());
+    if let Some(p) = ttl_port {
+        let addr = SocketAddr::from(([127, 0, 0, 1], p));
+        assert!(
+            TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err(),
+            "TCP listener port {p} must be released automatically upon TTL expiry"
+        );
+    }
+
+    // 9. Verify hiding / collapsing workspace panel immediately stops any open LAN drop listener.
+    click_selector(vcx, "topbar-toolbox-btn");
+    redraw(vcx);
+    click_selector(vcx, "topbar-lan-drop-btn");
+    redraw(vcx);
+    let hide_port = vcx
+        .read(|cx| history.read(cx).test_lan_drop_session_info())
+        .map(|(_, p, _, _)| p);
+    assert!(hide_port.is_some());
+
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| ws.test_enter_capsule_stage_immediate(cx));
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(!vcx.read(|cx| history.read(cx).test_is_lan_drop_running()));
+    if let Some(p) = hide_port {
+        let addr = SocketAddr::from(([127, 0, 0, 1], p));
+        assert!(
+            TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err(),
+            "TCP listener port {p} must be released immediately when panel collapses or hides"
+        );
+    }
+}
+
 #[gpui_kit::test]
 fn headless_lan_drop_modal_lifecycle_http_ingest_and_immediate_port_release(
     cx: &mut TestAppContext,
@@ -469,64 +535,7 @@ fn headless_lan_drop_modal_lifecycle_http_ingest_and_immediate_port_release(
         );
     }
 
-    // 8. Verify short-TTL session auto-closes modal and releases TCP port when countdown expires.
-    vcx.update(|window, cx| {
-        history.update(cx, |h, cx| {
-            h.test_open_lan_drop_with_config(
-                LanDropConfig {
-                    bind_ip: "127.0.0.1".to_owned(),
-                    port: 0,
-                    advertise_host: None,
-                    ttl: Duration::from_millis(80),
-                    qr_module_px: 8,
-                },
-                cx,
-            );
-        });
-        let _ = window.draw(cx);
-    });
-    vcx.run_until_parked();
-    let ttl_port = vcx
-        .read(|cx| history.read(cx).test_lan_drop_session_info())
-        .map(|(_, p, _, _)| p);
-    assert!(ttl_port.is_some());
-
-    thread::sleep(Duration::from_millis(120));
-    cx.executor().advance_clock(Duration::from_millis(300));
-    redraw(&mut vcx);
-    assert!(!vcx.read(|cx| history.read(cx).test_is_lan_drop_running()));
-    assert!(vcx.debug_bounds("lan-drop-modal").is_none());
-    if let Some(p) = ttl_port {
-        let addr = SocketAddr::from(([127, 0, 0, 1], p));
-        assert!(
-            TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err(),
-            "TCP listener port {p} must be released automatically upon TTL expiry"
-        );
-    }
-
-    // 9. Verify hiding / collapsing workspace panel immediately stops any open LAN drop listener.
-    click_selector(&mut vcx, "topbar-toolbox-btn");
-    redraw(&mut vcx);
-    click_selector(&mut vcx, "topbar-lan-drop-btn");
-    redraw(&mut vcx);
-    let hide_port = vcx
-        .read(|cx| history.read(cx).test_lan_drop_session_info())
-        .map(|(_, p, _, _)| p);
-    assert!(hide_port.is_some());
-
-    vcx.update(|window, cx| {
-        workspace.update(cx, |ws, cx| ws.test_enter_capsule_stage_immediate(cx));
-        let _ = window.draw(cx);
-    });
-    vcx.run_until_parked();
-    assert!(!vcx.read(|cx| history.read(cx).test_is_lan_drop_running()));
-    if let Some(p) = hide_port {
-        let addr = SocketAddr::from(([127, 0, 0, 1], p));
-        assert!(
-            TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err(),
-            "TCP listener port {p} must be released immediately when panel collapses or hides"
-        );
-    }
+    verify_lan_drop_ttl_and_panel_hide(cx, &mut vcx, &history, &workspace);
 
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();

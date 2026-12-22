@@ -230,6 +230,64 @@ fn headless_refresh_rows_preserves_image_zoom_pan_and_reloads_metadata_updates(
     runtime.engine.shutdown();
 }
 
+fn verify_hover_url_preview_wraps(
+    cx: &mut TestAppContext,
+    runtime: &Rc<crate::runtime::AppRuntime>,
+    outlook_item: &cbx_model::ClipItem,
+) {
+    // 5. Slim-mode hover preview URL card must also wrap unbroken long URLs within its width.
+    let hover_content = crate::history::HoverPreviewContent::Clip {
+        prepared: Rc::new(crate::history::preview::PreparedPreview::from_item(
+            outlook_item,
+        )),
+        item: Rc::new(outlook_item.clone()),
+        image: None,
+        image_orig_dims: (0, 0),
+    };
+    let hover_geom = crate::shell::hover_preview::compute_spec_geometry(&hover_content);
+    let hover_spec = crate::shell::hover_preview::HoverPreviewSpec {
+        content: hover_content,
+        geometry: hover_geom,
+        opened_on_left: false,
+        anchor_row_center_y: 120,
+    };
+    let hover_rt = Rc::clone(runtime);
+    let hover_handle = cx.open_window(
+        size(
+            px(crate::shell::hover_preview::HOVER_POPUP_CANVAS_WIDTH),
+            px(crate::shell::hover_preview::HOVER_POPUP_CANVAS_HEIGHT),
+        ),
+        move |window, cx| {
+            let view = cx.new(|cx| {
+                crate::shell::hover_preview::HoverPreviewPopupView::new(
+                    hover_rt,
+                    hover_spec,
+                    Rc::new(std::cell::Cell::new(1)),
+                    window,
+                    cx,
+                )
+            });
+            gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+        },
+    );
+    let mut hover_vcx = VisualTestContext::from_window(hover_handle.into(), cx);
+    redraw_headless(&mut hover_vcx);
+    let Some(hover_scroll) = hover_vcx.debug_bounds("hover-url-scroll") else {
+        panic!("hover_url: missing hover-url-scroll bounds");
+    };
+    let Some(hover_text) = hover_vcx.debug_bounds("hover-url-full-text") else {
+        panic!("hover_url: missing hover-url-full-text bounds");
+    };
+    assert!(
+        f32::from(hover_text.size.height) >= 36.0,
+        "slim hover preview URL must wrap unbroken links onto multiple lines: {hover_text:?}"
+    );
+    assert!(
+        f32::from(hover_text.right()) <= f32::from(hover_scroll.right()) + 1.0,
+        "slim hover preview URL must not overflow its scroll container: text={hover_text:?}, scroll={hover_scroll:?}"
+    );
+}
+
 #[gpui_kit::test]
 fn headless_url_preview_wraps_long_unbroken_links_without_overflow_or_clipping_actions(
     cx: &mut TestAppContext,
@@ -421,57 +479,7 @@ fn headless_url_preview_wraps_long_unbroken_links_without_overflow_or_clipping_a
         "short URL should remain a compact single line: {short_text:?}"
     );
 
-    // 5. Slim-mode hover preview URL card must also wrap unbroken long URLs within its width.
-    let hover_content = crate::history::HoverPreviewContent::Clip {
-        prepared: Rc::new(crate::history::preview::PreparedPreview::from_item(
-            &outlook_item,
-        )),
-        item: Rc::new(outlook_item),
-        image: None,
-        image_orig_dims: (0, 0),
-    };
-    let hover_geom = crate::shell::hover_preview::compute_spec_geometry(&hover_content);
-    let hover_spec = crate::shell::hover_preview::HoverPreviewSpec {
-        content: hover_content,
-        geometry: hover_geom,
-        opened_on_left: false,
-        anchor_row_center_y: 120,
-    };
-    let hover_rt = Rc::clone(&runtime);
-    let hover_handle = cx.open_window(
-        size(
-            px(crate::shell::hover_preview::HOVER_POPUP_CANVAS_WIDTH),
-            px(crate::shell::hover_preview::HOVER_POPUP_CANVAS_HEIGHT),
-        ),
-        move |window, cx| {
-            let view = cx.new(|cx| {
-                crate::shell::hover_preview::HoverPreviewPopupView::new(
-                    hover_rt,
-                    hover_spec,
-                    Rc::new(std::cell::Cell::new(1)),
-                    window,
-                    cx,
-                )
-            });
-            gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
-        },
-    );
-    let mut hover_vcx = VisualTestContext::from_window(hover_handle.into(), cx);
-    redraw_headless(&mut hover_vcx);
-    let Some(hover_scroll) = hover_vcx.debug_bounds("hover-url-scroll") else {
-        panic!("hover_url: missing hover-url-scroll bounds");
-    };
-    let Some(hover_text) = hover_vcx.debug_bounds("hover-url-full-text") else {
-        panic!("hover_url: missing hover-url-full-text bounds");
-    };
-    assert!(
-        f32::from(hover_text.size.height) >= 36.0,
-        "slim hover preview URL must wrap unbroken links onto multiple lines: {hover_text:?}"
-    );
-    assert!(
-        f32::from(hover_text.right()) <= f32::from(hover_scroll.right()) + 1.0,
-        "slim hover preview URL must not overflow its scroll container: text={hover_text:?}, scroll={hover_scroll:?}"
-    );
+    verify_hover_url_preview_wraps(cx, &runtime, &outlook_item);
 
     if let Some(prev) = prior_clip {
         let _ = runtime.platform.write_clipboard(&prev);
