@@ -468,43 +468,11 @@ impl AppWorkspaceView {
                 let mut still_valid = false;
                 let _ = win_handle.update(cx, |_, _, cx| {
                     let _ = this.update(cx, |ws, cx| {
-                        if ws.geom_gen != geom_token {
-                            return;
-                        }
-                        if crate::shell::is_main_window_user_resizing() {
-                            let _ = ws.cancel_pending_geometry();
-                            ws.stage = FloatingStage::FullPanel;
-                            ws.hover_expanded_panel = false;
-                            ws.sync_stage_min_visual_size(cx);
-                            cx.notify();
-                            return;
-                        }
-                        still_valid = true;
-                        if ws.page == ActivePage::Settings {
-                            ws.page = ActivePage::History;
-                        }
-                        ws.stage = FloatingStage::MiniCapsuleIdle;
-                        ws.locked_shell_rect = None;
-                        ws.locked_shell_hide_content = false;
-                        ws.pending_stage_transition = false;
-                        ws.is_pointer_over = predicted_cursor_on_capsule;
-                        ws.suppress_hover_until_leave = predicted_cursor_on_capsule;
-                        if !predicted_cursor_on_capsule {
-                            ws.hover_entered_at = None;
-                        }
-                        ws.capsule_scale_spring = Some((
-                            SpringState::with_velocity(
-                                1.0,
-                                1.0,
-                                -2.5,
-                                SpringConfig::capsule_bounce(),
-                            ),
-                            Instant::now(),
-                        ));
-                        if let Ok(mut sm) = ws.runtime.trigger_sm.lock() {
-                            sm.mark_hidden();
-                        }
-                        cx.notify();
+                        still_valid = ws.apply_non_atomic_shrink_pre(
+                            geom_token,
+                            predicted_cursor_on_capsule,
+                            cx,
+                        );
                     });
                 });
                 if !still_valid {
@@ -533,18 +501,12 @@ impl AppWorkspaceView {
                     .unwrap_or(predicted_cursor_on_capsule);
                 let _ = win_handle.update(cx, |_, window, cx| {
                     let _ = this.update(cx, |ws, cx| {
-                        if ws.geom_gen != geom_token {
-                            return;
-                        }
-                        if ws.is_pointer_over != cursor_still_on_capsule {
-                            ws.is_pointer_over = cursor_still_on_capsule;
-                            ws.suppress_hover_until_leave = cursor_still_on_capsule;
-                            if !cursor_still_on_capsule {
-                                ws.hover_entered_at = None;
-                            }
-                            cx.notify();
-                        }
-                        ws.schedule_animation_frame(window, cx);
+                        ws.sync_cursor_after_non_atomic_shrink(
+                            geom_token,
+                            cursor_still_on_capsule,
+                            window,
+                            cx,
+                        );
                     });
                     if !placed {
                         window.refresh();
@@ -580,29 +542,10 @@ impl AppWorkspaceView {
             let mut post_resize_baseline = 0u64;
             let _ = win_handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |ws, cx| {
-                    if ws.geom_gen != geom_token {
-                        return;
+                    if let Some(baseline) = ws.apply_atomic_shrink_pre(geom_token, cx) {
+                        still_valid = true;
+                        post_resize_baseline = baseline;
                     }
-                    if crate::shell::is_main_window_user_resizing() {
-                        let _ = ws.cancel_pending_geometry();
-                        ws.stage = FloatingStage::FullPanel;
-                        ws.hover_expanded_panel = false;
-                        ws.sync_stage_min_visual_size(cx);
-                        cx.notify();
-                        return;
-                    }
-                    still_valid = true;
-                    if ws.page == ActivePage::Settings {
-                        ws.page = ActivePage::History;
-                    }
-                    ws.stage = FloatingStage::MiniCapsuleIdle;
-                    ws.locked_shell_rect = None;
-                    ws.locked_shell_hide_content = false;
-                    post_resize_baseline = ws.render_count;
-                    if let Ok(mut sm) = ws.runtime.trigger_sm.lock() {
-                        sm.mark_hidden();
-                    }
-                    cx.notify();
                 });
                 window.refresh();
             });
@@ -646,25 +589,130 @@ impl AppWorkspaceView {
                 .unwrap_or(false);
             let _ = win_handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |ws, cx| {
-                    if ws.geom_gen != geom_token {
-                        return;
-                    }
-                    ws.pending_stage_transition = false;
-                    ws.is_pointer_over = cursor_still_on_capsule;
-                    ws.suppress_hover_until_leave = cursor_still_on_capsule;
-                    if !cursor_still_on_capsule {
-                        ws.hover_entered_at = None;
-                    }
-                    ws.capsule_scale_spring = Some((
-                        SpringState::with_velocity(1.0, 1.0, -2.5, SpringConfig::capsule_bounce()),
-                        Instant::now(),
-                    ));
-                    ws.schedule_animation_frame(window, cx);
-                    cx.notify();
+                    ws.finish_atomic_shrink_state(geom_token, cursor_still_on_capsule, window, cx);
                 });
                 window.refresh();
             });
         }));
+    }
+
+    /// Applies non-atomic pre-shrink workspace state; returns false when geometry is stale.
+    fn apply_non_atomic_shrink_pre(
+        &mut self,
+        geom_token: u64,
+        predicted_cursor_on_capsule: bool,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if self.geom_gen != geom_token {
+            return false;
+        }
+        if crate::shell::is_main_window_user_resizing() {
+            let _ = self.cancel_pending_geometry();
+            self.stage = FloatingStage::FullPanel;
+            self.hover_expanded_panel = false;
+            self.sync_stage_min_visual_size(cx);
+            cx.notify();
+            return false;
+        }
+        if self.page == ActivePage::Settings {
+            self.page = ActivePage::History;
+        }
+        self.stage = FloatingStage::MiniCapsuleIdle;
+        self.locked_shell_rect = None;
+        self.locked_shell_hide_content = false;
+        self.pending_stage_transition = false;
+        self.is_pointer_over = predicted_cursor_on_capsule;
+        self.suppress_hover_until_leave = predicted_cursor_on_capsule;
+        if !predicted_cursor_on_capsule {
+            self.hover_entered_at = None;
+        }
+        self.capsule_scale_spring = Some((
+            SpringState::with_velocity(1.0, 1.0, -2.5, SpringConfig::capsule_bounce()),
+            Instant::now(),
+        ));
+        if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
+            sm.mark_hidden();
+        }
+        cx.notify();
+        true
+    }
+
+    /// Syncs hover pointer state and schedules the next animation frame after non-atomic shrink.
+    fn sync_cursor_after_non_atomic_shrink(
+        &mut self,
+        geom_token: u64,
+        cursor_still_on_capsule: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.geom_gen != geom_token {
+            return;
+        }
+        if self.is_pointer_over != cursor_still_on_capsule {
+            self.is_pointer_over = cursor_still_on_capsule;
+            self.suppress_hover_until_leave = cursor_still_on_capsule;
+            if !cursor_still_on_capsule {
+                self.hover_entered_at = None;
+            }
+            cx.notify();
+        }
+        self.schedule_animation_frame(window, cx);
+    }
+
+    /// Applies atomic pre-shrink workspace state and returns the post-resize render baseline.
+    fn apply_atomic_shrink_pre(
+        &mut self,
+        geom_token: u64,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<u64> {
+        if self.geom_gen != geom_token {
+            return None;
+        }
+        if crate::shell::is_main_window_user_resizing() {
+            let _ = self.cancel_pending_geometry();
+            self.stage = FloatingStage::FullPanel;
+            self.hover_expanded_panel = false;
+            self.sync_stage_min_visual_size(cx);
+            cx.notify();
+            return None;
+        }
+        if self.page == ActivePage::Settings {
+            self.page = ActivePage::History;
+        }
+        self.stage = FloatingStage::MiniCapsuleIdle;
+        self.locked_shell_rect = None;
+        self.locked_shell_hide_content = false;
+        let baseline = self.render_count;
+        if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
+            sm.mark_hidden();
+        }
+        cx.notify();
+        Some(baseline)
+    }
+
+    /// Finalizes pointer, hover suppression, and spring state after atomic shrink placement.
+    fn finish_atomic_shrink_state(
+        &mut self,
+        geom_token: u64,
+        cursor_still_on_capsule: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.geom_gen != geom_token {
+            return;
+        }
+        self.pending_stage_transition = false;
+        self.is_pointer_over = cursor_still_on_capsule;
+        self.suppress_hover_until_leave = cursor_still_on_capsule;
+        if !cursor_still_on_capsule {
+            self.hover_entered_at = None;
+        }
+        self.capsule_scale_spring = Some((
+            SpringState::with_velocity(1.0, 1.0, -2.5, SpringConfig::capsule_bounce()),
+            Instant::now(),
+        ));
+        self.schedule_animation_frame(window, cx);
+        cx.notify();
     }
 
     /// Migrates the workspace's docked or free capsule placement from `prev_work` onto `dst_work`
