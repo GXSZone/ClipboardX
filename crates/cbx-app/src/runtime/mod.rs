@@ -400,20 +400,8 @@ impl AppRuntime {
         let auto_sync_worker = start_background_workers.then(AutoSyncWorkerHandle::new_unattached);
         let maintenance_worker =
             start_background_workers.then(MaintenanceWorkerHandle::new_unattached);
-        let engine_tx = ui_tx.clone();
-        let engine_wakeup_slot = Arc::clone(&ui_wakeup);
-        let engine_sync_worker = auto_sync_worker.clone();
-        let engine_maint_worker = maintenance_worker.clone();
-        let engine_wakeup: EngineWakeup = Arc::new(move |_rev| {
-            let _ = engine_tx.send(UiEvent::HistoryUpdated);
-            if let Some(ref worker) = engine_sync_worker {
-                let _ = worker.send(sync_worker::AutoSyncSignal::LocalMutation);
-            }
-            if let Some(ref worker) = engine_maint_worker {
-                let _ = worker.send(MaintenanceSignal::ClipboardWritten);
-            }
-            trigger_ui_wakeup(&engine_wakeup_slot);
-        });
+        let engine_wakeup =
+            build_engine_wakeup(&ui_tx, &ui_wakeup, &auto_sync_worker, &maintenance_worker);
 
         let (engine, sync_credentials) = spawn_isolated_engine_actor_with_cap(
             &paths,
@@ -425,59 +413,13 @@ impl AppRuntime {
             before_opening_data,
         )?;
         let last_hotkey_issue: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let worker_ipc = if ephemeral_ui_worker {
-            let ipc_tx = ui_tx.clone();
-            let ipc_wakeup = Arc::clone(&ui_wakeup);
-            let ipc_hotkey_issue = Arc::clone(&last_hotkey_issue);
-            let client = WorkerIpcClient::connect(Arc::new(move |ev| {
-                let mapped = match ev {
-                    WorkerPushEvent::ShowPanel => UiEvent::WorkerShowPanel,
-                    WorkerPushEvent::TogglePanel => UiEvent::WorkerTogglePanel,
-                    WorkerPushEvent::TogglePanelReleased => UiEvent::WorkerTogglePanelReleased,
-                    WorkerPushEvent::ToggleCompact => UiEvent::WorkerToggleCompact,
-                    WorkerPushEvent::AdvancePasteQueue => UiEvent::WorkerAdvancePasteQueue,
-                    WorkerPushEvent::QueueClipCaptured(id) => {
-                        UiEvent::WorkerQueueClipCaptured(ClipItemId(id))
-                    }
-                    WorkerPushEvent::HotkeyIssue(message) => {
-                        if let Ok(mut slot) = ipc_hotkey_issue.lock() {
-                            *slot = message;
-                        }
-                        UiEvent::WorkerHotkeyIssueUpdated
-                    }
-                    WorkerPushEvent::OpenSettings(tab) => UiEvent::WorkerOpenSettings(tab),
-                    WorkerPushEvent::HistoryUpdated => UiEvent::WorkerHistoryReload,
-                    WorkerPushEvent::PausedChanged(p) => UiEvent::WorkerPausedChanged(p),
-                    WorkerPushEvent::IgnoreNextCopyChanged(a) => {
-                        UiEvent::WorkerIgnoreNextCopyChanged(a)
-                    }
-                    WorkerPushEvent::VaultLocked => UiEvent::WorkerVaultLocked,
-                    WorkerPushEvent::Shutdown | WorkerPushEvent::ParentDisconnected => {
-                        UiEvent::WorkerShutdown
-                    }
-                };
-                let _ = ipc_tx.send(mapped);
-                trigger_ui_wakeup(&ipc_wakeup);
-            }));
-            let active_client = Arc::clone(&client);
-            let expired_client = Arc::clone(&client);
-            let _ = engine.set_vault_session_hooks(
-                Arc::new(move || active_client.touch_vault_activity()),
-                Arc::new(move || expired_client.lock_vault_session()),
-            );
-            let unlock_client = Arc::clone(&client);
-            let lock_client = Arc::clone(&client);
-            let _ = engine.set_vault_sync_hooks(Some(cbx_engine::VaultSyncHooks {
-                on_unlocked: Arc::new(move |dek| unlock_client.cache_vault_dek(dek)),
-                on_locked: Arc::new(move || lock_client.lock_vault_session()),
-            }));
-            if let Some((dek, remaining_ttl_ms)) = client.query_vault_dek() {
-                let _ = engine.restore_vault_dek(dek, remaining_ttl_ms);
-            }
-            Some(client)
-        } else {
-            None
-        };
+        let worker_ipc = attach_worker_ipc_if_ephemeral(
+            ephemeral_ui_worker,
+            &engine,
+            &ui_tx,
+            &ui_wakeup,
+            &last_hotkey_issue,
+        );
         let snapshot = engine.snapshot_handle();
         if ephemeral_ui_worker {
             // Reclaim SQLite hydration page cache immediately after the initial 200-row snapshot
@@ -489,103 +431,31 @@ impl AppRuntime {
 
         let gate = CaptureGate::from_config(&config);
         let paused = Arc::new(AtomicBool::new(false));
-        let shared_config = Arc::new(ArcSwap::from_pointee(config));
-        let desktop_for_autostart = Arc::clone(&platform.desktop);
-        let config_persister = ConfigPersister::spawn(
-            config_store,
-            Arc::clone(&shared_config),
-            Arc::new(move |enabled| {
-                if !sync_os_autostart {
-                    return Ok(());
-                }
-                desktop_for_autostart
-                    .sync_launch_at_startup(enabled)
-                    .map_err(|err| err.to_string())
-            }),
-        );
+        let (shared_config, config_persister, shutdown_hook_guard) =
+            spawn_config_persister_with_shutdown(
+                &platform,
+                config_store,
+                config,
+                sync_os_autostart,
+                &engine,
+                ephemeral_ui_worker,
+            );
 
-        let shutdown_persister = config_persister.clone();
-        let shutdown_engine = engine.clone();
-        let shutdown_flush_hook: ShutdownFlushHook = Arc::new(move || {
-            if let Err(err) = shutdown_persister.flush_now() {
-                tracing::warn!(error = %err, "shutdown config flush failed");
-            }
-            if !ephemeral_ui_worker {
-                shutdown_engine.checkpoint_wal_truncate();
-            }
+        let ocr_bundle = build_ocr_and_watcher_bundle(&BootstrapOcrCtx {
+            paths: &paths,
+            platform: &platform,
+            engine: &engine,
+            shared_config: &shared_config,
+            gate: &gate,
+            paused: &paused,
+            ui_tx: &ui_tx,
+            ui_wakeup: &ui_wakeup,
+            start_background_workers,
         });
-        let shutdown_hook_guard = platform
-            .desktop
-            .register_shutdown_flush(shutdown_flush_hook);
-
-        let plugins_dir = paths.plugins_dir.clone();
-        let system_for_plugins = Arc::clone(&platform.system);
-        let ocr_cmd_hook: ChildCommandConfigurator = Arc::new(move |cmd| {
-            system_for_plugins.configure_background_child_command(cmd);
-        });
-        let ocr_plugins = OcrPluginManager::new(plugins_dir.clone())
-            .with_command_configurator(Arc::clone(&ocr_cmd_hook));
-        let ocr_registry = Arc::new(OcrRuntimeRegistry::new(
-            plugins_dir,
-            platform.system.native_ocr_provider(),
-            Some(ocr_cmd_hook),
-            shared_config.load().local.active_ocr_plugin.as_deref(),
-        ));
-        let ocr_in_flight = Arc::new(Mutex::new(HashSet::new()));
-        let writes_since_prune = Arc::new(AtomicUsize::new(0));
-        let pending_toast: PendingToastSlot = Arc::new(Mutex::new(None));
-        let paste_executor = PasteExecutor::new();
-        let history_updated_hook: crate::host::HistoryUpdatedHook = {
-            let tx = ui_tx.clone();
-            let slot = Arc::clone(&ui_wakeup);
-            Arc::new(move || {
-                let _ = tx.send(UiEvent::HistoryUpdated);
-                trigger_ui_wakeup(&slot);
-            })
-        };
-        let ocr_worker = LazyOcrWorker::new(OcrWorkerDeps {
-            platform: Arc::clone(&platform),
-            engine: engine.clone(),
-            config: Arc::clone(&shared_config),
-            ocr_registry: Arc::clone(&ocr_registry),
-            ocr_in_flight: Arc::clone(&ocr_in_flight),
-            on_history_updated: Arc::clone(&history_updated_hook),
-        });
-
-        let paste_queue = Arc::new(Mutex::new(SequentialPasteQueue::new()));
-        let watcher = if start_background_workers {
-            let started = start_background_clipboard_watcher(ClipboardWatcherDeps {
-                platform: Arc::clone(&platform),
-                gate: gate.clone(),
-                engine: engine.clone(),
-                config: Arc::clone(&shared_config),
-                paused: Arc::clone(&paused),
-                ocr_registry: Arc::clone(&ocr_registry),
-                ocr_worker: ocr_worker.clone(),
-                ocr_in_flight: Arc::clone(&ocr_in_flight),
-                writes_since_prune: Arc::clone(&writes_since_prune),
-                paste_queue: Arc::clone(&paste_queue),
-                on_queue_captured: None,
-                on_history_updated: history_updated_hook,
-            });
-            started.log_startup_status("single-process");
-            Some(started.subscription)
-        } else {
-            None
-        };
 
         let ocr_download_status = Arc::new(Mutex::new(OcrDownloadStatus::Idle));
-        let initial_update_status = if ephemeral_ui_worker {
-            let cfg_now = shared_config.load();
-            load_fresh_pending_update(
-                &paths.data_dir,
-                env!("CARGO_PKG_VERSION"),
-                cfg_now.local.ignored_update_version.as_deref(),
-            )
-            .map_or(UpdateStatus::Idle, UpdateStatus::Available)
-        } else {
-            UpdateStatus::Idle
-        };
+        let initial_update_status =
+            load_initial_update_status(ephemeral_ui_worker, &paths, &shared_config);
         let update_status = Arc::new(Mutex::new(initial_update_status));
         let sync_in_flight_depth = Arc::new(AtomicUsize::new(0));
         let last_webdav_sync_status = Arc::new(Mutex::new(cbx_sync::load_webdav_sync_status(
@@ -593,80 +463,35 @@ impl AppRuntime {
         )));
         let confidential_scrubber = ConfidentialClipboardScrubber::new();
 
-        let wakeup_guard = if start_background_workers {
-            let wakeup_ui_tx = ui_tx.clone();
-            let wakeup_slot = Arc::clone(&ui_wakeup);
-            let guard = platform.desktop.start_wakeup_listener(
-                &paths.data_dir,
-                Arc::new(move |signal| {
-                    let ev = match signal {
-                        SingleInstanceWakeup::Toggle => UiEvent::TogglePanelFromCli,
-                        SingleInstanceWakeup::Wake => UiEvent::ActivateExistingInstance,
-                        SingleInstanceWakeup::PasteSlot(slot) => {
-                            UiEvent::QuickPasteSlotFromCli(slot)
-                        }
-                    };
-                    let _ = wakeup_ui_tx.send(ev);
-                    trigger_ui_wakeup(&wakeup_slot);
-                }),
-            );
-            let has_native_wakeup_listener = guard.is_some();
+        let wakeup_guard = start_bootstrap_workers(BootstrapWorkersCtx {
+            platform: &platform,
+            paths: &paths,
+            engine: &engine,
+            shared_config: &shared_config,
+            sync_credentials: &sync_credentials,
+            auto_sync_worker: &auto_sync_worker,
+            maintenance_worker: &maintenance_worker,
+            confidential_scrubber: &confidential_scrubber,
+            update_status: &update_status,
+            writes_since_prune: Arc::clone(&ocr_bundle.writes_since_prune),
+            sync_in_flight_depth: &sync_in_flight_depth,
+            last_webdav_sync_status: &last_webdav_sync_status,
+            ui_tx: &ui_tx,
+            ui_wakeup: &ui_wakeup,
+            start_background_workers,
+        });
 
-            if let Some(ref worker) = auto_sync_worker {
-                worker.attach_and_start(PeriodicWebDavSyncDeps {
-                    platform: Arc::clone(&platform),
-                    engine: engine.clone(),
-                    config: Arc::clone(&shared_config),
-                    data_dir: paths.data_dir.clone(),
-                    sync_credentials: sync_credentials.clone(),
-                    sync_in_flight_depth: Arc::clone(&sync_in_flight_depth),
-                    last_sync_status: Arc::clone(&last_webdav_sync_status),
-                    ui_tx: ui_tx.clone(),
-                    ui_wakeup: Arc::clone(&ui_wakeup),
-                });
-            }
-
-            if let Some(ref worker) = maintenance_worker {
-                worker.attach_and_start(MaintenanceDeps {
-                    platform: Arc::clone(&platform),
-                    engine: engine.clone(),
-                    config: Arc::clone(&shared_config),
-                    confidential_scrubber: confidential_scrubber.clone(),
-                    update_status: Arc::clone(&update_status),
-                    data_dir: paths.data_dir.clone(),
-                    has_native_wakeup_listener,
-                    writes_since_prune,
-                    ui_tx: ui_tx.clone(),
-                    ui_wakeup: Arc::clone(&ui_wakeup),
-                    self_notify: Default::default(),
-                });
-            }
-            guard
-        } else {
-            None
-        };
-
-        let host: Arc<dyn HostClient> = match worker_ipc {
-            Some(ipc) => Arc::new(PipeRpcHostClient {
-                ipc,
-                platform: Arc::clone(&platform),
-                engine: engine.clone(),
-                paste_executor: paste_executor.clone(),
-                pending_toast: Arc::clone(&pending_toast),
-                ui_tx: ui_tx.clone(),
-                ui_wakeup: Arc::clone(&ui_wakeup),
-            }),
-            None => Arc::new(DirectHostClient {
-                platform: Arc::clone(&platform),
-                engine: engine.clone(),
-                paste_executor: paste_executor.clone(),
-                confidential_scrubber: confidential_scrubber.clone(),
-                maintenance_worker: maintenance_worker.clone(),
-                pending_toast: Arc::clone(&pending_toast),
-                ui_tx: ui_tx.clone(),
-                ui_wakeup: Arc::clone(&ui_wakeup),
-            }),
-        };
+        let host: Arc<dyn HostClient> = build_runtime_host(BootstrapHostCtx {
+            worker_ipc,
+            platform: &platform,
+            engine: &engine,
+            paste_executor: &ocr_bundle.paste_executor,
+            confidential_scrubber: &confidential_scrubber,
+            maintenance_worker: &maintenance_worker,
+            pending_toast: &ocr_bundle.pending_toast,
+            ui_tx: &ui_tx,
+            ui_wakeup: &ui_wakeup,
+        });
 
         let runtime_paths = RuntimePaths::from_app_paths(&paths);
         let runtime = Rc::new(Self {
@@ -677,10 +502,10 @@ impl AppRuntime {
             engine,
             sync_credentials,
             snapshot,
-            ocr_plugins,
-            ocr_registry,
-            ocr_worker,
-            ocr_in_flight,
+            ocr_plugins: ocr_bundle.ocr_plugins,
+            ocr_registry: ocr_bundle.ocr_registry,
+            ocr_worker: ocr_bundle.ocr_worker,
+            ocr_in_flight: ocr_bundle.ocr_in_flight,
             ocr_download_status,
             update_status,
             update_banner_dismissed: AtomicBool::new(false),
@@ -702,17 +527,17 @@ impl AppRuntime {
             last_foreground: Mutex::new(None),
             last_foreground_app: Mutex::new(None),
             images: ImageCacheState::new(),
-            _watcher: Mutex::new(watcher),
+            _watcher: Mutex::new(ocr_bundle.watcher),
             _wakeup_guard: wakeup_guard,
             _shutdown_hook_guard: shutdown_hook_guard,
             ui: RuntimeUiBridge {
                 ui_rx: Mutex::new(ui_rx),
                 ui_tx,
                 ui_wakeup,
-                pending_toast,
+                pending_toast: ocr_bundle.pending_toast,
                 pending_auto_paste: Mutex::new(None),
             },
-            paste_queue,
+            paste_queue: ocr_bundle.paste_queue,
             host,
             worker_ready_sent: AtomicBool::new(false),
             hot_index_expanded: AtomicBool::new(!ephemeral_ui_worker),
@@ -1113,3 +938,347 @@ pub(crate) fn should_refresh_foreground_app_metadata(
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;
+
+/// Wires engine snapshots into UI wakeup, sync worker, maintenance worker, and wakeup slot.
+fn build_engine_wakeup(
+    ui_tx: &mpsc::Sender<UiEvent>,
+    ui_wakeup: &UiWakeupSlot,
+    auto_sync_worker: &Option<AutoSyncWorkerHandle>,
+    maintenance_worker: &Option<MaintenanceWorkerHandle>,
+) -> EngineWakeup {
+    let engine_tx = ui_tx.clone();
+    let engine_wakeup_slot = Arc::clone(ui_wakeup);
+    let engine_sync_worker = auto_sync_worker.clone();
+    let engine_maint_worker = maintenance_worker.clone();
+    Arc::new(move |_rev| {
+        let _ = engine_tx.send(UiEvent::HistoryUpdated);
+        if let Some(ref worker) = engine_sync_worker {
+            let _ = worker.send(sync_worker::AutoSyncSignal::LocalMutation);
+        }
+        if let Some(ref worker) = engine_maint_worker {
+            let _ = worker.send(MaintenanceSignal::ClipboardWritten);
+        }
+        trigger_ui_wakeup(&engine_wakeup_slot);
+    })
+}
+
+/// Connects to the daemon IPC pipe and installs vault hooks when running as an ephemeral UI worker.
+fn attach_worker_ipc_if_ephemeral(
+    ephemeral_ui_worker: bool,
+    engine: &CoreEngineActor,
+    ui_tx: &mpsc::Sender<UiEvent>,
+    ui_wakeup: &UiWakeupSlot,
+    last_hotkey_issue: &Arc<Mutex<Option<String>>>,
+) -> Option<Arc<WorkerIpcClient>> {
+    if !ephemeral_ui_worker {
+        return None;
+    }
+    let ipc_tx = ui_tx.clone();
+    let ipc_wakeup = Arc::clone(ui_wakeup);
+    let ipc_hotkey_issue = Arc::clone(last_hotkey_issue);
+    let client = WorkerIpcClient::connect(Arc::new(move |ev| {
+        let mapped = match ev {
+            WorkerPushEvent::ShowPanel => UiEvent::WorkerShowPanel,
+            WorkerPushEvent::TogglePanel => UiEvent::WorkerTogglePanel,
+            WorkerPushEvent::TogglePanelReleased => UiEvent::WorkerTogglePanelReleased,
+            WorkerPushEvent::ToggleCompact => UiEvent::WorkerToggleCompact,
+            WorkerPushEvent::AdvancePasteQueue => UiEvent::WorkerAdvancePasteQueue,
+            WorkerPushEvent::QueueClipCaptured(id) => {
+                UiEvent::WorkerQueueClipCaptured(ClipItemId(id))
+            }
+            WorkerPushEvent::HotkeyIssue(message) => {
+                if let Ok(mut slot) = ipc_hotkey_issue.lock() {
+                    *slot = message;
+                }
+                UiEvent::WorkerHotkeyIssueUpdated
+            }
+            WorkerPushEvent::OpenSettings(tab) => UiEvent::WorkerOpenSettings(tab),
+            WorkerPushEvent::HistoryUpdated => UiEvent::WorkerHistoryReload,
+            WorkerPushEvent::PausedChanged(p) => UiEvent::WorkerPausedChanged(p),
+            WorkerPushEvent::IgnoreNextCopyChanged(a) => UiEvent::WorkerIgnoreNextCopyChanged(a),
+            WorkerPushEvent::VaultLocked => UiEvent::WorkerVaultLocked,
+            WorkerPushEvent::Shutdown | WorkerPushEvent::ParentDisconnected => {
+                UiEvent::WorkerShutdown
+            }
+        };
+        let _ = ipc_tx.send(mapped);
+        trigger_ui_wakeup(&ipc_wakeup);
+    }));
+    let active_client = Arc::clone(&client);
+    let expired_client = Arc::clone(&client);
+    let _ = engine.set_vault_session_hooks(
+        Arc::new(move || active_client.touch_vault_activity()),
+        Arc::new(move || expired_client.lock_vault_session()),
+    );
+    let unlock_client = Arc::clone(&client);
+    let lock_client = Arc::clone(&client);
+    let _ = engine.set_vault_sync_hooks(Some(cbx_engine::VaultSyncHooks {
+        on_unlocked: Arc::new(move |dek| unlock_client.cache_vault_dek(dek)),
+        on_locked: Arc::new(move || lock_client.lock_vault_session()),
+    }));
+    if let Some((dek, remaining_ttl_ms)) = client.query_vault_dek() {
+        let _ = engine.restore_vault_dek(dek, remaining_ttl_ms);
+    }
+    Some(client)
+}
+
+/// Spawns the config persister, wraps config in an `ArcSwap`, and registers the shutdown flush hook.
+fn spawn_config_persister_with_shutdown(
+    platform: &Arc<PlatformBundle>,
+    config_store: ConfigStore,
+    config: AppConfig,
+    sync_os_autostart: bool,
+    engine: &CoreEngineActor,
+    ephemeral_ui_worker: bool,
+) -> (Arc<ArcSwap<AppConfig>>, ConfigPersister, ShutdownHookGuard) {
+    let shared_config = Arc::new(ArcSwap::from_pointee(config));
+    let desktop_for_autostart = Arc::clone(&platform.desktop);
+    let config_persister = ConfigPersister::spawn(
+        config_store,
+        Arc::clone(&shared_config),
+        Arc::new(move |enabled| {
+            if !sync_os_autostart {
+                return Ok(());
+            }
+            desktop_for_autostart
+                .sync_launch_at_startup(enabled)
+                .map_err(|err| err.to_string())
+        }),
+    );
+
+    let shutdown_persister = config_persister.clone();
+    let shutdown_engine = engine.clone();
+    let shutdown_flush_hook: ShutdownFlushHook = Arc::new(move || {
+        if let Err(err) = shutdown_persister.flush_now() {
+            tracing::warn!(error = %err, "shutdown config flush failed");
+        }
+        if !ephemeral_ui_worker {
+            shutdown_engine.checkpoint_wal_truncate();
+        }
+    });
+    let shutdown_hook_guard = platform
+        .desktop
+        .register_shutdown_flush(shutdown_flush_hook);
+    (shared_config, config_persister, shutdown_hook_guard)
+}
+
+struct BootstrapOcrCtx<'a> {
+    paths: &'a AppPaths,
+    platform: &'a Arc<PlatformBundle>,
+    engine: &'a CoreEngineActor,
+    shared_config: &'a Arc<ArcSwap<AppConfig>>,
+    gate: &'a CaptureGate,
+    paused: &'a Arc<AtomicBool>,
+    ui_tx: &'a mpsc::Sender<UiEvent>,
+    ui_wakeup: &'a UiWakeupSlot,
+    start_background_workers: bool,
+}
+
+struct BootstrapOcrBundle {
+    ocr_plugins: OcrPluginManager,
+    ocr_registry: Arc<OcrRuntimeRegistry>,
+    ocr_worker: LazyOcrWorker,
+    ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
+    writes_since_prune: Arc<AtomicUsize>,
+    pending_toast: PendingToastSlot,
+    paste_executor: PasteExecutor,
+    paste_queue: Arc<Mutex<SequentialPasteQueue>>,
+    watcher: Option<Box<dyn ClipboardWatchSubscription>>,
+}
+
+/// Builds OCR plugin/registry/worker state, shared status slots, and the clipboard watcher.
+fn build_ocr_and_watcher_bundle(ctx: &BootstrapOcrCtx<'_>) -> BootstrapOcrBundle {
+    let plugins_dir = ctx.paths.plugins_dir.clone();
+    let system_for_plugins = Arc::clone(&ctx.platform.system);
+    let ocr_cmd_hook: ChildCommandConfigurator = Arc::new(move |cmd| {
+        system_for_plugins.configure_background_child_command(cmd);
+    });
+    let ocr_plugins = OcrPluginManager::new(plugins_dir.clone())
+        .with_command_configurator(Arc::clone(&ocr_cmd_hook));
+    let ocr_registry = Arc::new(OcrRuntimeRegistry::new(
+        plugins_dir,
+        ctx.platform.system.native_ocr_provider(),
+        Some(ocr_cmd_hook),
+        ctx.shared_config.load().local.active_ocr_plugin.as_deref(),
+    ));
+    let ocr_in_flight = Arc::new(Mutex::new(HashSet::new()));
+    let writes_since_prune = Arc::new(AtomicUsize::new(0));
+    let pending_toast: PendingToastSlot = Arc::new(Mutex::new(None));
+    let paste_executor = PasteExecutor::new();
+    let history_updated_hook: crate::host::HistoryUpdatedHook = {
+        let tx = ctx.ui_tx.clone();
+        let slot = Arc::clone(ctx.ui_wakeup);
+        Arc::new(move || {
+            let _ = tx.send(UiEvent::HistoryUpdated);
+            trigger_ui_wakeup(&slot);
+        })
+    };
+    let ocr_worker = LazyOcrWorker::new(OcrWorkerDeps {
+        platform: Arc::clone(ctx.platform),
+        engine: ctx.engine.clone(),
+        config: Arc::clone(ctx.shared_config),
+        ocr_registry: Arc::clone(&ocr_registry),
+        ocr_in_flight: Arc::clone(&ocr_in_flight),
+        on_history_updated: Arc::clone(&history_updated_hook),
+    });
+
+    let paste_queue = Arc::new(Mutex::new(SequentialPasteQueue::new()));
+    let watcher = if ctx.start_background_workers {
+        let started = start_background_clipboard_watcher(ClipboardWatcherDeps {
+            platform: Arc::clone(ctx.platform),
+            gate: ctx.gate.clone(),
+            engine: ctx.engine.clone(),
+            config: Arc::clone(ctx.shared_config),
+            paused: Arc::clone(ctx.paused),
+            ocr_registry: Arc::clone(&ocr_registry),
+            ocr_worker: ocr_worker.clone(),
+            ocr_in_flight: Arc::clone(&ocr_in_flight),
+            writes_since_prune: Arc::clone(&writes_since_prune),
+            paste_queue: Arc::clone(&paste_queue),
+            on_queue_captured: None,
+            on_history_updated: history_updated_hook,
+        });
+        started.log_startup_status("single-process");
+        Some(started.subscription)
+    } else {
+        None
+    };
+    BootstrapOcrBundle {
+        ocr_plugins,
+        ocr_registry,
+        ocr_worker,
+        ocr_in_flight,
+        writes_since_prune,
+        pending_toast,
+        paste_executor,
+        paste_queue,
+        watcher,
+    }
+}
+
+/// Loads any fresh staged-update info for ephemeral UI workers, otherwise reports idle status.
+fn load_initial_update_status(
+    ephemeral_ui_worker: bool,
+    paths: &AppPaths,
+    shared_config: &Arc<ArcSwap<AppConfig>>,
+) -> UpdateStatus {
+    if ephemeral_ui_worker {
+        let cfg_now = shared_config.load();
+        load_fresh_pending_update(
+            &paths.data_dir,
+            env!("CARGO_PKG_VERSION"),
+            cfg_now.local.ignored_update_version.as_deref(),
+        )
+        .map_or(UpdateStatus::Idle, UpdateStatus::Available)
+    } else {
+        UpdateStatus::Idle
+    }
+}
+
+struct BootstrapWorkersCtx<'a> {
+    platform: &'a Arc<PlatformBundle>,
+    paths: &'a AppPaths,
+    engine: &'a CoreEngineActor,
+    shared_config: &'a Arc<ArcSwap<AppConfig>>,
+    sync_credentials: &'a SyncCredentialsStore,
+    auto_sync_worker: &'a Option<AutoSyncWorkerHandle>,
+    maintenance_worker: &'a Option<MaintenanceWorkerHandle>,
+    confidential_scrubber: &'a ConfidentialClipboardScrubber,
+    update_status: &'a Arc<Mutex<UpdateStatus>>,
+    writes_since_prune: Arc<AtomicUsize>,
+    sync_in_flight_depth: &'a Arc<AtomicUsize>,
+    last_webdav_sync_status: &'a Arc<Mutex<Option<cbx_sync::WebDavSyncStatusRecord>>>,
+    ui_tx: &'a mpsc::Sender<UiEvent>,
+    ui_wakeup: &'a UiWakeupSlot,
+    start_background_workers: bool,
+}
+
+/// Starts the wakeup listener and attaches the periodic sync and maintenance workers.
+fn start_bootstrap_workers(ctx: BootstrapWorkersCtx<'_>) -> Option<Box<dyn Send>> {
+    if !ctx.start_background_workers {
+        return None;
+    }
+    let wakeup_ui_tx = ctx.ui_tx.clone();
+    let wakeup_slot = Arc::clone(ctx.ui_wakeup);
+    let guard = ctx.platform.desktop.start_wakeup_listener(
+        &ctx.paths.data_dir,
+        Arc::new(move |signal| {
+            let ev = match signal {
+                SingleInstanceWakeup::Toggle => UiEvent::TogglePanelFromCli,
+                SingleInstanceWakeup::Wake => UiEvent::ActivateExistingInstance,
+                SingleInstanceWakeup::PasteSlot(slot) => UiEvent::QuickPasteSlotFromCli(slot),
+            };
+            let _ = wakeup_ui_tx.send(ev);
+            trigger_ui_wakeup(&wakeup_slot);
+        }),
+    );
+    let has_native_wakeup_listener = guard.is_some();
+
+    if let Some(worker) = ctx.auto_sync_worker {
+        worker.attach_and_start(PeriodicWebDavSyncDeps {
+            platform: Arc::clone(ctx.platform),
+            engine: ctx.engine.clone(),
+            config: Arc::clone(ctx.shared_config),
+            data_dir: ctx.paths.data_dir.clone(),
+            sync_credentials: ctx.sync_credentials.clone(),
+            sync_in_flight_depth: Arc::clone(ctx.sync_in_flight_depth),
+            last_sync_status: Arc::clone(ctx.last_webdav_sync_status),
+            ui_tx: ctx.ui_tx.clone(),
+            ui_wakeup: Arc::clone(ctx.ui_wakeup),
+        });
+    }
+
+    if let Some(worker) = ctx.maintenance_worker {
+        worker.attach_and_start(MaintenanceDeps {
+            platform: Arc::clone(ctx.platform),
+            engine: ctx.engine.clone(),
+            config: Arc::clone(ctx.shared_config),
+            confidential_scrubber: ctx.confidential_scrubber.clone(),
+            update_status: Arc::clone(ctx.update_status),
+            data_dir: ctx.paths.data_dir.clone(),
+            has_native_wakeup_listener,
+            writes_since_prune: Arc::clone(&ctx.writes_since_prune),
+            ui_tx: ctx.ui_tx.clone(),
+            ui_wakeup: Arc::clone(ctx.ui_wakeup),
+            self_notify: Default::default(),
+        });
+    }
+    guard
+}
+
+struct BootstrapHostCtx<'a> {
+    worker_ipc: Option<Arc<WorkerIpcClient>>,
+    platform: &'a Arc<PlatformBundle>,
+    engine: &'a CoreEngineActor,
+    paste_executor: &'a PasteExecutor,
+    confidential_scrubber: &'a ConfidentialClipboardScrubber,
+    maintenance_worker: &'a Option<MaintenanceWorkerHandle>,
+    pending_toast: &'a PendingToastSlot,
+    ui_tx: &'a mpsc::Sender<UiEvent>,
+    ui_wakeup: &'a UiWakeupSlot,
+}
+
+/// Selects the IPC-pipe host client for ephemeral UI workers or the direct in-process host client.
+fn build_runtime_host(ctx: BootstrapHostCtx<'_>) -> Arc<dyn HostClient> {
+    match ctx.worker_ipc {
+        Some(ipc) => Arc::new(PipeRpcHostClient {
+            ipc,
+            platform: Arc::clone(ctx.platform),
+            engine: ctx.engine.clone(),
+            paste_executor: ctx.paste_executor.clone(),
+            pending_toast: Arc::clone(ctx.pending_toast),
+            ui_tx: ctx.ui_tx.clone(),
+            ui_wakeup: Arc::clone(ctx.ui_wakeup),
+        }),
+        None => Arc::new(DirectHostClient {
+            platform: Arc::clone(ctx.platform),
+            engine: ctx.engine.clone(),
+            paste_executor: ctx.paste_executor.clone(),
+            confidential_scrubber: ctx.confidential_scrubber.clone(),
+            maintenance_worker: ctx.maintenance_worker.clone(),
+            pending_toast: Arc::clone(ctx.pending_toast),
+            ui_tx: ctx.ui_tx.clone(),
+            ui_wakeup: Arc::clone(ctx.ui_wakeup),
+        }),
+    }
+}
