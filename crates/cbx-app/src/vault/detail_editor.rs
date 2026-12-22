@@ -642,6 +642,13 @@ fn render_responsive_vault_action_dock(
         .into_any_element()
 }
 
+/// Prebuilt interactive extras rendered inside the credential editor's field column.
+struct EditorFieldsExtras {
+    pass_header_right: AnyElement,
+    pass_input_trailing: AnyElement,
+    auto_submit_card: AnyElement,
+}
+
 /// Renders the zero-border inline credential creation/editing form with category selector pills,
 /// pure-white input blocks inside a cool-gray island, strong password generator, and strength meter.
 pub(super) fn render_editor_card(
@@ -681,21 +688,91 @@ pub(super) fn render_editor_card(
         "支持 16 位强随机密码".to_owned()
     };
 
-    let on_save = Rc::clone(on_action);
-    let on_cancel = Rc::clone(on_action);
-    let on_toggle_submit = Rc::clone(on_action);
-    let on_gen = Rc::clone(on_action);
-    let on_mask = Rc::clone(on_action);
-    let on_set_cat = Rc::clone(on_action);
+    let category_pills = render_editor_category_pills(state, s, palette, on_action);
+    let extras = EditorFieldsExtras {
+        pass_header_right: render_editor_password_header(
+            strength_color,
+            strength_caption,
+            s,
+            palette,
+            on_action,
+        ),
+        pass_input_trailing: render_editor_password_trailing(
+            state.reveal_editor_password,
+            s,
+            palette,
+            on_action,
+        ),
+        auto_submit_card: render_editor_auto_submit_card(
+            state.editor_auto_submit,
+            s,
+            palette,
+            on_action,
+        ),
+    };
+    let fields_body =
+        render_editor_fields_body(state, extras, strength_segs, strength_color, s, palette);
+    let footer = render_editor_footer(s, palette, on_action);
 
-    let category_pills = div()
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .gap(px(spx(s, 10.0)))
+        .child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spx(s, 8.0)))
+                .child(
+                    div()
+                        .text_size(px(spx(s, 13.5)))
+                        .line_height(px(spx(s, 18.0)))
+                        .font_weight(ui_weight_bold())
+                        .text_color(palette.text_primary)
+                        .truncate()
+                        .child(heading),
+                )
+                .child(category_pills),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .rounded(px(spx(s, LayoutSpec::RIGHT_SURFACE_RADIUS)))
+                .bg(palette.bg_surface)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("vault-editor-fields-scroll")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .p(px(spx(s, 12.0)))
+                        .child(fields_body),
+                ),
+        )
+        .child(footer)
+        .into_any_element()
+}
+
+fn render_editor_category_pills(
+    state: &VaultUiState,
+    s: f32,
+    palette: &ThemePalette,
+    on_set_cat: &VaultActionHandler,
+) -> AnyElement {
+    div()
         .flex_shrink_0()
         .flex()
         .items_center()
         .gap(px(spx(s, 4.0)))
         .children(VaultCategory::ALL.iter().copied().map(|cat| {
             let active = state.editor_category == cat;
-            let cb = Rc::clone(&on_set_cat);
+            let cb = Rc::clone(on_set_cat);
             let label = crate::t!(cat.i18n_key()).into_owned();
             div()
                 .id(SharedString::from(format!(
@@ -739,9 +816,19 @@ pub(super) fn render_editor_card(
                     }
                 })
                 .child(label)
-        }));
+        }))
+        .into_any_element()
+}
 
-    let pass_header_right = div()
+fn render_editor_password_header(
+    strength_color: Hsla,
+    strength_caption: String,
+    s: f32,
+    palette: &ThemePalette,
+    on_gen: &VaultActionHandler,
+) -> AnyElement {
+    let on_gen = Rc::clone(on_gen);
+    div()
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -777,14 +864,22 @@ pub(super) fn render_editor_card(
                 })
                 .child(crate::t!("vault.generate_strong_short").into_owned()),
         )
-        .into_any_element();
+        .into_any_element()
+}
 
-    let eye_icon = if state.reveal_editor_password {
+fn render_editor_password_trailing(
+    reveal_password: bool,
+    s: f32,
+    palette: &ThemePalette,
+    on_mask: &VaultActionHandler,
+) -> AnyElement {
+    let on_mask = Rc::clone(on_mask);
+    let eye_icon = if reveal_password {
         KitIcon::EyeOff
     } else {
         KitIcon::Eye
     };
-    let pass_input_trailing = div()
+    div()
         .id("vault-editor-toggle-mask")
         .cursor_pointer()
         .flex_shrink_0()
@@ -803,24 +898,17 @@ pub(super) fn render_editor_card(
             }
         })
         .child(kit_icon(eye_icon, spx(s, 12.5), palette.text_muted))
-        .into_any_element();
+        .into_any_element()
+}
 
-    let title_label = crate::t!("vault.title_label").into_owned();
-    let user_label = if en {
-        "Username / Email".to_owned()
-    } else {
-        "登录账号 / 邮箱".to_owned()
-    };
-    let pass_label = if en {
-        "Strong Password".to_owned()
-    } else {
-        "强密码".to_owned()
-    };
-    let url_label = crate::t!("vault.url_label").into_owned();
-    let totp_label = crate::t!("vault.totp_secret_label").into_owned();
-    let note_label = crate::t!("vault.note_card_label").into_owned();
-
-    let auto_submit_card = div()
+fn render_editor_auto_submit_card(
+    auto_submit: bool,
+    s: f32,
+    palette: &ThemePalette,
+    on_toggle_submit: &VaultActionHandler,
+) -> AnyElement {
+    let on_toggle_submit = Rc::clone(on_toggle_submit);
+    div()
         .id("vault-editor-auto-submit")
         .cursor_pointer()
         .w_full()
@@ -851,206 +939,203 @@ pub(super) fn render_editor_card(
                 .truncate()
                 .child(crate::t!("vault.auto_submit_label").into_owned()),
         )
-        .child(scaled_toggle_track(state.editor_auto_submit, s, palette));
+        .child(scaled_toggle_track(auto_submit, s, palette))
+        .into_any_element()
+}
+
+fn render_editor_fields_body(
+    state: &VaultUiState,
+    extras: EditorFieldsExtras,
+    strength_segs: u8,
+    strength_color: Hsla,
+    s: f32,
+    palette: &ThemePalette,
+) -> AnyElement {
+    let EditorFieldsExtras {
+        pass_header_right,
+        pass_input_trailing,
+        auto_submit_card,
+    } = extras;
+    let en = is_english_locale();
+    let title_label = crate::t!("vault.title_label").into_owned();
+    let user_label = if en {
+        "Username / Email".to_owned()
+    } else {
+        "登录账号 / 邮箱".to_owned()
+    };
+    let pass_label = if en {
+        "Strong Password".to_owned()
+    } else {
+        "强密码".to_owned()
+    };
+    let url_label = crate::t!("vault.url_label").into_owned();
+    let totp_label = crate::t!("vault.totp_secret_label").into_owned();
+    let note_label = crate::t!("vault.note_card_label").into_owned();
 
     div()
-        .size_full()
+        .w_full()
         .flex()
         .flex_col()
-        .gap(px(spx(s, 10.0)))
+        .gap(px(spx(s, 8.0)))
+        .when_some(state.editor_error.clone(), |el, err| {
+            el.child(
+                div()
+                    .w_full()
+                    .rounded(px(spx(s, 7.0)))
+                    .py(px(spx(s, 5.0)))
+                    .px(px(spx(s, 9.0)))
+                    .bg(palette.accent_red_soft)
+                    .text_size(px(spx(s, 10.0)))
+                    .line_height(px(spx(s, 14.0)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.accent_red)
+                    .child(err),
+            )
+        })
+        .child(render_editor_field_block(
+            "title",
+            &title_label,
+            &state.title_input,
+            false,
+            None,
+            None,
+            s,
+            palette,
+        ))
+        .child(render_editor_field_block(
+            "username",
+            &user_label,
+            &state.user_input,
+            true,
+            None,
+            None,
+            s,
+            palette,
+        ))
         .child(
             div()
                 .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(spx(s, 4.0)))
+                .child(render_editor_field_block(
+                    "password",
+                    &pass_label,
+                    &state.pass_input,
+                    true,
+                    Some(pass_header_right),
+                    Some(pass_input_trailing),
+                    s,
+                    palette,
+                ))
+                .child(render_strength_bars(
+                    strength_segs,
+                    strength_color,
+                    s,
+                    palette,
+                )),
+        )
+        .child(render_editor_field_block(
+            "url",
+            &url_label,
+            &state.url_input,
+            true,
+            None,
+            None,
+            s,
+            palette,
+        ))
+        .child(render_editor_field_block(
+            "totp",
+            &totp_label,
+            &state.totp_input,
+            true,
+            None,
+            None,
+            s,
+            palette,
+        ))
+        .child(render_editor_field_block(
+            "note",
+            &note_label,
+            &state.note_input,
+            false,
+            None,
+            None,
+            s,
+            palette,
+        ))
+        .child(auto_submit_card)
+        .into_any_element()
+}
+
+fn render_editor_footer(
+    s: f32,
+    palette: &ThemePalette,
+    on_action: &VaultActionHandler,
+) -> AnyElement {
+    let on_save = Rc::clone(on_action);
+    let on_cancel = Rc::clone(on_action);
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .h(px(spx(s, 32.0)))
+        .flex()
+        .items_center()
+        .gap(px(spx(s, 8.0)))
+        .child(
+            div()
+                .id("vault-editor-cancel")
+                .cursor_pointer()
                 .flex_shrink_0()
+                .h_full()
+                .px(px(spx(s, 14.0)))
+                .rounded(px(spx(s, 8.0)))
+                .bg(palette.bg_recessed)
+                .hover(|st| st.bg(palette.bg_control_secondary))
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(px(spx(s, 8.0)))
-                .child(
-                    div()
-                        .text_size(px(spx(s, 13.5)))
-                        .line_height(px(spx(s, 18.0)))
-                        .font_weight(ui_weight_bold())
-                        .text_color(palette.text_primary)
-                        .truncate()
-                        .child(heading),
-                )
-                .child(category_pills),
+                .justify_center()
+                .text_size(px(spx(s, 11.0)))
+                .line_height(px(spx(s, 15.0)))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.text_secondary)
+                .on_mouse_down(MouseButton::Left, |_, _, _| {
+                    reset_blind_drag_click_guard();
+                })
+                .on_click(move |_, w, cx| {
+                    if !was_blind_drag_consumed() {
+                        on_cancel(VaultAction::CancelEditor, w, cx);
+                    }
+                })
+                .child(crate::t!("vault.cancel_btn").into_owned()),
         )
         .child(
             div()
+                .id("vault-editor-save")
+                .cursor_pointer()
                 .flex_1()
-                .min_h_0()
-                .w_full()
-                .rounded(px(spx(s, LayoutSpec::RIGHT_SURFACE_RADIUS)))
-                .bg(palette.bg_surface)
-                .overflow_hidden()
-                .child(
-                    div()
-                        .id("vault-editor-fields-scroll")
-                        .size_full()
-                        .overflow_y_scroll()
-                        .p(px(spx(s, 12.0)))
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_col()
-                                .gap(px(spx(s, 8.0)))
-                                .when_some(state.editor_error.clone(), |el, err| {
-                                    el.child(
-                                        div()
-                                            .w_full()
-                                            .rounded(px(spx(s, 7.0)))
-                                            .py(px(spx(s, 5.0)))
-                                            .px(px(spx(s, 9.0)))
-                                            .bg(palette.accent_red_soft)
-                                            .text_size(px(spx(s, 10.0)))
-                                            .line_height(px(spx(s, 14.0)))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(palette.accent_red)
-                                            .child(err),
-                                    )
-                                })
-                                .child(render_editor_field_block(
-                                    "title",
-                                    &title_label,
-                                    &state.title_input,
-                                    false,
-                                    None,
-                                    None,
-                                    s,
-                                    palette,
-                                ))
-                                .child(render_editor_field_block(
-                                    "username",
-                                    &user_label,
-                                    &state.user_input,
-                                    true,
-                                    None,
-                                    None,
-                                    s,
-                                    palette,
-                                ))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(spx(s, 4.0)))
-                                        .child(render_editor_field_block(
-                                            "password",
-                                            &pass_label,
-                                            &state.pass_input,
-                                            true,
-                                            Some(pass_header_right),
-                                            Some(pass_input_trailing),
-                                            s,
-                                            palette,
-                                        ))
-                                        .child(render_strength_bars(
-                                            strength_segs,
-                                            strength_color,
-                                            s,
-                                            palette,
-                                        )),
-                                )
-                                .child(render_editor_field_block(
-                                    "url",
-                                    &url_label,
-                                    &state.url_input,
-                                    true,
-                                    None,
-                                    None,
-                                    s,
-                                    palette,
-                                ))
-                                .child(render_editor_field_block(
-                                    "totp",
-                                    &totp_label,
-                                    &state.totp_input,
-                                    true,
-                                    None,
-                                    None,
-                                    s,
-                                    palette,
-                                ))
-                                .child(render_editor_field_block(
-                                    "note",
-                                    &note_label,
-                                    &state.note_input,
-                                    false,
-                                    None,
-                                    None,
-                                    s,
-                                    palette,
-                                ))
-                                .child(auto_submit_card),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .h(px(spx(s, 32.0)))
+                .h_full()
+                .px(px(spx(s, 14.0)))
+                .rounded(px(spx(s, 8.0)))
+                .bg(palette.accent_blue)
+                .hover(|st| st.opacity(0.92))
                 .flex()
                 .items_center()
-                .gap(px(spx(s, 8.0)))
-                .child(
-                    div()
-                        .id("vault-editor-cancel")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .h_full()
-                        .px(px(spx(s, 14.0)))
-                        .rounded(px(spx(s, 8.0)))
-                        .bg(palette.bg_recessed)
-                        .hover(|st| st.bg(palette.bg_control_secondary))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(spx(s, 11.0)))
-                        .line_height(px(spx(s, 15.0)))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.text_secondary)
-                        .on_mouse_down(MouseButton::Left, |_, _, _| {
-                            reset_blind_drag_click_guard();
-                        })
-                        .on_click(move |_, w, cx| {
-                            if !was_blind_drag_consumed() {
-                                on_cancel(VaultAction::CancelEditor, w, cx);
-                            }
-                        })
-                        .child(crate::t!("vault.cancel_btn").into_owned()),
-                )
-                .child(
-                    div()
-                        .id("vault-editor-save")
-                        .cursor_pointer()
-                        .flex_1()
-                        .h_full()
-                        .px(px(spx(s, 14.0)))
-                        .rounded(px(spx(s, 8.0)))
-                        .bg(palette.accent_blue)
-                        .hover(|st| st.opacity(0.92))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(spx(s, 11.0)))
-                        .line_height(px(spx(s, 15.0)))
-                        .font_weight(ui_weight_bold())
-                        .text_color(palette.accent_on_primary)
-                        .on_mouse_down(MouseButton::Left, |_, _, _| {
-                            reset_blind_drag_click_guard();
-                        })
-                        .on_click(move |_, w, cx| {
-                            if !was_blind_drag_consumed() {
-                                on_save(VaultAction::SaveEditor, w, cx);
-                            }
-                        })
-                        .child(crate::t!("vault.save_encrypted_btn").into_owned()),
-                ),
+                .justify_center()
+                .text_size(px(spx(s, 11.0)))
+                .line_height(px(spx(s, 15.0)))
+                .font_weight(ui_weight_bold())
+                .text_color(palette.accent_on_primary)
+                .on_mouse_down(MouseButton::Left, |_, _, _| {
+                    reset_blind_drag_click_guard();
+                })
+                .on_click(move |_, w, cx| {
+                    if !was_blind_drag_consumed() {
+                        on_save(VaultAction::SaveEditor, w, cx);
+                    }
+                })
+                .child(crate::t!("vault.save_encrypted_btn").into_owned()),
         )
         .into_any_element()
 }
