@@ -141,60 +141,7 @@ impl SettingsView {
         let s = cfg.ui_scale_factor();
         let bold = ui_weight_bold();
 
-        let mode_spec = SegmentedTrackSpec {
-            pill_pad_y: 3.5,
-            pill_pad_x: 9.0,
-            ..SegmentedTrackSpec::settings_compact(s)
-        };
-        let preset_card = bento_subcard(
-            SettingsTypography::CARD_PAD_Y,
-            12.0,
-            9.0,
-            LayoutSpec::SETTINGS_CARD_RADIUS,
-            s,
-            palette,
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(spx(s, 8.0)))
-                .child(title_subtitle_stack(
-                    crate::t!("settings.appearance.theme_mode").into_owned(),
-                    Some(crate::t!("settings.appearance.mode_follow_os_sub").into_owned()),
-                    SettingsTitleStyle::Card,
-                    false,
-                    s,
-                    palette,
-                ))
-                .child(self.config_enum_segmented(
-                    "theme-mode-seg",
-                    mode_spec,
-                    bold,
-                    palette,
-                    cfg.portable.theme_mode,
-                    [
-                        (
-                            crate::t!("settings.appearance.mode_system_short").into_owned(),
-                            ThemeMode::System,
-                        ),
-                        (
-                            crate::t!("settings.appearance.mode_dark_short").into_owned(),
-                            ThemeMode::AlwaysDark,
-                        ),
-                        (
-                            crate::t!("settings.appearance.mode_light_short").into_owned(),
-                            ThemeMode::AlwaysLight,
-                        ),
-                    ],
-                    |c, mode| c.portable.theme_mode = mode,
-                    cx,
-                )),
-        )
-        .child(self.render_four_theme_preset_row(cfg, s, palette, cx))
-        .into_any_element();
+        let preset_card = self.render_appearance_preset_card(cfg, s, bold, palette, cx);
 
         let wcag_badge = tone_badge(
             crate::t!("settings.appearance.wcag_guard_badge").into_owned(),
@@ -359,6 +306,71 @@ impl SettingsView {
             .child(ui_scale_card)
             .child(motion_row)
             .into_any_element()
+    }
+
+    /// Renders the theme mode selector card with four preset previews.
+    fn render_appearance_preset_card(
+        &self,
+        cfg: &AppConfig,
+        s: f32,
+        bold: FontWeight,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let mode_spec = SegmentedTrackSpec {
+            pill_pad_y: 3.5,
+            pill_pad_x: 9.0,
+            ..SegmentedTrackSpec::settings_compact(s)
+        };
+        bento_subcard(
+            SettingsTypography::CARD_PAD_Y,
+            12.0,
+            9.0,
+            LayoutSpec::SETTINGS_CARD_RADIUS,
+            s,
+            palette,
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spx(s, 8.0)))
+                .child(title_subtitle_stack(
+                    crate::t!("settings.appearance.theme_mode").into_owned(),
+                    Some(crate::t!("settings.appearance.mode_follow_os_sub").into_owned()),
+                    SettingsTitleStyle::Card,
+                    false,
+                    s,
+                    palette,
+                ))
+                .child(self.config_enum_segmented(
+                    "theme-mode-seg",
+                    mode_spec,
+                    bold,
+                    palette,
+                    cfg.portable.theme_mode,
+                    [
+                        (
+                            crate::t!("settings.appearance.mode_system_short").into_owned(),
+                            ThemeMode::System,
+                        ),
+                        (
+                            crate::t!("settings.appearance.mode_dark_short").into_owned(),
+                            ThemeMode::AlwaysDark,
+                        ),
+                        (
+                            crate::t!("settings.appearance.mode_light_short").into_owned(),
+                            ThemeMode::AlwaysLight,
+                        ),
+                    ],
+                    |c, mode| c.portable.theme_mode = mode,
+                    cx,
+                )),
+        )
+        .child(self.render_four_theme_preset_row(cfg, s, palette, cx))
+        .into_any_element()
     }
 
     fn render_four_theme_preset_row(
