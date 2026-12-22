@@ -20,14 +20,15 @@ use arc_swap::ArcSwap;
 use cbx_engine::{AppPaths, ConfigStore, CoreEngineActor, EngineWakeup};
 use cbx_model::AutoWebDavSyncScheduler;
 use cbx_model::{
-    AppConfig, ClipItemId, ClipboardXError, HotkeyEventKind, SettingsTab, SingleInstanceWakeup,
+    AppConfig, ClipItemId, ClipboardXError, HotkeyEventKind, PlatformCapabilities, SettingsTab,
+    SingleInstanceWakeup,
 };
 use cbx_ocr::{ChildCommandConfigurator, OcrRuntimeRegistry};
 use cbx_platform::{
-    CaptureGate, HotkeySubscription, PlatformBundle, SelfWriteSuppressor, TrayController,
-    clear_stale_single_instance_wakeup,
+    CaptureGate, ClipboardWatchSubscription, HotkeySubscription, PlatformBundle,
+    SelfWriteSuppressor, TrayController, clear_stale_single_instance_wakeup,
 };
-use cbx_platform_shared::ShutdownFlushHook;
+use cbx_platform_shared::{ShutdownFlushHook, ShutdownHookGuard};
 use cbx_shell_fsm::SequentialPasteQueue;
 use cbx_updater::prune_stale_updates_dir;
 
@@ -52,7 +53,7 @@ use crate::host::background_workers::{
 };
 use crate::host::confidential_scrubber::ConfidentialClipboardScrubber;
 use crate::host::noop_history_updated_hook;
-use crate::host::storage_worker::spawn_isolated_engine_actor_with_cap;
+use crate::host::storage_worker::{SyncCredentialsStore, spawn_isolated_engine_actor_with_cap};
 
 pub(super) const OTP_PURGE_INTERVAL: Duration = Duration::from_secs(5);
 pub(super) const VAULT_DEK_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
@@ -552,125 +553,45 @@ pub fn run_thin_daemon(
     before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
     on_startup_ready: impl FnOnce(),
 ) -> Result<ExitCode, ClipboardXError> {
-    ensure_runtime_dirs(&paths)?;
-    let suppressor = SelfWriteSuppressor::new();
-    let platform = Arc::new(PlatformBundle::detect_with_suppressor(suppressor));
-    let caps = platform.capabilities();
+    let ThinDaemonInit {
+        platform,
+        caps,
+        config_store,
+        initial_config,
+        event_tx,
+        event_rx,
+        engine,
+        _sync_credentials,
+        shared_config,
+        paused,
+        gate,
+        paste_queue,
+        paste_executor,
+        confidential_scrubber,
+        mut vault_dek_cache,
+    } = bootstrap_thin_daemon(&paths, smoke_mode, before_opening_data)?;
 
-    let config_store = ConfigStore::new(paths.config_path.clone());
-    let mut initial_config = config_store.load_or_default_for_os(caps.os_kind())?;
-    initial_config.normalize_legacy_fields();
-    crate::i18n::set_locale(initial_config.portable.locale.code());
-
-    if !smoke_mode {
-        let _ = prune_stale_updates_dir(&paths.updates_dir, Duration::from_secs(60 * 60));
-        let _ = prune_transient_disk_caches(&paths.data_dir, &paths.updates_dir);
-    }
-
-    platform.sync_user_app_paste_rules(&paths.data_dir, &initial_config.portable.app_paste_rules);
-    if !smoke_mode && caps.daemon_requires_main_thread_event_pump() {
-        platform.desktop.prepare_resident_daemon_host();
-    }
-
-    let (event_tx, event_rx): (Sender<DaemonEvent>, Receiver<DaemonEvent>) = mpsc::channel();
-    let engine_tx = event_tx.clone();
-    let engine_plat = Arc::clone(&platform);
-    let engine_wakeup: EngineWakeup = Arc::new(move |_rev| {
-        send_daemon_event(&engine_plat, &engine_tx, DaemonEvent::HistoryMutated);
-    });
-
-    let (engine, sync_creds) = spawn_isolated_engine_actor_with_cap(
-        &paths,
-        initial_config.clone(),
-        &caps,
-        smoke_mode,
-        None,
-        Some(engine_wakeup),
-        before_opening_data,
-    )?;
-    let _secret_store_refs = sync_creds.ref_count();
-
-    let shared_config = Arc::new(ArcSwap::from_pointee(initial_config.clone()));
-    let paused = Arc::new(AtomicBool::new(false));
-    let gate = CaptureGate::from_config(&initial_config);
-    let paste_queue = Arc::new(Mutex::new(SequentialPasteQueue::new()));
-    let paste_executor = PasteExecutor::new();
-    let confidential_scrubber = ConfidentialClipboardScrubber::new();
-    let mut vault_dek_cache = DaemonVaultDekCache::default();
-
-    let shutdown_engine = engine.clone();
-    let shutdown_tx = event_tx.clone();
-    let shutdown_plat = Arc::clone(&platform);
-    let shutdown_hook: ShutdownFlushHook = Arc::new(move || {
-        shutdown_engine.checkpoint_wal_truncate();
-        send_daemon_event(&shutdown_plat, &shutdown_tx, DaemonEvent::ShutdownSignal);
-    });
-    let _shutdown_guard = platform.desktop.register_shutdown_flush(shutdown_hook);
-
-    clear_stale_single_instance_wakeup(&paths.data_dir);
-    let wakeup_tx = event_tx.clone();
-    let wakeup_plat = Arc::clone(&platform);
-    let _wakeup_guard = platform.desktop.start_wakeup_listener(
-        &paths.data_dir,
-        Arc::new(move |signal| {
-            send_daemon_event(&wakeup_plat, &wakeup_tx, DaemonEvent::WakeupSignal(signal));
-        }),
-    );
+    let (_shutdown_guard, _wakeup_guard) =
+        register_daemon_lifecycle_hooks(&platform, &paths, &engine, &event_tx);
     let has_native_wakeup_listener = _wakeup_guard.is_some();
 
-    let ocr_in_flight = Arc::new(Mutex::new(HashSet::<ClipItemId>::new()));
-    let writes_since_prune = Arc::new(AtomicUsize::new(0));
-    let system_for_ocr = Arc::clone(&platform.system);
-    let ocr_cmd_hook: ChildCommandConfigurator = Arc::new(move |cmd| {
-        system_for_ocr.configure_background_child_command(cmd);
+    let DaemonOcrWatcher {
+        writes_since_prune,
+        ocr_registry,
+        ocr_worker,
+        _watcher,
+    } = build_daemon_ocr_and_watcher(DaemonOcrCtx {
+        platform: &platform,
+        paths: &paths,
+        engine: &engine,
+        shared_config: &shared_config,
+        initial_config: &initial_config,
+        paused: &paused,
+        gate: &gate,
+        paste_queue: &paste_queue,
+        event_tx: &event_tx,
+        smoke_mode,
     });
-    let ocr_registry = Arc::new(OcrRuntimeRegistry::new(
-        paths.plugins_dir.clone(),
-        platform.system.native_ocr_provider(),
-        Some(ocr_cmd_hook),
-        initial_config.local.active_ocr_plugin.as_deref(),
-    ));
-    let ocr_worker = if !smoke_mode {
-        LazyOcrWorker::new(OcrWorkerDeps {
-            platform: Arc::clone(&platform),
-            engine: engine.clone(),
-            config: Arc::clone(&shared_config),
-            ocr_registry: Arc::clone(&ocr_registry),
-            ocr_in_flight: Arc::clone(&ocr_in_flight),
-            on_history_updated: noop_history_updated_hook(),
-        })
-    } else {
-        LazyOcrWorker::disabled()
-    };
-
-    let queue_cap_tx = event_tx.clone();
-    let queue_cap_plat = Arc::clone(&platform);
-    let _watcher = if !smoke_mode {
-        let started = start_background_clipboard_watcher(ClipboardWatcherDeps {
-            platform: Arc::clone(&platform),
-            gate: gate.clone(),
-            engine: engine.clone(),
-            config: Arc::clone(&shared_config),
-            paused: Arc::clone(&paused),
-            ocr_registry: Arc::clone(&ocr_registry),
-            ocr_worker: ocr_worker.clone(),
-            ocr_in_flight,
-            writes_since_prune: Arc::clone(&writes_since_prune),
-            paste_queue: Arc::clone(&paste_queue),
-            on_queue_captured: Some(Arc::new(move |id| {
-                send_daemon_event(
-                    &queue_cap_plat,
-                    &queue_cap_tx,
-                    DaemonEvent::QueueClipCaptured(id),
-                );
-            })),
-            on_history_updated: noop_history_updated_hook(),
-        });
-        started.log_startup_status("daemon");
-        Some(started.subscription)
-    } else {
-        None
-    };
 
     let mut last_hotkey_issue: Option<String> = None;
     let mut hotkey_sub = if !smoke_mode {
@@ -803,32 +724,258 @@ pub fn run_thin_daemon(
             running: &mut running,
             pending_startup_ready: &mut pending_startup_ready,
         };
-        while loop_ctx.is_running() {
-            let Some(pending_events) = loop_ctx.wait_for_events(&event_rx) else {
-                break;
-            };
-            for ev in pending_events {
-                loop_ctx.handle_event(ev);
-            }
-            loop_ctx.drain_tray_actions();
-            loop_ctx.maybe_retry_tray();
-            loop_ctx.drain_hotkey_events();
-            loop_ctx.poll_capsule_actions();
-            loop_ctx.poll_wakeup_and_scrub();
-            loop_ctx.record_writes_and_mutations();
-            loop_ctx.sweep_secrets();
-            loop_ctx.run_scheduled_jobs();
-        }
+        drive_daemon_loop(&mut loop_ctx, &event_rx);
     }
 
+    teardown_thin_daemon(
+        &engine,
+        &mut active_worker,
+        &mut retiring_workers,
+        capsule_host,
+        hotkey_sub,
+        tray,
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+struct ThinDaemonInit {
+    platform: Arc<PlatformBundle>,
+    caps: PlatformCapabilities,
+    config_store: ConfigStore,
+    initial_config: AppConfig,
+    event_tx: Sender<DaemonEvent>,
+    event_rx: Receiver<DaemonEvent>,
+    engine: CoreEngineActor,
+    _sync_credentials: SyncCredentialsStore,
+    shared_config: Arc<ArcSwap<AppConfig>>,
+    paused: Arc<AtomicBool>,
+    gate: CaptureGate,
+    paste_queue: Arc<Mutex<SequentialPasteQueue>>,
+    paste_executor: PasteExecutor,
+    confidential_scrubber: ConfidentialClipboardScrubber,
+    vault_dek_cache: DaemonVaultDekCache,
+}
+
+/// Loads config, detects the platform, and spawns the single engine actor for the daemon.
+fn bootstrap_thin_daemon(
+    paths: &AppPaths,
+    smoke_mode: bool,
+    before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
+) -> Result<ThinDaemonInit, ClipboardXError> {
+    ensure_runtime_dirs(paths)?;
+    let suppressor = SelfWriteSuppressor::new();
+    let platform = Arc::new(PlatformBundle::detect_with_suppressor(suppressor));
+    let caps = platform.capabilities();
+
+    let config_store = ConfigStore::new(paths.config_path.clone());
+    let mut initial_config = config_store.load_or_default_for_os(caps.os_kind())?;
+    initial_config.normalize_legacy_fields();
+    crate::i18n::set_locale(initial_config.portable.locale.code());
+
+    if !smoke_mode {
+        let _ = prune_stale_updates_dir(&paths.updates_dir, Duration::from_secs(60 * 60));
+        let _ = prune_transient_disk_caches(&paths.data_dir, &paths.updates_dir);
+    }
+
+    platform.sync_user_app_paste_rules(&paths.data_dir, &initial_config.portable.app_paste_rules);
+    if !smoke_mode && caps.daemon_requires_main_thread_event_pump() {
+        platform.desktop.prepare_resident_daemon_host();
+    }
+
+    let (event_tx, event_rx): (Sender<DaemonEvent>, Receiver<DaemonEvent>) = mpsc::channel();
+    let engine_tx = event_tx.clone();
+    let engine_plat = Arc::clone(&platform);
+    let engine_wakeup: EngineWakeup = Arc::new(move |_rev| {
+        send_daemon_event(&engine_plat, &engine_tx, DaemonEvent::HistoryMutated);
+    });
+
+    let (engine, sync_credentials) = spawn_isolated_engine_actor_with_cap(
+        paths,
+        initial_config.clone(),
+        &caps,
+        smoke_mode,
+        None,
+        Some(engine_wakeup),
+        before_opening_data,
+    )?;
+    let _secret_store_refs = sync_credentials.ref_count();
+
+    let shared_config = Arc::new(ArcSwap::from_pointee(initial_config.clone()));
+    let paused = Arc::new(AtomicBool::new(false));
+    let gate = CaptureGate::from_config(&initial_config);
+    let paste_queue = Arc::new(Mutex::new(SequentialPasteQueue::new()));
+    let paste_executor = PasteExecutor::new();
+    let confidential_scrubber = ConfidentialClipboardScrubber::new();
+    let vault_dek_cache = DaemonVaultDekCache::default();
+    Ok(ThinDaemonInit {
+        platform,
+        caps,
+        config_store,
+        initial_config,
+        event_tx,
+        event_rx,
+        engine,
+        _sync_credentials: sync_credentials,
+        shared_config,
+        paused,
+        gate,
+        paste_queue,
+        paste_executor,
+        confidential_scrubber,
+        vault_dek_cache,
+    })
+}
+
+/// Registers the daemon shutdown WAL-flush hook and single-instance wakeup listener.
+fn register_daemon_lifecycle_hooks(
+    platform: &Arc<PlatformBundle>,
+    paths: &AppPaths,
+    engine: &CoreEngineActor,
+    event_tx: &Sender<DaemonEvent>,
+) -> (ShutdownHookGuard, Option<Box<dyn Send>>) {
+    let shutdown_engine = engine.clone();
+    let shutdown_tx = event_tx.clone();
+    let shutdown_plat = Arc::clone(platform);
+    let shutdown_hook: ShutdownFlushHook = Arc::new(move || {
+        shutdown_engine.checkpoint_wal_truncate();
+        send_daemon_event(&shutdown_plat, &shutdown_tx, DaemonEvent::ShutdownSignal);
+    });
+    let shutdown_guard = platform.desktop.register_shutdown_flush(shutdown_hook);
+
+    clear_stale_single_instance_wakeup(&paths.data_dir);
+    let wakeup_tx = event_tx.clone();
+    let wakeup_plat = Arc::clone(platform);
+    let wakeup_guard = platform.desktop.start_wakeup_listener(
+        &paths.data_dir,
+        Arc::new(move |signal| {
+            send_daemon_event(&wakeup_plat, &wakeup_tx, DaemonEvent::WakeupSignal(signal));
+        }),
+    );
+    (shutdown_guard, wakeup_guard)
+}
+
+struct DaemonOcrCtx<'a> {
+    platform: &'a Arc<PlatformBundle>,
+    paths: &'a AppPaths,
+    engine: &'a CoreEngineActor,
+    shared_config: &'a Arc<ArcSwap<AppConfig>>,
+    initial_config: &'a AppConfig,
+    paused: &'a Arc<AtomicBool>,
+    gate: &'a CaptureGate,
+    paste_queue: &'a Arc<Mutex<SequentialPasteQueue>>,
+    event_tx: &'a Sender<DaemonEvent>,
+    smoke_mode: bool,
+}
+
+struct DaemonOcrWatcher {
+    writes_since_prune: Arc<AtomicUsize>,
+    ocr_registry: Arc<OcrRuntimeRegistry>,
+    ocr_worker: LazyOcrWorker,
+    _watcher: Option<Box<dyn ClipboardWatchSubscription>>,
+}
+
+/// Builds daemon OCR registry/worker state and starts the clipboard watcher unless in smoke mode.
+fn build_daemon_ocr_and_watcher(ctx: DaemonOcrCtx<'_>) -> DaemonOcrWatcher {
+    let ocr_in_flight = Arc::new(Mutex::new(HashSet::<ClipItemId>::new()));
+    let writes_since_prune = Arc::new(AtomicUsize::new(0));
+    let system_for_ocr = Arc::clone(&ctx.platform.system);
+    let ocr_cmd_hook: ChildCommandConfigurator = Arc::new(move |cmd| {
+        system_for_ocr.configure_background_child_command(cmd);
+    });
+    let ocr_registry = Arc::new(OcrRuntimeRegistry::new(
+        ctx.paths.plugins_dir.clone(),
+        ctx.platform.system.native_ocr_provider(),
+        Some(ocr_cmd_hook),
+        ctx.initial_config.local.active_ocr_plugin.as_deref(),
+    ));
+    let ocr_worker = if !ctx.smoke_mode {
+        LazyOcrWorker::new(OcrWorkerDeps {
+            platform: Arc::clone(ctx.platform),
+            engine: ctx.engine.clone(),
+            config: Arc::clone(ctx.shared_config),
+            ocr_registry: Arc::clone(&ocr_registry),
+            ocr_in_flight: Arc::clone(&ocr_in_flight),
+            on_history_updated: noop_history_updated_hook(),
+        })
+    } else {
+        LazyOcrWorker::disabled()
+    };
+
+    let queue_cap_tx = ctx.event_tx.clone();
+    let queue_cap_plat = Arc::clone(ctx.platform);
+    let watcher = if !ctx.smoke_mode {
+        let started = start_background_clipboard_watcher(ClipboardWatcherDeps {
+            platform: Arc::clone(ctx.platform),
+            gate: ctx.gate.clone(),
+            engine: ctx.engine.clone(),
+            config: Arc::clone(ctx.shared_config),
+            paused: Arc::clone(ctx.paused),
+            ocr_registry: Arc::clone(&ocr_registry),
+            ocr_worker: ocr_worker.clone(),
+            ocr_in_flight,
+            writes_since_prune: Arc::clone(&writes_since_prune),
+            paste_queue: Arc::clone(ctx.paste_queue),
+            on_queue_captured: Some(Arc::new(move |id| {
+                send_daemon_event(
+                    &queue_cap_plat,
+                    &queue_cap_tx,
+                    DaemonEvent::QueueClipCaptured(id),
+                );
+            })),
+            on_history_updated: noop_history_updated_hook(),
+        });
+        started.log_startup_status("daemon");
+        Some(started.subscription)
+    } else {
+        None
+    };
+    DaemonOcrWatcher {
+        writes_since_prune,
+        ocr_registry,
+        ocr_worker,
+        _watcher: watcher,
+    }
+}
+
+/// Drives the daemon event loop until a shutdown signal clears the running flag.
+fn drive_daemon_loop<F: FnOnce()>(
+    loop_ctx: &mut DaemonLoopCtx<'_, F>,
+    event_rx: &Receiver<DaemonEvent>,
+) {
+    while loop_ctx.is_running() {
+        let Some(pending_events) = loop_ctx.wait_for_events(event_rx) else {
+            break;
+        };
+        for ev in pending_events {
+            loop_ctx.handle_event(ev);
+        }
+        loop_ctx.drain_tray_actions();
+        loop_ctx.maybe_retry_tray();
+        loop_ctx.drain_hotkey_events();
+        loop_ctx.poll_capsule_actions();
+        loop_ctx.poll_wakeup_and_scrub();
+        loop_ctx.record_writes_and_mutations();
+        loop_ctx.sweep_secrets();
+        loop_ctx.run_scheduled_jobs();
+    }
+}
+
+/// Gracefully shuts down the active UI worker, retiring workers, and engine resources.
+fn teardown_thin_daemon(
+    engine: &CoreEngineActor,
+    active_worker: &mut Option<ActiveUiWorker>,
+    retiring_workers: &mut Vec<(Child, Instant)>,
+    capsule_host: NativeCapsuleHost,
+    hotkey_sub: Option<Box<dyn HotkeySubscription>>,
+    tray: Option<Box<dyn TrayController>>,
+) {
     if let Some(mut worker) = active_worker.take() {
         shutdown_worker_gracefully(&mut worker);
     }
-    terminate_all_retiring_workers(&mut retiring_workers);
+    terminate_all_retiring_workers(retiring_workers);
     drop(capsule_host);
     drop(hotkey_sub);
     drop(tray);
     engine.checkpoint_wal_truncate();
     engine.shutdown();
-    Ok(ExitCode::SUCCESS)
 }
