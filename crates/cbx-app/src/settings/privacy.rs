@@ -475,23 +475,14 @@ impl SettingsView {
         (add_title_pill, title_card)
     }
 
-    /// Renders the Privacy & Filter settings page.
-    pub(super) fn render_privacy_filter(
+    fn render_app_blacklist_section(
         &self,
         cfg: &AppConfig,
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
+    ) -> (AnyElement, AnyElement) {
         let s = cfg.ui_scale_factor();
         let bold = ui_weight_bold();
-
-        let (sw_row_1, sw_row_2, sw_row_3) = self.render_privacy_switch_rows(cfg, palette, cx);
-
-        let otp_card = self.render_otp_expire_card(cfg, palette, cx);
-
-        let (add_regex_pill, regex_card) = self.render_ignore_regex_section(cfg, palette, cx);
-
-        let (add_title_pill, title_card) = self.render_ignored_titles_section(cfg, palette, cx);
 
         let rt_preset = Rc::clone(&self.runtime);
         let blacklist_actions = div()
@@ -529,17 +520,34 @@ impl SettingsView {
 
         let available_apps =
             filter_available_apps(&self.privacy.running_apps, &cfg.portable.app_blacklist);
-        let blacklist_card =
-            bento_subcard(9.0, 11.0, 7.0, LayoutSpec::SETTINGS_CARD_RADIUS, s, palette)
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(spx(s, 6.0)))
-                        .children(cfg.portable.app_blacklist.iter().enumerate().map(
-                            |(idx, app)| {
+        let blacklist_card = self.render_app_blacklist_card(cfg, available_apps, palette, cx);
+        (blacklist_actions, blacklist_card)
+    }
+
+    fn render_app_blacklist_card(
+        &self,
+        cfg: &AppConfig,
+        available_apps: Vec<String>,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let s = cfg.ui_scale_factor();
+        let bold = ui_weight_bold();
+
+        bento_subcard(9.0, 11.0, 7.0, LayoutSpec::SETTINGS_CARD_RADIUS, s, palette)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(spx(s, 6.0)))
+                    .children(
+                        cfg.portable
+                            .app_blacklist
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, app)| {
                                 let app_cmp = app.clone();
                                 let rt_rm = Rc::clone(&self.runtime);
                                 colored_removable_chip(
@@ -559,134 +567,150 @@ impl SettingsView {
                                         cx.notify();
                                     }),
                                 )
-                            },
-                        ))
-                        .child(sec_pill_btn(
-                            "bl-toggle-add-btn",
-                            &crate::t!("settings.vault_privacy.add_btn"),
-                            palette.bg_selected,
-                            palette.accent_blue,
-                            Some(bold),
+                            }),
+                    )
+                    .child(sec_pill_btn(
+                        "bl-toggle-add-btn",
+                        &crate::t!("settings.vault_privacy.add_btn"),
+                        palette.bg_selected,
+                        palette.accent_blue,
+                        Some(bold),
+                        s,
+                        cx.listener(|this, _, window, cx| {
+                            this.privacy.blacklist_adding = !this.privacy.blacklist_adding;
+                            if this.privacy.blacklist_adding {
+                                this.privacy.running_apps = this
+                                    .runtime
+                                    .platform
+                                    .window_focus
+                                    .list_running_desktop_apps();
+                                focus_text_input(&this.privacy.blacklist_input, None, window, cx);
+                            }
+                            cx.notify();
+                        }),
+                    )),
+            )
+            .when(self.privacy.blacklist_adding, |el| {
+                let rt_submit = Rc::clone(&self.runtime);
+                el.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(spx(s, 6.0)))
+                        .child(div().flex_1().min_w_0().child(recessed_input_slot(
+                            "bl-input-shield",
+                            &self.privacy.blacklist_input,
+                            26.0,
+                            SettingsTypography::CONTROL_LABEL_PX,
+                            false,
+                            None,
                             s,
-                            cx.listener(|this, _, window, cx| {
-                                this.privacy.blacklist_adding = !this.privacy.blacklist_adding;
-                                if this.privacy.blacklist_adding {
-                                    this.privacy.running_apps = this
-                                        .runtime
-                                        .platform
-                                        .window_focus
-                                        .list_running_desktop_apps();
-                                    focus_text_input(
-                                        &this.privacy.blacklist_input,
-                                        None,
-                                        window,
-                                        cx,
-                                    );
+                            palette,
+                        )))
+                        .child(card_action_btn(
+                            "bl-input-submit-btn",
+                            &crate::t!("preview.alias_save"),
+                            26.0,
+                            10.0,
+                            SettingsTypography::CONTROL_LABEL_PX,
+                            palette.accent_blue,
+                            palette.accent_on_primary,
+                            FontWeight::MEDIUM,
+                            false,
+                            false,
+                            s,
+                            cx.listener(move |this, _, win, cx| {
+                                let raw = this
+                                    .privacy
+                                    .blacklist_input
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .to_owned();
+                                if !raw.is_empty() {
+                                    rt_submit.update_config(|c| {
+                                        push_unique_blacklist_app(
+                                            &mut c.portable.app_blacklist,
+                                            raw,
+                                        );
+                                    });
+                                    this.privacy
+                                        .blacklist_input
+                                        .update(cx, |st, cx| st.set_value("", win, cx));
+                                    this.privacy.blacklist_adding = false;
+                                    cx.notify();
                                 }
-                                cx.notify();
                             }),
                         )),
                 )
-                .when(self.privacy.blacklist_adding, |el| {
-                    let rt_submit = Rc::clone(&self.runtime);
-                    el.child(
+                .when(!available_apps.is_empty(), |card| {
+                    card.child(
                         div()
                             .w_full()
                             .flex()
-                            .items_center()
-                            .gap(px(spx(s, 6.0)))
-                            .child(div().flex_1().min_w_0().child(recessed_input_slot(
-                                "bl-input-shield",
-                                &self.privacy.blacklist_input,
-                                26.0,
-                                SettingsTypography::CONTROL_LABEL_PX,
-                                false,
-                                None,
-                                s,
-                                palette,
-                            )))
-                            .child(card_action_btn(
-                                "bl-input-submit-btn",
-                                &crate::t!("preview.alias_save"),
-                                26.0,
-                                10.0,
-                                SettingsTypography::CONTROL_LABEL_PX,
-                                palette.accent_blue,
-                                palette.accent_on_primary,
-                                FontWeight::MEDIUM,
-                                false,
-                                false,
-                                s,
-                                cx.listener(move |this, _, win, cx| {
-                                    let raw = this
-                                        .privacy
-                                        .blacklist_input
-                                        .read(cx)
-                                        .value()
-                                        .trim()
-                                        .to_owned();
-                                    if !raw.is_empty() {
-                                        rt_submit.update_config(|c| {
-                                            push_unique_blacklist_app(
-                                                &mut c.portable.app_blacklist,
-                                                raw,
-                                            );
-                                        });
-                                        this.privacy
-                                            .blacklist_input
-                                            .update(cx, |st, cx| st.set_value("", win, cx));
-                                        this.privacy.blacklist_adding = false;
-                                        cx.notify();
-                                    }
-                                }),
+                            .flex_wrap()
+                            .gap(px(spx(s, 5.0)))
+                            .children(available_apps.into_iter().take(12).enumerate().map(
+                                |(idx, app)| {
+                                    let rt_add = Rc::clone(&self.runtime);
+                                    let chip_label = format!("+ {app}");
+                                    div()
+                                        .id(SharedString::from(format!("bl-pick-{idx}")))
+                                        .cursor_pointer()
+                                        .rounded(px(spx(s, 5.0)))
+                                        .bg(palette.bg_surface)
+                                        .hover(|st| st.bg(palette.bg_selected))
+                                        .py(px(spx(s, 3.5)))
+                                        .px(px(spx(s, 7.5)))
+                                        .text_size(px(spx(s, SettingsTypography::HINT_PX)))
+                                        .line_height(px(spx(s, SettingsTypography::HINT_LH)))
+                                        .text_color(palette.text_secondary)
+                                        .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                            reset_blind_drag_click_guard();
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if was_blind_drag_consumed() {
+                                                return;
+                                            }
+                                            let name = app.clone();
+                                            rt_add.update_config(|c| {
+                                                push_unique_blacklist_app(
+                                                    &mut c.portable.app_blacklist,
+                                                    name,
+                                                );
+                                            });
+                                            this.privacy.blacklist_adding = false;
+                                            cx.notify();
+                                        }))
+                                        .child(chip_label)
+                                },
                             )),
                     )
-                    .when(!available_apps.is_empty(), |card| {
-                        card.child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(spx(s, 5.0)))
-                                .children(available_apps.into_iter().take(12).enumerate().map(
-                                    |(idx, app)| {
-                                        let rt_add = Rc::clone(&self.runtime);
-                                        let chip_label = format!("+ {app}");
-                                        div()
-                                            .id(SharedString::from(format!("bl-pick-{idx}")))
-                                            .cursor_pointer()
-                                            .rounded(px(spx(s, 5.0)))
-                                            .bg(palette.bg_surface)
-                                            .hover(|st| st.bg(palette.bg_selected))
-                                            .py(px(spx(s, 3.5)))
-                                            .px(px(spx(s, 7.5)))
-                                            .text_size(px(spx(s, SettingsTypography::HINT_PX)))
-                                            .line_height(px(spx(s, SettingsTypography::HINT_LH)))
-                                            .text_color(palette.text_secondary)
-                                            .on_mouse_down(MouseButton::Left, |_, _, _| {
-                                                reset_blind_drag_click_guard();
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if was_blind_drag_consumed() {
-                                                    return;
-                                                }
-                                                let name = app.clone();
-                                                rt_add.update_config(|c| {
-                                                    push_unique_blacklist_app(
-                                                        &mut c.portable.app_blacklist,
-                                                        name,
-                                                    );
-                                                });
-                                                this.privacy.blacklist_adding = false;
-                                                cx.notify();
-                                            }))
-                                            .child(chip_label)
-                                    },
-                                )),
-                        )
-                    })
                 })
-                .into_any_element();
+            })
+            .into_any_element()
+    }
+
+    /// Renders the Privacy & Filter settings page.
+    pub(super) fn render_privacy_filter(
+        &self,
+        cfg: &AppConfig,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let s = cfg.ui_scale_factor();
+
+        let (sw_row_1, sw_row_2, sw_row_3) = self.render_privacy_switch_rows(cfg, palette, cx);
+
+        let otp_card = self.render_otp_expire_card(cfg, palette, cx);
+
+        let (add_regex_pill, regex_card) = self.render_ignore_regex_section(cfg, palette, cx);
+
+        let (add_title_pill, title_card) = self.render_ignored_titles_section(cfg, palette, cx);
+
+        let (blacklist_actions, blacklist_card) =
+            self.render_app_blacklist_section(cfg, palette, cx);
 
         div()
             .w_full()
