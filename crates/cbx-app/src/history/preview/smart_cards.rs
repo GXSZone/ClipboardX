@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use cbx_engine::{compute_color_formats, parse_url_parts};
+use cbx_engine::{UrlParts, compute_color_formats, parse_url_parts};
 use cbx_model::{ClipItem, ClipItemId, DsRadius, DsType};
 use cbx_ui_primitives::{
     ThemePalette, bento_subcard, contrasting_fg_for_hex, inter_font_family, mono_font_family,
@@ -419,35 +419,13 @@ fn format_url_preview_display(clean_url: &str) -> String {
     super::truncate_preview_block(clean_url, 80, 8_000)
 }
 
-/// Renders the lightweight URL preview card (`HostRow` + wrapped scrollable `UrlWell` +
-/// cool-gray `QueryParamsSection` rows with subtle amber `Cleaned` micro-chips).
-pub(super) fn render_url_card(
-    item: &ClipItem,
-    prep: &PreparedPreview,
+fn build_url_query_list(
+    parsed: &UrlParts,
     copied_badge: Option<&str>,
-    mask_sensitive_title: bool,
     ui_scale: f32,
     palette: &ThemePalette,
     on_copy_snippet: &SnippetCopyAction,
 ) -> AnyElement {
-    let raw_url = item.full_text.trim().to_owned();
-    let parsed = prep
-        .url_parts
-        .clone()
-        .unwrap_or_else(|| parse_url_parts(&raw_url));
-    let clean_url = if prep.url_clean.is_empty() {
-        raw_url.clone()
-    } else {
-        prep.url_clean.clone()
-    };
-    let has_params = !parsed.params.is_empty();
-    let header_title = url_card_header_title(&parsed.host, &clean_url);
-    let display_url = format_url_preview_display(&clean_url);
-    let url_scroll_max_h = url_card_scroll_max_height(has_params, ui_scale);
-    let source_window_title = (!mask_sensitive_title)
-        .then_some(prep.source_window_title.as_deref())
-        .flatten();
-
     let mut query_list = div().w_full().flex().flex_col().gap(px(spx(ui_scale, 5.0)));
     for (idx, (k, v)) in parsed.params.iter().enumerate() {
         let cb = Rc::clone(on_copy_snippet);
@@ -542,6 +520,40 @@ pub(super) fn render_url_card(
                 ),
         );
     }
+    query_list.into_any_element()
+}
+
+/// Renders the lightweight URL preview card (`HostRow` + wrapped scrollable `UrlWell` +
+/// cool-gray `QueryParamsSection` rows with subtle amber `Cleaned` micro-chips).
+pub(super) fn render_url_card(
+    item: &ClipItem,
+    prep: &PreparedPreview,
+    copied_badge: Option<&str>,
+    mask_sensitive_title: bool,
+    ui_scale: f32,
+    palette: &ThemePalette,
+    on_copy_snippet: &SnippetCopyAction,
+) -> AnyElement {
+    let raw_url = item.full_text.trim().to_owned();
+    let parsed = prep
+        .url_parts
+        .clone()
+        .unwrap_or_else(|| parse_url_parts(&raw_url));
+    let clean_url = if prep.url_clean.is_empty() {
+        raw_url.clone()
+    } else {
+        prep.url_clean.clone()
+    };
+    let has_params = !parsed.params.is_empty();
+    let header_title = url_card_header_title(&parsed.host, &clean_url);
+    let display_url = format_url_preview_display(&clean_url);
+    let url_scroll_max_h = url_card_scroll_max_height(has_params, ui_scale);
+    let source_window_title = (!mask_sensitive_title)
+        .then_some(prep.source_window_title.as_deref())
+        .flatten();
+
+    let query_list =
+        build_url_query_list(&parsed, copied_badge, ui_scale, palette, on_copy_snippet);
 
     bento_subcard(12.0, 14.0, 10.0, DsRadius::CARD, ui_scale, palette)
         .id("preview-url-card")
