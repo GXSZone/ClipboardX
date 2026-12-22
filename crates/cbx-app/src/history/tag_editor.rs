@@ -583,52 +583,7 @@ impl HistoryPanel {
             row.into_any_element()
         };
 
-        let input_row = div()
-            .w_full()
-            .h(px(spx(ui_scale, 26.0)))
-            .rounded(px(spx(ui_scale, 6.0)))
-            .bg(palette.bg_recessed)
-            .pl(px(spx(ui_scale, 8.0)))
-            .pr(px(spx(ui_scale, 4.0)))
-            .flex()
-            .items_center()
-            .gap(px(spx(ui_scale, 5.0)))
-            .child(
-                div().flex_1().min_w_0().child(input_shield(
-                    "tag-input-shield",
-                    Input::new(&self.tag_input)
-                        .appearance(false)
-                        .bordered(false)
-                        .focus_bordered(false)
-                        .text_size(px(spx(ui_scale, 10.0)))
-                        .into_any_element(),
-                )),
-            )
-            .child(
-                div()
-                    .id("tag-add-btn")
-                    .debug_selector(|| "tag-add-btn".to_owned())
-                    .cursor_pointer()
-                    .flex_shrink_0()
-                    .px(px(spx(ui_scale, 7.0)))
-                    .py(px(spx(ui_scale, 2.0)))
-                    .rounded(px(spx(ui_scale, 5.0)))
-                    .bg(palette.bg_subcard)
-                    .hover(|s| s.bg(palette.accent_blue_soft))
-                    .text_size(px(spx(ui_scale, 9.5)))
-                    .line_height(px(spx(ui_scale, 13.0)))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.accent_blue_ink)
-                    .on_mouse_down(MouseButton::Left, |_, _, _| {
-                        reset_blind_drag_click_guard();
-                    })
-                    .on_click(cx.listener(|this, _, win, cx| {
-                        if !was_blind_drag_consumed() {
-                            this.commit_tag_input_add(win, cx);
-                        }
-                    }))
-                    .child(crate::t!("tags.add_btn").to_string()),
-            );
+        let input_row = self.render_tag_editor_input_row(ui_scale, palette, cx);
 
         let existing_block: Option<AnyElement> = if all_tags.is_empty() {
             None
@@ -739,6 +694,60 @@ impl HistoryPanel {
             .into_any_element()
     }
 
+    fn render_tag_editor_input_row(
+        &self,
+        ui_scale: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        div()
+            .w_full()
+            .h(px(spx(ui_scale, 26.0)))
+            .rounded(px(spx(ui_scale, 6.0)))
+            .bg(palette.bg_recessed)
+            .pl(px(spx(ui_scale, 8.0)))
+            .pr(px(spx(ui_scale, 4.0)))
+            .flex()
+            .items_center()
+            .gap(px(spx(ui_scale, 5.0)))
+            .child(
+                div().flex_1().min_w_0().child(input_shield(
+                    "tag-input-shield",
+                    Input::new(&self.tag_input)
+                        .appearance(false)
+                        .bordered(false)
+                        .focus_bordered(false)
+                        .text_size(px(spx(ui_scale, 10.0)))
+                        .into_any_element(),
+                )),
+            )
+            .child(
+                div()
+                    .id("tag-add-btn")
+                    .debug_selector(|| "tag-add-btn".to_owned())
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .px(px(spx(ui_scale, 7.0)))
+                    .py(px(spx(ui_scale, 2.0)))
+                    .rounded(px(spx(ui_scale, 5.0)))
+                    .bg(palette.bg_subcard)
+                    .hover(|s| s.bg(palette.accent_blue_soft))
+                    .text_size(px(spx(ui_scale, 9.5)))
+                    .line_height(px(spx(ui_scale, 13.0)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.accent_blue_ink)
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                        reset_blind_drag_click_guard();
+                    })
+                    .on_click(cx.listener(|this, _, win, cx| {
+                        if !was_blind_drag_consumed() {
+                            this.commit_tag_input_add(win, cx);
+                        }
+                    }))
+                    .child(crate::t!("tags.add_btn").to_string()),
+            )
+            .into_any_element()
+    }
     #[cfg(test)]
     pub(crate) fn test_open_tag_modal_for_clip(
         &mut self,
