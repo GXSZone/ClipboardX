@@ -113,7 +113,7 @@ impl HistoryPanel {
         if !self.toolbox_popover_open {
             return None;
         }
-        let cfg = self.runtime.snapshot_config();
+        let cfg = self.runtime.config().snapshot_config();
         let primary_is_cmd = primary_modifier_is_command();
         let state = self.toolbox_popover_state(&cfg, primary_is_cmd, slim_visual, palette);
         let icon_sz = spx(ui_scale, 13.0);
@@ -169,8 +169,8 @@ impl HistoryPanel {
         slim_visual: bool,
         palette: &ThemePalette,
     ) -> ToolboxPopoverState {
-        let is_paused = self.runtime.is_paused();
-        let q_snap = self.runtime.paste_queue_snapshot();
+        let is_paused = self.runtime.capture().is_paused();
+        let q_snap = self.runtime.paste().paste_queue_snapshot();
         let recording = q_snap.capture_recording;
         let has_pending_queue = q_snap.has_pending_items();
         let supports_color_picker = self.runtime.platform.supports_screen_color_picker();
@@ -316,7 +316,7 @@ impl HistoryPanel {
             ui_scale,
             palette,
             cx.listener(|this, _, _, cx| {
-                let _ = this.runtime.toggle_pause();
+                let _ = this.runtime.capture().toggle_pause();
                 this.toolbox_popover_open = false;
                 cx.notify();
             }),
@@ -356,7 +356,7 @@ impl HistoryPanel {
             ui_scale,
             palette,
             cx.listener(|this, _, _, cx| {
-                let _ = this.runtime.toggle_sequential_queue_recording();
+                let _ = this.runtime.paste().toggle_sequential_queue_recording();
                 this.toolbox_popover_open = false;
                 cx.notify();
             }),

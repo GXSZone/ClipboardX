@@ -523,8 +523,8 @@ impl HistoryPanel {
                 if drag_backend.start_native_drag_with_badge(&prepared.data, Some(&prepared.badge))
                     == NativeDragOutcome::Dropped
                 {
-                    runtime_for_drag.commit_clip_usage(id);
-                    runtime_for_drag.emit_paste_sound_cue_if_enabled();
+                    runtime_for_drag.paste().commit_clip_usage(id);
+                    runtime_for_drag.paste().emit_paste_sound_cue_if_enabled();
                     if prepared.missing_file_count > 0 {
                         runtime_for_drag.push_toast(
                             cbx_config::t!(
@@ -578,7 +578,7 @@ impl HistoryPanel {
 
         let pinned_count = self.pinned_clip_count();
         if pinned_count > 1 {
-            let cfg = self.runtime.snapshot_config();
+            let cfg = self.runtime.config().snapshot_config();
             let stride = self.current_list_row_stride(&cfg).max(20.0);
             let delta_rows = (dy / stride).round() as isize;
             let base_pin_idx = self

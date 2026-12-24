@@ -87,7 +87,7 @@ pub use operations::{
 };
 pub use quick_paste::{
     QUICK_PASTE_SLOT_COUNT, QUICK_PASTE_SLOT_MAX, QUICK_PASTE_SLOT_MIN, QuickPasteHotkeyPrefix,
-    is_valid_quick_paste_slot, parse_quick_paste_slot,
+    QuickPasteTargetOverride, is_valid_quick_paste_slot, parse_quick_paste_slot,
 };
 pub use redaction::{
     PreviewRedaction, RedactionLayer, RedactionSpan, SensitiveKind, detect_otp_code,

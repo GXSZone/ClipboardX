@@ -262,7 +262,7 @@ fn build_vault_row_actions(
     let req_af = Rc::clone(on_request);
     let on_autofill_inline: Rc<dyn Fn(cbx_domain::VaultEntryId, AutofillAction)> =
         Rc::new(move |id, action| {
-            rt_af.execute_vault_autofill(id, action);
+            rt_af.paste().execute_vault_autofill(id, action);
             (req_af)(PanelRequest::AfterPaste);
         });
 
@@ -417,7 +417,7 @@ impl HistoryPanel {
         ctx: &PanelChromeCtx<'_>,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let cfg = self.runtime.snapshot_config();
+        let cfg = self.runtime.config().snapshot_config();
         let list_item_style = cfg.portable.list_item_style;
         let ui_scale = ctx.ui_scale;
         let slim_visual = ctx.slim_visual;

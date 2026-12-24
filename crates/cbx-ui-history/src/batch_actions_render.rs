@@ -271,7 +271,7 @@ impl HistoryPanel {
                     if has_sel && !was_blind_drag_consumed() {
                         let ids = this.multi_selection.ordered_ids().to_vec();
                         this.exit_batch_manage_mode(cx);
-                        if this.runtime.enqueue_sequential_paste(ids) > 0 {
+                        if this.runtime.paste().enqueue_sequential_paste(ids) > 0 {
                             cx.notify();
                             (this.on_request)(PanelRequest::HideWindow);
                         }

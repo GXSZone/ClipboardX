@@ -79,7 +79,7 @@ fn counterexample_headless_dual_pane_right_click_keeps_context_menu_disabled(
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
     };
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.window.is_compact_mode = false;
         c.portable.smooth_collapse_animation = false;
     });
@@ -168,7 +168,7 @@ fn counterexample_headless_slim_mode_right_click_keeps_external_popup_routing_wi
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
     };
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.window.is_compact_mode = true;
         c.portable.smooth_collapse_animation = false;
     });
@@ -185,7 +185,7 @@ fn counterexample_headless_slim_mode_right_click_keeps_external_popup_routing_wi
     let handle = cx.open_window(size(px(360.0), px(480.0)), move |window, cx| {
         cbx_ui_primitives::sync_component_theme(
             &cbx_ui_primitives::ThemePalette::resolve_for_config(
-                &rt.snapshot_config(),
+                &rt.config().snapshot_config(),
                 window.appearance(),
             ),
             Some(window),
@@ -340,7 +340,7 @@ fn counterexample_headless_dual_pane_jump_to_timeline_from_search_loads_deep_his
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
     };
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.window.is_compact_mode = false;
         c.portable.smooth_collapse_animation = false;
     });
@@ -475,7 +475,7 @@ fn counterexample_headless_slim_mode_context_menu_jump_to_timeline_and_filter_vi
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
     };
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.window.is_compact_mode = true;
         c.portable.smooth_collapse_animation = false;
     });
@@ -505,7 +505,7 @@ fn counterexample_headless_slim_mode_context_menu_jump_to_timeline_and_filter_vi
     let handle = cx.open_window(size(px(360.0), px(480.0)), move |window, cx| {
         cbx_ui_primitives::sync_component_theme(
             &cbx_ui_primitives::ThemePalette::resolve_for_config(
-                &rt.snapshot_config(),
+                &rt.config().snapshot_config(),
                 window.appearance(),
             ),
             Some(window),
@@ -603,7 +603,7 @@ fn counterexample_headless_source_window_title_renders_only_in_right_preview_and
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
     };
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.window.is_compact_mode = false;
         c.portable.smooth_collapse_animation = false;
         c.portable.mask_sensitive_preview = true;
@@ -771,7 +771,7 @@ fn counterexample_headless_timeline_jump_protects_selection_highlight_against_im
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
     };
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.window.is_compact_mode = true;
         c.portable.smooth_collapse_animation = false;
     });
@@ -888,7 +888,7 @@ fn counterexample_headless_reclicking_active_filter_tab_scrolls_history_and_vaul
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
     };
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.window.is_compact_mode = false;
         c.portable.smooth_collapse_animation = false;
     });
@@ -1063,7 +1063,7 @@ fn counterexample_headless_group_popover_supports_inline_create_rename_conflict_
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
     };
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.window.is_compact_mode = false;
         c.portable.smooth_collapse_animation = false;
     });
@@ -1076,7 +1076,7 @@ fn counterexample_headless_group_popover_supports_inline_create_rename_conflict_
     let handle = cx.open_window(size(px(800.0), px(520.0)), move |window, cx| {
         cbx_ui_primitives::sync_component_theme(
             &cbx_ui_primitives::ThemePalette::resolve_for_config(
-                &rt.snapshot_config(),
+                &rt.config().snapshot_config(),
                 window.appearance(),
             ),
             Some(window),
@@ -1261,7 +1261,7 @@ fn counterexample_headless_narrow_dual_pane_dock_and_clean_popover_stay_within_b
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
     };
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.window.is_compact_mode = false;
         c.portable.smooth_collapse_animation = false;
         c.window.remembered_slim_width = Some(350.0);
@@ -1380,7 +1380,7 @@ fn counterexample_headless_border_resize_blocks_capsule_collapse_and_heals_overs
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
     };
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.window.is_compact_mode = false;
         c.portable.smooth_collapse_animation = false;
         c.portable.capsule_collapse_delay_ms = 0;

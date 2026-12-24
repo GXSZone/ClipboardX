@@ -475,7 +475,7 @@ impl PinStickerView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        let cfg = runtime.snapshot_config();
+        let cfg = runtime.config().snapshot_config();
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         let initial_opacity = (f32::from(cfg.portable.pin_default_opacity_percent.clamp(30, 100))
             / 100.0)
@@ -505,7 +505,7 @@ impl PinStickerView {
     }
 
     pub fn sync_theme(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
-        let cfg = self.runtime.snapshot_config();
+        let cfg = self.runtime.config().snapshot_config();
         self.palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         cx.notify();
     }
@@ -641,7 +641,7 @@ impl PinStickerView {
             return;
         }
         let id = self.payload.item.summary.id;
-        match self.runtime.execute_paste(id, false, true) {
+        match self.runtime.paste().execute_paste(id, false, true) {
             Ok(()) => self.set_copied_toast(t!("pin.copied").into_owned(), cx),
             Err(err) => {
                 tracing::warn!(error = %err, "pin sticker copy failed");
@@ -655,7 +655,7 @@ impl PinStickerView {
 
     pub(super) fn copy_plain_snippet(&mut self, text: String, cx: &mut Context<'_, Self>) {
         let payload = ClipboardPayload::Text { plain: text };
-        match self.runtime.write_clipboard_with_copy_cue(&payload) {
+        match self.runtime.paste().write_clipboard_with_copy_cue(&payload) {
             Ok(()) => self.set_copied_toast(t!("pin.copied").into_owned(), cx),
             Err(err) => {
                 tracing::warn!(error = %err, "pin sticker snippet copy failed");

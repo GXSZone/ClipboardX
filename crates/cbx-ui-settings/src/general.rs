@@ -127,7 +127,7 @@ impl SettingsView {
                     let rt = Rc::clone(&rt_paste);
                     move |_, _, _, cx| {
                         if auto_paste_usable {
-                            rt.update_config(|c| {
+                            rt.config().update_config(|c| {
                                 c.portable.paste_mode = PasteActionMode::AutoPaste
                             });
                             cx.notify();
@@ -139,7 +139,9 @@ impl SettingsView {
                 cbx_config::t!("settings.general.paste_copy_short").into_owned(),
                 !auto_paste_usable || cfg.portable.paste_mode == PasteActionMode::CopyOnly,
                 Rc::new(cx.listener(move |_, _, _, cx| {
-                    rt_paste.update_config(|c| c.portable.paste_mode = PasteActionMode::CopyOnly);
+                    rt_paste
+                        .config()
+                        .update_config(|c| c.portable.paste_mode = PasteActionMode::CopyOnly);
                     cx.notify();
                 })),
             ),
@@ -321,8 +323,8 @@ impl SettingsView {
                 s,
                 palette,
                 cx.listener(move |this, _, _, cx| {
-                    let next = !rt_startup.snapshot_config().local.launch_at_startup;
-                    if let Err(err) = rt_startup.set_launch_at_startup(next) {
+                    let next = !rt_startup.config().snapshot_config().local.launch_at_startup;
+                    if let Err(err) = rt_startup.config().set_launch_at_startup(next) {
                         tracing::warn!(error = %err, target = next, "launch-at-startup toggle failed");
                         this.show_feedback_toast(
                             cbx_config::t!(
@@ -383,7 +385,7 @@ impl SettingsView {
                 palette,
                 cx.listener(move |_, _, _, cx| {
                     let mut enabled_now = false;
-                    rt.update_config(|c| enabled_now = toggle(c));
+                    rt.config().update_config(|c| enabled_now = toggle(c));
                     if enabled_now {
                         rt.platform.system.play_sound_cue(cue);
                     }

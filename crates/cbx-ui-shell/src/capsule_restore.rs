@@ -54,6 +54,7 @@ impl AppWorkspaceView {
             && is_cross_monitor_cursor_summon(
                 self.runtime.platform.as_ref(),
                 self.runtime
+                    .config()
                     .snapshot_config()
                     .portable
                     .follow_cursor_monitor,

@@ -128,7 +128,7 @@ impl HistoryPanel {
             self.show_toast(cbx_config::t!("toast.merge_paste_empty").to_string(), cx);
             return;
         }
-        if let Err(err) = self.runtime.execute_raw_text_paste(merged) {
+        if let Err(err) = self.runtime.paste().execute_raw_text_paste(merged) {
             tracing::warn!(error = %err, "multi-select merge paste failed");
             self.show_toast(
                 cbx_config::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
@@ -137,7 +137,7 @@ impl HistoryPanel {
             return;
         }
         for id in used_ids {
-            self.runtime.commit_clip_usage(id);
+            self.runtime.paste().commit_clip_usage(id);
         }
         cx.notify();
         (self.on_request)(PanelRequest::AfterPaste);
@@ -160,7 +160,7 @@ impl HistoryPanel {
             self.show_toast(cbx_config::t!("toast.merge_paste_empty").to_string(), cx);
             return;
         }
-        if let Err(err) = self.runtime.execute_raw_text_copy_only(merged) {
+        if let Err(err) = self.runtime.paste().execute_raw_text_copy_only(merged) {
             tracing::warn!(error = %err, "multi-select merge copy-only failed");
             self.show_toast(
                 cbx_config::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
@@ -169,7 +169,7 @@ impl HistoryPanel {
             return;
         }
         for id in used_ids {
-            self.runtime.commit_clip_usage(id);
+            self.runtime.paste().commit_clip_usage(id);
         }
         self.record_copied_feedback("clip".to_owned(), cx);
         (self.on_request)(PanelRequest::AfterPaste);
@@ -265,7 +265,7 @@ impl HistoryPanel {
             self.show_toast(err.to_string(), cx);
             return;
         }
-        self.runtime.notify_clip_deleted_for_queue(id);
+        self.runtime.paste().notify_clip_deleted_for_queue(id);
         self.item_cache.remove(&id);
         if let Some(snap) = snapshot {
             let now = Instant::now();
@@ -323,7 +323,7 @@ impl HistoryPanel {
                         for id in &ids_for_cache {
                             panel.item_cache.remove(id);
                         }
-                        panel.runtime.reconcile_paste_queue();
+                        panel.runtime.paste().reconcile_paste_queue();
                         if reset_scroll {
                             panel.refresh_items_with_scroll(cx, true);
                         } else {
@@ -527,7 +527,7 @@ impl HistoryPanel {
                 active_tab: self.active_tab,
                 active_group_id: self.active_group,
                 search_query: self.search_query.clone(),
-                active_app: self.runtime.last_foreground_app_name(),
+                active_app: self.runtime.capture().last_foreground_app_name(),
                 limit: MAX_FETCH_LIMIT,
             })
             .unwrap_or_default()
@@ -729,7 +729,7 @@ impl HistoryPanel {
             return;
         }
         let payload = ClipboardPayload::Text { plain: joined };
-        if let Err(err) = self.runtime.write_clipboard_with_copy_cue(&payload) {
+        if let Err(err) = self.runtime.paste().write_clipboard_with_copy_cue(&payload) {
             tracing::warn!(error = %err, "copy file paths to clipboard failed");
             return;
         }
@@ -753,9 +753,9 @@ impl HistoryPanel {
         let transformed = apply_text_transform(&raw, kind);
         if copy_only {
             let payload = ClipboardPayload::Text { plain: transformed };
-            match self.runtime.write_clipboard_with_copy_cue(&payload) {
+            match self.runtime.paste().write_clipboard_with_copy_cue(&payload) {
                 Ok(()) => {
-                    self.runtime.commit_clip_usage(id);
+                    self.runtime.paste().commit_clip_usage(id);
                     self.record_copied_feedback("clean".to_owned(), cx);
                     self.show_toast(cbx_config::t!("preview.copied").to_string(), cx);
                 }
@@ -770,7 +770,7 @@ impl HistoryPanel {
             }
             return;
         }
-        if let Err(err) = self.runtime.execute_raw_text_paste(transformed) {
+        if let Err(err) = self.runtime.paste().execute_raw_text_paste(transformed) {
             tracing::warn!(error = %err, "clean-transform paste failed");
             self.show_toast(
                 cbx_config::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
@@ -778,7 +778,7 @@ impl HistoryPanel {
             );
             return;
         }
-        self.runtime.commit_clip_usage(id);
+        self.runtime.paste().commit_clip_usage(id);
         cx.notify();
         (self.on_request)(PanelRequest::AfterPaste);
     }

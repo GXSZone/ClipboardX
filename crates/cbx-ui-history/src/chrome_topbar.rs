@@ -187,7 +187,7 @@ impl HistoryPanel {
         let ui_scale = ctx.ui_scale;
         let slim_visual = ctx.slim_visual;
         let icon_sz = spx(ui_scale, 13.0);
-        let q_snap = self.runtime.paste_queue_snapshot();
+        let q_snap = self.runtime.paste().paste_queue_snapshot();
         let toolbox_has_active_tool = self.toolbox_popover_open
             || q_snap.capture_recording
             || q_snap.has_pending_items()
@@ -462,7 +462,7 @@ impl HistoryPanel {
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         if !was_blind_drag_consumed() {
-                            let _ = this.runtime.toggle_pause();
+                            let _ = this.runtime.capture().toggle_pause();
                             cx.notify();
                         }
                     }))

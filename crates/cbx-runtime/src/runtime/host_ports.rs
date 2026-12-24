@@ -5,18 +5,21 @@ use std::sync::Arc;
 
 use super::AppRuntime;
 use cbx_domain::{
-    BatchDeleteOutcome, BatchRestoreOutcome, CapturedClipboardEvent, CbxExportStats,
-    CbxImportStats, ClipItem, ClipItemId, ClipboardPayload, ClipboardXError, DeletedClipSnapshot,
-    DiskReclaimOutcome, DittoImportStats, FilterTab, GroupId, InstalledOcrPlugin, PinMoveDirection,
-    PortablePreferences, RenderSnapshot, SelfUpdateStrategy, UndoCaptureBudget, UpdateReleaseInfo,
-    VaultEntryDraft, VaultEntryId, VaultFailureKind, VaultPassphraseChangePlan, VaultSecretDetail,
-    ViewFilterState,
+    AppConfig, AppPasteRule, AutofillAction, BatchDeleteOutcome, BatchRestoreOutcome,
+    CapturedClipboardEvent, CbxExportStats, CbxImportStats, ClipItem, ClipItemId, ClipboardPayload,
+    ClipboardXError, DeletedClipSnapshot, DiskReclaimOutcome, DittoImportStats, FilterTab,
+    ForegroundWindowToken, GroupId, InstalledOcrPlugin, PinMoveDirection, PlatformError,
+    PortablePreferences, QuickPasteTargetOverride, RenderSnapshot, SelfUpdateStrategy,
+    UndoCaptureBudget, UpdateReleaseInfo, VaultEntryDraft, VaultEntryId, VaultFailureKind,
+    VaultPassphraseChangePlan, VaultSecretDetail, ViewFilterState,
 };
 use cbx_engine::{CoreEngineActor, SnapshotReadHandle};
 use cbx_ipc::host::{
-    HistoryService, OcrDownloadStatus, OcrPluginInstaller, OcrPort, UpdatePort, UpdateStatus,
+    CapturePort, ConfigPort, HistoryService, OcrDownloadStatus, OcrPluginInstaller, OcrPort,
+    PastePort, UpdatePort, UpdateStatus,
 };
 use cbx_ocr::OcrPluginManager;
+use cbx_shell_fsm::{PasteQueueSnapshot, QueueAdvanceOutcome};
 
 impl AppRuntime {
     /// Update port.
@@ -31,6 +34,21 @@ impl AppRuntime {
             engine: self.engine.clone(),
             snapshot: self.snapshot.clone(),
         })
+    }
+
+    /// Configuration port.
+    pub fn config(&self) -> &dyn ConfigPort {
+        self
+    }
+
+    /// Capture state port.
+    pub fn capture(&self) -> &dyn CapturePort {
+        self
+    }
+
+    /// Paste and paste-queue port.
+    pub fn paste(&self) -> &dyn PastePort {
+        self
     }
 
     /// OCR port.
@@ -381,5 +399,148 @@ impl HistoryService for EngineHistory {
     }
     fn purge_pending_eviction_now(&self) -> Result<usize, ClipboardXError> {
         self.engine.purge_pending_eviction_now()
+    }
+}
+
+impl ConfigPort for AppRuntime {
+    fn snapshot_config(&self) -> Arc<AppConfig> {
+        AppRuntime::snapshot_config(self)
+    }
+    fn update_config_with(&self, mutator: &mut dyn FnMut(&mut AppConfig)) -> AppConfig {
+        AppRuntime::update_config(self, |cfg| mutator(cfg))
+    }
+    fn mutate_app_paste_rules_with(&self, mutator: &mut dyn FnMut(&mut Vec<AppPasteRule>)) {
+        AppRuntime::mutate_app_paste_rules(self, |rules| mutator(rules));
+    }
+    fn flush_pending_config(&self) {
+        AppRuntime::flush_pending_config(self);
+    }
+    fn set_compact_mode(&self, compact: bool) {
+        AppRuntime::set_compact_mode(self, compact);
+    }
+    fn persist_window_width(&self, is_slim: bool, width: Option<f32>) {
+        AppRuntime::persist_window_width(self, is_slim, width);
+    }
+    fn persist_window_height(&self, height: Option<f32>) {
+        AppRuntime::persist_window_height(self, height);
+    }
+    fn persist_window_origin(&self, origin: (i32, i32)) {
+        AppRuntime::persist_window_origin(self, origin);
+    }
+    fn persist_hover_zoom_steps(&self, is_image: bool, steps: i32) {
+        AppRuntime::persist_hover_zoom_steps(self, is_image, steps);
+    }
+    fn set_launch_at_startup(&self, enabled: bool) -> Result<(), String> {
+        AppRuntime::set_launch_at_startup(self, enabled)
+    }
+}
+
+impl CapturePort for AppRuntime {
+    fn toggle_pause(&self) -> bool {
+        AppRuntime::toggle_pause(self)
+    }
+    fn is_paused(&self) -> bool {
+        AppRuntime::is_paused(self)
+    }
+    fn ignore_next_copy(&self) {
+        AppRuntime::ignore_next_copy(self);
+    }
+    fn is_ignore_next_copy_armed(&self) -> bool {
+        AppRuntime::is_ignore_next_copy_armed(self)
+    }
+    fn sync_remote_paused_state(&self, paused: bool) {
+        AppRuntime::sync_remote_paused_state(self, paused);
+    }
+    fn sync_remote_ignore_next_copy(&self, armed: bool) {
+        AppRuntime::sync_remote_ignore_next_copy(self, armed);
+    }
+    fn remember_foreground_window(&self) {
+        AppRuntime::remember_foreground_window(self);
+    }
+    fn current_foreground_target(&self) -> Option<ForegroundWindowToken> {
+        AppRuntime::current_foreground_target(self)
+    }
+    fn last_foreground_app_name(&self) -> Option<String> {
+        AppRuntime::last_foreground_app_name(self)
+    }
+}
+
+impl PastePort for AppRuntime {
+    fn execute_paste(
+        &self,
+        id: ClipItemId,
+        shift_held: bool,
+        copy_only: bool,
+    ) -> Result<(), ClipboardXError> {
+        AppRuntime::execute_paste(self, id, shift_held, copy_only)
+    }
+    fn execute_paste_with_mode(
+        &self,
+        id: ClipItemId,
+        effective_plain: bool,
+        copy_only: bool,
+    ) -> Result<(), ClipboardXError> {
+        AppRuntime::execute_paste_with_mode(self, id, effective_plain, copy_only)
+    }
+    fn execute_raw_text_paste(&self, plain: String) -> Result<(), PlatformError> {
+        AppRuntime::execute_raw_text_paste(self, plain)
+    }
+    fn execute_raw_text_copy_only(&self, plain: String) -> Result<(), PlatformError> {
+        AppRuntime::execute_raw_text_copy_only(self, plain)
+    }
+    fn write_clipboard_with_copy_cue(
+        &self,
+        payload: &ClipboardPayload,
+    ) -> Result<(), PlatformError> {
+        AppRuntime::write_clipboard_with_copy_cue(self, payload)
+    }
+    fn write_vault_secret_to_clipboard(&self, secret: &str) -> Result<(), PlatformError> {
+        AppRuntime::write_vault_secret_to_clipboard(self, secret)
+    }
+    fn execute_vault_autofill(&self, id: VaultEntryId, action: AutofillAction) {
+        AppRuntime::execute_vault_autofill(self, id, action);
+    }
+    fn execute_quick_paste_slot(
+        &self,
+        slot: u8,
+        target_override: Option<QuickPasteTargetOverride>,
+    ) {
+        AppRuntime::execute_quick_paste_slot(self, slot, target_override);
+    }
+    fn dispatch_pending_auto_paste(&self) {
+        AppRuntime::dispatch_pending_auto_paste(self);
+    }
+    fn restore_foreground_now(&self) {
+        AppRuntime::restore_foreground_now(self);
+    }
+    fn emit_paste_sound_cue_if_enabled(&self) {
+        AppRuntime::emit_paste_sound_cue_if_enabled(self);
+    }
+    fn commit_clip_usage(&self, id: ClipItemId) {
+        AppRuntime::commit_clip_usage(self, id);
+    }
+    fn paste_queue_snapshot(&self) -> PasteQueueSnapshot {
+        AppRuntime::paste_queue_snapshot(self)
+    }
+    fn reconcile_paste_queue(&self) {
+        AppRuntime::reconcile_paste_queue(self);
+    }
+    fn advance_sequential_paste_queue(&self) -> Result<QueueAdvanceOutcome, ClipboardXError> {
+        AppRuntime::advance_sequential_paste_queue(self)
+    }
+    fn toggle_sequential_queue_recording(&self) -> bool {
+        AppRuntime::toggle_sequential_queue_recording(self)
+    }
+    fn clear_sequential_paste_queue(&self) {
+        AppRuntime::clear_sequential_paste_queue(self);
+    }
+    fn enqueue_captured_clip_for_queue(&self, id: ClipItemId) -> bool {
+        AppRuntime::enqueue_captured_clip_for_queue(self, id)
+    }
+    fn enqueue_sequential_paste(&self, ordered_ids: Vec<ClipItemId>) -> usize {
+        AppRuntime::enqueue_sequential_paste(self, ordered_ids)
+    }
+    fn notify_clip_deleted_for_queue(&self, id: ClipItemId) {
+        AppRuntime::notify_clip_deleted_for_queue(self, id);
     }
 }

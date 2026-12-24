@@ -27,7 +27,7 @@ fn headless_release_notes_summary_and_full_island_render_structured_markdown(
         return;
     };
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.portable.smooth_collapse_animation = false;
         c.portable.locale = Locale::ZhCn;
     });
@@ -172,42 +172,66 @@ fn window_sticker_settings_switches_screen_center_and_follow_cursor_monitor(
     }
     assert!(vcx.debug_bounds("toggle-follow-cursor-monitor").is_some());
     assert_eq!(
-        runtime.snapshot_config().portable.popup_position,
+        runtime.config().snapshot_config().portable.popup_position,
         WindowPopupPosition::AutoEdge
     );
-    assert!(runtime.snapshot_config().portable.follow_cursor_monitor);
+    assert!(
+        runtime
+            .config()
+            .snapshot_config()
+            .portable
+            .follow_cursor_monitor
+    );
 
     // Select `ScreenCenter` (`popup-pos-seg-1`) and verify config updates.
     click_debug_selector(&mut vcx, "popup-pos-seg-1", Modifiers::none());
     redraw_headless(&mut vcx);
     assert_eq!(
-        runtime.snapshot_config().portable.popup_position,
+        runtime.config().snapshot_config().portable.popup_position,
         WindowPopupPosition::ScreenCenter
     );
 
     // Toggle `follow_cursor_monitor` off and verify user intent is persisted.
     click_debug_selector(&mut vcx, "toggle-follow-cursor-monitor", Modifiers::none());
     redraw_headless(&mut vcx);
-    assert!(!runtime.snapshot_config().portable.follow_cursor_monitor);
+    assert!(
+        !runtime
+            .config()
+            .snapshot_config()
+            .portable
+            .follow_cursor_monitor
+    );
 
     // Switching to `FollowCursor` (`popup-pos-seg-2`) locks the toggle visually without
     // overwriting the user's explicit `follow_cursor_monitor = false` preference.
     click_debug_selector(&mut vcx, "popup-pos-seg-2", Modifiers::none());
     redraw_headless(&mut vcx);
     assert_eq!(
-        runtime.snapshot_config().portable.popup_position,
+        runtime.config().snapshot_config().portable.popup_position,
         WindowPopupPosition::FollowCursor
     );
     click_debug_selector(&mut vcx, "toggle-follow-cursor-monitor", Modifiers::none());
     redraw_headless(&mut vcx);
-    assert!(!runtime.snapshot_config().portable.follow_cursor_monitor);
+    assert!(
+        !runtime
+            .config()
+            .snapshot_config()
+            .portable
+            .follow_cursor_monitor
+    );
 
     // Switching back to `ScreenCenter` and re-enabling `follow_cursor_monitor` restores `true`.
     click_debug_selector(&mut vcx, "popup-pos-seg-1", Modifiers::none());
     redraw_headless(&mut vcx);
     click_debug_selector(&mut vcx, "toggle-follow-cursor-monitor", Modifiers::none());
     redraw_headless(&mut vcx);
-    assert!(runtime.snapshot_config().portable.follow_cursor_monitor);
+    assert!(
+        runtime
+            .config()
+            .snapshot_config()
+            .portable
+            .follow_cursor_monitor
+    );
 
     runtime.shutdown_gracefully();
     runtime.history().shutdown();

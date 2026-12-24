@@ -30,7 +30,7 @@ fn counterexample_headless_search_opt_in_focus_capsule_hover_collapse_and_slim_c
         return;
     };
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.window.is_compact_mode = true;
         c.portable.paste_mode = PasteActionMode::CopyOnly;
         c.portable.smooth_collapse_animation = false;
@@ -216,7 +216,7 @@ fn counterexample_headless_fullscreen_screenshot_capsule_restore_and_in_flight_e
         return;
     };
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.window.is_compact_mode = true;
         c.portable.paste_mode = PasteActionMode::CopyOnly;
     });
@@ -365,7 +365,7 @@ fn counterexample_headless_ctrl_t_pins_to_screen_ctrl_p_pins_top_and_ctrl_s_favo
     let handle = cx.open_window(size(px(760.0), px(480.0)), move |window, cx| {
         cbx_ui_primitives::sync_component_theme(
             &cbx_ui_primitives::ThemePalette::resolve_for_config(
-                &rt.snapshot_config(),
+                &rt.config().snapshot_config(),
                 window.appearance(),
             ),
             Some(window),
@@ -495,7 +495,7 @@ fn counterexample_headless_passive_overlay_active_input_promotion_and_type_to_se
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
     };
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.window.is_compact_mode = true;
         c.portable.paste_mode = PasteActionMode::CopyOnly;
     });
@@ -589,7 +589,7 @@ fn counterexample_headless_dual_to_slim_then_immediate_capsule_collapse_preserve
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
     };
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.window.is_compact_mode = false;
         c.portable.remember_compact_mode = true;
         c.portable.smooth_collapse_animation = true;
@@ -646,7 +646,7 @@ fn counterexample_headless_dual_to_slim_then_immediate_capsule_collapse_preserve
         "collapsing dual-pane to slim and immediately parking in capsule must stay slim on re-expand"
     );
     assert!(
-        runtime.snapshot_config().window.is_compact_mode,
+        runtime.config().snapshot_config().window.is_compact_mode,
         "persisted config must record compact mode immediately at frame 0"
     );
 
@@ -667,7 +667,7 @@ fn counterexample_headless_brand_pin_slot_hovers_pins_unpins_and_resets_on_escap
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
     };
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.window.is_compact_mode = true;
         c.portable.blur_behavior = cbx_domain::WindowBlurBehavior::DockRightCapsule;
         c.portable.smooth_collapse_animation = false;
@@ -765,8 +765,8 @@ fn counterexample_headless_brand_pin_slot_hovers_pins_unpins_and_resets_on_escap
     );
 
     // 7. Settings -> General & Paste exposes opt-in copy & paste sound cue switches (off by default).
-    assert!(!runtime.snapshot_config().portable.sound_on_copy);
-    assert!(!runtime.snapshot_config().portable.sound_on_paste);
+    assert!(!runtime.config().snapshot_config().portable.sound_on_copy);
+    assert!(!runtime.config().snapshot_config().portable.sound_on_paste);
     vcx.update(|window, cx| {
         workspace.update(cx, |ws, cx| {
             ws.open_settings(Some(SettingsTab::GeneralPaste), window, cx);
@@ -779,19 +779,19 @@ fn counterexample_headless_brand_pin_slot_hovers_pins_unpins_and_resets_on_escap
 
     click_debug_selector(&mut vcx, "toggle-sound-on-copy", Modifiers::none());
     redraw_headless(&mut vcx);
-    assert!(runtime.snapshot_config().portable.sound_on_copy);
-    assert!(!runtime.snapshot_config().portable.sound_on_paste);
+    assert!(runtime.config().snapshot_config().portable.sound_on_copy);
+    assert!(!runtime.config().snapshot_config().portable.sound_on_paste);
 
     click_debug_selector(&mut vcx, "toggle-sound-on-paste", Modifiers::none());
     redraw_headless(&mut vcx);
-    assert!(runtime.snapshot_config().portable.sound_on_copy);
-    assert!(runtime.snapshot_config().portable.sound_on_paste);
+    assert!(runtime.config().snapshot_config().portable.sound_on_copy);
+    assert!(runtime.config().snapshot_config().portable.sound_on_paste);
 
     click_debug_selector(&mut vcx, "toggle-sound-on-copy", Modifiers::none());
     click_debug_selector(&mut vcx, "toggle-sound-on-paste", Modifiers::none());
     redraw_headless(&mut vcx);
-    assert!(!runtime.snapshot_config().portable.sound_on_copy);
-    assert!(!runtime.snapshot_config().portable.sound_on_paste);
+    assert!(!runtime.config().snapshot_config().portable.sound_on_copy);
+    assert!(!runtime.config().snapshot_config().portable.sound_on_paste);
 
     runtime.shutdown_gracefully();
     runtime.history().shutdown();
@@ -810,7 +810,7 @@ fn counterexample_headless_passive_overlay_batch_mode_never_flashes_away_and_cle
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
     };
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.window.is_compact_mode = false;
         c.portable.smooth_collapse_animation = false;
     });
@@ -942,7 +942,7 @@ fn counterexample_headless_tab_shortcuts_cycle_filter_tabs_preserve_search_and_y
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
     };
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.window.is_compact_mode = false;
         c.portable.paste_mode = PasteActionMode::CopyOnly;
         c.portable.smooth_collapse_animation = false;
@@ -1174,7 +1174,7 @@ fn counterexample_headless_cmd_ctrl_enter_copies_without_auto_paste_and_dismisse
     let handle = cx.open_window(size(px(760.0), px(480.0)), move |window, cx| {
         cbx_ui_primitives::sync_component_theme(
             &cbx_ui_primitives::ThemePalette::resolve_for_config(
-                &rt.snapshot_config(),
+                &rt.config().snapshot_config(),
                 window.appearance(),
             ),
             Some(window),
@@ -1398,7 +1398,7 @@ fn counterexample_headless_direct_type_to_search_and_vault_copy_shortcut(cx: &mu
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
     };
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.window.is_compact_mode = false;
         c.portable.smooth_collapse_animation = false;
     });

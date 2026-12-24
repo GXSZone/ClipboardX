@@ -1,6 +1,7 @@
 //! Serial single-consumer paste and credential autofill executor preventing focus and keystroke
 //! interleaving races across rapid consecutive paste triggers.
 
+use cbx_domain::QuickPasteTargetOverride;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
@@ -14,10 +15,9 @@ use cbx_platform::PlatformBundle;
 
 pub use crate::daemon::paste_worker::PasteExecutor;
 pub use crate::host::quick_paste::{
-    AutoPasteDispatch, HeadlessQuickPasteOutcome, QuickPasteTargetOverride,
-    attach_dual_channel_staged_image, classify_auto_paste_dispatch,
-    execute_headless_quick_paste_slot, resolve_app_rule_paste_plain_mode,
-    resolve_sound_cue_for_action,
+    AutoPasteDispatch, HeadlessQuickPasteOutcome, attach_dual_channel_staged_image,
+    classify_auto_paste_dispatch, execute_headless_quick_paste_slot,
+    resolve_app_rule_paste_plain_mode, resolve_sound_cue_for_action,
 };
 
 use super::config_persister::{push_toast_to_slot, toast_message_for_platform_error};

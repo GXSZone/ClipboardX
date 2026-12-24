@@ -514,7 +514,7 @@ impl SettingsView {
                     s,
                     cx.listener(move |_, _, _, cx| {
                         let target_id = id_switch.clone();
-                        rt_switch.update_config(|c| {
+                        rt_switch.config().update_config(|c| {
                             c.local.active_ocr_plugin = (!active).then_some(target_id);
                         });
                         cx.notify();

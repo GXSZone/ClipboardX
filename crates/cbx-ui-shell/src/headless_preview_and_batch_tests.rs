@@ -27,7 +27,9 @@ fn counterexample_slim_topbar_image_zoom_credits_and_settings_width_invariants(
         return;
     };
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
-    runtime.update_config(|c| c.portable.smooth_collapse_animation = false);
+    runtime
+        .config()
+        .update_config(|c| c.portable.smooth_collapse_animation = false);
 
     let png_bytes = include_bytes!("../../../assets/brand/tray_icon_64.png").to_vec();
     let img_event = CapturedClipboardEvent {
@@ -114,7 +116,7 @@ fn counterexample_slim_topbar_image_zoom_credits_and_settings_width_invariants(
     assert!(vcx.debug_bounds("btn-settings").is_none());
     assert!(vcx.debug_bounds("topbar-batch-manage-btn").is_none());
 
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.window.is_compact_mode = true;
         c.portable.blur_behavior = cbx_domain::WindowBlurBehavior::AutoHide;
     });
@@ -194,7 +196,7 @@ fn headless_dual_pane_batch_manage_select_delete_undo_and_slim_isolation(cx: &mu
         return;
     };
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.portable.smooth_collapse_animation = false;
         c.portable.hide_favorites_in_all = false;
     });
@@ -290,7 +292,7 @@ fn counterexample_slim_mode_toolbox_and_shortcut_open_group_popover(cx: &mut Tes
         return;
     };
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.portable.smooth_collapse_animation = false;
         c.portable.hide_favorites_in_all = false;
         c.window.is_compact_mode = true;

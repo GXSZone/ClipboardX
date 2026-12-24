@@ -345,11 +345,11 @@ impl ShellController {
             });
             let pending_h = view.update(cx, |ws, _| ws.take_pending_height_persist());
             if let Some(h) = pending_h {
-                self.runtime.persist_window_height(Some(h));
+                self.runtime.config().persist_window_height(Some(h));
             }
             let pending_w = view.update(cx, |ws, _| ws.take_pending_width_persist());
             if let Some((is_slim, w)) = pending_w {
-                self.runtime.persist_window_width(is_slim, Some(w));
+                self.runtime.config().persist_window_width(is_slim, Some(w));
             }
         }
     }

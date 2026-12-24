@@ -368,7 +368,7 @@ impl SettingsView {
                         let payload = ClipboardPayload::Text {
                             plain: dir_for_copy.clone(),
                         };
-                        match rt_copy.write_clipboard_with_copy_cue(&payload) {
+                        match rt_copy.paste().write_clipboard_with_copy_cue(&payload) {
                             Ok(()) => {
                                 let msg =
                                     cbx_config::t!("settings.storage.path_copied_msg").into_owned();

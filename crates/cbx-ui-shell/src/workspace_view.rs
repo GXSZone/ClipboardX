@@ -109,7 +109,7 @@ impl AppWorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        let cfg = runtime.snapshot_config();
+        let cfg = runtime.config().snapshot_config();
         let active_theme_sig = ThemeSignature::from_config(&cfg, window.appearance());
         let rendered_palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         sync_component_theme(&rendered_palette, Some(window), cx);
@@ -249,15 +249,24 @@ impl AppWorkspaceView {
     }
 
     pub(super) fn dual_width(&self) -> f32 {
-        self.runtime.snapshot_config().effective_dual_width()
+        self.runtime
+            .config()
+            .snapshot_config()
+            .effective_dual_width()
     }
 
     pub(super) fn slim_width(&self) -> f32 {
-        self.runtime.snapshot_config().effective_slim_width()
+        self.runtime
+            .config()
+            .snapshot_config()
+            .effective_slim_width()
     }
 
     pub(super) fn base_height(&self) -> f32 {
-        self.runtime.snapshot_config().effective_window_height()
+        self.runtime
+            .config()
+            .snapshot_config()
+            .effective_window_height()
     }
 
     pub(super) fn base_height_for_monitor(&self, scale: f32) -> f32 {
@@ -519,7 +528,7 @@ impl AppWorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         if config_changed {
-            let cfg = self.runtime.snapshot_config();
+            let cfg = self.runtime.config().snapshot_config();
             self.capsule_expand_trigger = cfg.portable.capsule_expand_trigger;
             self.sync_theme_transition(window, cx);
             let next_scale_pct = cfg.normalized_ui_scale_percent();
@@ -601,10 +610,10 @@ impl AppWorkspaceView {
         }
         if !USER_RESIZE_ARMED.swap(false, Ordering::AcqRel) {
             if let Some(h) = self.pending_height_persist.take() {
-                self.runtime.persist_window_height(Some(h));
+                self.runtime.config().persist_window_height(Some(h));
             }
             if let Some((is_slim, w)) = self.pending_width_persist.take() {
-                self.runtime.persist_window_width(is_slim, Some(w));
+                self.runtime.config().persist_window_width(is_slim, Some(w));
             }
             return;
         }
@@ -623,11 +632,11 @@ impl AppWorkspaceView {
             let h_changed = (clamped_h - self.base_height()).abs() >= 1.0 || pending_h.is_some();
             self.last_observed_visual_height = clamped_h;
             if h_changed {
-                self.runtime.persist_window_height(Some(clamped_h));
+                self.runtime.config().persist_window_height(Some(clamped_h));
                 any_geometry_persisted = true;
             }
         } else if let Some(h) = pending_h {
-            self.runtime.persist_window_height(Some(h));
+            self.runtime.config().persist_window_height(Some(h));
             any_geometry_persisted = true;
         }
 
@@ -646,6 +655,7 @@ impl AppWorkspaceView {
             self.last_observed_visual_width = clamped_w;
             if w_changed {
                 self.runtime
+                    .config()
                     .persist_window_width(cur_is_slim, Some(clamped_w));
                 self.pre_expand_origin = None;
                 self.expanded_settled_origin = None;
@@ -654,7 +664,7 @@ impl AppWorkspaceView {
                 any_geometry_persisted = true;
             }
         } else if let Some((is_slim, w)) = pending_w {
-            self.runtime.persist_window_width(is_slim, Some(w));
+            self.runtime.config().persist_window_width(is_slim, Some(w));
             any_geometry_persisted = true;
         }
 
@@ -667,7 +677,7 @@ impl AppWorkspaceView {
                 .window_frame
                 .main_window_visual_origin()
         {
-            self.runtime.persist_window_origin(origin);
+            self.runtime.config().persist_window_origin(origin);
         }
     }
 
@@ -785,7 +795,12 @@ impl AppWorkspaceView {
             self.hover_left_at = None;
             self.capsule_collapse_task = None;
             let scale = window.scale_factor().max(0.5);
-            let auto_snap = self.runtime.snapshot_config().portable.auto_edge_snap;
+            let auto_snap = self
+                .runtime
+                .config()
+                .snapshot_config()
+                .portable
+                .auto_edge_snap;
             let snap_phys = if auto_snap {
                 (CAPSULE_SNAP_THRESHOLD_LOGICAL * scale).round() as i32
             } else {
@@ -855,7 +870,7 @@ impl AppWorkspaceView {
                     cx.notify();
                 }
             } else if let Some((pl, pt, pr, pb)) = platform.window_frame.main_window_visual_rect() {
-                self.runtime.persist_window_origin((pl, pt));
+                self.runtime.config().persist_window_origin((pl, pt));
                 let (next_placement, next_offset) = update_placement_after_panel_drag(
                     ScreenRect::from_tuple((pl, pt, pr, pb)),
                     platform

@@ -71,7 +71,7 @@ impl SettingsView {
             &self.appearance.accent_hex_input
         };
         input.update(cx, |s, cx| s.set_value(display, window, cx));
-        self.runtime.update_config(|c| {
+        self.runtime.config().update_config(|c| {
             if is_surface {
                 c.portable.custom_surface_hex = hex;
             } else {
@@ -95,7 +95,7 @@ impl SettingsView {
         match parse_custom_hex_input(&raw) {
             ParsedCustomHex::Clear => {
                 self.appearance.custom_color_error = None;
-                self.runtime.update_config(|c| {
+                self.runtime.config().update_config(|c| {
                     if is_surface {
                         c.portable.custom_surface_hex = None;
                     } else {
@@ -423,7 +423,7 @@ impl SettingsView {
                     ui_scale,
                     palette,
                     cx.listener(move |_, _, _, cx| {
-                        rt.update_config(|c| {
+                        rt.config().update_config(|c| {
                             if theme_id.is_dark() {
                                 c.portable.dark_theme = theme_id;
                                 if c.portable.theme_mode == ThemeMode::AlwaysLight {
@@ -652,7 +652,7 @@ impl SettingsView {
                 false,
                 ui_scale,
                 cx.listener(move |_, _, _, cx| {
-                    rt_dec.update_config(|c| {
+                    rt_dec.config().update_config(|c| {
                         let next = AppConfig::step_ui_scale(
                             c.normalized_ui_scale_percent(),
                             -(AppConfig::UI_SCALE_STEP as i16),
@@ -675,7 +675,7 @@ impl SettingsView {
                 false,
                 ui_scale,
                 cx.listener(move |_, _, _, cx| {
-                    rt_inc.update_config(|c| {
+                    rt_inc.config().update_config(|c| {
                         let next = AppConfig::step_ui_scale(
                             c.normalized_ui_scale_percent(),
                             AppConfig::UI_SCALE_STEP as i16,

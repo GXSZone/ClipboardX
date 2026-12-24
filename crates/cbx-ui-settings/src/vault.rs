@@ -366,7 +366,7 @@ impl SettingsView {
                             },
                             || rt.history().clear_vault_trusted_cache().map_err(|e| e.to_string()),
                             |policy| {
-                                rt.update_config(|c| {
+                                rt.config().update_config(|c| {
                                     c.local.vault_unlock_policy = policy;
                                 });
                             },
@@ -402,7 +402,7 @@ impl SettingsView {
                             || Ok(()),
                             || rt.history().clear_vault_trusted_cache().map_err(|e| e.to_string()),
                             |policy| {
-                                rt.update_config(|c| {
+                                rt.config().update_config(|c| {
                                     c.local.vault_unlock_policy = policy;
                                 });
                             },
@@ -441,7 +441,7 @@ impl SettingsView {
                                 .map_err(|e| e.to_string())
                         },
                         |policy| {
-                            rt_pol.update_config(|c| {
+                            rt_pol.config().update_config(|c| {
                                 c.local.vault_unlock_policy = policy;
                             });
                         },

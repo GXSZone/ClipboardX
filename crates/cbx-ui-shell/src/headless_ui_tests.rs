@@ -33,7 +33,7 @@ fn open_tray_menu_for_test(
     received: Rc<RefCell<Vec<TrayMenuCommand>>>,
 ) -> Option<(VisualTestContext, gpui_kit::AnyWindowHandle)> {
     let pad = window_shadow_margin() * 2.0;
-    let ui_scale = runtime.snapshot_config().ui_scale_factor();
+    let ui_scale = runtime.config().snapshot_config().ui_scale_factor();
     let (menu_w, menu_h) = tray_menu_scaled_size(ui_scale);
     cx.update(gpui_kit::init);
     let sink = Rc::clone(&received);
@@ -192,7 +192,7 @@ fn tray_menu_headless_layout_click_actions_shadow_outside_and_escape(cx: &mut Te
     // 5. Verify 140% UI scaling in both Chinese and English keeps every row and header status
     //    strictly inside `tray-menu-card` without clipping or horizontal overflow.
     for locale in [cbx_domain::Locale::ZhCn, cbx_domain::Locale::EnUs] {
-        runtime.update_config(|cfg| {
+        runtime.config().update_config(|cfg| {
             cfg.portable.locale = locale;
             cfg.portable.ui_scale_percent = 140;
             cfg.portable.toggle_hotkey = "Ctrl+Shift+V".to_owned();
@@ -329,7 +329,9 @@ fn workspace_headless_renders_history_filters_search_and_settings(cx: &mut TestA
 
     // Toggle CompactSingleLine (31px) and ClassicBadgeTwoLine row styles and verify headless draws
     // render the mutually exclusive type indicator without duplicating inline tags.
-    runtime.update_config(|cfg| cfg.portable.list_item_style = ListItemStyle::CompactSingleLine);
+    runtime
+        .config()
+        .update_config(|cfg| cfg.portable.list_item_style = ListItemStyle::CompactSingleLine);
     vcx.update(|window, cx| {
         history.update(cx, |h, cx| {
             h.test_set_search_query("", cx);
@@ -339,7 +341,9 @@ fn workspace_headless_renders_history_filters_search_and_settings(cx: &mut TestA
     vcx.run_until_parked();
     assert_eq!(vcx.read(|cx| history.read(cx).test_visible_row_count()), 3);
 
-    runtime.update_config(|cfg| cfg.portable.list_item_style = ListItemStyle::ClassicBadgeTwoLine);
+    runtime
+        .config()
+        .update_config(|cfg| cfg.portable.list_item_style = ListItemStyle::ClassicBadgeTwoLine);
     vcx.update(|window, cx| {
         let _ = window.draw(cx);
     });
@@ -348,7 +352,9 @@ fn workspace_headless_renders_history_filters_search_and_settings(cx: &mut TestA
     assert!(vcx.debug_bounds("clip-row-classic-badge-ix-0").is_some());
     assert!(vcx.debug_bounds("clip-row-micro-tag-ix-0").is_none());
 
-    runtime.update_config(|cfg| cfg.portable.list_item_style = ListItemStyle::DefaultTwoLine);
+    runtime
+        .config()
+        .update_config(|cfg| cfg.portable.list_item_style = ListItemStyle::DefaultTwoLine);
     vcx.update(|window, cx| {
         let _ = window.draw(cx);
     });
@@ -563,7 +569,13 @@ fn verify_general_settings_controls(
         editor_card_bounds.is_some(),
         "expected `external-editor-card` input card in General & Paste settings"
     );
-    assert!(runtime.snapshot_config().portable.dual_channel_image_paste);
+    assert!(
+        runtime
+            .config()
+            .snapshot_config()
+            .portable
+            .dual_channel_image_paste
+    );
 
     if let Some(b) = dual_bounds {
         let pt = b.center();
@@ -571,7 +583,13 @@ fn verify_general_settings_controls(
         vcx.simulate_mouse_up(pt, MouseButton::Left, Modifiers::none());
         vcx.run_until_parked();
     }
-    assert!(!runtime.snapshot_config().portable.dual_channel_image_paste);
+    assert!(
+        !runtime
+            .config()
+            .snapshot_config()
+            .portable
+            .dual_channel_image_paste
+    );
 
     let settings_entity = vcx.read(|cx| workspace.read(cx).test_settings());
     assert!(settings_entity.is_some());
@@ -588,7 +606,11 @@ fn verify_general_settings_controls(
         vcx.run_until_parked();
     }
     assert_eq!(
-        runtime.snapshot_config().local.external_editor_command,
+        runtime
+            .config()
+            .snapshot_config()
+            .local
+            .external_editor_command,
         "code --reuse-window"
     );
 }
@@ -635,7 +657,7 @@ fn workspace_headless_general_settings_and_lossless_derived_edit_restore_cycle(
     };
 
     // Ensure dual-pane mode so the right-hand preview/editor surface is rendered.
-    runtime.set_compact_mode(false);
+    runtime.config().set_compact_mode(false);
 
     cx.update(gpui_kit::init);
     let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
@@ -707,12 +729,16 @@ fn workspace_headless_general_settings_and_lossless_derived_edit_restore_cycle(
     assert!(vcx.debug_bounds("top-restore-original-chip").is_some());
 
     // Verify 31px compact single-line row rendering with derived badge also draws cleanly.
-    runtime.update_config(|cfg| cfg.portable.list_item_style = ListItemStyle::CompactSingleLine);
+    runtime
+        .config()
+        .update_config(|cfg| cfg.portable.list_item_style = ListItemStyle::CompactSingleLine);
     vcx.update(|window, cx| {
         let _ = window.draw(cx);
     });
     vcx.run_until_parked();
-    runtime.update_config(|cfg| cfg.portable.list_item_style = ListItemStyle::DefaultTwoLine);
+    runtime
+        .config()
+        .update_config(|cfg| cfg.portable.list_item_style = ListItemStyle::DefaultTwoLine);
 
     // Re-open editor while derived_text is active -> restore button appears in editor header.
     vcx.update(|window, cx| {
@@ -931,8 +957,14 @@ fn verify_sequential_queue_banner_and_capsule(
         .map(|c| c.id)
         .collect();
     assert_eq!(clip_ids.len(), 3);
-    assert_eq!(runtime.enqueue_sequential_paste(clip_ids.clone()), 3);
-    assert_eq!(runtime.paste_queue_snapshot().badge_fraction(), (1, 3));
+    assert_eq!(
+        runtime.paste().enqueue_sequential_paste(clip_ids.clone()),
+        3
+    );
+    assert_eq!(
+        runtime.paste().paste_queue_snapshot().badge_fraction(),
+        (1, 3)
+    );
 
     vcx.update(|window, cx| {
         history.update(cx, |h, cx| {
@@ -949,7 +981,10 @@ fn verify_sequential_queue_banner_and_capsule(
         first_out,
         Ok(QueueAdvanceOutcome::Advanced { item_id, .. }) if item_id == clip_ids[0]
     ));
-    assert_eq!(runtime.paste_queue_snapshot().badge_fraction(), (2, 3));
+    assert_eq!(
+        runtime.paste().paste_queue_snapshot().badge_fraction(),
+        (2, 3)
+    );
 
     // Switch workspace into standby mini-capsule stage and verify live `2/3` progress badge renders.
     vcx.update(|window, cx| {
@@ -959,14 +994,14 @@ fn verify_sequential_queue_banner_and_capsule(
     vcx.run_until_parked();
     assert!(vcx.debug_bounds("mini-capsule-queue-badge").is_some());
 
-    runtime.clear_sequential_paste_queue();
-    assert!(!runtime.paste_queue_snapshot().is_active());
+    runtime.paste().clear_sequential_paste_queue();
+    assert!(!runtime.paste().paste_queue_snapshot().is_active());
 
     // Toggle continuous queue recording on and off.
-    assert!(runtime.toggle_sequential_queue_recording());
-    assert!(runtime.paste_queue_snapshot().capture_recording);
-    assert!(!runtime.toggle_sequential_queue_recording());
-    assert!(!runtime.paste_queue_snapshot().is_active());
+    assert!(runtime.paste().toggle_sequential_queue_recording());
+    assert!(runtime.paste().paste_queue_snapshot().capture_recording);
+    assert!(!runtime.paste().toggle_sequential_queue_recording());
+    assert!(!runtime.paste().paste_queue_snapshot().is_active());
 }
 
 fn verify_app_paste_rules_ui(
@@ -995,9 +1030,17 @@ fn verify_app_paste_rules_ui(
         vcx.simulate_keystrokes("enter");
         vcx.run_until_parked();
     }
-    assert_eq!(runtime.snapshot_config().portable.app_paste_rules.len(), 1);
     assert_eq!(
-        runtime.snapshot_config().portable.app_paste_rules[0].app_pattern,
+        runtime
+            .config()
+            .snapshot_config()
+            .portable
+            .app_paste_rules
+            .len(),
+        1
+    );
+    assert_eq!(
+        runtime.config().snapshot_config().portable.app_paste_rules[0].app_pattern,
         "wezterm"
     );
 
@@ -1035,7 +1078,7 @@ fn verify_app_paste_rules_ui(
         vcx.simulate_mouse_up(pt, MouseButton::Left, Modifiers::none());
         vcx.run_until_parked();
     }
-    let updated_rule = runtime.snapshot_config().portable.app_paste_rules[0].clone();
+    let updated_rule = runtime.config().snapshot_config().portable.app_paste_rules[0].clone();
     assert_eq!(updated_rule.format_mode, AppPasteFormatMode::ForcePlainText);
     assert_eq!(updated_rule.shortcut_mode, AppPasteShortcutMode::PrimaryV);
     assert_eq!(updated_rule.extra_delay_ms, 35);
@@ -1071,11 +1114,12 @@ fn verify_hotkey_and_mouse_trigger_settings(
         runtime.platform.supports_native_win_v_takeover()
     );
 
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.portable.mouse_trigger_button = MouseTriggerButton::MiddleClickHold;
     });
     assert!(
         runtime
+            .config()
             .snapshot_config()
             .portable
             .mouse_trigger_button
@@ -1094,7 +1138,7 @@ fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
     };
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.portable.paste_mode = PasteActionMode::CopyOnly;
     });
 
@@ -1171,7 +1215,9 @@ fn workspace_headless_word_explode_color_picker_tags_and_eviction_pool(cx: &mut 
         return;
     };
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
-    runtime.update_config(|c| c.portable.paste_mode = PasteActionMode::CopyOnly);
+    runtime
+        .config()
+        .update_config(|c| c.portable.paste_mode = PasteActionMode::CopyOnly);
 
     // Seed three distinct history items with ascending timestamps (`id_old` -> `id_mid` -> `id_top`).
     ingest_text(
@@ -1313,7 +1359,9 @@ fn workspace_headless_word_explode_color_picker_tags_and_eviction_pool(cx: &mut 
 
     // 4. Settings -> Storage & Backup: 72h Pending Eviction Buffer (over-limit stage -> restore all -> purge now).
     // Tightening `retention.max_items` triggers immediate pruning in `CoreEngine::update_config`.
-    runtime.update_config(|c| c.portable.retention.max_items = 1);
+    runtime
+        .config()
+        .update_config(|c| c.portable.retention.max_items = 1);
     let _ = runtime.history().sync_barrier();
     assert_eq!(
         runtime
@@ -1390,7 +1438,11 @@ fn headless_hotkeys_settings_quick_paste_prefix_selector_and_conflict_banner(
         return;
     };
     assert_eq!(
-        runtime.snapshot_config().portable.quick_paste_hotkey_prefix,
+        runtime
+            .config()
+            .snapshot_config()
+            .portable
+            .quick_paste_hotkey_prefix,
         cbx_domain::QuickPasteHotkeyPrefix::Disabled
     );
 
@@ -1422,14 +1474,14 @@ fn headless_hotkeys_settings_quick_paste_prefix_selector_and_conflict_banner(
         assert!(vcx.debug_bounds("quick-paste-conflict-banner").is_none());
 
         // Selecting the high-conflict `Ctrl` prefix surfaces the warning banner.
-        runtime.update_config(|c| {
+        runtime.config().update_config(|c| {
             c.portable.quick_paste_hotkey_prefix = cbx_domain::QuickPasteHotkeyPrefix::Ctrl;
         });
         redraw_headless(&mut vcx);
         assert!(vcx.debug_bounds("quick-paste-conflict-banner").is_some());
 
         // Switching to `CtrlAlt` or `Disabled` clears the high-conflict warning banner.
-        runtime.update_config(|c| {
+        runtime.config().update_config(|c| {
             c.portable.quick_paste_hotkey_prefix = cbx_domain::QuickPasteHotkeyPrefix::CtrlAlt;
         });
         redraw_headless(&mut vcx);

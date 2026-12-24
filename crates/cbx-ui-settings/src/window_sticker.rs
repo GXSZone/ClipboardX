@@ -261,7 +261,7 @@ impl SettingsView {
                             let rt = Rc::clone(&rt_blur);
                             move |_, _, _, cx| {
                                 if capsule_supported {
-                                    rt.update_config(|c| {
+                                    rt.config().update_config(|c| {
                                         c.portable.blur_behavior =
                                             WindowBlurBehavior::DockRightCapsule;
                                     });
@@ -274,7 +274,7 @@ impl SettingsView {
                         cbx_config::t!("settings.general.blur_autohide_short").into_owned(),
                         effective_blur == WindowBlurBehavior::AutoHide,
                         Rc::new(cx.listener(move |_, _, _, cx| {
-                            rt_blur.update_config(|c| {
+                            rt_blur.config().update_config(|c| {
                                 c.portable.blur_behavior = WindowBlurBehavior::AutoHide;
                             });
                             cx.notify();

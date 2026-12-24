@@ -5,13 +5,13 @@
 //! self-write loop suppression, records usage, emits optional sound cues, and dispatches verified
 //! native paste without spawning any UI window or GPU context.
 
+use cbx_domain::QuickPasteTargetOverride;
 use std::path::Path;
 use std::sync::Arc;
 
 use cbx_domain::{
     AppConfig, AppPasteFormatMode, ClipboardPayload, ClipboardWriteBatch, ClipboardXError,
-    ForegroundWindowToken, PasteActionMode, PlatformCapabilities, SoundCue,
-    is_valid_quick_paste_slot,
+    PasteActionMode, PlatformCapabilities, SoundCue, is_valid_quick_paste_slot,
 };
 use cbx_engine::{CoreEngineActor, ImagePasteStaging};
 use cbx_platform::PlatformBundle;
@@ -123,13 +123,6 @@ pub fn attach_dual_channel_staged_image(
             );
         }
     }
-}
-
-/// Optional target window/app context supplied when the GUI panel was open and just dismissed.
-#[derive(Debug, Clone, Default)]
-pub struct QuickPasteTargetOverride {
-    pub window: Option<ForegroundWindowToken>,
-    pub app_name: Option<String>,
 }
 
 /// Executes an out-of-panel `1..=9` history slot paste completely headless (zero GPU/UI).

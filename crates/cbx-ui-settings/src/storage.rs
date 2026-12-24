@@ -414,7 +414,7 @@ impl SettingsView {
                 palette,
                 cx.listener(move |this, _, _, cx| {
                     this.storage.retention_action_status = None;
-                    rt_days.update_config(|c| {
+                    rt_days.config().update_config(|c| {
                         c.portable.retention.max_days =
                             next_cycle(KEEP_DAYS_OPTIONS, c.portable.retention.max_days);
                     });
@@ -431,7 +431,7 @@ impl SettingsView {
                 palette,
                 cx.listener(move |this, _, _, cx| {
                     this.storage.retention_action_status = None;
-                    rt_items.update_config(|c| {
+                    rt_items.config().update_config(|c| {
                         c.portable.retention.max_items =
                             next_cycle(MAX_ITEMS_OPTIONS, c.portable.retention.max_items);
                     });
@@ -448,7 +448,7 @@ impl SettingsView {
                 palette,
                 cx.listener(move |this, _, _, cx| {
                     this.storage.retention_action_status = None;
-                    rt_mb.update_config(|c| {
+                    rt_mb.config().update_config(|c| {
                         let mb = next_cycle(
                             MAX_MB_OPTIONS,
                             (c.portable.retention.max_item_bytes / (1024 * 1024)).max(1),
@@ -634,7 +634,7 @@ impl SettingsView {
                         .await;
                     let _ = this.update(cx, |view, cx| match result {
                         Ok(removed) => {
-                            rt_bg.reconcile_paste_queue();
+                            rt_bg.paste().reconcile_paste_queue();
                             let msg = t!("settings.storage.clear_unpinned_msg", count = removed)
                                 .into_owned();
                             view.refresh_tab_metrics(SettingsTab::StorageBackup);

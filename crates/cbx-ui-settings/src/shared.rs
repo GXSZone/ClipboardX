@@ -511,7 +511,7 @@ impl SettingsView {
                 palette,
                 cx.listener(move |_, _, _, cx| {
                     if !disabled {
-                        rt.update_config(&mutate);
+                        rt.config().update_config(&mutate);
                         cx.notify();
                     }
                 }),
@@ -540,7 +540,7 @@ impl SettingsView {
             .map(|(label, val)| {
                 let rt = Rc::clone(&self.runtime);
                 let handler: SegmentClickHandler = Rc::new(cx.listener(move |_, _, _, cx| {
-                    rt.update_config(|c| setter(c, val));
+                    rt.config().update_config(|c| setter(c, val));
                     cx.notify();
                 }));
                 (label, current == val, handler)

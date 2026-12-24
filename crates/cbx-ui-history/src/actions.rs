@@ -193,7 +193,7 @@ impl HistoryPanel {
             self.activate_row_entry(RowEntry::Clip(summary), shift);
             return;
         }
-        match self.runtime.execute_paste(clip_id, shift, false) {
+        match self.runtime.paste().execute_paste(clip_id, shift, false) {
             Ok(()) => (self.on_request)(PanelRequest::AfterPaste),
             Err(err) => {
                 tracing::warn!(error = %err, "clip activation by id failed");
@@ -215,7 +215,7 @@ impl HistoryPanel {
                         .execute_raw_text_paste(summary.ocr_text.trim().to_owned())
                     {
                         Ok(()) => {
-                            self.runtime.commit_clip_usage(summary.id);
+                            self.runtime.paste().commit_clip_usage(summary.id);
                             (self.on_request)(PanelRequest::AfterPaste);
                         }
                         Err(err) => {
@@ -231,7 +231,7 @@ impl HistoryPanel {
                     }
                     return;
                 }
-                match self.runtime.execute_paste(summary.id, shift, false) {
+                match self.runtime.paste().execute_paste(summary.id, shift, false) {
                     Ok(()) => (self.on_request)(PanelRequest::AfterPaste),
                     Err(err) => {
                         tracing::warn!(error = %err, "paste execution failed");
@@ -248,7 +248,9 @@ impl HistoryPanel {
                 } else {
                     AutofillAction::FullSequence
                 };
-                self.runtime.execute_vault_autofill(entry.id, action);
+                self.runtime
+                    .paste()
+                    .execute_vault_autofill(entry.id, action);
                 (self.on_request)(PanelRequest::AfterPaste);
             }
         }
@@ -274,9 +276,11 @@ impl HistoryPanel {
         match action {
             ContextMenuAction::ClipPaste { id, plain } => {
                 let res = if plain {
-                    self.runtime.execute_paste_with_mode(id, true, false)
+                    self.runtime
+                        .paste()
+                        .execute_paste_with_mode(id, true, false)
                 } else {
-                    self.runtime.execute_paste(id, false, false)
+                    self.runtime.paste().execute_paste(id, false, false)
                 };
                 match res {
                     Ok(()) => (self.on_request)(PanelRequest::AfterPaste),
@@ -291,7 +295,11 @@ impl HistoryPanel {
                 }
             }
             ContextMenuAction::ClipCopyOnly(id) => {
-                match self.runtime.execute_paste_with_mode(id, false, true) {
+                match self
+                    .runtime
+                    .paste()
+                    .execute_paste_with_mode(id, false, true)
+                {
                     Ok(()) => {
                         self.record_copied_feedback("clip".to_owned(), cx);
                     }
@@ -334,7 +342,7 @@ impl HistoryPanel {
             }
             ContextMenuAction::ClipCopyOcr(ocr_text) => {
                 let payload = ClipboardPayload::Text { plain: ocr_text };
-                match self.runtime.write_clipboard_with_copy_cue(&payload) {
+                match self.runtime.paste().write_clipboard_with_copy_cue(&payload) {
                     Ok(()) => self.record_copied_feedback("ocr".to_owned(), cx),
                     Err(err) => {
                         tracing::warn!(error = %err, "copy OCR text to clipboard failed");
@@ -362,7 +370,7 @@ impl HistoryPanel {
                 self.delete_clip_with_undo(id, cx);
             }
             ContextMenuAction::VaultAutofill { id, action } => {
-                self.runtime.execute_vault_autofill(id, action);
+                self.runtime.paste().execute_vault_autofill(id, action);
                 (self.on_request)(PanelRequest::AfterPaste);
             }
             ContextMenuAction::VaultEdit(row_meta) => {

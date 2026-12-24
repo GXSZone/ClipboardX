@@ -65,7 +65,7 @@ fn counterexample_issue63_headless_passive_overlay_routes_navigation_and_avoids_
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
     };
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.window.is_compact_mode = false;
         c.portable.paste_mode = PasteActionMode::CopyOnly;
         c.portable.smooth_collapse_animation = false;

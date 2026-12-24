@@ -72,7 +72,7 @@ impl ShellController {
 
         if self.runtime.has_tray() {
             self.tray_retry.reset();
-            let ignore_armed = self.runtime.is_ignore_next_copy_armed();
+            let ignore_armed = self.runtime.capture().is_ignore_next_copy_armed();
             if ignore_armed != self.last_tray_ignore_next_armed {
                 self.last_tray_ignore_next_armed = ignore_armed;
                 self.runtime.sync_tray_labels();
@@ -83,7 +83,8 @@ impl ShellController {
         if self.tray_retry.should_retry(now) {
             let ok = self.runtime.ensure_tray_created();
             if ok {
-                self.last_tray_ignore_next_armed = self.runtime.is_ignore_next_copy_armed();
+                self.last_tray_ignore_next_armed =
+                    self.runtime.capture().is_ignore_next_copy_armed();
             }
             self.tray_retry.record_attempt(now, ok);
         }
@@ -260,12 +261,12 @@ impl ShellController {
             }
             TrayAction::TogglePause => {
                 self.close_tray_menu(cx);
-                let _ = self.runtime.toggle_pause();
+                let _ = self.runtime.capture().toggle_pause();
                 self.runtime.notify_ui(UiEvent::HistoryUpdated);
             }
             TrayAction::IgnoreNextCopy => {
                 self.close_tray_menu(cx);
-                self.runtime.ignore_next_copy();
+                self.runtime.capture().ignore_next_copy();
                 self.last_tray_ignore_next_armed = true;
                 self.runtime
                     .push_toast(t!("toast.ignore_next_copy_armed").into_owned());
@@ -631,7 +632,7 @@ impl ShellController {
             return;
         };
 
-        let cfg = self.runtime.snapshot_config();
+        let cfg = self.runtime.config().snapshot_config();
         let active_zoom_steps = resolve_hover_zoom_steps_for_content(
             &content,
             cfg.window.hover_image_zoom_steps,
@@ -699,7 +700,7 @@ impl ShellController {
         self.tray_menu_opening = true;
 
         let pad = window_shadow_margin() * 2.0;
-        let ui_scale = self.runtime.snapshot_config().ui_scale_factor();
+        let ui_scale = self.runtime.config().snapshot_config().ui_scale_factor();
         let (menu_w, menu_h) = tray_menu_scaled_size(ui_scale);
         let platform = Arc::clone(&self.runtime.platform);
         let work_area = platform
@@ -859,7 +860,7 @@ impl ShellController {
         };
 
         let (raw_w, raw_h) = compute_pin_base_size(&item, &prepared, image_dims);
-        let ui_scale = self.runtime.snapshot_config().ui_scale_factor();
+        let ui_scale = self.runtime.config().snapshot_config().ui_scale_factor();
         let (base_w, base_h) = scale_pin_base_size_for_ui_scale(raw_w, raw_h, ui_scale);
         let (total_w, total_h) = pin_window_total_size(base_w, base_h);
 
@@ -958,7 +959,7 @@ impl ShellController {
                             .pin_stickers
                             .push((sticker_id, handle.into(), opened_native, view));
                         schedule_pin_sticker_window_bind(opened_native, cx);
-                        if shell.runtime.snapshot_config().portable.pin_hide_panel_after_pin {
+                        if shell.runtime.config().snapshot_config().portable.pin_hide_panel_after_pin {
                             shell.handle_after_paste(cx);
                         }
                     }

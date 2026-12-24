@@ -99,7 +99,7 @@ impl HoverPreviewPopupView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        let cfg = runtime.snapshot_config();
+        let cfg = runtime.config().snapshot_config();
         let theme_sig = ThemeSignature::from_config(&cfg, window.appearance());
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         let initial_text =
@@ -162,8 +162,9 @@ impl HoverPreviewPopupView {
         if next_steps != self.zoom_steps {
             self.zoom_steps = next_steps;
             self.runtime
+                .config()
                 .persist_hover_zoom_steps(hover_content_is_image(&self.spec.content), next_steps);
-            let global_scale = self.runtime.snapshot_config().ui_scale_factor();
+            let global_scale = self.runtime.config().snapshot_config().ui_scale_factor();
             self.spec.geometry =
                 compute_spec_geometry_for_scale(&self.spec.content, global_scale, next_steps);
             self.sync_popup_hitbox(window, cx);
@@ -177,7 +178,7 @@ impl HoverPreviewPopupView {
     }
 
     pub(super) fn effective_ui_scale(&self) -> f32 {
-        let global_scale = self.runtime.snapshot_config().ui_scale_factor();
+        let global_scale = self.runtime.config().snapshot_config().ui_scale_factor();
         effective_hover_ui_scale(global_scale, self.zoom_steps)
     }
 
@@ -188,7 +189,7 @@ impl HoverPreviewPopupView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let cfg = self.runtime.snapshot_config();
+        let cfg = self.runtime.config().snapshot_config();
         let next_sig = ThemeSignature::from_config(&cfg, window.appearance());
         if next_sig != self.cached_theme_sig {
             self.cached_theme_sig = next_sig;
@@ -293,10 +294,11 @@ impl HoverPreviewPopupView {
         if self.zoom_steps != 0 {
             self.zoom_steps = 0;
             self.runtime
+                .config()
                 .persist_hover_zoom_steps(hover_content_is_image(&self.spec.content), 0);
             let cursor = self.runtime.platform.display.cursor_screen_pos();
             self.resize_pointer_guard = Some((cursor, Instant::now()));
-            let global_scale = self.runtime.snapshot_config().ui_scale_factor();
+            let global_scale = self.runtime.config().snapshot_config().ui_scale_factor();
             self.spec.geometry =
                 compute_spec_geometry_for_scale(&self.spec.content, global_scale, 0);
             self.sync_popup_hitbox(window, cx);
@@ -327,10 +329,11 @@ impl HoverPreviewPopupView {
         if next_steps != self.zoom_steps {
             self.zoom_steps = next_steps;
             self.runtime
+                .config()
                 .persist_hover_zoom_steps(hover_content_is_image(&self.spec.content), next_steps);
             let cursor = self.runtime.platform.display.cursor_screen_pos();
             self.resize_pointer_guard = Some((cursor, Instant::now()));
-            let global_scale = self.runtime.snapshot_config().ui_scale_factor();
+            let global_scale = self.runtime.config().snapshot_config().ui_scale_factor();
             self.spec.geometry =
                 compute_spec_geometry_for_scale(&self.spec.content, global_scale, next_steps);
             self.sync_popup_hitbox(window, cx);
@@ -345,7 +348,7 @@ impl HoverPreviewPopupView {
         cx: &mut Context<'_, Self>,
     ) {
         let payload = ClipboardPayload::Text { plain: text };
-        if let Err(err) = self.runtime.write_clipboard_with_copy_cue(&payload) {
+        if let Err(err) = self.runtime.paste().write_clipboard_with_copy_cue(&payload) {
             tracing::warn!(error = %err, "hover preview copy to clipboard failed");
             self.runtime.push_toast(
                 cbx_config::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),

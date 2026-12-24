@@ -112,7 +112,7 @@ impl HistoryPanel {
             self.rows = Rc::from([]);
             self.total_count = 0;
             self.active_index = None;
-            let cfg = self.runtime.snapshot_config();
+            let cfg = self.runtime.config().snapshot_config();
             let stride = self.current_list_row_stride(&cfg);
             self.list_state
                 .reset_with_uniform_height(0, gpui_kit::px(stride));
@@ -153,7 +153,7 @@ impl HistoryPanel {
             });
         if let Some(username) = username_opt.filter(|u| !u.is_empty()) {
             let payload = ClipboardPayload::Text { plain: username };
-            match self.runtime.write_clipboard_with_copy_cue(&payload) {
+            match self.runtime.paste().write_clipboard_with_copy_cue(&payload) {
                 Ok(()) => self.show_toast(cbx_config::t!("preview.copied").to_string(), cx),
                 Err(err) => {
                     tracing::warn!(error = %err, "copy vault username failed");
@@ -217,7 +217,11 @@ impl HistoryPanel {
                 else {
                     return false;
                 };
-                match self.runtime.write_vault_secret_to_clipboard(&totp.digits) {
+                match self
+                    .runtime
+                    .paste()
+                    .write_vault_secret_to_clipboard(&totp.digits)
+                {
                     Ok(()) => {
                         self.show_toast(cbx_config::t!("preview.copied").to_string(), cx);
                         true
@@ -470,9 +474,11 @@ impl HistoryPanel {
                     return;
                 }
                 let res = if plain {
-                    runtime_copy.execute_paste_with_mode(id, true, false)
+                    runtime_copy
+                        .paste()
+                        .execute_paste_with_mode(id, true, false)
                 } else {
-                    runtime_copy.execute_paste(id, false, false)
+                    runtime_copy.paste().execute_paste(id, false, false)
                 };
                 if let Err(err) = res {
                     tracing::warn!(error = %err, "preview paste action failed");
@@ -485,7 +491,10 @@ impl HistoryPanel {
                     return;
                 }
                 let payload = ClipboardPayload::Text { plain: text };
-                match runtime_snippet.write_clipboard_with_copy_cue(&payload) {
+                match runtime_snippet
+                    .paste()
+                    .write_clipboard_with_copy_cue(&payload)
+                {
                     Ok(()) => {
                         let _ = weak_snippet.update(cx, |panel, cx| {
                             panel.record_copied_feedback(key.to_string(), cx);
@@ -686,7 +695,11 @@ impl HistoryPanel {
                     if let Ok(now_favorited) = runtime_pin.history().toggle_favorite(id)
                         && super::batch_actions::should_notify_moved_to_favorites(
                             now_favorited,
-                            runtime_pin.snapshot_config().portable.hide_favorites_in_all,
+                            runtime_pin
+                                .config()
+                                .snapshot_config()
+                                .portable
+                                .hide_favorites_in_all,
                             !filtered_when_favorited,
                         )
                     {
@@ -835,7 +848,7 @@ impl HistoryPanel {
                 if !supports_trusted_vault_keyring() {
                     return;
                 }
-                self.runtime.update_config(|c| {
+                self.runtime.config().update_config(|c| {
                     c.local.vault_unlock_policy = VaultUnlockPolicy::TrustedDeviceNoPrompt
                 });
                 match self.runtime.try_unlock_vault_trusted_session() {
@@ -892,7 +905,7 @@ impl HistoryPanel {
             }
             VaultAction::Lock => self.lock_vault_now(window, cx),
             VaultAction::Autofill(id, autofill) => {
-                self.runtime.execute_vault_autofill(id, autofill);
+                self.runtime.paste().execute_vault_autofill(id, autofill);
                 (self.on_request)(PanelRequest::AfterPaste);
             }
             VaultAction::ToggleReveal => {

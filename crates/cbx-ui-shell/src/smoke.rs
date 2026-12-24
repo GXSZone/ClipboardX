@@ -110,9 +110,9 @@ pub fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
                 cx.spawn(async move |cx| cx.update(|cx| cx.quit())).detach();
                 return;
             }
-            let _ = runtime.toggle_pause();
-            let _ = runtime.toggle_pause();
-            runtime.ignore_next_copy();
+            let _ = runtime.capture().toggle_pause();
+            let _ = runtime.capture().toggle_pause();
+            runtime.capture().ignore_next_copy();
         }
 
         let active_handle: Rc<RefCell<Option<AnyWindowHandle>>> = Rc::new(RefCell::new(None));

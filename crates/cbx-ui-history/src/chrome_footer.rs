@@ -110,7 +110,7 @@ impl HistoryPanel {
                             return;
                         }
                         if is_paused {
-                            let _ = this.runtime.toggle_pause();
+                            let _ = this.runtime.capture().toggle_pause();
                             cx.notify();
                         } else if has_active_group_filter {
                             this.toggle_group_popover(window, cx);

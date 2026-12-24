@@ -375,7 +375,7 @@ pub(super) fn can_exit_ephemeral_ui_worker(shell: &ShellController, cx: &App) ->
     let quiet_idle_secs = shell
         .quiet_idle_since
         .map_or(0, |since| since.elapsed().as_secs());
-    let queue_snap = shell.runtime.paste_queue_snapshot();
+    let queue_snap = shell.runtime.paste().paste_queue_snapshot();
     let has_active_paste_queue = queue_snap.is_active();
     cbx_shell_fsm::should_exit_ephemeral_ui_worker_on_standby(
         cbx_shell_fsm::EphemeralWorkerStandbyExitInput {
@@ -408,9 +408,9 @@ pub(super) fn can_exit_ephemeral_ui_worker(shell: &ShellController, cx: &App) ->
 /// zero-GPU mini-capsule at the exact previous visual bounds when docked) before quitting the
 /// ephemeral UI worker process.
 pub(super) fn handoff_and_exit_ephemeral_ui_worker(shell: &mut ShellController, cx: &mut App) {
-    shell.runtime.flush_pending_config();
+    shell.runtime.config().flush_pending_config();
     if shell.runtime.host.is_remote_daemon() {
-        let cfg = shell.runtime.snapshot_config();
+        let cfg = shell.runtime.config().snapshot_config();
         let caps = static_capabilities();
         let show_native_capsule = caps.supports_native_standby_capsule()
             && cfg.effective_blur_behavior(caps)
@@ -432,7 +432,7 @@ pub(super) fn handoff_and_exit_ephemeral_ui_worker(shell: &mut ShellController, 
             .unwrap_or_else(|| {
                 matches!(cfg.portable.theme_mode, cbx_domain::ThemeMode::AlwaysDark)
             });
-        let queue_snap = shell.runtime.paste_queue_snapshot();
+        let queue_snap = shell.runtime.paste().paste_queue_snapshot();
         let queue_remaining = queue_snap.total.saturating_sub(queue_snap.cursor);
         shell
             .runtime
@@ -471,11 +471,11 @@ pub(super) fn handle_worker_ui_events(
                 shell.runtime.reclaim_storage_memory();
             }
             UiEvent::WorkerPausedChanged(paused) => {
-                shell.runtime.sync_remote_paused_state(paused);
+                shell.runtime.capture().sync_remote_paused_state(paused);
                 state_changed = true;
             }
             UiEvent::WorkerIgnoreNextCopyChanged(armed) => {
-                shell.runtime.sync_remote_ignore_next_copy(armed);
+                shell.runtime.capture().sync_remote_ignore_next_copy(armed);
                 state_changed = true;
             }
             UiEvent::WorkerVaultLocked => {
@@ -491,7 +491,7 @@ pub(super) fn handle_worker_ui_events(
                 }
             }
             UiEvent::WorkerTogglePanel => {
-                let cfg = shell.runtime.snapshot_config();
+                let cfg = shell.runtime.config().snapshot_config();
                 let visible = is_panel_visible_on_target_monitor(
                     shell,
                     cfg.portable.follow_cursor_monitor,
@@ -520,7 +520,7 @@ pub(super) fn handle_worker_ui_events(
                 }
             }
             UiEvent::WorkerTogglePanelReleased => {
-                let cfg = shell.runtime.snapshot_config();
+                let cfg = shell.runtime.config().snapshot_config();
                 let outcome = shell
                     .runtime
                     .trigger_sm
@@ -551,7 +551,7 @@ pub(super) fn handle_worker_ui_events(
             }
             UiEvent::WorkerQueueClipCaptured(id) => {
                 let _ = shell.runtime.history().reload_from_storage_if_changed();
-                if shell.runtime.enqueue_captured_clip_for_queue(id) {
+                if shell.runtime.paste().enqueue_captured_clip_for_queue(id) {
                     state_changed = true;
                 }
             }

@@ -78,7 +78,7 @@ struct LeftColumnContent {
 impl Render for HistoryPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let palette = self.palette.clone();
-        let cfg = self.runtime.snapshot_config();
+        let cfg = self.runtime.config().snapshot_config();
         let ui_scale = cfg.ui_scale_factor();
         let drawer = self.compute_history_drawer_layout(&cfg, ui_scale);
         let pre =
@@ -277,7 +277,7 @@ impl HistoryPanel {
         }
         self.sync_pending_toast(cx);
         let copied_badge = self.current_copied_label();
-        let is_paused = self.runtime.is_paused();
+        let is_paused = self.runtime.capture().is_paused();
         let vault_unlocked = self.runtime.history().render_snapshot().vault_unlocked;
         if !vault_unlocked
             && (self.vault_ui.editor_open

@@ -284,7 +284,7 @@ impl HistoryPanel {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> Option<AnyElement> {
-        let snap = self.runtime.paste_queue_snapshot();
+        let snap = self.runtime.paste().paste_queue_snapshot();
         if !snap.is_active() {
             return None;
         }
@@ -376,7 +376,7 @@ impl HistoryPanel {
                             true,
                             ui_scale,
                             cx.listener(|this, _, _, cx| {
-                                let _ = this.runtime.toggle_sequential_queue_recording();
+                                let _ = this.runtime.paste().toggle_sequential_queue_recording();
                                 cx.notify();
                             }),
                         ))
@@ -403,7 +403,7 @@ impl HistoryPanel {
                             true,
                             ui_scale,
                             cx.listener(|this, _, _, cx| {
-                                this.runtime.clear_sequential_paste_queue();
+                                this.runtime.paste().clear_sequential_paste_queue();
                                 cx.notify();
                             }),
                         )),

@@ -147,7 +147,7 @@ impl HistoryPanel {
         anchor: Option<ClipItemId>,
     ) {
         let prev_scroll = self.list_state.logical_scroll_top();
-        let cfg = self.runtime.snapshot_config();
+        let cfg = self.runtime.config().snapshot_config();
         let tab = self.active_tab;
         let query = self.search_query.clone();
         let group = self.active_group;
@@ -170,7 +170,7 @@ impl HistoryPanel {
             active_tab: tab,
             active_group_id: group,
             search_query: query.clone(),
-            active_app: self.runtime.last_foreground_app_name(),
+            active_app: self.runtime.capture().last_foreground_app_name(),
             limit: self.fetch_limit,
         });
         // Zero-I/O FIFO barrier ensuring the snapshot read below deterministically reflects any
@@ -467,7 +467,7 @@ impl HistoryPanel {
 
     /// Computes the logical vertical top coordinate of list row `ix` inside the visual shell.
     pub(crate) fn row_visual_top_y(&self, ix: usize) -> f32 {
-        let cfg = self.runtime.snapshot_config();
+        let cfg = self.runtime.config().snapshot_config();
         let ui_scale = cfg.ui_scale_factor();
         let top_y = (SLIM_LIST_TOP_LOGICAL_Y * ui_scale).round();
         let stride = self.current_list_row_stride(&cfg);
@@ -479,7 +479,7 @@ impl HistoryPanel {
 
     /// Computes the logical vertical center coordinate of list row `ix` inside the visual shell.
     pub(crate) fn row_visual_center_y(&self, ix: usize) -> f32 {
-        let cfg = self.runtime.snapshot_config();
+        let cfg = self.runtime.config().snapshot_config();
         let ui_scale = cfg.ui_scale_factor();
         let row_top = self.row_visual_top_y(ix);
         let half = self.current_list_row_stride(&cfg) * 0.5;
@@ -980,7 +980,7 @@ impl HistoryPanel {
             return false;
         };
 
-        let cfg = self.runtime.snapshot_config();
+        let cfg = self.runtime.config().snapshot_config();
         let stride = self.current_list_row_stride(&cfg).max(1.0);
         let vp_h = f32::from(self.list_state.viewport_bounds().size.height);
         let effective_h = if vp_h >= stride {

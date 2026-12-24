@@ -92,7 +92,7 @@ impl ShellController {
     ) {
         cbx_runtime::perf_trace::mark("ensure_window");
         let open_settings_immediately = settings_target.is_some();
-        self.runtime.remember_foreground_window();
+        self.runtime.capture().remember_foreground_window();
         self.transition_machine(ShellInput::PanelShown);
         self.quiet_idle_since = None;
         self.standby_background_dirty_since = None;
@@ -102,7 +102,7 @@ impl ShellController {
         self.suppress_blur_until = Some(Instant::now() + Duration::from_millis(380));
         self.blur_started_at = None;
 
-        let cfg = self.runtime.snapshot_config();
+        let cfg = self.runtime.config().snapshot_config();
         let effective_popup_mode = if cursor_summon_override.is_some() {
             WindowPopupPosition::FollowCursor
         } else {
@@ -163,7 +163,7 @@ impl ShellController {
             && caps.supports_passive_overlay_key_hook();
         self.panel_focus_mode = focus_mode;
         self.passive_anchor_target = if focus_mode == PanelFocusMode::PassiveOverlay {
-            self.runtime.current_foreground_target()
+            self.runtime.capture().current_foreground_target()
         } else {
             None
         };
@@ -371,13 +371,13 @@ impl ShellController {
         let platform = Arc::clone(&env.platform);
         let caps = env.caps;
         let cfg = &env.cfg;
-        self.runtime.remember_foreground_window();
+        self.runtime.capture().remember_foreground_window();
         let initial_focus_mode = initial_panel_focus_mode(req.open_settings_immediately);
         let initial_passive_key_hook = initial_focus_mode == PanelFocusMode::PassiveOverlay
             && caps.supports_passive_overlay_key_hook();
         self.panel_focus_mode = initial_focus_mode;
         self.passive_anchor_target = if initial_focus_mode == PanelFocusMode::PassiveOverlay {
-            self.runtime.current_foreground_target()
+            self.runtime.capture().current_foreground_target()
         } else {
             None
         };
@@ -569,7 +569,7 @@ impl ShellController {
         } = opened;
         let platform = &env.platform;
         let caps = env.caps;
-        let latest_cfg = self.runtime.snapshot_config();
+        let latest_cfg = self.runtime.config().snapshot_config();
         if let Some(h) = opened_native {
             platform.window_frame.bind_window_role(WindowRole::Main, h);
         }

@@ -339,7 +339,7 @@ impl HistoryPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        let cfg = runtime.snapshot_config();
+        let cfg = runtime.config().snapshot_config();
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
 
         let is_slim = cfg.window.is_compact_mode;
@@ -844,7 +844,7 @@ impl HistoryPanel {
             }
             self.replace_cached_image(None, false);
         }
-        self.runtime.set_compact_mode(target_slim);
+        self.runtime.config().set_compact_mode(target_slim);
 
         if target_slim && !FilterTab::ALL_FULL.contains(&self.active_tab) {
             self.active_tab = FilterTab::All;

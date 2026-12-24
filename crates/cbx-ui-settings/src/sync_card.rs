@@ -299,7 +299,7 @@ impl SettingsView {
         vals: &SyncFormValues,
         cx: &mut Context<'_, Self>,
     ) {
-        self.runtime.update_config(|cfg| {
+        self.runtime.config().update_config(|cfg| {
             cfg.local.webdav_endpoint_url = vals.endpoint_url.clone();
             cfg.local.webdav_username = vals.username.clone();
             cfg.local.webdav_remote_dir = vals.remote_dir.clone();
@@ -602,7 +602,7 @@ impl SettingsView {
             s,
             palette,
             cx.listener(move |_, _, _, cx| {
-                rt_summon.update_config(|c| {
+                rt_summon.config().update_config(|c| {
                     c.local.webdav_pull_on_summon = !c.local.webdav_pull_on_summon;
                 });
                 rt_summon.notify_sync_config_changed();
@@ -722,7 +722,8 @@ impl SettingsView {
                 .into_owned();
                 let rt = Rc::clone(&rt_cadence);
                 let handler: SegmentClickHandler = Rc::new(cx.listener(move |_, _, _, cx| {
-                    rt.update_config(|c| c.local.webdav_sync_cadence = preset);
+                    rt.config()
+                        .update_config(|c| c.local.webdav_sync_cadence = preset);
                     rt.notify_sync_config_changed();
                     cx.notify();
                 }));
@@ -804,7 +805,7 @@ impl SettingsView {
                     })
                     .on_click(cx.listener(move |_, _, _, cx| {
                         if !was_blind_drag_consumed() {
-                            rt_toggle.update_config(|c| {
+                            rt_toggle.config().update_config(|c| {
                                 c.local.webdav_sync_enabled = !c.local.webdav_sync_enabled;
                             });
                             rt_toggle.notify_sync_config_changed();

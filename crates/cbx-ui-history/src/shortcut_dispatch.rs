@@ -248,7 +248,11 @@ impl HistoryPanel {
                     match self.rows.get(idx).cloned() {
                         Some(RowEntry::Clip(summary)) => {
                             let id = summary.id;
-                            match self.runtime.execute_paste_with_mode(id, false, true) {
+                            match self
+                                .runtime
+                                .paste()
+                                .execute_paste_with_mode(id, false, true)
+                            {
                                 Ok(()) => self.record_copied_feedback("clip".to_owned(), cx),
                                 Err(err) => {
                                     tracing::warn!(error = %err, "shortcut copy-only failed");
@@ -287,7 +291,11 @@ impl HistoryPanel {
                     match self.rows.get(idx).cloned() {
                         Some(RowEntry::Clip(summary)) => {
                             let id = summary.id;
-                            match self.runtime.execute_paste_with_mode(id, false, true) {
+                            match self
+                                .runtime
+                                .paste()
+                                .execute_paste_with_mode(id, false, true)
+                            {
                                 Ok(()) => {
                                     self.record_copied_feedback("clip".to_owned(), cx);
                                     (self.on_request)(PanelRequest::AfterPaste);
@@ -329,7 +337,7 @@ impl HistoryPanel {
                     let payload = ClipboardPayload::Text {
                         plain: summary.ocr_text.trim().to_owned(),
                     };
-                    match self.runtime.write_clipboard_with_copy_cue(&payload) {
+                    match self.runtime.paste().write_clipboard_with_copy_cue(&payload) {
                         Ok(()) => self.record_copied_feedback("ocr".to_owned(), cx),
                         Err(err) => {
                             tracing::warn!(error = %err, "shortcut copy OCR text failed");
@@ -351,6 +359,7 @@ impl HistoryPanel {
                     && let Some(RowEntry::Vault(entry)) = self.rows.get(idx)
                 {
                     self.runtime
+                        .paste()
                         .execute_vault_autofill(entry.id, AutofillAction::UsernameOnly);
                     (self.on_request)(PanelRequest::AfterPaste);
                 }

@@ -219,7 +219,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        let cfg = runtime.snapshot_config();
+        let cfg = runtime.config().snapshot_config();
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         sync_component_theme(&palette, Some(window), cx);
 
@@ -241,7 +241,7 @@ impl SettingsView {
         let sub = subscribe_enter_submit(&blacklist_input, window, cx, |this, state, win, cx| {
             let trimmed = state.read(cx).value().trim().to_owned();
             if !trimmed.is_empty() {
-                this.runtime.update_config(|cfg| {
+                this.runtime.config().update_config(|cfg| {
                     push_unique_blacklist_app(&mut cfg.portable.app_blacklist, trimmed);
                 });
                 state.update(cx, |s, cx| s.set_value("", win, cx));
@@ -279,8 +279,16 @@ impl SettingsView {
                 ) && !state.read(cx).is_composing()
                 {
                     let val = state.read(cx).value().trim().to_owned();
-                    if this.runtime.snapshot_config().local.external_editor_command != val {
+                    if this
+                        .runtime
+                        .config()
+                        .snapshot_config()
+                        .local
+                        .external_editor_command
+                        != val
+                    {
                         this.runtime
+                            .config()
                             .update_config(|c| c.local.external_editor_command = val);
                         cx.notify();
                     }
@@ -555,8 +563,16 @@ impl SettingsView {
             .value()
             .trim()
             .to_owned();
-        if self.runtime.snapshot_config().local.external_editor_command != val {
+        if self
+            .runtime
+            .config()
+            .snapshot_config()
+            .local
+            .external_editor_command
+            != val
+        {
             self.runtime
+                .config()
                 .update_config(|c| c.local.external_editor_command = val);
         }
     }
@@ -1049,7 +1065,9 @@ impl SettingsView {
                         s,
                         palette,
                         cx.listener(move |this, _, win, cx| {
-                            rt_zh.update_config(|c| c.portable.locale = Locale::ZhCn);
+                            rt_zh
+                                .config()
+                                .update_config(|c| c.portable.locale = Locale::ZhCn);
                             this.refresh_locale_placeholders(win, cx);
                         }),
                     ))
@@ -1060,7 +1078,9 @@ impl SettingsView {
                         s,
                         palette,
                         cx.listener(move |this, _, win, cx| {
-                            rt_en.update_config(|c| c.portable.locale = Locale::EnUs);
+                            rt_en
+                                .config()
+                                .update_config(|c| c.portable.locale = Locale::EnUs);
                             this.refresh_locale_placeholders(win, cx);
                         }),
                     )),

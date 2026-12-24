@@ -53,7 +53,7 @@ impl SettingsView {
             .clone();
         match validate_and_push_ignore_regex(&mut candidate_list, &raw) {
             Ok(added) => {
-                self.runtime.update_config(|cfg| {
+                self.runtime.config().update_config(|cfg| {
                     let _ = validate_and_push_ignore_regex(
                         &mut cfg.portable.ignore_regex_rules,
                         &added,
@@ -80,7 +80,7 @@ impl SettingsView {
         let raw = self.privacy.ignore_title_input.read(cx).value().to_string();
         let trimmed = raw.trim().to_owned();
         if !trimmed.is_empty() {
-            self.runtime.update_config(|cfg| {
+            self.runtime.config().update_config(|cfg| {
                 push_unique_ignored_window_title(&mut cfg.portable.ignored_window_titles, trimmed);
             });
             self.privacy
@@ -101,7 +101,7 @@ impl SettingsView {
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                     let name = stem.trim().to_owned();
                     if !name.is_empty() {
-                        view.runtime.update_config(|cfg| {
+                        view.runtime.config().update_config(|cfg| {
                             push_unique_blacklist_app(&mut cfg.portable.app_blacklist, name);
                         });
                         view.privacy.blacklist_adding = false;
@@ -144,6 +144,7 @@ impl SettingsView {
                         return;
                     }
                     let next_enabled = !rt_capture
+                        .config()
                         .snapshot_config()
                         .portable
                         .hide_from_screen_capture;
@@ -164,7 +165,7 @@ impl SettingsView {
                         );
                         return;
                     }
-                    rt_capture.update_config(|c| {
+                    rt_capture.config().update_config(|c| {
                         c.portable.hide_from_screen_capture = next_enabled;
                     });
                     cx.notify();
@@ -226,7 +227,7 @@ impl SettingsView {
                 s,
                 palette,
                 cx.listener(move |_, _, _, cx| {
-                    rt_mask.update_config(|c| {
+                    rt_mask.config().update_config(|c| {
                         c.portable.mask_sensitive_preview = !c.portable.mask_sensitive_preview;
                     });
                     rt_mask.notify_ui(UiEvent::HistoryUpdated);
@@ -371,7 +372,7 @@ impl SettingsView {
                                 SettingsTypography::BADGE_PX,
                                 s,
                                 cx.listener(move |_, _, _, cx| {
-                                    rt_rm.update_config(|c| {
+                                    rt_rm.config().update_config(|c| {
                                         c.portable
                                             .ignore_regex_rules
                                             .retain(|item| item != &pat_cmp);
@@ -459,7 +460,7 @@ impl SettingsView {
                                 SettingsTypography::BADGE_PX,
                                 s,
                                 cx.listener(move |_, _, _, cx| {
-                                    rt_rm.update_config(|c| {
+                                    rt_rm.config().update_config(|c| {
                                         c.portable
                                             .ignored_window_titles
                                             .retain(|item| item != &kw_cmp);
@@ -497,7 +498,7 @@ impl SettingsView {
                 Some(bold),
                 s,
                 cx.listener(move |_, _, _, cx| {
-                    rt_preset.update_config(|c| {
+                    rt_preset.config().update_config(|c| {
                         for app in AppConfig::preset_password_manager_blacklist() {
                             push_unique_blacklist_app(&mut c.portable.app_blacklist, app);
                         }
@@ -559,7 +560,7 @@ impl SettingsView {
                                     SettingsTypography::BADGE_PX,
                                     s,
                                     cx.listener(move |_, _, _, cx| {
-                                        rt_rm.update_config(|c| {
+                                        rt_rm.config().update_config(|c| {
                                             c.portable
                                                 .app_blacklist
                                                 .retain(|item| item != &app_cmp);
@@ -629,7 +630,7 @@ impl SettingsView {
                                     .trim()
                                     .to_owned();
                                 if !raw.is_empty() {
-                                    rt_submit.update_config(|c| {
+                                    rt_submit.config().update_config(|c| {
                                         push_unique_blacklist_app(
                                             &mut c.portable.app_blacklist,
                                             raw,
@@ -674,7 +675,7 @@ impl SettingsView {
                                                 return;
                                             }
                                             let name = app.clone();
-                                            rt_add.update_config(|c| {
+                                            rt_add.config().update_config(|c| {
                                                 push_unique_blacklist_app(
                                                     &mut c.portable.app_blacklist,
                                                     name,

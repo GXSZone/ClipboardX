@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::ForegroundWindowToken;
+
 /// First valid 1-based slot index for global quick-paste shortcuts.
 pub const QUICK_PASTE_SLOT_MIN: u8 = 1;
 
@@ -137,6 +139,12 @@ impl QuickPasteHotkeyPrefix {
     }
 }
 
+/// Optional target window/app context supplied when the GUI panel was open and just dismissed.
+#[derive(Debug, Clone, Default)]
+pub struct QuickPasteTargetOverride {
+    pub window: Option<ForegroundWindowToken>,
+    pub app_name: Option<String>,
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -79,7 +79,7 @@ impl SettingsView {
         if pattern.is_empty() {
             return;
         }
-        self.runtime.mutate_app_paste_rules(|rules| {
+        self.runtime.config().mutate_app_paste_rules(|rules| {
             if !rules
                 .iter()
                 .any(|r| r.app_pattern.trim().eq_ignore_ascii_case(&pattern))
@@ -198,7 +198,7 @@ impl SettingsView {
                         .on_click(cx.listener(move |_, _, _, cx| {
                             if !was_blind_drag_consumed() {
                                 let name = target_app.clone();
-                                rt_pick.mutate_app_paste_rules(|rules| {
+                                rt_pick.config().mutate_app_paste_rules(|rules| {
                                     if !rules
                                         .iter()
                                         .any(|r| r.app_pattern.trim().eq_ignore_ascii_case(&name))
@@ -311,7 +311,7 @@ impl SettingsView {
                     })
                     .on_click(cx.listener(move |_, _, _, cx| {
                         if !was_blind_drag_consumed() {
-                            rt_toggle.mutate_app_paste_rules(|rules| {
+                            rt_toggle.config().mutate_app_paste_rules(|rules| {
                                 if let Some(r) = rules.get_mut(idx) {
                                     r.enabled = !r.enabled;
                                 }
@@ -359,7 +359,7 @@ impl SettingsView {
                         false,
                         s,
                         cx.listener(move |_, _, _, cx| {
-                            rt_fmt.mutate_app_paste_rules(|rules| {
+                            rt_fmt.config().mutate_app_paste_rules(|rules| {
                                 if let Some(r) = rules.get_mut(idx) {
                                     r.format_mode = next_format_mode(r.format_mode);
                                 }
@@ -377,7 +377,7 @@ impl SettingsView {
                         false,
                         s,
                         cx.listener(move |_, _, _, cx| {
-                            rt_key.mutate_app_paste_rules(|rules| {
+                            rt_key.config().mutate_app_paste_rules(|rules| {
                                 if let Some(r) = rules.get_mut(idx) {
                                     r.shortcut_mode = next_shortcut_mode(r.shortcut_mode);
                                 }
@@ -396,7 +396,7 @@ impl SettingsView {
                         true,
                         s,
                         cx.listener(move |_, _, _, cx| {
-                            rt_delay.mutate_app_paste_rules(|rules| {
+                            rt_delay.config().mutate_app_paste_rules(|rules| {
                                 if let Some(r) = rules.get_mut(idx) {
                                     r.extra_delay_ms = next_delay_preset(r.extra_delay_ms);
                                 }
@@ -414,7 +414,7 @@ impl SettingsView {
                         false,
                         s,
                         cx.listener(move |_, _, _, cx| {
-                            rt_del.mutate_app_paste_rules(|rules| {
+                            rt_del.config().mutate_app_paste_rules(|rules| {
                                 if idx < rules.len() {
                                     let _ = rules.remove(idx);
                                 }

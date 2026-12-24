@@ -367,7 +367,7 @@ impl ExternalContextPopupView {
             self.sub_offset_y_log = 0.0;
         }
 
-        let ui_scale = self.runtime.snapshot_config().ui_scale_factor();
+        let ui_scale = self.runtime.config().snapshot_config().ui_scale_factor();
         let (main_w_log, main_h_log) = external_context_menu_visual_size(&self.menu, ui_scale);
         let (sub_w_log, sub_h_log) = compute_text_clean_card_size(ui_scale);
         let gap_log = spx(ui_scale, CASCADING_SUBMENU_GAP);
@@ -553,7 +553,7 @@ impl ExternalContextPopupView {
 
 impl Render for ExternalContextPopupView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let cfg = self.runtime.snapshot_config();
+        let cfg = self.runtime.config().snapshot_config();
         let ui_scale = cfg.ui_scale_factor();
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         let (main_w, main_h) = external_context_menu_visual_size(&self.menu, ui_scale);
@@ -825,7 +825,7 @@ impl ShellController {
         let activate_popup = !keep_no_activate;
         self.context_popup_opening = true;
         self.context_popup_non_activating = keep_no_activate;
-        let cfg = self.runtime.snapshot_config();
+        let cfg = self.runtime.config().snapshot_config();
         let ui_scale = cfg.ui_scale_factor();
         let (vis_w_log, vis_h_log) = external_context_menu_visual_size(&built_menu, ui_scale);
         let (sub_w_log, sub_h_log) = compute_text_clean_card_size(ui_scale);

@@ -280,7 +280,7 @@ impl ShellController {
             .window_focus
             .is_own_process_foreground()
         {
-            self.runtime.restore_foreground_now();
+            self.runtime.paste().restore_foreground_now();
         }
         let mut full_images = self.runtime.drain_full_image_cache();
         full_images.extend(self.runtime.take_evicted_gpu_images());
@@ -377,7 +377,7 @@ impl ShellController {
                     self.close_hover_preview(cx);
                     // Restore foreground focus to the target external window BEFORE hiding the
                     // resident panel while ClipboardX still owns foreground focus rights.
-                    self.runtime.restore_foreground_now();
+                    self.runtime.paste().restore_foreground_now();
                     self.dismiss_panel_explicitly(520, cx);
                 }
                 ShellAction::Panel(PanelRequest::AfterPaste) => self.handle_after_paste(cx),
@@ -490,7 +490,7 @@ impl ShellController {
         self.drain_pending_actions(cx);
 
         let now = Instant::now();
-        let cfg = self.runtime.snapshot_config();
+        let cfg = self.runtime.config().snapshot_config();
         if !self.runtime.is_ephemeral_ui_worker() {
             self.sync_tray_visibility_and_retry(cfg.portable.show_tray_icon, now, cx);
             let _ = self.runtime.poll_background_supervisors();
@@ -543,7 +543,7 @@ impl ShellController {
             self.poll_hover_preview_lifecycle(now, cx);
             self.poll_focus_and_docking(cx);
         } else {
-            self.runtime.remember_foreground_window();
+            self.runtime.capture().remember_foreground_window();
         }
     }
 
@@ -602,7 +602,7 @@ impl ShellController {
                     }
                 }
                 HotkeyEventKind::TogglePausePressed => {
-                    let _ = self.runtime.toggle_pause();
+                    let _ = self.runtime.capture().toggle_pause();
                     self.runtime.notify_ui(UiEvent::HistoryUpdated);
                 }
                 HotkeyEventKind::AdvancePasteQueuePressed => {
@@ -685,7 +685,7 @@ impl ShellController {
             let update_changed = outcome.update_changed;
             let toast_changed = outcome.toast_changed;
             if config_changed {
-                let latest_cfg = self.runtime.snapshot_config();
+                let latest_cfg = self.runtime.config().snapshot_config();
                 let mut is_favorite = false;
                 let mut on_settings = false;
                 if !self.main_window_hidden

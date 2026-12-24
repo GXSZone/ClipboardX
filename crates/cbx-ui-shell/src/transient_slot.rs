@@ -173,8 +173,13 @@ impl ShellController {
     }
 
     pub(super) fn trigger_advance_paste_queue(&mut self, cx: &mut App) {
-        if !self.runtime.paste_queue_snapshot().has_pending_items() {
-            let _ = self.runtime.advance_sequential_paste_queue();
+        if !self
+            .runtime
+            .paste()
+            .paste_queue_snapshot()
+            .has_pending_items()
+        {
+            let _ = self.runtime.paste().advance_sequential_paste_queue();
             if !self.is_full_panel_visible(cx) {
                 self.show_panel(cx);
             }
@@ -182,7 +187,7 @@ impl ShellController {
         }
         if self.is_full_panel_visible(cx) {
             self.close_hover_preview(cx);
-            self.runtime.restore_foreground_now();
+            self.runtime.paste().restore_foreground_now();
             let is_favorite = !self.main_window_hidden
                 && self
                     .active_window
@@ -194,7 +199,7 @@ impl ShellController {
                 self.enter_pinned_bystander();
             }
         }
-        let _ = self.runtime.advance_sequential_paste_queue();
+        let _ = self.runtime.paste().advance_sequential_paste_queue();
     }
 
     /// Permanently tears down the resident main window on application exit.

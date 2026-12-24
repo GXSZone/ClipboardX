@@ -341,7 +341,7 @@ impl HistoryPanel {
                 .await;
             let _ = this.update(cx, |panel, cx| match result {
                 Ok(removed) => {
-                    panel.runtime.reconcile_paste_queue();
+                    panel.runtime.paste().reconcile_paste_queue();
                     panel.item_cache.clear();
                     panel.refresh_items_with_scroll(cx, true);
                     panel.show_toast(
@@ -498,7 +498,7 @@ impl HistoryPanel {
         self.refresh_items(cx);
 
         if paste_after {
-            match self.runtime.execute_paste(saved_id, false, false) {
+            match self.runtime.paste().execute_paste(saved_id, false, false) {
                 Ok(()) => (self.on_request)(PanelRequest::AfterPaste),
                 Err(err) => {
                     tracing::warn!(error = %err, "paste after content edit failed");
@@ -802,7 +802,7 @@ impl HistoryPanel {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let ui_scale = self.runtime.snapshot_config().ui_scale_factor();
+        let ui_scale = self.runtime.config().snapshot_config().ui_scale_factor();
         let current_val = self.content_input.read(cx).value();
         let line_count = current_val.lines().count().max(1);
         let char_count = current_val.chars().count();

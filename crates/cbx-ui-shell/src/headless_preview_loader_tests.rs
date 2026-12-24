@@ -50,7 +50,7 @@ fn headless_refresh_rows_preserves_image_zoom_pan_and_reloads_metadata_updates(
         return;
     };
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.portable.smooth_collapse_animation = false;
         c.portable.hide_favorites_in_all = false;
     });
@@ -311,7 +311,7 @@ fn headless_url_preview_wraps_long_unbroken_links_without_overflow_or_clipping_a
         return;
     };
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.portable.smooth_collapse_animation = false;
         c.window.is_compact_mode = false;
         c.portable.hide_favorites_in_all = false;
@@ -633,7 +633,7 @@ fn counterexample_panel_summon_resets_scroll_selection_and_fetch_limit_to_top(
         return;
     };
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.portable.smooth_collapse_animation = false;
         c.portable.hide_favorites_in_all = false;
         c.window.is_compact_mode = false;
@@ -795,7 +795,7 @@ fn counterexample_slim_and_dual_fit_use_thumb_cache_and_load_full_only_on_inspec
         return;
     };
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.portable.smooth_collapse_animation = false;
         c.window.is_compact_mode = true;
         c.portable.hide_favorites_in_all = false;
@@ -944,7 +944,7 @@ fn counterexample_issue65_hover_preview_persists_independent_image_and_text_zoom
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
     };
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.portable.smooth_collapse_animation = false;
         c.window.is_compact_mode = true;
     });
@@ -1057,8 +1057,22 @@ fn counterexample_issue65_hover_preview_persists_independent_image_and_text_zoom
     });
     vcx.run_until_parked();
     assert_eq!(vcx.read(|cx| popup.read(cx).current_zoom_steps()), 3);
-    assert_eq!(runtime.snapshot_config().window.hover_image_zoom_steps, 3);
-    assert_eq!(runtime.snapshot_config().window.hover_text_zoom_steps, 0);
+    assert_eq!(
+        runtime
+            .config()
+            .snapshot_config()
+            .window
+            .hover_image_zoom_steps,
+        3
+    );
+    assert_eq!(
+        runtime
+            .config()
+            .snapshot_config()
+            .window
+            .hover_text_zoom_steps,
+        0
+    );
 
     // 3. Switching to a text card keeps text zoom at 0 (no cross-contamination from image zoom).
     vcx.update(|window, cx| {
@@ -1102,8 +1116,22 @@ fn counterexample_issue65_hover_preview_persists_independent_image_and_text_zoom
         let _ = window.draw(cx);
     });
     vcx.run_until_parked();
-    assert_eq!(runtime.snapshot_config().window.hover_image_zoom_steps, 0);
-    assert_eq!(runtime.snapshot_config().window.hover_text_zoom_steps, 1);
+    assert_eq!(
+        runtime
+            .config()
+            .snapshot_config()
+            .window
+            .hover_image_zoom_steps,
+        0
+    );
+    assert_eq!(
+        runtime
+            .config()
+            .snapshot_config()
+            .window
+            .hover_text_zoom_steps,
+        1
+    );
 
     runtime.shutdown_gracefully();
     runtime.history().shutdown();
@@ -1123,7 +1151,7 @@ fn counterexample_transient_full_blob_failure_does_not_poison_full_image_cache(
         return;
     };
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.portable.smooth_collapse_animation = false;
     });
 
@@ -1252,7 +1280,7 @@ fn counterexample_batch_tag_failure_preserves_tag_input_until_commit_succeeds(
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
     };
-    runtime.update_config(|c| {
+    runtime.config().update_config(|c| {
         c.portable.smooth_collapse_animation = false;
     });
 
@@ -1371,7 +1399,9 @@ fn single_local_image_file_clip_previews_on_image_canvas_and_reloads_after_relea
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
     };
-    runtime.update_config(|c| c.portable.smooth_collapse_animation = false);
+    runtime
+        .config()
+        .update_config(|c| c.portable.smooth_collapse_animation = false);
 
     let shot = dir.path().join("CleanShot 2026-12-11 at 21.20.41@2x.png");
     let written = std::fs::write(

@@ -142,6 +142,7 @@ impl AppWorkspaceView {
 
         let collapse_delay = Duration::from_millis(
             self.runtime
+                .config()
                 .snapshot_config()
                 .portable
                 .capsule_collapse_delay_ms,
@@ -223,7 +224,7 @@ impl AppWorkspaceView {
         {
             let runtime = std::rc::Rc::clone(&self.runtime);
             cx.spawn(async move |_, _| {
-                runtime.restore_foreground_now();
+                runtime.paste().restore_foreground_now();
             })
             .detach();
         }
@@ -798,7 +799,7 @@ impl AppWorkspaceView {
         let win_handle = window.window_handle();
         let main_native_handle = cbx_ui_core::platform_bridge::extract_native_window_handle(window);
 
-        let cfg = self.runtime.snapshot_config();
+        let cfg = self.runtime.config().snapshot_config();
         let platform = Arc::clone(&self.runtime.platform);
         let opening_settings = self.page == ActivePage::Settings;
         let use_passive_key_hook =

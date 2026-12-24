@@ -155,7 +155,7 @@ impl ShellController {
             .window_focus
             .is_own_process_foreground()
         {
-            self.runtime.restore_foreground_now();
+            self.runtime.paste().restore_foreground_now();
         }
         self.runtime.platform.input.disarm_passive_overlay_capture();
         self.panel_focus_mode = PanelFocusMode::PassiveOverlay;
@@ -175,7 +175,7 @@ impl ShellController {
             self.pending_open_standby = true;
             return;
         }
-        let cfg = self.runtime.snapshot_config();
+        let cfg = self.runtime.config().snapshot_config();
         match effective_blur_behavior(&cfg) {
             WindowBlurBehavior::DockRightCapsule => {
                 self.main_window_hidden = false;
@@ -225,7 +225,7 @@ impl ShellController {
             });
         }
         cbx_runtime::perf_trace::mark("dismiss_panel");
-        if effective_blur_behavior(&self.runtime.snapshot_config())
+        if effective_blur_behavior(&self.runtime.config().snapshot_config())
             == WindowBlurBehavior::DockRightCapsule
         {
             self.last_window_focused = false;
@@ -314,7 +314,7 @@ impl ShellController {
             release_gpu_image(image, None, cx);
         }
 
-        let blur_behavior = effective_blur_behavior(&self.runtime.snapshot_config());
+        let blur_behavior = effective_blur_behavior(&self.runtime.config().snapshot_config());
         let (on_settings, blur_exempt) = self
             .active_window
             .as_ref()
@@ -426,7 +426,7 @@ impl ShellController {
         self.close_hover_preview(cx);
         // Stage 1: Restore OS foreground focus to the last captured external target on the UI
         // thread BEFORE hiding the resident panel so ClipboardX still holds Win32 foreground rights.
-        self.runtime.restore_foreground_now();
+        self.runtime.paste().restore_foreground_now();
         let is_favorite = !self.main_window_hidden
             && self
                 .active_window
@@ -438,7 +438,7 @@ impl ShellController {
             self.enter_pinned_bystander();
         }
         // Stage 2: Launch background foreground verification and synthetic paste injection if queued.
-        self.runtime.dispatch_pending_auto_paste();
+        self.runtime.paste().dispatch_pending_auto_paste();
     }
 
     /// Transitions an explicitly pinned visible panel into [`PanelFocusMode::PinnedBystander`]:
@@ -632,16 +632,18 @@ impl ShellController {
     /// the previously focused external target before pasting.
     pub(super) fn trigger_quick_paste_slot(&mut self, slot: u8, cx: &mut App) {
         let target_override = if !self.main_window_hidden && self.is_full_panel_visible(cx) {
-            let ov = cbx_runtime::host::quick_paste::QuickPasteTargetOverride {
-                window: self.runtime.current_foreground_target(),
-                app_name: self.runtime.last_foreground_app_name(),
+            let ov = cbx_domain::QuickPasteTargetOverride {
+                window: self.runtime.capture().current_foreground_target(),
+                app_name: self.runtime.capture().last_foreground_app_name(),
             };
             self.dismiss_panel_explicitly(0, cx);
             Some(ov)
         } else {
             None
         };
-        self.runtime.execute_quick_paste_slot(slot, target_override);
+        self.runtime
+            .paste()
+            .execute_quick_paste_slot(slot, target_override);
     }
 
     pub(super) fn poll_mouse_hold_trigger(
@@ -768,7 +770,7 @@ impl ShellController {
             .is_own_process_foreground();
 
         if !os_fg {
-            self.runtime.remember_foreground_window();
+            self.runtime.capture().remember_foreground_window();
         }
         if self.main_window_hidden {
             return;
@@ -779,7 +781,7 @@ impl ShellController {
         };
 
         let now = Instant::now();
-        let cfg = self.runtime.snapshot_config();
+        let cfg = self.runtime.config().snapshot_config();
 
         let (
             ws_stage,
