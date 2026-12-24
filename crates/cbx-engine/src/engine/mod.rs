@@ -74,7 +74,6 @@ pub struct CoreEngine {
     pub(super) vault: VaultService,
     pub(super) hot_index: HotIndex,
     pub(super) hot_soft_cap: usize,
-    pub(super) daemon_headless: bool,
     pub(super) ui_visible: bool,
     pub(super) snapshot_dirty: bool,
     pub(super) vault_rows_cache: Arc<[VaultRowMeta]>,
@@ -131,7 +130,6 @@ impl CoreEngine {
             vault,
             hot_index,
             hot_soft_cap,
-            daemon_headless: false,
             ui_visible: true,
             snapshot_dirty: false,
             vault_rows_cache: Arc::from([]),
@@ -151,53 +149,12 @@ impl CoreEngine {
         Ok(engine)
     }
 
-    /// Bootstraps a minimal headless [`CoreEngine`] for a thin background daemon with zero
-    /// resident [`HotIndex`] preloading and zero snapshot materialization overhead.
-    pub fn daemon_headless(
-        store: HistoryStore,
-        vault: VaultService,
-        config: AppConfig,
-        wakeup: Option<EngineWakeup>,
-    ) -> Result<Self, ClipboardXError> {
-        vault.set_lock_config(
-            config.local.vault_unlock_policy,
-            config.local.vault_timeout_minutes,
-        );
-        let last_observed_data_version = store.data_version().unwrap_or(0);
-        let snapshot_cell = Arc::new(ArcSwap::from_pointee(RenderSnapshot::empty()));
-        store.shrink_memory();
-        Ok(Self {
-            store,
-            vault,
-            hot_index: HotIndex::new(0),
-            hot_soft_cap: 0,
-            daemon_headless: true,
-            ui_visible: false,
-            snapshot_dirty: false,
-            vault_rows_cache: Arc::from([]),
-            vault_cache_query: None,
-            last_observed_data_version,
-            borrow_tracker: TransientBorrowTracker::new(),
-            view_filter: ViewFilterState::default(),
-            config,
-            groups_cache: Arc::from([]),
-            tags_cache: Arc::from([]),
-            pending_eviction_cache: PendingEvictionStats::default(),
-            snapshot_cell,
-            revision: 0,
-            wakeup,
-        })
-    }
-
     /// Controls whether the main UI panel is currently visible.
     ///
     /// While `visible == false`, background clipboard captures update [`HotIndex`] and mark the
     /// snapshot dirty in `O(1)`; transitioning back to `visible == true` immediately materializes
     /// the latest snapshot once.
     pub fn set_ui_visible(&mut self, visible: bool) -> Result<(), ClipboardXError> {
-        if self.daemon_headless {
-            return Ok(());
-        }
         let changed = self.ui_visible != visible;
         self.ui_visible = visible;
         if visible && self.snapshot_dirty {
@@ -206,15 +163,6 @@ impl CoreEngine {
             return Ok(());
         }
         Ok(())
-    }
-
-    /// Expands the resident [`HotIndex`] capacity asynchronously after first-screen hydration.
-    pub fn expand_hot_index(&mut self, new_soft_cap: usize) -> Result<(), ClipboardXError> {
-        if self.daemon_headless || new_soft_cap <= self.hot_soft_cap {
-            return Ok(());
-        }
-        self.hot_soft_cap = new_soft_cap;
-        self.apply_effects(MutationEffects::HOT_RELOAD | MutationEffects::SNAPSHOT)
     }
 
     /// Returns a lock-free [`SnapshotReadHandle`] for UI consumers.
@@ -445,17 +393,6 @@ impl CoreEngine {
         self.apply_effects(MutationEffects::ALL_STORAGE)
     }
 
-    /// Reloads hot state from SQLite only when another connection has committed changes since
-    /// the last observed `PRAGMA data_version`.
-    pub fn reload_if_externally_modified(&mut self) -> Result<bool, ClipboardXError> {
-        let current = self.store.data_version()?;
-        if current == self.last_observed_data_version {
-            return Ok(false);
-        }
-        self.reload_from_storage()?;
-        Ok(true)
-    }
-
     pub fn has_active_otp_items(&self) -> Result<bool, ClipboardXError> {
         Ok(self.store.retention().has_active_otp_items()?)
     }
@@ -648,7 +585,7 @@ impl CoreEngine {
         Ok(())
     }
 
-    pub(super) fn notify_daemon_mutation(&mut self) {
+    pub(super) fn bump_revision_and_wake(&mut self) {
         self.revision = self.revision.saturating_add(1);
         if let Some(cb) = &self.wakeup {
             cb(self.revision);
@@ -658,7 +595,7 @@ impl CoreEngine {
     fn publish_background_snapshot(&mut self) -> Result<(), ClipboardXError> {
         if !self.ui_visible {
             self.snapshot_dirty = true;
-            self.notify_daemon_mutation();
+            self.bump_revision_and_wake();
             return Ok(());
         }
         self.publish_snapshot()

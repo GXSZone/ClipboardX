@@ -46,12 +46,6 @@ impl CoreEngine {
             let _ = self.hot_index.remove(transient_id);
         }
 
-        if self.daemon_headless {
-            self.store.shrink_memory();
-            self.notify_daemon_mutation();
-            return Ok(Some(id));
-        }
-
         self.upsert_hot_item_from_storage(id)?;
         self.apply_effects(
             MutationEffects::TOTAL_COUNT
@@ -198,11 +192,6 @@ impl CoreEngine {
         ocr_text: &str,
     ) -> Result<(), ClipboardXError> {
         self.store.clips().update_ocr_text(id, ocr_text)?;
-        if self.daemon_headless {
-            self.store.shrink_memory();
-            self.notify_daemon_mutation();
-            return Ok(());
-        }
         let _ = self.hot_index.update_ocr_text(id, ocr_text);
         self.apply_effects(MutationEffects::BACKGROUND_SNAPSHOT)
     }
@@ -496,16 +485,11 @@ impl CoreEngine {
             current_unix_ms(),
         )?;
         if deleted > 0 {
-            if self.daemon_headless {
-                self.store.shrink_memory();
-                self.notify_daemon_mutation();
-            } else {
-                self.apply_effects(
-                    MutationEffects::HOT_RELOAD
-                        | MutationEffects::TAGS_AND_EVICTION
-                        | MutationEffects::BACKGROUND_SNAPSHOT,
-                )?;
-            }
+            self.apply_effects(
+                MutationEffects::HOT_RELOAD
+                    | MutationEffects::TAGS_AND_EVICTION
+                    | MutationEffects::BACKGROUND_SNAPSHOT,
+            )?;
         }
         Ok(deleted)
     }
@@ -516,22 +500,17 @@ impl CoreEngine {
             .retention()
             .prune_retention_returning_ids(&self.config.portable.retention, current_unix_ms())?;
         if outcome.affected_count > 0 {
-            if self.daemon_headless {
-                self.store.shrink_memory();
-                self.notify_daemon_mutation();
-            } else {
-                let mut effects =
-                    MutationEffects::TAGS_AND_EVICTION | MutationEffects::BACKGROUND_SNAPSHOT;
-                if self.hot_index.is_complete_mirror() {
-                    for id in outcome.removed_active_ids {
-                        let _ = self.hot_index.remove(id);
-                    }
-                    effects = effects | MutationEffects::TOTAL_COUNT;
-                } else {
-                    effects = effects | MutationEffects::HOT_RELOAD;
+            let mut effects =
+                MutationEffects::TAGS_AND_EVICTION | MutationEffects::BACKGROUND_SNAPSHOT;
+            if self.hot_index.is_complete_mirror() {
+                for id in outcome.removed_active_ids {
+                    let _ = self.hot_index.remove(id);
                 }
-                self.apply_effects(effects)?;
+                effects = effects | MutationEffects::TOTAL_COUNT;
+            } else {
+                effects = effects | MutationEffects::HOT_RELOAD;
             }
+            self.apply_effects(effects)?;
         }
         Ok(outcome.affected_count)
     }

@@ -1,52 +1,10 @@
 //! Encrypted account vault lifecycle and credential CRUD operations on [`CoreEngine`].
 
-use std::sync::Arc;
-
 use cbx_domain::{ClipboardXError, StorageError, VaultEntryDraft, VaultEntryId, VaultSecretDetail};
-use zeroize::Zeroizing;
-
-use crate::vault_service::VaultSyncHooks;
 
 use super::{CoreEngine, MutationEffects};
 
 impl CoreEngine {
-    /// Exports a zeroizing copy of the unlocked vault DEK without renewing idle expiration.
-    pub fn export_vault_dek(&self) -> Option<Zeroizing<[u8; 32]>> {
-        self.vault.export_unlocked_dek()
-    }
-
-    /// Registers lifecycle callbacks triggered on explicit user vault activity and timeout lock.
-    pub fn set_vault_session_hooks(
-        &self,
-        on_active_activity: Arc<dyn Fn() + Send + Sync>,
-        on_timeout_expired: Arc<dyn Fn() + Send + Sync>,
-    ) {
-        self.vault
-            .set_session_lifecycle_hooks(on_active_activity, on_timeout_expired);
-    }
-
-    /// Registers callbacks invoked after local unlock/passphrase-init and explicit lock/reset.
-    pub fn set_vault_sync_hooks(&self, hooks: Option<VaultSyncHooks>) {
-        self.vault.set_session_sync_hooks(hooks);
-    }
-
-    /// Restores an unlocked vault session from a zeroizing DEK handed over by the thin daemon,
-    /// preserving the remaining idle TTL without extending timeout expiration.
-    pub fn restore_vault_dek(
-        &mut self,
-        dek: Zeroizing<[u8; 32]>,
-        remaining_ttl_ms: Option<u64>,
-    ) -> Result<(), ClipboardXError> {
-        self.vault
-            .restore_unlocked_session_with_dek(dek, remaining_ttl_ms)?;
-        let effects = if self.daemon_headless {
-            MutationEffects::VAULT_CACHE
-        } else {
-            MutationEffects::VAULT_AND_SNAPSHOT
-        };
-        self.apply_effects(effects)
-    }
-
     /// Passively checks whether the active vault session has timed out, zeroing its DEK and
     /// publishing a locked snapshot immediately when an unlocked session transitions to locked.
     pub fn expire_vault_if_timed_out(&mut self) -> Result<bool, ClipboardXError> {
@@ -87,12 +45,6 @@ impl CoreEngine {
 
     pub fn lock_vault(&mut self) -> Result<(), ClipboardXError> {
         self.vault.lock();
-        self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)
-    }
-
-    /// Locks only this process's vault session without emitting a lock sync hook.
-    pub fn lock_vault_local_only(&mut self) -> Result<(), ClipboardXError> {
-        self.vault.lock_local_only();
         self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)
     }
 

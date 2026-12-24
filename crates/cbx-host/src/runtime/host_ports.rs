@@ -221,9 +221,6 @@ impl HistoryService for EngineHistory {
     fn sync_barrier(&self) -> Result<(), ClipboardXError> {
         self.engine.sync_barrier()
     }
-    fn reload_from_storage_if_changed(&self) -> Result<bool, ClipboardXError> {
-        self.engine.reload_from_storage_if_changed()
-    }
     fn shutdown(&self) {
         self.engine.shutdown();
     }
@@ -397,9 +394,6 @@ impl HistoryService for EngineHistory {
     }
     fn lock_vault(&self) -> Result<(), ClipboardXError> {
         self.engine.lock_vault()
-    }
-    fn lock_vault_local_only(&self) -> Result<(), ClipboardXError> {
-        self.engine.lock_vault_local_only()
     }
     fn apply_vault_passphrase_change(
         &self,

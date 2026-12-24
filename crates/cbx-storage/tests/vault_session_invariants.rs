@@ -3,12 +3,10 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use cbx_domain::{SecretStore, StorageError, VaultEntryDraft, VaultEntryId, VaultUnlockPolicy};
 use cbx_storage::VaultStore;
-use proptest::prelude::*;
 use zeroize::Zeroizing;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -139,111 +137,4 @@ fn row_metas_like_escaping_and_unicode_search_preserve_semantics() -> TestResult
         Err(StorageError::NotFound(_))
     ));
     Ok(())
-}
-
-#[test]
-fn counterexample_restore_session_preserves_remaining_ttl_and_fires_lifecycle_hooks() -> TestResult
-{
-    let dir = TempDirGuard::new("restore_remaining_ttl")?;
-    let db_path = dir.path().join("vault.db");
-    let store = VaultStore::new(db_path.clone());
-    store.set_lock_config(VaultUnlockPolicy::PromptWithTimeout, 5);
-    store.init_with_passphrase(b"handoff-pass", None)?;
-    let entry_id = store.create_entry(
-        &VaultEntryDraft::basic("Bank", "alice", "s3cr3t", "", false),
-        "bank",
-        1_000,
-    )?;
-    let exported_dek = store
-        .export_unlocked_dek()
-        .ok_or_else(|| std::io::Error::other("missing active DEK"))?;
-    store.lock();
-
-    // Zero remaining TTL must be rejected immediately without resurrecting the session.
-    assert!(matches!(
-        store.restore_unlocked_session_with_dek(Zeroizing::new(*exported_dek), Some(0)),
-        Err(StorageError::VaultLocked)
-    ));
-    assert!(!store.is_unlocked());
-
-    // Restoring with 20s remaining on a 5-minute policy must preserve ~20s remaining, NOT 300s.
-    let active_hits = Arc::new(AtomicUsize::new(0));
-    let expired_hits = Arc::new(AtomicUsize::new(0));
-    let active_cb = Arc::clone(&active_hits);
-    let expired_cb = Arc::clone(&expired_hits);
-    store.set_session_lifecycle_hooks(
-        Arc::new(move || {
-            active_cb.fetch_add(1, Ordering::AcqRel);
-        }),
-        Arc::new(move || {
-            expired_cb.fetch_add(1, Ordering::AcqRel);
-        }),
-    );
-
-    store.restore_unlocked_session_with_dek(Zeroizing::new(*exported_dek), Some(20_000))?;
-    let rem = store
-        .remaining_unlock_seconds()
-        .ok_or_else(|| std::io::Error::other("expected remaining seconds"))?;
-    assert!(
-        rem <= 20,
-        "restored session must honor daemon remaining TTL <= 20s, got {rem}s"
-    );
-
-    // Passive read must NOT fire on_active_activity or extend TTL.
-    let _ = store.list_row_metas("")?;
-    let _ = store.get_secret_detail_passive(entry_id)?;
-    assert_eq!(active_hits.load(Ordering::Acquire), 0);
-    assert!(store.remaining_unlock_seconds().is_some_and(|s| s <= 20));
-
-    // Explicit user read MUST fire on_active_activity and renew back to full 300s window.
-    let detail = store.get_secret_detail(entry_id)?;
-    assert_eq!(detail.password, "s3cr3t");
-    assert_eq!(active_hits.load(Ordering::Acquire), 1);
-    assert!(store.remaining_unlock_seconds().is_some_and(|s| s >= 295));
-
-    // Tightening timeout below accumulated idle time fires on_timeout_expired once.
-    store.lock();
-    store.restore_unlocked_session_with_dek(Zeroizing::new(*exported_dek), Some(5_000))?;
-    assert!(store.set_lock_config(VaultUnlockPolicy::PromptWithTimeout, 1));
-    assert!(!store.is_unlocked());
-    assert_eq!(expired_hits.load(Ordering::Acquire), 1);
-    Ok(())
-}
-
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(24))]
-    #[test]
-    fn property_restore_with_remaining_ttl_clamps_to_policy_timeout(
-        timeout_minutes in 1u32..=15,
-        rem_secs in 1u64..=1_200,
-    ) {
-        let dir = TempDirGuard::new("prop_restore_ttl")
-            .map_err(|e| TestCaseError::fail(e.to_string()))?;
-        let store = VaultStore::new(dir.path().join("vault.db"));
-        store.set_lock_config(VaultUnlockPolicy::PromptWithTimeout, timeout_minutes);
-        store
-            .init_with_passphrase(b"prop-pass", None)
-            .map_err(|e| TestCaseError::fail(e.to_string()))?;
-        let dek = store
-            .export_unlocked_dek()
-            .ok_or_else(|| TestCaseError::fail("expected DEK"))?;
-        store.lock();
-
-        store
-            .restore_unlocked_session_with_dek(dek, Some(rem_secs * 1_000))
-            .map_err(|e| TestCaseError::fail(e.to_string()))?;
-        let cap_secs = u64::from(timeout_minutes) * 60;
-        let expected_upper = rem_secs.min(cap_secs);
-        let got = store
-            .remaining_unlock_seconds()
-            .ok_or_else(|| TestCaseError::fail("expected remaining seconds"))?;
-        prop_assert!(
-            got <= expected_upper,
-            "remaining {got}s exceeded capped TTL {expected_upper}s"
-        );
-        prop_assert!(
-            got + 2 >= expected_upper,
-            "remaining {got}s drifted below expected {expected_upper}s"
-        );
-    }
 }

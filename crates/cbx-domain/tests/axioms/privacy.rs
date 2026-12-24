@@ -181,6 +181,13 @@ fn destructive_audit_invariants_lock_archive_gates_relaunch_and_compositor_caps(
         "bootstrap_ui_worker",
         "UI_WORKER_CLI_FLAG",
         "is_ephemeral_ui_worker",
+        "export_unlocked_dek",
+        "export_vault_dek",
+        "restore_unlocked_session_with_dek",
+        "restore_vault_dek",
+        "VaultSyncHooks",
+        "set_session_lifecycle_hooks",
+        "QueryVaultDek",
     ];
     for file in &all_crate_files {
         if file.ends_with("tests/axioms/privacy.rs") {
@@ -265,4 +272,45 @@ fn destructive_audit_invariants_lock_archive_gates_relaunch_and_compositor_caps(
         relaunch_body.contains("configure_external_child_command("),
         "relaunch_if_requested must sanitize inherited AppImage/bundle loader env via configure_external_child_command"
     );
+}
+
+/// The vault DEK never leaves `cbx-storage`'s `VaultStore` session: no other crate names the raw
+/// 32-byte DEK type, and no public `VaultStore` method takes or returns it.
+#[test]
+fn vault_dek_never_leaves_the_storage_session() {
+    let root = workspace_root();
+    let mut files = Vec::new();
+    collect_rs_files(&root.join("crates"), &mut files);
+    for file in &files {
+        let rel = file
+            .strip_prefix(&root)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel.starts_with("crates/cbx-storage/") || rel.contains("/tests/") {
+            continue;
+        }
+        let code = strip_rust_comments_and_strings(&strip_production_code(
+            &fs::read_to_string(file).unwrap_or_default(),
+        ));
+        assert!(
+            !code.contains("DEK_LEN") && !code.contains("Zeroizing<[u8; 32]>"),
+            "`{rel}` must not handle a raw vault DEK; only cbx-storage's VaultStore session holds it"
+        );
+    }
+
+    let vault = strip_rust_comments_and_strings(&strip_production_code(
+        &fs::read_to_string(root.join("crates/cbx-storage/src/vault.rs")).unwrap_or_default(),
+    ));
+    let mut rest = vault.as_str();
+    while let Some(pos) = rest.find("    pub fn ") {
+        let sig_end = rest[pos..].find('{').map_or(rest.len(), |e| pos + e);
+        let signature = &rest[pos..sig_end];
+        assert!(
+            !signature.contains("DEK_LEN") && !signature.contains("[u8; 32]"),
+            "public VaultStore API must never take or return the DEK: {}",
+            signature.trim()
+        );
+        rest = &rest[sig_end..];
+    }
 }

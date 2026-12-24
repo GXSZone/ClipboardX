@@ -23,8 +23,6 @@ pub trait HistoryService: Send + Sync {
     fn set_ui_visible(&self, visible: bool);
     /// Waits until every previously queued mutation is applied.
     fn sync_barrier(&self) -> Result<(), ClipboardXError>;
-    /// Reloads from storage when another writer changed it; returns whether it reloaded.
-    fn reload_from_storage_if_changed(&self) -> Result<bool, ClipboardXError>;
     /// Stops the writer; used right before the process exits or relaunches.
     fn shutdown(&self);
 
@@ -165,8 +163,6 @@ pub trait HistoryService: Send + Sync {
     fn toggle_vault_auto_submit(&self, id: VaultEntryId) -> Result<bool, ClipboardXError>;
     /// Locks the vault everywhere.
     fn lock_vault(&self) -> Result<(), ClipboardXError>;
-    /// Locks the vault in this process only.
-    fn lock_vault_local_only(&self) -> Result<(), ClipboardXError>;
     /// Rotates, attaches or initializes the vault passphrase according to `plan`.
     fn apply_vault_passphrase_change(
         &self,

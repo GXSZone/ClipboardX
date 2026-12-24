@@ -253,7 +253,6 @@ impl AppRuntime {
     }
 
     /// Initializes, attaches a passphrase to, or unlocks the account vault using `passphrase`.
-    /// Cross-process DEK mirroring runs automatically inside [`cbx_engine::VaultService`].
     pub fn unlock_or_init_vault_with_passphrase(
         &self,
         passphrase: &[u8],

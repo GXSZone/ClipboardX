@@ -1,8 +1,8 @@
 //! Encrypted account vault service orchestrating passphrase envelopes, trusted keyring caching,
-//! structured failure classification, cross-process DEK sync hooks, password-free row projections
+//! structured failure classification, password-free row projections
 //! (`VaultRowMeta`), and on-demand secret loading (`VaultSecretDetail`).
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_domain::{
@@ -10,23 +10,8 @@ use cbx_domain::{
     VaultRowMeta, VaultSecretDetail, VaultUnlockPolicy,
 };
 use cbx_storage::VaultStore;
-use zeroize::Zeroizing;
 
 use cbx_content::pinyin_index::build_pinyin_index;
-
-/// Callback invoked with the freshly unlocked 256-bit vault DEK for cross-process mirroring.
-pub type VaultUnlockHook = Arc<dyn Fn(&[u8; 32]) + Send + Sync>;
-
-/// Callback invoked when the local vault session transitions to locked or is reset.
-pub type VaultLockHook = Arc<dyn Fn() + Send + Sync>;
-
-/// Optional callbacks fired after local vault session transitions so a dual-process worker can
-/// mirror its unlocked DEK and explicit lock events to the parent thin daemon without echoes.
-#[derive(Clone)]
-pub struct VaultSyncHooks {
-    pub on_unlocked: VaultUnlockHook,
-    pub on_locked: VaultLockHook,
-}
 
 /// Orchestrates encrypted `vault.db` access, OS keyring trusted caching,
 /// passphrase lifecycle, and pinyin-indexed credential search.
@@ -34,7 +19,6 @@ pub struct VaultSyncHooks {
 pub struct VaultService {
     store: VaultStore,
     secret_store: Arc<dyn SecretStore>,
-    sync_hooks: Arc<Mutex<Option<VaultSyncHooks>>>,
 }
 
 impl VaultService {
@@ -42,31 +26,7 @@ impl VaultService {
         Self {
             store,
             secret_store,
-            sync_hooks: Arc::new(Mutex::new(None)),
         }
-    }
-
-    /// Registers callbacks invoked after local unlock/passphrase-init and explicit lock/reset.
-    pub fn set_session_sync_hooks(&self, hooks: Option<VaultSyncHooks>) {
-        if let Ok(mut guard) = self.sync_hooks.lock() {
-            *guard = hooks;
-        }
-    }
-
-    fn emit_unlocked(&self) {
-        let Some(hooks) = self.sync_hooks.lock().ok().and_then(|g| g.clone()) else {
-            return;
-        };
-        if let Some(dek) = self.store.export_unlocked_dek() {
-            (hooks.on_unlocked)(&dek);
-        }
-    }
-
-    fn emit_locked(&self) {
-        let Some(hooks) = self.sync_hooks.lock().ok().and_then(|g| g.clone()) else {
-            return;
-        };
-        (hooks.on_locked)();
     }
 
     pub fn exists(&self) -> bool {
@@ -96,12 +56,6 @@ impl VaultService {
     /// Locks the vault and notifies registered session sync hooks.
     pub fn lock(&self) {
         self.store.lock();
-        self.emit_locked();
-    }
-
-    /// Locks only this process's vault handle without echoing a lock event back to a parent daemon.
-    pub fn lock_local_only(&self) {
-        self.store.lock();
     }
 
     pub fn shrink_memory(&self) {
@@ -119,10 +73,7 @@ impl VaultService {
             return Ok(false);
         }
         match self.store.unlock_trusted(&*self.secret_store) {
-            Ok(()) => {
-                self.emit_unlocked();
-                Ok(true)
-            }
+            Ok(()) => Ok(true),
             Err(StorageError::VaultLocked) => Ok(false),
             Err(err) => Err(err.into()),
         }
@@ -141,19 +92,16 @@ impl VaultService {
                 &*self.secret_store,
                 cache_trusted,
             )?;
-            self.emit_unlocked();
             return Ok(());
         }
         let store_opt = cache_trusted.then_some(&*self.secret_store);
         self.store.init_with_passphrase(passphrase, store_opt)?;
-        self.emit_unlocked();
         Ok(())
     }
 
     /// Resets an unrecoverable or key-mismatched vault database and envelope so it can be recreated.
     pub fn reset_vault(&self) -> Result<(), ClipboardXError> {
         self.store.reset_vault(&*self.secret_store)?;
-        self.emit_locked();
         Ok(())
     }
 
@@ -167,34 +115,6 @@ impl VaultService {
         if cache_trusted {
             self.store.enable_trusted_cache(&*self.secret_store)?;
         }
-        self.emit_unlocked();
-        Ok(())
-    }
-
-    /// Exports a zeroizing copy of the currently active in-memory DEK without renewing timeout.
-    pub fn export_unlocked_dek(&self) -> Option<Zeroizing<[u8; 32]>> {
-        self.store.export_unlocked_dek()
-    }
-
-    /// Registers lifecycle callbacks fired on explicit user vault activity or timeout expiration.
-    pub fn set_session_lifecycle_hooks(
-        &self,
-        on_active_activity: Arc<dyn Fn() + Send + Sync>,
-        on_timeout_expired: Arc<dyn Fn() + Send + Sync>,
-    ) {
-        self.store
-            .set_session_lifecycle_hooks(on_active_activity, on_timeout_expired);
-    }
-
-    /// Restores an unlocked session directly from a zeroizing DEK handed over via daemon IPC,
-    /// preserving `remaining_ttl_ms` so passive UI summons never extend idle expiration or echo.
-    pub fn restore_unlocked_session_with_dek(
-        &self,
-        dek: Zeroizing<[u8; 32]>,
-        remaining_ttl_ms: Option<u64>,
-    ) -> Result<(), ClipboardXError> {
-        self.store
-            .restore_unlocked_session_with_dek(dek, remaining_ttl_ms)?;
         Ok(())
     }
 
@@ -212,13 +132,11 @@ impl VaultService {
 
     pub fn change_passphrase(&self, current: &[u8], next: &[u8]) -> Result<(), ClipboardXError> {
         self.store.change_passphrase(current, next)?;
-        self.emit_unlocked();
         Ok(())
     }
 
     pub fn attach_passphrase_while_unlocked(&self, next: &[u8]) -> Result<(), ClipboardXError> {
         self.store.attach_passphrase_while_unlocked(next)?;
-        self.emit_unlocked();
         Ok(())
     }
 
@@ -288,9 +206,11 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use cbx_domain::VaultFailureKind;
     use std::fs;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use cbx_domain::VaultFailureKind;
+    use zeroize::Zeroizing;
 
     use super::*;
 
@@ -328,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn vault_service_classifies_errors_and_fires_sync_hooks_without_echo()
+    fn vault_service_classifies_passphrase_errors_and_locks()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = std::env::temp_dir().join(format!(
             "cbx_vault_svc_{}_{}",
@@ -336,24 +256,10 @@ mod tests {
             rand::random::<u64>()
         ));
         fs::create_dir_all(&dir)?;
-
         let svc = VaultService::new(
             VaultStore::new(dir.join("vault.db")),
             Arc::new(MemSecrets(Mutex::new(None))),
         );
-        let unlocks = Arc::new(AtomicUsize::new(0));
-        let locks = Arc::new(AtomicUsize::new(0));
-        let u = Arc::clone(&unlocks);
-        let l = Arc::clone(&locks);
-        svc.set_session_sync_hooks(Some(VaultSyncHooks {
-            on_unlocked: Arc::new(move |_| {
-                u.fetch_add(1, Ordering::SeqCst);
-            }),
-            on_locked: Arc::new(move || {
-                l.fetch_add(1, Ordering::SeqCst);
-            }),
-        }));
-
         let short_err = svc
             .init_with_passphrase(b"123", false)
             .err()
@@ -362,20 +268,10 @@ mod tests {
             VaultFailureKind::classify(&short_err),
             VaultFailureKind::PassphraseTooShort
         );
-
         svc.init_with_passphrase(b"pass-1234", false)?;
-        assert_eq!(unlocks.load(Ordering::SeqCst), 1);
-        let dek = svc.export_unlocked_dek().ok_or("expected exported DEK")?;
-
-        svc.lock_local_only();
-        assert_eq!(locks.load(Ordering::SeqCst), 0);
-
-        svc.restore_unlocked_session_with_dek(dek, Some(60_000))?;
-        assert_eq!(unlocks.load(Ordering::SeqCst), 1);
-
+        assert!(svc.is_unlocked());
         svc.lock();
-        assert_eq!(locks.load(Ordering::SeqCst), 1);
-
+        assert!(!svc.is_unlocked());
         let wrong_err = svc
             .unlock_with_passphrase(b"wrong-pass", false)
             .err()
@@ -384,10 +280,10 @@ mod tests {
             VaultFailureKind::classify(&wrong_err),
             VaultFailureKind::WrongPassphrase
         );
-
+        svc.unlock_with_passphrase(b"pass-1234", false)?;
+        assert!(svc.is_unlocked());
         svc.reset_vault()?;
-        assert_eq!(locks.load(Ordering::SeqCst), 2);
-
+        assert!(!svc.is_unlocked());
         let _ = fs::remove_dir_all(dir);
         Ok(())
     }

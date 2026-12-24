@@ -68,4 +68,4 @@ pub use service_sync::LAN_QUICK_DROP_SOURCE_APP;
 #[cfg(feature = "sync")]
 pub use service_sync::{WebDavSyncExecutionResult, WebDavSyncOptions};
 pub use snapshot::SnapshotReadHandle;
-pub use vault_service::{VaultService, VaultSyncHooks};
+pub use vault_service::VaultService;

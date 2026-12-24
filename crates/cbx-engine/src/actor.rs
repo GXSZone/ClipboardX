@@ -22,7 +22,6 @@ use zeroize::Zeroizing;
 use crate::clip_ops::load_merged_plain_text;
 pub use crate::engine::{CoreEngine, EngineWakeup};
 use crate::snapshot::SnapshotReadHandle;
-use crate::vault_service::VaultSyncHooks;
 
 type BoxedEngineTask = Box<dyn FnOnce(&mut CoreEngine) + Send + 'static>;
 
@@ -389,10 +388,6 @@ impl CoreEngineActor {
         self.send(EngineCommand::Task(Box::new(|e| e.shrink_memory())))
     }
 
-    pub fn expand_hot_index(&self, soft_cap: usize) -> Result<(), ClipboardXError> {
-        self.fire_logged("expand_hot_index", move |e| e.expand_hot_index(soft_cap))
-    }
-
     /// Zero-I/O FIFO round-trip barrier ensuring all previously queued fire-and-forget commands
     /// (such as `set_filter` or `lock_vault`) have been applied to the published snapshot.
     pub fn sync_barrier(&self) -> Result<(), ClipboardXError> {
@@ -409,40 +404,8 @@ impl CoreEngineActor {
         }
     }
 
-    pub fn export_vault_dek(&self) -> Result<Option<Zeroizing<[u8; 32]>>, ClipboardXError> {
-        self.exec_val(|e| e.export_vault_dek())
-    }
-
-    pub fn set_vault_session_hooks(
-        &self,
-        on_active_activity: Arc<dyn Fn() + Send + Sync>,
-        on_timeout_expired: Arc<dyn Fn() + Send + Sync>,
-    ) -> Result<(), ClipboardXError> {
-        self.exec_val(move |e| e.set_vault_session_hooks(on_active_activity, on_timeout_expired))
-    }
-
-    pub fn set_vault_sync_hooks(
-        &self,
-        hooks: Option<VaultSyncHooks>,
-    ) -> Result<(), ClipboardXError> {
-        self.exec_val(move |e| e.set_vault_sync_hooks(hooks))
-    }
-
-    pub fn restore_vault_dek(
-        &self,
-        dek: Zeroizing<[u8; 32]>,
-        remaining_ttl_ms: Option<u64>,
-    ) -> Result<(), ClipboardXError> {
-        self.exec(move |e| e.restore_vault_dek(dek, remaining_ttl_ms))
-    }
-
     pub fn reload_from_storage(&self) -> Result<(), ClipboardXError> {
         self.exec(CoreEngine::reload_from_storage)
-    }
-
-    /// Reloads hot state only when `PRAGMA data_version` changed due to an external connection.
-    pub fn reload_from_storage_if_changed(&self) -> Result<bool, ClipboardXError> {
-        self.exec(CoreEngine::reload_if_externally_modified)
     }
 
     pub fn try_unlock_vault_trusted(&self) -> Result<bool, ClipboardXError> {
@@ -469,10 +432,6 @@ impl CoreEngineActor {
 
     pub fn lock_vault(&self) -> Result<(), ClipboardXError> {
         self.fire_logged("lock_vault", CoreEngine::lock_vault)
-    }
-
-    pub fn lock_vault_local_only(&self) -> Result<(), ClipboardXError> {
-        self.fire_logged("lock_vault_local_only", CoreEngine::lock_vault_local_only)
     }
 
     pub fn reset_vault(&self) -> Result<(), ClipboardXError> {
