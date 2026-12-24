@@ -250,7 +250,7 @@ fn counterexample_headless_fullscreen_screenshot_capsule_restore_and_in_flight_e
     vcx.update(|window, cx| {
         workspace.update(cx, |ws, cx| {
             ws.test_enter_capsule_stage_immediate(cx);
-            ws.restore_full_panel(true, false, window, cx);
+            ws.restore_full_panel(true, false, true, window, cx);
             ws.enter_mini_capsule_idle(window, cx);
         });
     });
@@ -265,7 +265,7 @@ fn counterexample_headless_fullscreen_screenshot_capsule_restore_and_in_flight_e
     //    exits keeps the workspace parked in `MiniCapsuleIdle` without expanding or focusing search.
     vcx.update(|window, cx| {
         workspace.update(cx, |ws, cx| {
-            ws.restore_full_panel(true, false, window, cx);
+            ws.restore_full_panel(true, false, true, window, cx);
         });
     });
     vcx.run_until_parked();
@@ -636,7 +636,7 @@ fn counterexample_headless_dual_to_slim_then_immediate_capsule_collapse_preserve
             ws.toggle_compact_animated(window, cx);
             ws.enter_mini_capsule_idle(window, cx);
             ws.test_enter_capsule_stage_immediate(cx);
-            ws.restore_full_panel(true, true, window, cx);
+            ws.restore_full_panel(true, true, true, window, cx);
         });
     });
     vcx.run_until_parked();

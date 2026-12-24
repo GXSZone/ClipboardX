@@ -1,6 +1,7 @@
 //! Zero-reflow atomic freeze-curtain morph transitions between the floating liquid-glass
 //! mini-capsule, the floating history panel, and the inline Settings center.
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,7 @@ use cbx_shell_fsm::{
     compute_slim_collapse_target, migrate_capsule_placement_to_monitor,
     should_collapse_hover_expanded_panel, should_promote_hover_expanded_to_focused,
 };
+use cbx_shell_fsm::{InputEvent, SummonKind};
 use cbx_ui_primitives::{
     MotionSpec, SpringConfig, SpringState, is_blind_dragging, request_active_input_promotion,
 };
@@ -20,12 +22,12 @@ use crate::capsule::CAPSULE_IDLE_WIDTH;
 use crate::capsule_restore::RestorePanelGeometry;
 use crate::effect_executor::{
     MainWindowPlacement, resize_visual_window, sync_native_shadow_region,
-    sync_native_shadow_region_scaled, sync_passive_overlay_for_summon, wait_for_render_advance,
+    sync_native_shadow_region_scaled, wait_for_render_advance,
 };
 use crate::layout_transition::{AtomicDrawerExpandTarget, MorphCompletion, ShellMorphAnim};
 use crate::{
     ActivePage, AppWorkspaceView, CAPSULE_DOCK_MARGIN_LOGICAL, CAPSULE_IDLE_RADIUS,
-    CAPSULE_OVERHANG_ALLOWANCE_LOGICAL, FloatingStage, SettingsOpenTarget,
+    CAPSULE_OVERHANG_ALLOWANCE_LOGICAL, FloatingStage, SettingsOpenTarget, ShellAction,
 };
 use cbx_ui_core::platform_bridge::{static_capabilities, window_shadow_margin};
 
@@ -121,7 +123,7 @@ impl AppWorkspaceView {
                         && self.capsule_expand_trigger == CapsuleExpandTrigger::Hover
                         && self.shell_morph.is_some_and(|m| m.is_closing_to_idle())
                     {
-                        self.restore_full_panel(true, true, window, cx);
+                        self.restore_full_panel(true, true, true, window, cx);
                     }
                 }
             } else {
@@ -157,7 +159,7 @@ impl AppWorkspaceView {
                     && now.duration_since(entered)
                         >= Duration::from_millis(MotionSpec::CAPSULE_HOVER_OPEN_MS)
                 {
-                    self.restore_full_panel(true, true, window, cx);
+                    self.restore_full_panel(true, true, true, window, cx);
                 }
             }
             FloatingStage::FullPanel => {
@@ -206,7 +208,7 @@ impl AppWorkspaceView {
         self.hover_left_at = None;
         self.suppress_hover_until_leave = self.is_pointer_over;
         self.capsule_hover_pop_start = None;
-        self.runtime.platform.input.disarm_passive_overlay_capture();
+        (self.on_action)(ShellAction::Input(InputEvent::Hide));
         self.capsule_collapse_task = None;
         self.page_transition = None;
         let prev_morph = self.shell_morph;
@@ -340,7 +342,7 @@ impl AppWorkspaceView {
             h.focus_panel_host(window, cx);
             h.set_drawer_transition(None, cx);
         });
-        self.runtime.platform.input.disarm_passive_overlay_capture();
+        (self.on_action)(ShellAction::Input(InputEvent::Hide));
         self.runtime
             .platform
             .window_frame
@@ -429,7 +431,7 @@ impl AppWorkspaceView {
         self.is_focused = false;
         self.pending_stage_transition = true;
         self.capsule_hover_pop_start = None;
-        self.runtime.platform.input.disarm_passive_overlay_capture();
+        (self.on_action)(ShellAction::Input(InputEvent::Hide));
         self.runtime
             .platform
             .window_frame
@@ -752,10 +754,14 @@ impl AppWorkspaceView {
     /// Expands cleanly from the floating mini-capsule directly into the full slim or dual-pane
     /// floating panel using pre-committed local `(from_x, from_y) -> (0, 0)` coordinates before
     /// resizing the OS window, eliminating first-frame flashing.
+    ///
+    /// `summon` is `true` when the view expands on its own (capsule hover or focus); the shell's
+    /// summon paths pass `false` because they already started the input session.
     pub fn restore_full_panel(
         &mut self,
         allow_expand: bool,
         from_hover: bool,
+        summon: bool,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
@@ -772,7 +778,7 @@ impl AppWorkspaceView {
         self.capsule_scale_spring = None;
         self.capsule_collapse_task = None;
 
-        if self.try_morph_reopen_full_panel(allow_expand, from_hover, now, window, cx) {
+        if self.try_morph_reopen_full_panel(allow_expand, from_hover, summon, now, window, cx) {
             return;
         }
 
@@ -798,18 +804,19 @@ impl AppWorkspaceView {
         };
         let capsule_scale = window.scale_factor().max(0.5);
         let win_handle = window.window_handle();
-        let main_native_handle = cbx_ui_core::platform_bridge::extract_native_window_handle(window);
 
         let cfg = self.runtime.config().snapshot_config();
         let platform = Arc::clone(&self.runtime.platform);
         let opening_settings = self.page == ActivePage::Settings;
         let use_passive_key_hook =
             !opening_settings && static_capabilities().supports_passive_overlay_key_hook();
-        let no_activate_clicks = !opening_settings && (from_hover || use_passive_key_hook);
-        platform
-            .window_frame
-            .set_main_window_no_activate_click(no_activate_clicks);
-        let passive_epoch = sync_passive_overlay_for_summon(&platform, use_passive_key_hook);
+        if summon {
+            (self.on_action)(ShellAction::ExpandSummon(expand_summon_kind(
+                opening_settings,
+                from_hover,
+            )));
+        }
+        let shown_sink = Rc::clone(&self.on_action);
         if opening_settings {
             request_active_input_promotion();
         } else if use_passive_key_hook {
@@ -933,16 +940,12 @@ impl AppWorkspaceView {
                     platform
                         .window_frame
                         .show_main_window_no_activate(keep_topmost);
-                    if passive_epoch != 0 {
-                        platform
-                            .input
-                            .commit_passive_overlay_visible(passive_epoch, main_native_handle);
-                    }
                 } else {
                     platform
                         .window_frame
                         .show_main_window_passive_key(keep_topmost);
                 }
+                shown_sink(ShellAction::WindowShown);
             }
         }));
     }
@@ -990,11 +993,6 @@ impl AppWorkspaceView {
         }
         self.commit_user_resize_if_armed(window, cx);
         request_active_input_promotion();
-        self.runtime.platform.input.disarm_passive_overlay_capture();
-        self.runtime
-            .platform
-            .window_frame
-            .set_main_window_no_activate_click(false);
         let slim_now = self.history.read(cx).is_slim();
         self.was_slim_before_settings = slim_now;
         let geom_token = self.cancel_pending_geometry();
@@ -1137,3 +1135,14 @@ impl AppWorkspaceView {
 #[cfg(test)]
 #[path = "capsule_morph_tests.rs"]
 mod tests;
+
+/// Summon kind for an expansion the view starts on its own.
+pub(crate) const fn expand_summon_kind(opening_settings: bool, from_hover: bool) -> SummonKind {
+    if opening_settings {
+        SummonKind::Active
+    } else if from_hover {
+        SummonKind::Hover
+    } else {
+        SummonKind::Passive
+    }
+}

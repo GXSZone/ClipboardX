@@ -699,24 +699,27 @@ impl HistoryPanel {
         }
     }
 
-    /// Appends `ch` to the search box, moves the caret to the end of the inserted character,
-    /// focuses the search input (requesting [`cbx_shell_fsm::PanelFocusMode::ActiveInput`]
-    /// promotion), and flushes the initial filter query immediately. When the window is already
-    /// active and native replay is available, the physical key is injected instead so the OS IME
-    /// composes the first character instead of receiving a literal character.
+    /// Types `ch` from the panel's own key handling: a residual summon-hotkey auto-repeat is
+    /// swallowed, anything else goes through [`Self::type_search_char`].
     pub fn promote_and_type_into_search(
         &mut self,
         ch: char,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let token = ch.to_string();
         if matches!(
-            handle_hotkey_key_down(&token),
+            handle_hotkey_key_down(&ch.to_string()),
             HotkeyKeyDecision::SwallowRepeat
         ) {
             return;
         }
+        self.type_search_char(ch, window, cx);
+    }
+
+    /// Focuses the search box (requesting active input) and types `ch`: when the window is active
+    /// and the platform can replay the key, the physical key is replayed so the OS IME composes
+    /// it; otherwise the character is inserted literally and the filter runs immediately.
+    pub fn type_search_char(&mut self, ch: char, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.focus_for_trigger(SearchFocusTrigger::ExplicitShortcut, window, cx);
         if window.is_window_active()
             && self
@@ -728,29 +731,14 @@ impl HistoryPanel {
             return;
         }
         self.search_input.update(cx, |state, cx| {
-            state.insert(token, window, cx);
+            state.insert(ch.to_string(), window, cx);
         });
         let _ = self.flush_pending_search(cx);
     }
 
-    /// Focuses the search box for a printable key captured by the passive overlay hook so the
-    /// caller can replay the physical key after OS activation and let the native IME compose it.
-    /// Returns `false` when `ch` is a residual summon-hotkey auto-repeat that must be swallowed.
-    pub fn focus_search_for_native_key_replay(
-        &mut self,
-        ch: char,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) -> bool {
-        let token = ch.to_string();
-        if matches!(
-            handle_hotkey_key_down(&token),
-            HotkeyKeyDecision::SwallowRepeat
-        ) {
-            return false;
-        }
+    /// Focuses the search box ahead of characters that will be replayed once the window is active.
+    pub fn focus_search_for_typing(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.focus_for_trigger(SearchFocusTrigger::ExplicitShortcut, window, cx);
-        true
     }
 }
 

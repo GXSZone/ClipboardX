@@ -30,6 +30,9 @@ pub struct SessionPolicy {
 pub enum SummonKind {
     /// Keep the external app focused and capture navigation keys where the platform can.
     Passive,
+    /// Pointer hover expanded the docked capsule: like [`Self::Passive`], but a click on the
+    /// panel never activates it until the user commits to it.
+    Hover,
     /// Activate the panel right away (settings, explicit text entry).
     Active,
 }
@@ -274,7 +277,7 @@ impl InputSession {
             } => PanelFocusMode::PinnedBystander,
             InputPhase::Dormant
             | InputPhase::Summoning {
-                kind: SummonKind::Passive,
+                kind: SummonKind::Passive | SummonKind::Hover,
                 ..
             }
             | InputPhase::Passive { .. }
@@ -421,7 +424,7 @@ impl InputSession {
         self.replay.clear();
         self.session = self.session.wrapping_add(1).max(1);
         self.anchor = anchor;
-        let passive = kind == SummonKind::Passive;
+        let passive = kind != SummonKind::Active;
         let capture = passive && self.policy.passive_capture;
         if capture {
             self.capture_armed = true;
@@ -430,7 +433,7 @@ impl InputSession {
             });
         }
         fx.push(InputEffect::ClickActivation {
-            activates: !capture,
+            activates: !capture && kind != SummonKind::Hover,
         });
         fx.push(InputEffect::Show {
             session: self.session,
@@ -448,7 +451,7 @@ impl InputSession {
         };
         match kind {
             SummonKind::Active => self.phase = InputPhase::Activating { session },
-            SummonKind::Passive => {
+            SummonKind::Passive | SummonKind::Hover => {
                 self.phase = InputPhase::Passive { session };
                 let buffered = std::mem::take(&mut self.pre_show);
                 for stroke in buffered {
@@ -490,7 +493,7 @@ impl InputSession {
         let session = self.session;
         match self.phase {
             InputPhase::Summoning {
-                kind: SummonKind::Passive,
+                kind: SummonKind::Passive | SummonKind::Hover,
                 ..
             } => {
                 if self.pre_show.len() < REPLAY_QUEUE_CAP {

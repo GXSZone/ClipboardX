@@ -301,10 +301,10 @@ impl ShellController {
             now.duration_since(opened)
                 >= Duration::from_millis(PASSIVE_OVERLAY_ANCHOR_SWITCH_GRACE_MS)
         });
-        let (has_anchor_target, anchor_still_foreground) = match self.passive_anchor_target {
+        let (has_anchor_target, anchor_still_foreground) = match self.passive_anchor_target() {
             Some(tok)
                 if !now_focused
-                    && self.panel_focus_mode == PanelFocusMode::PassiveOverlay
+                    && self.panel_focus_mode() == PanelFocusMode::PassiveOverlay
                     && passive_hook_supported =>
             {
                 (
@@ -376,7 +376,7 @@ impl ShellController {
                         let allow_expand = self
                             .suppress_focus_expand_until
                             .is_none_or(|until| now >= until);
-                        ws.restore_full_panel(allow_expand, false, window, cx);
+                        ws.restore_full_panel(allow_expand, false, false, window, cx);
                     }
                 });
             });
@@ -390,9 +390,6 @@ impl ShellController {
                 self.last_window_focused = true;
             }
         } else {
-            if self.panel_focus_mode == PanelFocusMode::PinnedBystander {
-                self.panel_focus_mode = PanelFocusMode::ActiveInput;
-            }
             if !self.last_window_focused {
                 self.last_window_focused = true;
                 let allow_expand = !in_capsule
@@ -401,7 +398,7 @@ impl ShellController {
                         .is_none_or(|until| now >= until);
                 let _ = frame.handle.update(cx, |_, window, cx| {
                     frame.view.update(cx, |ws, cx| {
-                        ws.restore_full_panel(allow_expand, false, window, cx);
+                        ws.restore_full_panel(allow_expand, false, true, window, cx);
                     });
                 });
             }

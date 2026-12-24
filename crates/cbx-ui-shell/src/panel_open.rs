@@ -6,6 +6,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use cbx_shell_fsm::{InputEvent, SummonKind};
+
 use cbx_domain::{
     AppConfig, LayoutSpec, PlatformCapabilities, WindowBlurBehavior, WindowPopupPosition,
     WindowRole,
@@ -13,8 +15,7 @@ use cbx_domain::{
 use cbx_platform::PlatformBundle;
 use cbx_platform_shared::NativeWindowHandle;
 use cbx_shell_fsm::{
-    PanelFocusMode, SearchFocusTrigger, ShellInput, initial_panel_focus_mode,
-    resolve_visible_panel_topmost,
+    PanelFocusMode, SearchFocusTrigger, ShellInput, resolve_visible_panel_topmost,
 };
 use cbx_ui_primitives::ensure_embedded_fonts_registered;
 use gpui_kit::{AnyWindowHandle, App, AppContext, Entity, WindowBounds, WindowOptions, px, size};
@@ -24,7 +25,6 @@ use crate::effect_executor::{
     MainWindowShowAction, compute_initial_popup_window_bounds, is_cross_monitor_cursor_summon,
     passive_panel_show_action, resolve_and_sync_panel_placement,
     resolve_panel_placement_with_platform, sync_native_shadow_region,
-    sync_passive_overlay_for_summon,
 };
 use crate::transient_slot::{FloatingStage, SettingsOpenTarget};
 use crate::{AppWorkspaceView, ShellController, build_main_window_placement};
@@ -144,7 +144,6 @@ impl ShellController {
         let handle = *handle;
         let view = view.clone();
         let platform = Arc::clone(&env.platform);
-        let caps = env.caps;
         let cfg = &env.cfg;
         let was_hidden = self.main_window_hidden;
         let reposition_to_cursor = req.cursor_summon_override.is_some();
@@ -157,20 +156,13 @@ impl ShellController {
         let plat_in_win = Arc::clone(&platform);
         let hide_capture = cfg.portable.hide_from_screen_capture;
         let currently_on_settings = view.read(cx).is_on_settings();
-        let focus_mode =
-            initial_panel_focus_mode(req.open_settings_immediately || currently_on_settings);
-        let use_passive_key_hook = focus_mode == PanelFocusMode::PassiveOverlay
-            && caps.supports_passive_overlay_key_hook();
-        self.panel_focus_mode = focus_mode;
-        self.passive_anchor_target = if focus_mode == PanelFocusMode::PassiveOverlay {
-            self.runtime.capture().current_foreground_target()
-        } else {
-            None
-        };
-        platform
-            .window_frame
-            .set_main_window_no_activate_click(use_passive_key_hook);
-        let passive_epoch = sync_passive_overlay_for_summon(&platform, use_passive_key_hook);
+        self.summon_input(
+            summon_kind(req.open_settings_immediately || currently_on_settings),
+            cx,
+        );
+        let focus_mode = self.panel_focus_mode();
+        let use_passive_key_hook = self.input.is_capture_armed();
+        let passive_epoch = self.passive_epoch;
         let desired_visual_w = if req.open_settings_immediately
             || currently_on_settings
             || !cfg.window.is_compact_mode
@@ -196,9 +188,9 @@ impl ShellController {
                 was_capsule_standby = !was_hidden && !reposition_to_cursor && started_in_capsule;
                 if was_capsule_standby && let Some(target) = req.settings_target {
                     ws.prepare_settings_target_for_capsule_expand(target, window, cx);
-                    ws.restore_full_panel(true, false, window, cx);
+                    ws.restore_full_panel(true, false, false, window, cx);
                 } else {
-                    ws.restore_full_panel(true, false, window, cx);
+                    ws.restore_full_panel(true, false, false, window, cx);
                     if let Some(target) = req.settings_target {
                         ws.open_settings_target(target, window, cx);
                     } else {
@@ -285,10 +277,7 @@ impl ShellController {
         );
         self.last_applied_topmost = Some(keep_topmost);
         let show_act = match presentation.focus_mode {
-            PanelFocusMode::ActiveInput => MainWindowShowAction::Activate {
-                keep_topmost,
-                replay_search_char: None,
-            },
+            PanelFocusMode::ActiveInput => MainWindowShowAction::Activate { keep_topmost },
             PanelFocusMode::PassiveOverlay | PanelFocusMode::PinnedBystander => {
                 passive_panel_show_action(
                     keep_topmost,
@@ -328,11 +317,11 @@ impl ShellController {
                 cfg.effective_slim_width(),
             ));
             let target_bounds = build_main_window_placement(placement, keep_topmost, restore_min);
-            self.schedule_placement(target_bounds, Some(show_act), cx);
+            self.schedule_presentation(target_bounds, Some(show_act), cx);
         } else if !presentation.was_capsule_standby {
-            self.schedule_placement(None, Some(show_act), cx);
+            self.schedule_presentation(None, Some(show_act), cx);
         } else {
-            self.schedule_placement(
+            self.schedule_presentation(
                 None,
                 Some(MainWindowShowAction::TopmostOnly(keep_topmost)),
                 cx,
@@ -363,6 +352,7 @@ impl ShellController {
     /// Opens the first borderless floating window and defers placement until the view exists.
     fn open_fresh_window(&mut self, req: &PanelOpenRequest, env: &PanelOpenEnv, cx: &mut App) {
         if self.main_window_opening {
+            self.summon_input(summon_kind(req.open_settings_immediately), cx);
             self.pending_open_settings = req.settings_target;
             self.pending_open_standby = false;
             return;
@@ -372,19 +362,8 @@ impl ShellController {
         let caps = env.caps;
         let cfg = &env.cfg;
         self.runtime.capture().remember_foreground_window();
-        let initial_focus_mode = initial_panel_focus_mode(req.open_settings_immediately);
-        let initial_passive_key_hook = initial_focus_mode == PanelFocusMode::PassiveOverlay
-            && caps.supports_passive_overlay_key_hook();
-        self.panel_focus_mode = initial_focus_mode;
-        self.passive_anchor_target = if initial_focus_mode == PanelFocusMode::PassiveOverlay {
-            self.runtime.capture().current_foreground_target()
-        } else {
-            None
-        };
-        platform
-            .window_frame
-            .set_main_window_no_activate_click(initial_passive_key_hook);
-        let _ = sync_passive_overlay_for_summon(&platform, initial_passive_key_hook);
+        self.summon_input(summon_kind(req.open_settings_immediately), cx);
+        let initial_focus_mode = self.panel_focus_mode();
         self.main_window_opening = true;
         self.pending_open_settings = req.settings_target;
         self.pending_open_standby = false;
@@ -539,7 +518,8 @@ impl ShellController {
                                 .window_frame
                                 .unbind_window_role(WindowRole::Main, Some(h));
                         }
-                        opened_env.platform.input.disarm_passive_overlay_capture();
+                        let session = shell.input.current_session();
+                        shell.run_input(InputEvent::ShowFailed { session }, cx);
                         tracing::error!(error = %err, "failed to open ClipboardX floating panel");
                     }
                     (Ok(_), None) => {
@@ -549,7 +529,8 @@ impl ShellController {
                                 .window_frame
                                 .unbind_window_role(WindowRole::Main, Some(h));
                         }
-                        opened_env.platform.input.disarm_passive_overlay_capture();
+                        let session = shell.input.current_session();
+                        shell.run_input(InputEvent::ShowFailed { session }, cx);
                         tracing::error!(
                             "floating panel opened without constructing workspace view"
                         );
@@ -579,18 +560,13 @@ impl ShellController {
         let _ = platform
             .window_frame
             .set_main_window_capture_protection(latest_cfg.portable.hide_from_screen_capture);
-        let settled_focus_mode =
-            initial_panel_focus_mode(latest_settings.is_some() || env.open_settings_immediately);
-        let settled_passive_key_hook = settled_focus_mode == PanelFocusMode::PassiveOverlay
-            && caps.supports_passive_overlay_key_hook();
-        self.panel_focus_mode = settled_focus_mode;
-        if settled_focus_mode == PanelFocusMode::ActiveInput {
-            self.passive_anchor_target = None;
-        }
+        let settled_focus_mode = self.panel_focus_mode();
+        let settled_passive_key_hook = self.input.is_capture_armed();
+        // The window exists only now, so apply the session's click activation to it.
         platform
             .window_frame
             .set_main_window_no_activate_click(settled_passive_key_hook);
-        let settled_epoch = sync_passive_overlay_for_summon(platform, settled_passive_key_hook);
+        let settled_epoch = self.passive_epoch;
         let mut scale = 1.0_f32;
         let _ = any_handle.update(cx, |_, window, cx| {
             scale = window.scale_factor().max(0.5);
@@ -611,7 +587,6 @@ impl ShellController {
         self.main_window_hidden = false;
 
         if should_standby {
-            platform.input.disarm_passive_overlay_capture();
             if effective_blur_behavior(&latest_cfg) == WindowBlurBehavior::DockRightCapsule {
                 self.restore_capsule_from_fullscreen(cx);
             } else {
@@ -652,10 +627,7 @@ impl ShellController {
         );
         self.last_applied_topmost = Some(keep_topmost);
         let show_act = match settled_focus_mode {
-            PanelFocusMode::ActiveInput => MainWindowShowAction::Activate {
-                keep_topmost,
-                replay_search_char: None,
-            },
+            PanelFocusMode::ActiveInput => MainWindowShowAction::Activate { keep_topmost },
             PanelFocusMode::PassiveOverlay | PanelFocusMode::PinnedBystander => {
                 passive_panel_show_action(
                     keep_topmost,
@@ -675,7 +647,7 @@ impl ShellController {
         ));
         let target_bounds =
             build_main_window_placement(settled_placement, keep_topmost, restore_min);
-        self.schedule_placement(target_bounds, Some(show_act), cx);
+        self.schedule_presentation(target_bounds, Some(show_act), cx);
         if settled_passive_key_hook {
             self.last_window_focused = false;
             self.awaiting_initial_focus = false;
@@ -697,5 +669,14 @@ impl ShellController {
         if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
             sm.mark_shown();
         }
+    }
+}
+
+/// Settings targets need real keyboard focus; every other summon starts passive.
+const fn summon_kind(opening_settings: bool) -> SummonKind {
+    if opening_settings {
+        SummonKind::Active
+    } else {
+        SummonKind::Passive
     }
 }

@@ -5,9 +5,7 @@
 use std::time::{Duration, Instant};
 
 use cbx_domain::{SettingsTab, WindowRole};
-use cbx_shell_fsm::{
-    PanelFocusMode, ShellEffect, ShellInput, ShellLifecycle, TransientPopupSlotKind,
-};
+use cbx_shell_fsm::{ShellEffect, ShellInput, ShellLifecycle, TransientPopupSlotKind};
 use cbx_ui_primitives::reset_window_input_arbiter;
 use gpui_kit::App;
 
@@ -196,7 +194,7 @@ impl ShellController {
             if !is_favorite {
                 self.dismiss_panel_explicitly(420, cx);
             } else {
-                self.enter_pinned_bystander();
+                self.enter_pinned_bystander(cx);
             }
         }
         let _ = self.runtime.paste().advance_sequential_paste_queue();
@@ -227,9 +225,10 @@ impl ShellController {
             release_gpu_image(image, None, cx);
         }
         self.unbind_main_window_handle();
-        self.panel_focus_mode = PanelFocusMode::PassiveOverlay;
-        self.passive_anchor_target = None;
-        self.runtime.platform.input.disarm_passive_overlay_capture();
+        self.run_input(
+            cbx_shell_fsm::InputEvent::Cancel(cbx_shell_fsm::CancelReason::WindowLost),
+            cx,
+        );
         self.runtime
             .platform
             .window_frame

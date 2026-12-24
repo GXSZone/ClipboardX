@@ -8,6 +8,8 @@ use std::rc::{Rc, Weak};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use cbx_shell_fsm::{InputSession, SessionPolicy};
+
 use cbx_config::AppPaths;
 use cbx_domain::{SettingsTab, WindowBlurBehavior};
 use cbx_host::cli;
@@ -16,7 +18,7 @@ use cbx_host::launch::{begin_startup_session, handle_updater_cli_args};
 use cbx_host::logging;
 use cbx_shell_fsm::{
     ExternalContextHoverTracker, HoverAimTracker, IdleReclaimTier, MouseHoldTriggerFsm,
-    PanelFocusMode, ShellMachine, TrayRetryState,
+    ShellMachine, TrayRetryState,
 };
 use cbx_ui_primitives::init_gpui_kit_with_fonts;
 use gpui_kit::App;
@@ -102,8 +104,11 @@ impl ShellController {
             last_window_focused: false,
             last_any_mouse_down: false,
             awaiting_initial_focus: false,
-            panel_focus_mode: PanelFocusMode::PassiveOverlay,
-            passive_anchor_target: None,
+            input: InputSession::new(SessionPolicy {
+                passive_capture: cbx_ui_core::platform_bridge::static_capabilities()
+                    .supports_passive_overlay_key_hook(),
+            }),
+            passive_epoch: 0,
             panel_opened_at: None,
             blur_started_at: None,
             suppress_focus_expand_until: None,

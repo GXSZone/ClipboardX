@@ -29,7 +29,7 @@ fn verify_native_replay_focuses_without_raw_insert(
     // character; the replayed OS key then arrives through normal text input (e.g. IME composition).
     vcx.update(|window, cx| {
         history.update(cx, |h, cx| {
-            assert!(h.focus_search_for_native_key_replay('x', window, cx));
+            h.focus_search_for_typing(window, cx);
         });
     });
     vcx.run_until_parked();

@@ -7,6 +7,8 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use gpui_kit::Subscription;
+
 use cbx_domain::{AppConfig, CapsuleExpandTrigger, LayoutSpec};
 use cbx_platform_shared::{compute_resize_handle_layout, global_window_chrome};
 use cbx_shell_fsm::{
@@ -105,6 +107,8 @@ pub struct AppWorkspaceView {
     pub(super) theme_transition: Option<ThemeTransition>,
 
     pub(super) page_transition: Option<PageTransition>,
+    /// Reports own-window keyboard focus changes to the shell's input session.
+    _activation_observer: Subscription,
 }
 
 impl AppWorkspaceView {
@@ -130,6 +134,11 @@ impl AppWorkspaceView {
                 window,
                 cx,
             )
+        });
+
+        let focus_sink = Rc::clone(&on_action);
+        let activation_observer = cx.observe_window_activation(window, move |_, window, _| {
+            focus_sink(ShellAction::OwnFocusChanged(window.is_window_active()));
         });
 
         Self {
@@ -187,6 +196,7 @@ impl AppWorkspaceView {
             rendered_palette,
             theme_transition: None,
             page_transition: None,
+            _activation_observer: activation_observer,
         }
     }
 

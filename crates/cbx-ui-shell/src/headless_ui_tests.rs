@@ -1011,7 +1011,7 @@ fn verify_app_paste_rules_ui(
     // Restore full panel and open Settings -> General & Paste to test Per-App Paste Rules UI.
     vcx.update(|window, cx| {
         workspace.update(cx, |ws, cx| {
-            ws.restore_full_panel(false, false, window, cx);
+            ws.restore_full_panel(false, false, true, window, cx);
             ws.open_settings(Some(SettingsTab::GeneralPaste), window, cx);
         });
         let _ = window.draw(cx);

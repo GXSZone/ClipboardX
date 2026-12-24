@@ -35,6 +35,7 @@ mod headless_sync_tests;
 #[cfg(test)]
 mod headless_ui_tests;
 pub mod hover_preview;
+mod input_executor;
 mod layout_transition;
 mod panel_open;
 pub mod pin_sticker;
@@ -57,15 +58,14 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
-use cbx_domain::{
-    AppConfig, ForegroundWindowToken, HotkeyEventKind, LayoutSpec, SettingsTab, WindowRole,
-};
+use cbx_shell_fsm::{InputEvent, InputSession};
+
+use cbx_domain::{AppConfig, HotkeyEventKind, LayoutSpec, SettingsTab, WindowRole};
 use cbx_platform::TriggerOutcome;
 use cbx_platform_shared::NativeWindowHandle;
 use cbx_shell_fsm::{
-    ExternalContextHoverTracker, HoverAimTracker, IdleReclaimTier, MouseHoldTriggerFsm,
-    PanelFocusMode, ShellInput, ShellMachine, TrayRetryState, estimate_display_scale_factor,
-    resolve_visible_panel_topmost,
+    ExternalContextHoverTracker, HoverAimTracker, IdleReclaimTier, MouseHoldTriggerFsm, ShellInput,
+    ShellMachine, TrayRetryState, estimate_display_scale_factor, resolve_visible_panel_topmost,
 };
 use cbx_ui_primitives::{
     MotionSpec, arm_hotkey_hold, is_blind_dragging, is_hotkey_held, poll_hotkey_physical_release,
@@ -111,6 +111,14 @@ pub(crate) enum ShellAction {
     ContextPopupCardResized(cbx_shell_fsm::HoverCardRect),
     ContextPopupDismissed,
     ColorLoupeFinished(crate::color_loupe::ColorLoupeOutcome),
+    /// The view expanded the panel on its own (capsule hover, reopen during collapse).
+    ExpandSummon(cbx_shell_fsm::SummonKind),
+    /// A session event raised by the view.
+    Input(cbx_shell_fsm::InputEvent),
+    /// The main window finished showing.
+    WindowShown,
+    /// The main window gained or lost OS keyboard focus.
+    OwnFocusChanged(bool),
 }
 
 /// Coordinates the single resident borderless floating window, custom shadow hit-test passthrough,
@@ -171,8 +179,9 @@ pub struct ShellController {
     pub(crate) last_window_focused: bool,
     pub(crate) last_any_mouse_down: bool,
     pub(crate) awaiting_initial_focus: bool,
-    pub(crate) panel_focus_mode: PanelFocusMode,
-    pub(crate) passive_anchor_target: Option<ForegroundWindowToken>,
+    pub(crate) input: InputSession,
+    /// Platform passive-capture epoch of the session currently armed (`0` = none).
+    pub(crate) passive_epoch: u64,
     pub(crate) panel_opened_at: Option<Instant>,
     pub(crate) blur_started_at: Option<Instant>,
     pub(crate) suppress_focus_expand_until: Option<Instant>,
@@ -269,6 +278,7 @@ impl ShellController {
     /// so subsequent hotkey summons reuse the warm GPU surface and view state instantaneously,
     /// falling back to `remove_window()` only on compositors without client-driven remap support.
     pub(crate) fn hide_panel(&mut self, cx: &mut App) {
+        self.run_input(InputEvent::Hide, cx);
         if self.main_window_opening && self.active_window.is_none() {
             self.pending_open_standby = true;
             if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
@@ -335,9 +345,6 @@ impl ShellController {
                 cx,
             );
         }
-        self.panel_focus_mode = PanelFocusMode::PassiveOverlay;
-        self.passive_anchor_target = None;
-        self.runtime.platform.input.disarm_passive_overlay_capture();
         self.runtime
             .platform
             .window_frame
@@ -487,6 +494,10 @@ impl ShellController {
                         self.quiet_idle_since = None;
                     }
                 }
+                ShellAction::ExpandSummon(kind) => self.summon_input(kind, cx),
+                ShellAction::Input(event) => self.run_input(event, cx),
+                ShellAction::WindowShown => self.on_main_window_shown(cx),
+                ShellAction::OwnFocusChanged(gained) => self.on_own_focus_changed(gained, cx),
             }
         }
         self.drain_passive_overlay_keys(cx);

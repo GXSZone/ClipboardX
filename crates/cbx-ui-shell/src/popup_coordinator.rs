@@ -13,7 +13,7 @@ use cbx_domain::{
 };
 use cbx_platform_shared::NativeWindowHandle;
 use cbx_shell_fsm::{
-    FullscreenCapsuleAction, HoverBridgeAction, HoverPopupLayoutInput, PanelFocusMode,
+    FullscreenCapsuleAction, HoverBridgeAction, HoverPopupLayoutInput,
     evaluate_fullscreen_capsule_action, next_hover_bridge_action,
 };
 use cbx_ui_primitives::is_blind_dragging;
@@ -156,9 +156,7 @@ impl ShellController {
         self.transition_machine(cbx_shell_fsm::ShellInput::FullscreenRestored);
         self.close_hover_preview(cx);
         self.close_external_context_menu(cx);
-        self.runtime.platform.input.disarm_passive_overlay_capture();
-        self.panel_focus_mode = PanelFocusMode::PassiveOverlay;
-        self.passive_anchor_target = None;
+        self.run_input(cbx_shell_fsm::InputEvent::Hide, cx);
         self.last_window_focused = false;
         self.awaiting_initial_focus = false;
         self.panel_opened_at = None;

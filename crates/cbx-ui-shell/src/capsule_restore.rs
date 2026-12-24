@@ -14,11 +14,9 @@ use gpui_kit::{Context, Window};
 use crate::capsule::{CAPSULE_IDLE_HEIGHT, CAPSULE_IDLE_WIDTH};
 use crate::effect_executor::{
     is_cross_monitor_cursor_summon, resolve_panel_placement_with_platform,
-    sync_passive_overlay_for_summon,
 };
 use crate::layout_transition::ShellMorphAnim;
-use crate::{ActivePage, AppWorkspaceView, CAPSULE_IDLE_RADIUS, FloatingStage};
-use cbx_ui_core::platform_bridge::static_capabilities;
+use crate::{ActivePage, AppWorkspaceView, CAPSULE_IDLE_RADIUS, FloatingStage, ShellAction};
 
 /// Physical window bounds and capsule-relative morph offsets for a standby panel restore.
 pub(super) struct RestorePanelGeometry {
@@ -39,6 +37,7 @@ impl AppWorkspaceView {
         &mut self,
         allow_expand: bool,
         from_hover: bool,
+        summon: bool,
         now: Instant,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
@@ -93,15 +92,16 @@ impl AppWorkspaceView {
         if from_hover {
             self.hover_expanded_panel = true;
         }
-        let rearm_passive = self.page != ActivePage::Settings
-            && static_capabilities().supports_passive_overlay_key_hook();
-        let rearm_epoch = sync_passive_overlay_for_summon(&self.runtime.platform, rearm_passive);
-        if rearm_epoch != 0 {
-            let main_handle = cbx_ui_core::platform_bridge::extract_native_window_handle(window);
-            self.runtime
-                .platform
-                .input
-                .commit_passive_overlay_visible(rearm_epoch, main_handle);
+        if summon {
+            // The window never left the screen: the reopened panel is shown as soon as the new
+            // session starts.
+            (self.on_action)(ShellAction::ExpandSummon(
+                crate::capsule_morph::expand_summon_kind(
+                    self.page == ActivePage::Settings,
+                    from_hover,
+                ),
+            ));
+            (self.on_action)(ShellAction::WindowShown);
         }
         self.shell_morph = Some(
             ShellMorphAnim::new(

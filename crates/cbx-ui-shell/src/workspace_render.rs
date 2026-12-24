@@ -506,7 +506,7 @@ impl AppWorkspaceView {
                                         && !is_blind_dragging()
                                         && ws.capsule_expand_trigger == CapsuleExpandTrigger::Hover
                                     {
-                                        ws.restore_full_panel(true, true, window, cx);
+                                        ws.restore_full_panel(true, true, true, window, cx);
                                     }
                                 });
                             });

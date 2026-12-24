@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use cbx_platform_shared::NativeWindowHandle;
-use gpui_kit::{App, AsyncApp};
+use gpui_kit::App;
 
 use crate::capsule::CAPSULE_IDLE_WIDTH;
 use cbx_ui_core::platform_bridge::{PlatformBundle, global_platform_bundle, static_capabilities};
@@ -60,13 +60,9 @@ pub(crate) const fn needs_post_show_bounds_reconciliation(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MainWindowShowAction {
     /// Raises and activates the window (`SetForegroundWindow` / `activateIgnoringOtherApps:`).
-    /// When `replay_search_char` is set, that printable character captured by the passive overlay
-    /// hook is replayed through native input once activation completes so the OS IME can compose
-    /// the first search keystroke.
-    Activate {
-        keep_topmost: bool,
-        replay_search_char: Option<char>,
-    },
+    /// Keys captured before activation are replayed by the input session once the window
+    /// reports focus.
+    Activate { keep_topmost: bool },
     /// Shows the panel for passive keyboard navigation without activating the app process.
     ShowPassiveKey { keep_topmost: bool },
     /// Shows and raises the window above external popups without stealing OS or key-window focus,
@@ -131,7 +127,7 @@ pub(crate) fn schedule_main_window_placement(
     let bounds_guard = placement.map(|_| bump_effect_gen(bounds_gen_cell));
     let focus_guard = action.map(|_| bump_effect_gen(focus_gen_cell));
     cx.spawn(async move |cx| {
-        apply_scheduled_placement(bounds_guard, focus_guard, placement, action, cx).await;
+        apply_scheduled_placement(bounds_guard, focus_guard, placement, action);
         if let Some(done) = on_settled {
             cx.update(done);
         }
@@ -140,12 +136,11 @@ pub(crate) fn schedule_main_window_placement(
 }
 
 /// Runs one scheduled placement/show request unless a newer request superseded its tokens.
-async fn apply_scheduled_placement(
+fn apply_scheduled_placement(
     bounds_guard: Option<(Rc<Cell<u64>>, u64)>,
     focus_guard: Option<(Rc<Cell<u64>>, u64)>,
     placement: Option<MainWindowPlacement>,
     action: Option<MainWindowShowAction>,
-    cx: &mut AsyncApp,
 ) {
     let bounds_matches = bounds_guard
         .as_ref()
@@ -181,24 +176,11 @@ async fn apply_scheduled_placement(
     }
     if run_action {
         match action {
-            Some(MainWindowShowAction::Activate {
-                keep_topmost,
-                replay_search_char,
-            }) => {
+            Some(MainWindowShowAction::Activate { keep_topmost }) => {
                 platform
                     .window_frame
                     .bring_main_window_to_front(keep_topmost);
                 cbx_host::perf_trace::mark("native_show_activate");
-                if let Some(ch) = replay_search_char {
-                    for _ in 0..4 {
-                        if platform.input.replay_search_char(ch).is_some() {
-                            break;
-                        }
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(8))
-                            .await;
-                    }
-                }
             }
             Some(MainWindowShowAction::ShowPassiveKey { keep_topmost }) => {
                 platform

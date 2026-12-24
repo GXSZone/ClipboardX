@@ -23,7 +23,7 @@ use proptest::test_runner::{Config as ProptestConfig, TestRunner};
 /// Event template; `stale` picks an older session instead of the current one.
 #[derive(Debug, Clone, Copy)]
 enum Op {
-    Summon(bool, bool),
+    Summon(u8, bool),
     Shown(bool),
     ShowFailed(bool),
     Hide,
@@ -45,7 +45,7 @@ fn arb_stale() -> impl Strategy<Value = bool> {
 
 fn arb_op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        2 => (any::<bool>(), any::<bool>()).prop_map(|(a, b)| Op::Summon(a, b)),
+        2 => (0u8..3, any::<bool>()).prop_map(|(k, b)| Op::Summon(k, b)),
         3 => arb_stale().prop_map(Op::Shown),
         1 => arb_stale().prop_map(Op::ShowFailed),
         2 => Just(Op::Hide),
@@ -83,12 +83,12 @@ fn materialize(op: Op, session: &InputSession) -> (InputEvent, bool) {
         }
     };
     match op {
-        Op::Summon(passive, anchored) => (
+        Op::Summon(kind, anchored) => (
             InputEvent::Summon {
-                kind: if passive {
-                    SummonKind::Passive
-                } else {
-                    SummonKind::Active
+                kind: match kind {
+                    0 => SummonKind::Passive,
+                    1 => SummonKind::Hover,
+                    _ => SummonKind::Active,
                 },
                 anchor: anchored.then_some(ForegroundWindowToken(7)),
             },

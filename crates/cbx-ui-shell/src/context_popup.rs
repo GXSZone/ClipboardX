@@ -820,7 +820,7 @@ impl ShellController {
             });
         });
 
-        let keep_no_activate = self.panel_focus_mode == PanelFocusMode::PassiveOverlay
+        let keep_no_activate = self.panel_focus_mode() == PanelFocusMode::PassiveOverlay
             || ws_view.read(cx).hover_expanded_panel;
         let activate_popup = !keep_no_activate;
         self.context_popup_opening = true;
@@ -1004,7 +1004,7 @@ impl ShellController {
         } else {
             None
         };
-        let transient_target_alive = match self.passive_anchor_target {
+        let transient_target_alive = match self.passive_anchor_target() {
             Some(tok) => platform.window_focus.is_anchor_context_foreground(tok),
             None => true,
         };
