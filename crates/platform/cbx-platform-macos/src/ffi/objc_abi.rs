@@ -74,16 +74,6 @@ pub const fn objc_bool_return_encoding(is_aarch64: bool) -> &'static CStr {
     if is_aarch64 { c"B" } else { c"c" }
 }
 
-/// Returns the Objective-C method type encoding for `-(BOOL)acceptsFirstMouse:(NSEvent *)`
-/// matching `<objc/objc.h>` on `aarch64` (`"B@:@"`) vs `x86_64` (`"c@:@"`).
-pub const fn objc_accepts_first_mouse_encoding(is_aarch64: bool) -> &'static CStr {
-    if is_aarch64 { c"B@:@" } else { c"c@:@" }
-}
-
-/// Method type encoding for `-(BOOL)acceptsFirstMouse:(NSEvent *)` on the current target arch.
-pub const CURRENT_ARCH_ACCEPTS_FIRST_MOUSE_ENCODING: &CStr =
-    objc_accepts_first_mouse_encoding(cfg!(target_arch = "aarch64"));
-
 /// `NSPasteboardContentsOptions`: empty options (allow standard Universal Clipboard sync).
 pub const NS_PASTEBOARD_CONTENTS_OPTIONS_NONE: usize = 0;
 
@@ -268,8 +258,6 @@ mod tests {
         // encodes `BOOL` as C `_Bool` (`"B"`).
         assert_eq!(objc_bool_return_encoding(true), c"B");
         assert_eq!(objc_bool_return_encoding(false), c"c");
-        assert_eq!(objc_accepts_first_mouse_encoding(true), c"B@:@");
-        assert_eq!(objc_accepts_first_mouse_encoding(false), c"c@:@");
 
         // Any non-zero `signed char` (`1`, `2`, `-1`, `i8::MIN`) on x86_64 must evaluate to `true`
         // without transmuting arbitrary bytes into a Rust `bool`.

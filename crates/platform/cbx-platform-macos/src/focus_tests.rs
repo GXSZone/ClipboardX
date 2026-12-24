@@ -160,51 +160,32 @@ fn property_macos_restore_outcome_only_succeeds_for_positive_found_and_activated
 }
 
 #[test]
-fn counterexample_companion_ui_worker_pid_is_treated_as_own_process_for_paste_readiness() {
-    let daemon_pid = 1001;
-    let ui_worker_pid = 1002;
+fn counterexample_own_process_is_never_a_paste_target() {
+    let self_pid = 1001;
     let editor_pid = 2000;
-
-    let backend = MacosWindowFocusBackend::new();
-    backend.set_companion_ui_pid(Some(ui_worker_pid as u32));
-    assert_eq!(current_companion_ui_pid(), Some(ui_worker_pid));
-    backend.set_companion_ui_pid(None);
-    assert_eq!(current_companion_ui_pid(), None);
-
-    assert!(is_clipboardx_family_pid(
-        ui_worker_pid,
-        daemon_pid,
-        Some(ui_worker_pid)
-    ));
-    assert!(!is_clipboardx_family_pid(
-        editor_pid,
-        daemon_pid,
-        Some(ui_worker_pid)
-    ));
-
-    // Never paste into the spawned ephemeral UI worker or while AX focus stays on it.
-    assert!(!is_macos_target_ready_for_paste_with_companion(
+    assert!(is_own_pid(self_pid, self_pid));
+    assert!(!is_own_pid(editor_pid, self_pid));
+    assert!(!is_own_pid(0, 0));
+    // Never paste into ClipboardX itself or while AX focus stays on it.
+    assert!(!is_macos_target_ready_for_paste(
         false,
-        Some(ui_worker_pid),
-        Some(ui_worker_pid),
-        daemon_pid,
-        Some(ui_worker_pid),
-        ui_worker_pid,
+        Some(self_pid),
+        Some(self_pid),
+        self_pid,
+        self_pid,
     ));
-    assert!(!is_macos_target_ready_for_paste_with_companion(
+    assert!(!is_macos_target_ready_for_paste(
         false,
         Some(editor_pid),
-        Some(ui_worker_pid),
-        daemon_pid,
-        Some(ui_worker_pid),
+        Some(self_pid),
+        self_pid,
         editor_pid,
     ));
-    assert!(is_macos_target_ready_for_paste_with_companion(
+    assert!(is_macos_target_ready_for_paste(
         false,
         Some(editor_pid),
         Some(editor_pid),
-        daemon_pid,
-        Some(ui_worker_pid),
+        self_pid,
         editor_pid,
     ));
 }

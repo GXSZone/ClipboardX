@@ -30,7 +30,6 @@ use cbx_platform_shared::{
 };
 
 use super::appkit::{dispatch_main_async, is_appkit_main_runloop_active, is_main_thread};
-use super::daemon_host::wake_appkit_event_pump;
 use super::objc::{
     AutoreleasePool, cls, is_nsarray_instance, is_nsdata_instance, is_nsstring_instance,
     msg_bool1_ptr, msg_bool2_ptr_ptr, msg_isize0, msg_property_list_from_data, msg_ptr0,
@@ -117,7 +116,6 @@ where
                         token as *mut c_void,
                         execute_main_queue_pasteboard_job::<F, R>,
                     );
-                    wake_appkit_event_pump();
                 },
             );
             if result.is_none() {

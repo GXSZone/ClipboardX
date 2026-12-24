@@ -352,56 +352,6 @@ proptest! {
 }
 
 #[test]
-fn native_capsule_palette_distinguishes_themes_and_interaction_states() {
-    let light_idle = resolve_native_capsule_palette(false, false, false, false);
-    let light_hover = resolve_native_capsule_palette(false, true, false, false);
-    let dark_idle = resolve_native_capsule_palette(true, false, false, false);
-    let dark_pulse = resolve_native_capsule_palette(true, false, false, true);
-
-    assert_ne!(light_idle.gradient_top_left, dark_idle.gradient_top_left);
-    assert_ne!(light_idle.border_rgba, light_hover.border_rgba);
-    assert_ne!(dark_idle.border_rgba, dark_pulse.border_rgba);
-    assert!(light_idle.gradient_top_left[3] > 0.5 && light_idle.gradient_top_left[3] < 1.0);
-    assert!(dark_idle.gradient_top_left[3] > 0.4 && dark_idle.gradient_top_left[3] < 0.8);
-}
-
-#[test]
-fn native_capsule_layout_reserves_exact_custom_shadow_margin() {
-    let (pw, ph, ix, iy, iw, ih) = compute_native_capsule_layout_pts(38.0, 58.0);
-    let margin = f64::from(CUSTOM_SHADOW_MARGIN_LOGICAL);
-    assert!((ix - margin).abs() < f64::EPSILON);
-    assert!((iy - margin).abs() < f64::EPSILON);
-    assert!((iw - 38.0).abs() < f64::EPSILON);
-    assert!((ih - 58.0).abs() < f64::EPSILON);
-    assert!((pw - (38.0 + margin * 2.0)).abs() < f64::EPSILON);
-    assert!((ph - (58.0 + margin * 2.0)).abs() < f64::EPSILON);
-}
-
-#[test]
-fn property_native_capsule_drag_threshold_and_hover_expand_gate_are_deterministic() {
-    assert!(!is_native_capsule_drag_past_threshold(0.0, 0.0));
-    assert!(!is_native_capsule_drag_past_threshold(2.0, 2.0));
-    assert!(is_native_capsule_drag_past_threshold(4.0, 0.0));
-    assert!(is_native_capsule_drag_past_threshold(3.0, 3.0));
-
-    assert!(!should_trigger_native_hover_expand(
-        false, true, false, false, 500, 140
-    ));
-    assert!(!should_trigger_native_hover_expand(
-        true, true, true, false, 500, 140
-    ));
-    assert!(!should_trigger_native_hover_expand(
-        true, true, false, true, 500, 140
-    ));
-    assert!(!should_trigger_native_hover_expand(
-        true, true, false, false, 139, 140
-    ));
-    assert!(should_trigger_native_hover_expand(
-        true, true, false, false, 140, 140
-    ));
-}
-
-#[test]
 fn counterexample_autostart_targets_running_binary_or_outer_appimage() {
     // A stale sibling from an older install never redirects the autostart entry.
     let linux_ui = Path::new("/usr/bin/clipboardx");

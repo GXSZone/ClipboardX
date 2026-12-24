@@ -2,8 +2,6 @@
 //! application enumeration, Accessibility caret geometry, `CGWindowListCopyWindowInfo` fullscreen
 //! detection, and auxiliary popup (`HoverPreview` / `TrayMenu`) coordination.
 
-use std::sync::atomic::{AtomicI32, Ordering};
-
 #[cfg(not(target_os = "macos"))]
 use cbx_domain::{ActiveWindowInfo, HoverPopupPlacement, WindowRole};
 use cbx_domain::{ForegroundWindowToken, PlatformError, ScreenRect};
@@ -84,45 +82,9 @@ pub fn is_valid_ax_caret_size(width_pts: f64, height_pts: f64) -> bool {
         && (0.0..=200.0).contains(&width_pts)
 }
 
-static COMPANION_UI_PID: AtomicI32 = AtomicI32::new(0);
-
-#[cfg(any(target_os = "macos", test))]
-fn current_companion_ui_pid() -> Option<i32> {
-    let pid = COMPANION_UI_PID.load(Ordering::Acquire);
-    (pid > 0).then_some(pid)
-}
-
-/// Returns `true` when `pid` matches either this process or its registered companion UI worker PID.
-pub const fn is_clipboardx_family_pid(pid: i32, self_pid: i32, companion_pid: Option<i32>) -> bool {
-    if pid <= 0 {
-        return false;
-    }
-    pid == self_pid || matches!(companion_pid, Some(cp) if cp > 0 && pid == cp)
-}
-
-/// Pure gate deciding whether `target_pid` genuinely owns macOS keyboard routing prior to emitting
-/// synthetic `Cmd+V` keystrokes, rejecting both this process and any active companion UI worker.
-pub const fn is_macos_target_ready_for_paste_with_companion(
-    own_holds_key: bool,
-    frontmost_pid: Option<i32>,
-    ax_focused_pid: Option<i32>,
-    self_pid: i32,
-    companion_pid: Option<i32>,
-    target_pid: i32,
-) -> bool {
-    if target_pid <= 0
-        || own_holds_key
-        || is_clipboardx_family_pid(target_pid, self_pid, companion_pid)
-    {
-        return false;
-    }
-    if !matches!(frontmost_pid, Some(fp) if fp == target_pid) {
-        return false;
-    }
-    if matches!(ax_focused_pid, Some(ap) if is_clipboardx_family_pid(ap, self_pid, companion_pid)) {
-        return false;
-    }
-    true
+/// Returns `true` when `pid` is this ClipboardX process.
+pub const fn is_own_pid(pid: i32, self_pid: i32) -> bool {
+    pid > 0 && pid == self_pid
 }
 
 /// Pure gate deciding whether `target_pid` genuinely owns macOS keyboard routing prior to emitting
@@ -138,14 +100,16 @@ pub const fn is_macos_target_ready_for_paste(
     self_pid: i32,
     target_pid: i32,
 ) -> bool {
-    is_macos_target_ready_for_paste_with_companion(
-        own_holds_key,
-        frontmost_pid,
-        ax_focused_pid,
-        self_pid,
-        None,
-        target_pid,
-    )
+    if target_pid <= 0 || own_holds_key || is_own_pid(target_pid, self_pid) {
+        return false;
+    }
+    if !matches!(frontmost_pid, Some(fp) if fp == target_pid) {
+        return false;
+    }
+    if matches!(ax_focused_pid, Some(ap) if is_own_pid(ap, self_pid)) {
+        return false;
+    }
+    true
 }
 
 /// Validates a macOS `restore_foreground_window` outcome so invalid PID tokens, exited target
@@ -206,10 +170,9 @@ mod macos_impl {
     };
 
     use super::{
-        COMPANION_UI_PID, MacosWindowFocusBackend, POPUP_VISIBLE_COLLECTION_BEHAVIOR,
-        compute_hover_popup_outer_frame_phys, current_companion_ui_pid, is_clipboardx_family_pid,
-        is_macos_target_ready_for_paste_with_companion, is_valid_ax_caret_size,
-        macos_popup_uses_native_window_shadow, popup_collection_behavior,
+        MacosWindowFocusBackend, POPUP_VISIBLE_COLLECTION_BEHAVIOR,
+        compute_hover_popup_outer_frame_phys, is_macos_target_ready_for_paste, is_own_pid,
+        is_valid_ax_caret_size, macos_popup_uses_native_window_shadow, popup_collection_behavior,
         validate_macos_restore_outcome,
     };
     use crate::ffi::appkit::{
@@ -527,7 +490,7 @@ mod macos_impl {
         fn capture_foreground_window(&self) -> Option<ForegroundWindowToken> {
             let self_pid = std::process::id() as i32;
             let pid = frontmost_application_pid()?;
-            if is_clipboardx_family_pid(pid, self_pid, current_companion_ui_pid()) {
+            if is_own_pid(pid, self_pid) {
                 None
             } else {
                 Some(ForegroundWindowToken(pid as isize))
@@ -593,12 +556,11 @@ mod macos_impl {
                 return false;
             };
             let self_pid = std::process::id() as i32;
-            is_macos_target_ready_for_paste_with_companion(
+            is_macos_target_ready_for_paste(
                 own_panel_holds_key(),
                 frontmost_application_pid(),
                 query_ax_focused_application_pid(),
                 self_pid,
-                current_companion_ui_pid(),
                 target_pid,
             )
         }
@@ -608,14 +570,7 @@ mod macos_impl {
                 return true;
             }
             let self_pid = std::process::id() as i32;
-            frontmost_application_pid().is_some_and(|pid| {
-                is_clipboardx_family_pid(pid, self_pid, current_companion_ui_pid())
-            })
-        }
-
-        fn set_companion_ui_pid(&self, pid: Option<u32>) {
-            let stored = pid.and_then(|v| i32::try_from(v).ok()).unwrap_or(0);
-            COMPANION_UI_PID.store(stored, std::sync::atomic::Ordering::Release);
+            frontmost_application_pid().is_some_and(|pid| is_own_pid(pid, self_pid))
         }
 
         fn list_running_desktop_apps(&self) -> Vec<String> {
@@ -730,7 +685,7 @@ mod macos_impl {
             let Some(pid) = frontmost_application_pid() else {
                 return false;
             };
-            if is_clipboardx_family_pid(pid, self_pid, current_companion_ui_pid()) {
+            if is_own_pid(pid, self_pid) {
                 return false;
             }
             let (_, space) = snapshot_display_space();
@@ -1032,11 +987,6 @@ impl WindowFocusBackend for MacosWindowFocusBackend {
 
     fn is_own_process_foreground(&self) -> bool {
         false
-    }
-
-    fn set_companion_ui_pid(&self, pid: Option<u32>) {
-        let stored = pid.and_then(|v| i32::try_from(v).ok()).unwrap_or(0);
-        COMPANION_UI_PID.store(stored, Ordering::Release);
     }
 
     fn list_running_desktop_apps(&self) -> Vec<String> {

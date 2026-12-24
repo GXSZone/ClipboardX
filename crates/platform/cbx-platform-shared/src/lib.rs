@@ -77,19 +77,15 @@ pub use clipboard::{
     windows_emitted_confidential_markers, windows_privacy_rule_kind, wrap_windows_cf_html,
 };
 pub use desktop::{
-    BRAND_TRAY_ICON_PNG, BRAND_TRAY_TEMPLATE_PNG, DaemonPump, DesktopBackend,
-    FileSingleInstanceLock, NATIVE_CAPSULE_DRAG_THRESHOLD_PT, NATIVE_CAPSULE_PULSE_DURATION_MS,
-    NativeCapsuleController, NativeCapsuleEvent, NativeCapsuleFactory, NativeCapsulePalette,
-    NativeCapsuleStyle, SINGLE_INSTANCE_LOCK_FILE_NAME, ShutdownFlushHook, ShutdownFlushSlot,
-    ShutdownHookGuard, SingleInstanceLockError, TRAY_APP_TITLE, TRAY_ICON_ID,
-    TrayCallbackDispatchSlot, TrayController, WinVTakeover, clear_stale_single_instance_wakeup,
-    compute_native_capsule_layout_pts, current_explicit_data_dir, data_dir_instance_hash,
-    explicit_data_dir_from, format_autostart_app_path, format_freedesktop_desktop_exec_arg,
-    is_explorer_win_v_disabled_in_value, is_native_capsule_drag_past_threshold,
+    BRAND_TRAY_ICON_PNG, BRAND_TRAY_TEMPLATE_PNG, DesktopBackend, FileSingleInstanceLock,
+    SINGLE_INSTANCE_LOCK_FILE_NAME, ShutdownFlushHook, ShutdownFlushSlot, ShutdownHookGuard,
+    SingleInstanceLockError, TRAY_APP_TITLE, TRAY_ICON_ID, TrayCallbackDispatchSlot,
+    TrayController, WinVTakeover, clear_stale_single_instance_wakeup, current_explicit_data_dir,
+    data_dir_instance_hash, explicit_data_dir_from, format_autostart_app_path,
+    format_freedesktop_desktop_exec_arg, is_explorer_win_v_disabled_in_value,
     is_windows_startup_approved_bytes, lock_path_for_data_dir, poll_single_instance_wakeup,
-    resolve_autostart_executable_path, resolve_native_capsule_palette,
-    resolve_single_instance_lock_path_with_env, send_single_instance_wakeup,
-    should_trigger_native_hover_expand, sync_launch_at_startup_for_os,
+    resolve_autostart_executable_path, resolve_single_instance_lock_path_with_env,
+    send_single_instance_wakeup, sync_launch_at_startup_for_os,
     update_explorer_disabled_hotkeys_value, validate_autostart_executable_path,
 };
 pub use display::{

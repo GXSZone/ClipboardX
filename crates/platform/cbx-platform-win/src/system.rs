@@ -395,7 +395,7 @@ fn is_clipboardx_host_binary(exe: &Path) -> bool {
     let stem = file_name
         .rsplit_once('.')
         .map_or(file_name, |(base, _)| base);
-    stem.eq_ignore_ascii_case("clipboardx") || stem.eq_ignore_ascii_case("clipboardx-daemon")
+    stem.eq_ignore_ascii_case("clipboardx")
 }
 
 #[cfg(target_os = "windows")]
@@ -1120,7 +1120,7 @@ mod tests {
         assert!(is_clipboardx_host_binary(Path::new(
             r"C:\Program Files\ClipboardX\clipboardx.exe"
         )));
-        assert!(is_clipboardx_host_binary(Path::new(
+        assert!(!is_clipboardx_host_binary(Path::new(
             r"C:\Program Files\ClipboardX\clipboardx-daemon.exe"
         )));
         assert!(is_clipboardx_host_binary(Path::new("/opt/bin/clipboardx")));

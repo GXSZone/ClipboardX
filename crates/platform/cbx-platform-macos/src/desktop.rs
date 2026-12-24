@@ -1,15 +1,12 @@
 //! macOS desktop shell integration (`DesktopBackend`): kernel-backed `flock` single-instance
 //! locking, App-Translocation-guarded launch-at-startup synchronization, native status-bar tray
-//! controller (left-click panel toggle + zero-GPU native `NSMenu` right-click menu), lightweight
-//! accessory daemon event loop pumping, and native zero-Metal standby mini-capsule hosting.
-
-use std::time::Duration;
+//! controller (left-click panel toggle + zero-GPU native `NSMenu` right-click menu).
 
 use cbx_domain::{NativeTrayLabels, OsKind, PlatformError, TrayAction};
 use cbx_platform_shared::{
-    BRAND_TRAY_TEMPLATE_PNG, DesktopBackend, FileSingleInstanceLock, NativeCapsuleController,
-    ShutdownFlushHook, ShutdownFlushSlot, ShutdownHookGuard, TrayCallbackDispatchSlot,
-    TrayController, sync_launch_at_startup_for_os,
+    BRAND_TRAY_TEMPLATE_PNG, DesktopBackend, FileSingleInstanceLock, ShutdownFlushHook,
+    ShutdownFlushSlot, ShutdownHookGuard, TrayCallbackDispatchSlot, TrayController,
+    sync_launch_at_startup_for_os,
 };
 
 const MENU_ID_SHOW_OR_HIDE: &str = "cbx.tray.show_or_hide";
@@ -165,9 +162,6 @@ impl DesktopBackend for MacosDesktopBackend {
             crate::ffi::vision_sec::install_sigterm_flush_watcher(
                 run_registered_macos_shutdown_flush,
             );
-            crate::ffi::daemon_host::set_daemon_terminate_callback(
-                run_registered_macos_shutdown_flush,
-            );
         }
         MACOS_SHUTDOWN_SLOT.register(hook)
     }
@@ -256,44 +250,6 @@ impl DesktopBackend for MacosDesktopBackend {
         Err(PlatformError::unsupported(
             "macOS desktop tray requires macOS".to_owned(),
         ))
-    }
-
-    fn prepare_resident_daemon_host(&self) {
-        #[cfg(target_os = "macos")]
-        {
-            crate::ffi::daemon_host::prepare_accessory_daemon_app();
-        }
-    }
-
-    fn pump_resident_daemon_events(&self, timeout: Duration) {
-        #[cfg(target_os = "macos")]
-        {
-            crate::ffi::daemon_host::pump_appkit_events(timeout);
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = timeout;
-        }
-    }
-
-    fn wake_resident_daemon_event_pump(&self) {
-        #[cfg(target_os = "macos")]
-        {
-            crate::ffi::daemon_host::wake_appkit_event_pump();
-        }
-    }
-
-    fn create_native_capsule(
-        &self,
-    ) -> Result<Option<Box<dyn NativeCapsuleController>>, PlatformError> {
-        #[cfg(target_os = "macos")]
-        {
-            crate::ffi::capsule::create_macos_native_capsule()
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            Ok(None)
-        }
     }
 }
 

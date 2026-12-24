@@ -6,7 +6,7 @@ use std::ptr::null_mut;
 
 use cbx_platform_shared::{MacosBoundedReadOutcome, is_macos_nsstring_within_byte_budget};
 
-pub(crate) use super::objc_abi::{CURRENT_ARCH_ACCEPTS_FIRST_MOUSE_ENCODING, ObjcBool};
+pub(crate) use super::objc_abi::ObjcBool;
 
 const NS_UTF8_STRING_ENCODING: usize = 4;
 

@@ -36,9 +36,8 @@ pub use ffi::cocoa_display::{
     top_left_to_cocoa_origin,
 };
 pub use ffi::objc_abi::{
-    CURRENT_ARCH_ACCEPTS_FIRST_MOUSE_ENCODING, MacosPasteboardThreadRoute,
-    MacosPasteboardWritePlan, MainThreadHandoffClaim, NS_PASTEBOARD_CONTENTS_CURRENT_HOST_ONLY,
-    NS_PASTEBOARD_CONTENTS_OPTIONS_NONE, ObjcBool, objc_accepts_first_mouse_encoding,
+    MacosPasteboardThreadRoute, MacosPasteboardWritePlan, MainThreadHandoffClaim,
+    NS_PASTEBOARD_CONTENTS_CURRENT_HOST_ONLY, NS_PASTEBOARD_CONTENTS_OPTIONS_NONE, ObjcBool,
     objc_bool_return_encoding, plan_macos_pasteboard_thread_route, plan_macos_pasteboard_write,
 };
 pub use focus::{

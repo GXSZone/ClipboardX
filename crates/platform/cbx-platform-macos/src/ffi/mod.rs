@@ -6,11 +6,7 @@
 pub(crate) mod appkit;
 #[cfg(target_os = "macos")]
 pub(crate) mod ax_cg;
-#[cfg(target_os = "macos")]
-pub(crate) mod capsule;
 pub(crate) mod cocoa_display;
-#[cfg(target_os = "macos")]
-pub(crate) mod daemon_host;
 #[cfg(target_os = "macos")]
 pub(crate) mod memory;
 #[cfg(target_os = "macos")]

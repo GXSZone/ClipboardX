@@ -7,15 +7,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use auto_launch::AutoLaunchBuilder;
 use cbx_domain::{
-    CUSTOM_SHADOW_MARGIN_LOGICAL, NativeTrayLabels, OsKind, PlatformError, SingleInstanceWakeup,
-    TrayAction, is_valid_quick_paste_slot, parse_quick_paste_slot,
+    NativeTrayLabels, OsKind, PlatformError, SingleInstanceWakeup, TrayAction,
+    is_valid_quick_paste_slot, parse_quick_paste_slot,
 };
 
-/// Embedded 64x64 color icon for desktop trays and the standby capsule.
+/// Embedded 64x64 color icon for desktop trays.
 pub const BRAND_TRAY_ICON_PNG: &[u8] = include_bytes!("../../../../assets/brand/tray_icon_64.png");
 /// Embedded 44x44 alpha mask for system-tinted tray icons.
 pub const BRAND_TRAY_TEMPLATE_PNG: &[u8] =
@@ -27,220 +26,6 @@ const WAKEUP_SIGNAL_FILE_NAME: &str = "wakeup.signal";
 const WAKEUP_QUEUE_DIR_NAME: &str = "wakeup_queue";
 /// Canonical single-instance lock filename when anchored inside a stable per-user directory.
 pub const SINGLE_INSTANCE_LOCK_FILE_NAME: &str = "clipboardx-instance.lock";
-
-/// Visual and interaction configuration for a resident zero-GPU native standby mini-capsule.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NativeCapsuleStyle {
-    pub visible: bool,
-    pub is_dark: bool,
-    pub visual_x: i32,
-    pub visual_y: i32,
-    pub visual_w: i32,
-    pub visual_h: i32,
-    pub expand_on_hover: bool,
-    pub hover_open_delay_ms: u64,
-    pub queue_remaining: usize,
-    pub paused: bool,
-    pub ui_scale_percent: u16,
-    pub hide_from_screen_capture: bool,
-}
-
-impl Default for NativeCapsuleStyle {
-    fn default() -> Self {
-        Self {
-            visible: false,
-            is_dark: false,
-            visual_x: 0,
-            visual_y: 0,
-            visual_w: 38,
-            visual_h: 58,
-            expand_on_hover: true,
-            hover_open_delay_ms: 140,
-            queue_remaining: 0,
-            paused: false,
-            ui_scale_percent: 100,
-            hide_from_screen_capture: false,
-        }
-    }
-}
-
-/// Interaction events emitted by a resident native standby mini-capsule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NativeCapsuleEvent {
-    /// User clicked or hovered long enough to summon the full floating panel.
-    ExpandRequested,
-    /// User began dragging the floating capsule across the desktop.
-    DragStarted,
-    /// User moved or released the floating capsule at physical visual origin `(visual_x, visual_y)`.
-    Dragged {
-        visual_x: i32,
-        visual_y: i32,
-        finished: bool,
-    },
-}
-
-/// Logical pointer travel threshold (points) separating a click-to-expand tap from a capsule drag.
-pub const NATIVE_CAPSULE_DRAG_THRESHOLD_PT: f64 = 3.5;
-
-/// Duration (milliseconds) of the capture-confirmation glow pulse when a new clip arrives.
-pub const NATIVE_CAPSULE_PULSE_DURATION_MS: u64 = 650;
-
-/// Resolved liquid optical glass colors and shadow metrics for native zero-GPU standby capsules.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct NativeCapsulePalette {
-    pub gradient_top_left: [f64; 4],
-    pub gradient_bottom_right: [f64; 4],
-    pub border_rgba: [f64; 4],
-    pub shadow_rgba: [f64; 4],
-    pub shadow_radius: f64,
-    pub shadow_offset_y: f64,
-}
-
-const fn capsule_rgba(hex: u32, a: f64) -> [f64; 4] {
-    [
-        ((hex >> 16) & 0xFF) as f64 / 255.0,
-        ((hex >> 8) & 0xFF) as f64 / 255.0,
-        (hex & 0xFF) as f64 / 255.0,
-        a,
-    ]
-}
-
-/// Resolves liquid optical glass material tokens matching the GPUI mini-capsule across light/dark
-/// themes and idle, hovered, dragging, and capture-pulse states.
-pub const fn resolve_native_capsule_palette(
-    is_dark: bool,
-    hovered: bool,
-    dragging: bool,
-    pulsing: bool,
-) -> NativeCapsulePalette {
-    if is_dark {
-        if dragging {
-            NativeCapsulePalette {
-                gradient_top_left: capsule_rgba(0x313B52, 0.72),
-                gradient_bottom_right: capsule_rgba(0x171D2A, 0.60),
-                border_rgba: capsule_rgba(0xFFFFFF, 0.26),
-                shadow_rgba: capsule_rgba(0x000000, 0.44),
-                shadow_radius: 10.0,
-                shadow_offset_y: -4.0,
-            }
-        } else if hovered {
-            NativeCapsulePalette {
-                gradient_top_left: capsule_rgba(0x3B4863, 0.68),
-                gradient_bottom_right: capsule_rgba(0x1B2333, 0.54),
-                border_rgba: capsule_rgba(0xBFE0FF, 0.36),
-                shadow_rgba: capsule_rgba(0x3B82F6, 0.32),
-                shadow_radius: 11.0,
-                shadow_offset_y: -3.0,
-            }
-        } else if pulsing {
-            NativeCapsulePalette {
-                gradient_top_left: capsule_rgba(0x253D5C, 0.64),
-                gradient_bottom_right: capsule_rgba(0x142235, 0.52),
-                border_rgba: capsule_rgba(0x38BDF8, 0.44),
-                shadow_rgba: capsule_rgba(0x38BDF8, 0.36),
-                shadow_radius: 11.0,
-                shadow_offset_y: -2.0,
-            }
-        } else {
-            NativeCapsulePalette {
-                gradient_top_left: capsule_rgba(0x2C3548, 0.58),
-                gradient_bottom_right: capsule_rgba(0x141822, 0.46),
-                border_rgba: capsule_rgba(0xFFFFFF, 0.20),
-                shadow_rgba: capsule_rgba(0x000000, 0.36),
-                shadow_radius: 9.0,
-                shadow_offset_y: -3.0,
-            }
-        }
-    } else if dragging {
-        NativeCapsulePalette {
-            gradient_top_left: capsule_rgba(0xFFFFFF, 0.84),
-            gradient_bottom_right: capsule_rgba(0xE6EEF9, 0.68),
-            border_rgba: capsule_rgba(0xFFFFFF, 0.90),
-            shadow_rgba: capsule_rgba(0x0F172A, 0.24),
-            shadow_radius: 10.0,
-            shadow_offset_y: -4.0,
-        }
-    } else if hovered {
-        NativeCapsulePalette {
-            gradient_top_left: capsule_rgba(0xFFFFFF, 0.84),
-            gradient_bottom_right: capsule_rgba(0xDCEAFF, 0.62),
-            border_rgba: capsule_rgba(0x93C5FD, 0.72),
-            shadow_rgba: capsule_rgba(0x3B82F6, 0.26),
-            shadow_radius: 11.0,
-            shadow_offset_y: -3.0,
-        }
-    } else if pulsing {
-        NativeCapsulePalette {
-            gradient_top_left: capsule_rgba(0xF0F9FF, 0.82),
-            gradient_bottom_right: capsule_rgba(0xDBEAFE, 0.60),
-            border_rgba: capsule_rgba(0x38BDF8, 0.68),
-            shadow_rgba: capsule_rgba(0x38BDF8, 0.30),
-            shadow_radius: 11.0,
-            shadow_offset_y: -2.0,
-        }
-    } else {
-        NativeCapsulePalette {
-            gradient_top_left: capsule_rgba(0xFFFFFF, 0.74),
-            gradient_bottom_right: capsule_rgba(0xDCE8FA, 0.50),
-            border_rgba: capsule_rgba(0xFFFFFF, 0.78),
-            shadow_rgba: capsule_rgba(0x0F172A, 0.18),
-            shadow_radius: 9.0,
-            shadow_offset_y: -3.0,
-        }
-    }
-}
-
-/// Computes the transparent panel dimensions `(panel_w, panel_h)` and centered inner pill rect
-/// `(inner_x, inner_y, inner_w, inner_h)` in logical points reserving `CUSTOM_SHADOW_MARGIN_LOGICAL`.
-pub fn compute_native_capsule_layout_pts(
-    visual_w_pts: f64,
-    visual_h_pts: f64,
-) -> (f64, f64, f64, f64, f64, f64) {
-    let margin = f64::from(CUSTOM_SHADOW_MARGIN_LOGICAL);
-    let inner_w = visual_w_pts.max(24.0);
-    let inner_h = visual_h_pts.max(24.0);
-    (
-        inner_w + margin * 2.0,
-        inner_h + margin * 2.0,
-        margin,
-        margin,
-        inner_w,
-        inner_h,
-    )
-}
-
-/// Returns `true` when pointer displacement `(dx, dy)` in logical points exceeds the drag threshold.
-pub fn is_native_capsule_drag_past_threshold(dx: f64, dy: f64) -> bool {
-    dx.hypot(dy) > NATIVE_CAPSULE_DRAG_THRESHOLD_PT
-}
-
-/// Evaluates whether hover-to-expand should fire on a native standby mini-capsule.
-pub const fn should_trigger_native_hover_expand(
-    expand_on_hover: bool,
-    hovered: bool,
-    dragging: bool,
-    hover_triggered_this_entry: bool,
-    hover_elapsed_ms: u64,
-    hover_delay_ms: u64,
-) -> bool {
-    expand_on_hover
-        && hovered
-        && !dragging
-        && !hover_triggered_this_entry
-        && hover_elapsed_ms >= hover_delay_ms
-}
-
-/// Handle controlling a resident zero-GPU native standby mini-capsule window (main-thread safe).
-pub trait NativeCapsuleController {
-    /// Synchronizes visibility, geometry, liquid-glass theme colors, queue badge, and hover policy.
-    fn sync(&mut self, style: &NativeCapsuleStyle);
-
-    /// Triggers a brief capture-confirmation pulse animation when a new clipboard item arrives.
-    fn trigger_capture_pulse(&mut self);
-
-    /// Polls the next pending user interaction event without blocking.
-    fn poll_event(&mut self) -> Option<NativeCapsuleEvent>;
-}
 
 /// Active system tray controller handle (main-thread safe; removes tray icon when dropped).
 pub trait TrayController {
@@ -412,18 +197,6 @@ pub trait WinVTakeover: Send + Sync {
     fn set_win_v_takeover(&self, enabled: bool) -> Result<(), PlatformError>;
 }
 
-/// Optional extension for resident thin daemons requiring an explicit main-thread OS event pump.
-pub trait DaemonPump: Send + Sync {
-    fn prepare_host(&self);
-    fn pump_events(&self, timeout: Duration);
-    fn wake_pump(&self);
-}
-
-/// Optional extension for platforms providing a zero-GPU native standby mini-capsule.
-pub trait NativeCapsuleFactory: Send + Sync {
-    fn create_capsule(&self) -> Result<Option<Box<dyn NativeCapsuleController>>, PlatformError>;
-}
-
 /// Platform backend contract for single-instance locking, launch-at-startup, system tray,
 /// and OS shutdown/logoff flush hooks.
 pub trait DesktopBackend: Send + Sync {
@@ -432,15 +205,6 @@ pub trait DesktopBackend: Send + Sync {
         None
     }
 
-    /// Returns the optional thin-daemon main-thread event pump extension when supported.
-    fn daemon_pump(&self) -> Option<&dyn DaemonPump> {
-        None
-    }
-
-    /// Returns the optional zero-GPU native standby capsule factory extension when supported.
-    fn native_capsule_factory(&self) -> Option<&dyn NativeCapsuleFactory> {
-        None
-    }
     /// Claims the per-user single-instance lock, returning an opaque RAII handle held for the
     /// process lifetime, or `None` if another ClipboardX instance is already running.
     fn try_acquire_single_instance(&self) -> Option<Box<dyn Send>>;
@@ -497,38 +261,6 @@ pub trait DesktopBackend: Send + Sync {
         &self,
         initial_labels: &NativeTrayLabels,
     ) -> Result<Box<dyn TrayController>, PlatformError>;
-
-    /// Initializes any lightweight main-thread accessory application host required by resident
-    /// thin-daemon tray icons, global hotkeys, or native standby capsules (zero GPU/Metal).
-    fn prepare_resident_daemon_host(&self) {
-        if let Some(pump) = self.daemon_pump() {
-            pump.prepare_host();
-        }
-    }
-
-    /// Pumps native main-thread OS events inside a resident thin daemon for at most `timeout`.
-    fn pump_resident_daemon_events(&self, timeout: Duration) {
-        if let Some(pump) = self.daemon_pump() {
-            pump.pump_events(timeout);
-        }
-    }
-
-    /// Wakes a blocked main-thread `pump_resident_daemon_events` call immediately from a worker thread.
-    fn wake_resident_daemon_event_pump(&self) {
-        if let Some(pump) = self.daemon_pump() {
-            pump.wake_pump();
-        }
-    }
-
-    /// Creates a resident zero-GPU native standby mini-capsule when supported by the OS.
-    fn create_native_capsule(
-        &self,
-    ) -> Result<Option<Box<dyn NativeCapsuleController>>, PlatformError> {
-        match self.native_capsule_factory() {
-            Some(factory) => factory.create_capsule(),
-            None => Ok(None),
-        }
-    }
 
     /// Returns `true` when the OS supports releasing its built-in `Win+V` clipboard shortcut via
     /// user-hive configuration (Windows `Explorer\Advanced\DisabledHotkeys`).

@@ -64,13 +64,9 @@ pub(crate) fn is_main_thread() -> bool {
     unsafe { msg_bool0(cls(c"NSThread"), sel(c"isMainThread")) }
 }
 
-/// Returns `true` when AppKit's main runloop is actively pumping (`[NSApp isRunning]` or the
-/// thin-daemon `NSApplication` pump has launched), without lazily allocating `NSApplication`
-/// off the main thread.
+/// Returns `true` when AppKit's main runloop is actively pumping (`[NSApp isRunning]`), without
+/// lazily allocating `NSApplication` off the main thread.
 pub(crate) fn is_appkit_main_runloop_active() -> bool {
-    if super::daemon_host::is_daemon_app_launched() {
-        return true;
-    }
     // SAFETY: Reads the global `NSApp` pointer directly without calling `+sharedApplication`,
     // querying `isRunning` only when `NSApp` has already been initialized on the main thread.
     unsafe { !NSApp.is_null() && msg_bool0(NSApp, sel(c"isRunning")) }
@@ -105,7 +101,6 @@ where
     }
     run_main_thread_handoff_bounded(timeout, f, |token| {
         dispatch_main_async(token as *mut c_void, execute_main_thread_handoff_job);
-        super::daemon_host::wake_appkit_event_pump();
     })
 }
 
@@ -336,7 +331,7 @@ pub(crate) unsafe fn preserve_capture_protection_if_enabled(win: *mut c_void) {
 
 /// Applies screen-capture protection (`NSWindowSharingNone` vs `NSWindowSharingReadOnly`) to
 /// every live registered ClipboardX window (main panel, hover preview, tray/context popups,
-/// pin stickers, freeze curtain) plus any active native standby capsule.
+/// pin stickers, freeze curtain).
 pub(crate) unsafe fn apply_capture_protection_to_all_windows(
     enabled: bool,
     sharing_type: usize,
@@ -353,7 +348,7 @@ pub(crate) unsafe fn apply_capture_protection_to_all_windows(
         .into_iter()
         .map(|h| h as *mut c_void)
         .collect();
-    // SAFETY: Resolves fallback main window and active native standby capsule inside an active
+    // SAFETY: Resolves the fallback main window inside an active
     // autorelease pool before updating `sharingType` on every live `NSWindow*`.
     unsafe {
         if let Some(main_win) = resolve_role_window(WindowRole::Main)
@@ -370,11 +365,6 @@ pub(crate) unsafe fn apply_capture_protection_to_all_windows(
             {
                 targets.push(main_win);
             }
-        }
-        if let Some(capsule) = super::capsule::active_native_capsule_panel()
-            && !targets.contains(&capsule)
-        {
-            targets.push(capsule);
         }
         let mut any_applied = false;
         for win in targets {
