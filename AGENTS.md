@@ -55,7 +55,7 @@ crates/
 **严格 DAG 依赖边（严禁反向、越层或循环依赖）**：
 - `cbx-domain`：零内部依赖。
 - `cbx-config`、`cbx-content`、`cbx-platform-shared`、`cbx-ocr`、`cbx-shell-fsm`、`cbx-ui-primitives`：仅依赖 `cbx-domain`。
-- `cbx-ipc`：仅依赖 `cbx-domain` + `cbx-shell-fsm`（宿主端口与跨边界数据类型）。
+- `cbx-ipc`：仅依赖 `cbx-domain`、`cbx-config`、`cbx-shell-fsm`（宿主端口与跨边界数据类型）。
 - `cbx-storage`：仅依赖 `cbx-domain` + `cbx-config`。
 - `cbx-platform-{win,macos,linux}`：仅依赖 `cbx-domain` + `cbx-platform-shared`，**三端互不依赖**；包内各故障域模块仅允许依赖本包 `ffi/` 与 `cbx-platform-shared`，**严禁兄弟故障域横向互相 `use`**。
 - `cbx-platform`：全仓唯一按 `[target.'cfg(target_os = "...")'.dependencies]` 条件链接对应 OS 包的纯安全门面。

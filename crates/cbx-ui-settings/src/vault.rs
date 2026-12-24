@@ -51,7 +51,7 @@ impl SettingsView {
         cx.notify();
 
         let engine = self.runtime.history();
-        let plan = self.runtime.prepare_vault_passphrase_change();
+        let plan = self.runtime.vault().prepare_vault_passphrase_change();
         self.run_settings_background_job_in(
             window,
             cx,
@@ -308,7 +308,7 @@ impl SettingsView {
                         false,
                         s,
                         cx.listener(move |this, _, _, cx| {
-                            rt_lock.lock_vault_session();
+                            rt_lock.vault().lock_vault_session();
                             let msg = cbx_config::t!("settings.vault_privacy.locked_wiped_toast")
                                 .into_owned();
                             this.show_feedback_toast(msg, false, cx);
@@ -360,7 +360,7 @@ impl SettingsView {
                                     .map_err(|e| e.to_string())
                             },
                             || {
-                                rt.try_unlock_vault_trusted_session()
+                                rt.vault().try_unlock_vault_trusted_session()
                                     .map(|_| ())
                                     .map_err(|kind| format!("{kind:?}"))
                             },

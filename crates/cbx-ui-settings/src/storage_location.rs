@@ -138,7 +138,7 @@ impl SettingsView {
                 cbx_config::t!("settings.storage.choose_data_dir_prompt").into_owned(),
             )),
         });
-        let paths_snapshot = self.runtime.app_paths_snapshot();
+        let paths_snapshot = self.runtime.data().app_paths_snapshot();
         let system = Arc::clone(&self.runtime.platform.system);
 
         cx.spawn(async move |this, cx| {
@@ -164,7 +164,7 @@ impl SettingsView {
 
     pub(super) fn trigger_restore_default_storage_dir(&mut self, cx: &mut Context<'_, Self>) {
         let modal_guard = self.runtime.enter_modal_dialog();
-        let paths_snapshot = self.runtime.app_paths_snapshot();
+        let paths_snapshot = self.runtime.data().app_paths_snapshot();
         let target_default = paths_snapshot.bootstrap_dir.clone();
         let system = Arc::clone(&self.runtime.platform.system);
 
@@ -224,7 +224,7 @@ impl SettingsView {
         match confirmed {
             Ok(true) => {
                 let _ = this.update(cx, |view, cx| {
-                    if let Err(err) = view.runtime.stage_storage_switch_and_relaunch(&plan) {
+                    if let Err(err) = view.runtime.data().stage_storage_switch_and_relaunch(&plan) {
                         view.set_storage_feedback(err.to_string(), true, false, cx);
                     }
                 });
@@ -246,8 +246,13 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let s = ui_scale;
-        let source = self.runtime.data_dir_source();
-        let data_dir_str = self.runtime.data_dir().to_string_lossy().into_owned();
+        let source = self.runtime.data().data_dir_source();
+        let data_dir_str = self
+            .runtime
+            .data()
+            .data_dir()
+            .to_string_lossy()
+            .into_owned();
         let dir_for_copy = data_dir_str.clone();
         let dir_for_open = data_dir_str.clone();
         let rt_copy = Rc::clone(&self.runtime);

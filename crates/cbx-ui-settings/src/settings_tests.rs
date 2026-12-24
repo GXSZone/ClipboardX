@@ -8,7 +8,7 @@ fn hotkey_recorder_rejects_bare_letters_and_normalizes_valid_combos() {
         key_char: Some("v".to_owned()),
     };
     assert_eq!(
-        format_recorded_hotkey(&bare),
+        format_recorded_hotkey(&bare, &platform_valid_spec),
         RecordedHotkeyOutcome::MissingModifier
     );
 
@@ -21,7 +21,7 @@ fn hotkey_recorder_rejects_bare_letters_and_normalizes_valid_combos() {
         key_char: None,
     };
     assert_eq!(
-        format_recorded_hotkey(&mod_only),
+        format_recorded_hotkey(&mod_only, &platform_valid_spec),
         RecordedHotkeyOutcome::IgnoreModifierOnly
     );
 
@@ -35,7 +35,7 @@ fn hotkey_recorder_rejects_bare_letters_and_normalizes_valid_combos() {
         key_char: None,
     };
     assert_eq!(
-        format_recorded_hotkey(&combo),
+        format_recorded_hotkey(&combo, &platform_valid_spec),
         RecordedHotkeyOutcome::Valid("Ctrl+Shift+\\".to_owned())
     );
 
@@ -45,7 +45,7 @@ fn hotkey_recorder_rejects_bare_letters_and_normalizes_valid_combos() {
         key_char: None,
     };
     assert_eq!(
-        format_recorded_hotkey(&fn_key),
+        format_recorded_hotkey(&fn_key, &platform_valid_spec),
         RecordedHotkeyOutcome::Valid("F9".to_owned())
     );
 
@@ -58,7 +58,11 @@ fn hotkey_recorder_rejects_bare_letters_and_normalizes_valid_combos() {
         key_char: None,
     };
     assert_eq!(
-        format_recorded_hotkey(&unsupported),
+        format_recorded_hotkey(&unsupported, &platform_valid_spec),
         RecordedHotkeyOutcome::Unsupported("media_play".to_owned())
     );
+}
+
+fn platform_valid_spec(spec: &str) -> bool {
+    cbx_platform_shared::parse_hotkey(spec).is_ok()
 }

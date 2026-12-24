@@ -516,7 +516,7 @@ impl ShellController {
             && now >= trim_due
         {
             self.startup_trim_at = None;
-            self.runtime.reclaim_storage_memory();
+            self.runtime.data().reclaim_storage_memory();
         }
 
         self.advance_idle_reclaim_state(now, cx);

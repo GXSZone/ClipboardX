@@ -6,6 +6,7 @@ pub mod passive_session;
 pub mod paste_chord;
 pub mod quirks;
 
+use cbx_domain::HotkeyCaptureSubscription;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
@@ -39,16 +40,6 @@ pub use quirks::{
 const VK_DELETE: u32 = 0x2E;
 const VK_L: u32 = 0x4C;
 
-/// Events emitted by a short-lived Settings hotkey capture session (e.g. Windows `WH_KEYBOARD_LL`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CapturedHotkeyEvent {
-    Cancelled,
-    MissingModifier,
-    ReservedBlocked(String),
-    Unsupported(String),
-    Captured(String),
-}
-
 /// Asynchronous global hotkey registration issue surfaced to UI diagnostics (e.g. Wayland Portal
 /// cancellation, partial shortcut binding, or secondary slot occupation).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,11 +70,6 @@ pub trait HotkeySubscription {
     fn set_wakeup_callback(&self, _callback: Arc<dyn Fn() + Send + Sync + 'static>) -> bool {
         false
     }
-}
-
-/// Short-lived Settings hotkey recording subscription handle.
-pub trait HotkeyCaptureSubscription {
-    fn try_recv(&self) -> Option<CapturedHotkeyEvent>;
 }
 
 /// Canonical global hotkey specification bundle shared across all platform backends.

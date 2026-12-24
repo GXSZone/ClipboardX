@@ -25,12 +25,11 @@ mod window_sticker;
 use std::rc::Rc;
 use std::time::Duration;
 
+use cbx_domain::CapturedHotkeyEvent;
 use cbx_domain::InstalledOcrPlugin;
 use cbx_domain::{
     AppConfig, LayoutSpec, Locale, PlatformCapabilities, SelfUpdateStrategy, SettingsTab,
 };
-use cbx_engine::detect_default_ditto_db_path;
-use cbx_platform::{CapturedHotkeyEvent, is_reserved_system_hotkey, parse_hotkey};
 use cbx_ui_primitives::{
     AppIcon, KitIcon, SettingsTypography, ThemePalette, app_icon, brand_app_icon,
     inter_font_family, kit_icon, reset_blind_drag_click_guard, settings_close_button,
@@ -43,7 +42,8 @@ use gpui_kit::{
     MouseButton, Render, SharedString, Subscription, Window, div, px,
 };
 
-use cbx_runtime::runtime::{AppRuntime, HotkeySlot, StorageBreakdown};
+use cbx_ipc::host::{HotkeySlot, StorageBreakdown};
+use cbx_runtime::runtime::AppRuntime;
 use cbx_ui_core::focus_driver::focus_raw_handle;
 use cbx_ui_core::platform_bridge::platform_meta_key_label;
 
@@ -305,6 +305,7 @@ impl SettingsView {
         let running_apps = runtime.platform.window_focus.list_running_desktop_apps();
 
         let cached_last_sync_status = runtime.sync().load_last_webdav_sync_status();
+        let cached_ditto_path = runtime.data().default_ditto_db_path();
         Self {
             runtime,
             on_close,
@@ -351,7 +352,7 @@ impl SettingsView {
                 status: None,
                 cached_total_count: 0,
                 cached_usage: StorageBreakdown::default(),
-                cached_ditto_path: detect_default_ditto_db_path(),
+                cached_ditto_path,
                 ditto_importing: false,
             },
             appearance: AppearancePageState {
@@ -481,8 +482,8 @@ impl SettingsView {
             SettingsTab::StorageBackup => {
                 self.storage.cached_total_count =
                     self.runtime.history().render_snapshot().total_clip_count;
-                self.storage.cached_usage = self.runtime.storage_breakdown();
-                self.storage.cached_ditto_path = detect_default_ditto_db_path();
+                self.storage.cached_usage = self.runtime.data().storage_breakdown();
+                self.storage.cached_ditto_path = self.runtime.data().default_ditto_db_path();
                 self.sync.cached_last_status = self.runtime.sync().load_last_webdav_sync_status();
             }
             SettingsTab::OcrPlugins => {
@@ -631,7 +632,7 @@ impl SettingsView {
         self.hotkeys.recording_hotkey = Some(slot);
         self.focus_self(window, cx);
 
-        if let Some(guard) = self.runtime.start_hotkey_capture() {
+        if let Some(guard) = self.runtime.hotkeys().start_hotkey_capture() {
             self.hotkeys.capture_guard = Some(guard);
             let epoch = self.hotkeys.capture_epoch;
             cx.spawn(async move |this, cx| {
@@ -712,14 +713,14 @@ impl SettingsView {
             CapturedHotkeyEvent::Captured(spec) => {
                 // Release the capture hook before registering the new runtime hotkey or hook.
                 self.stop_hotkey_recording();
-                if is_reserved_system_hotkey(&spec) {
+                if self.runtime.hotkeys().is_reserved_system_hotkey(&spec) {
                     self.hotkeys.error = Some(
                         cbx_config::t!("settings.general.hotkey_err_reserved", hotkey = spec)
                             .into_owned(),
                     );
                     return;
                 }
-                match self.runtime.update_hotkey(slot, spec) {
+                match self.runtime.hotkeys().update_hotkey(slot, spec) {
                     Ok(()) => {
                         self.hotkeys.error = None;
                     }
@@ -757,7 +758,11 @@ impl SettingsView {
                 cx.stop_propagation();
                 return;
             }
-            match format_recorded_hotkey(&ev.keystroke) {
+            let runtime = Rc::clone(&self.runtime);
+            let outcome = format_recorded_hotkey(&ev.keystroke, &|spec| {
+                runtime.hotkeys().is_valid_hotkey_spec(spec)
+            });
+            match outcome {
                 RecordedHotkeyOutcome::IgnoreModifierOnly => {
                     cx.stop_propagation();
                 }
@@ -1174,7 +1179,10 @@ enum RecordedHotkeyOutcome {
     Valid(String),
 }
 
-fn format_recorded_hotkey(ks: &gpui_kit::Keystroke) -> RecordedHotkeyOutcome {
+fn format_recorded_hotkey(
+    ks: &gpui_kit::Keystroke,
+    is_valid_spec: &dyn Fn(&str) -> bool,
+) -> RecordedHotkeyOutcome {
     let raw_key = ks.key.trim();
     let lower = raw_key.to_ascii_lowercase();
     if matches!(
@@ -1251,7 +1259,7 @@ fn format_recorded_hotkey(ks: &gpui_kit::Keystroke) -> RecordedHotkeyOutcome {
     parts.push(canonical_key);
 
     let spec = parts.join("+");
-    if parse_hotkey(&spec).is_ok() {
+    if is_valid_spec(&spec) {
         RecordedHotkeyOutcome::Valid(spec)
     } else {
         RecordedHotkeyOutcome::Unsupported(raw_key.to_owned())

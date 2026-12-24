@@ -5,15 +5,17 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::AppRuntime;
+use cbx_config::{AppPaths, DataDirSource, PlannedStorageSwitch};
 use cbx_domain::{
     AppConfig, AppPasteRule, AutofillAction, BatchDeleteOutcome, BatchRestoreOutcome,
     CapturedClipboardEvent, CbxExportStats, CbxImportStats, ClipItem, ClipItemId, ClipboardPayload,
     ClipboardXError, DeletedClipSnapshot, DiskReclaimOutcome, DittoImportStats, FilterTab,
-    ForegroundWindowToken, GroupId, InstalledOcrPlugin, LanDropConfig, LanSharedClip,
-    PinMoveDirection, PlatformError, PortablePreferences, QuickPasteTargetOverride, RenderSnapshot,
-    SelfUpdateStrategy, StorageError, SyncDirection, SyncRunReport, UndoCaptureBudget,
-    UpdateReleaseInfo, VaultEntryDraft, VaultEntryId, VaultFailureKind, VaultPassphraseChangePlan,
-    VaultSecretDetail, ViewFilterState, WebDavSyncStatusRecord,
+    ForegroundWindowToken, GroupId, HotkeyCaptureSubscription, InstalledOcrPlugin, LanDropConfig,
+    LanSharedClip, OsKind, PinMoveDirection, PlatformError, PortablePreferences,
+    QuickPasteHotkeyPrefix, QuickPasteTargetOverride, RenderSnapshot, SelfUpdateStrategy,
+    StorageError, SyncDirection, SyncRunReport, UndoCaptureBudget, UpdateReleaseInfo,
+    VaultEntryDraft, VaultEntryId, VaultFailureKind as VaultFailure, VaultFailureKind,
+    VaultPassphraseChangePlan, VaultSecretDetail, ViewFilterState, WebDavSyncStatusRecord,
 };
 use cbx_engine::{CoreEngineActor, SnapshotReadHandle, WebDavSyncOptions};
 use cbx_sync::{LanDropServer, LanReceivedItem};
@@ -21,9 +23,10 @@ use zeroize::Zeroizing;
 
 use super::{SyncCredentialsStore, UiEvent};
 use cbx_ipc::host::{
-    CapturePort, ConfigPort, HistoryService, LanDropSession, LoadedSyncCredentials,
-    ModalDialogGuard, OcrDownloadStatus, OcrPluginInstaller, OcrPort, PastePort, SyncPort,
-    SyncRunFailure, SyncService, UpdatePort, UpdateStatus, WebDavSyncRequest, WebDavSyncUiSnapshot,
+    CapturePort, ConfigPort, DataPort, HistoryService, HotkeyPort, HotkeySlot, LanDropSession,
+    LoadedSyncCredentials, ModalDialogGuard, OcrDownloadStatus, OcrPluginInstaller, OcrPort,
+    PastePort, StorageBreakdown, SyncPort, SyncRunFailure, SyncService, UpdatePort, UpdateStatus,
+    VaultSessionPort, WebDavSyncRequest, WebDavSyncUiSnapshot,
 };
 use cbx_ocr::OcrPluginManager;
 use cbx_shell_fsm::{PasteQueueSnapshot, QueueAdvanceOutcome};
@@ -60,6 +63,21 @@ impl AppRuntime {
 
     /// Sync and LAN quick-drop port.
     pub fn sync(&self) -> &dyn SyncPort {
+        self
+    }
+
+    /// Shortcut port.
+    pub fn hotkeys(&self) -> &dyn HotkeyPort {
+        self
+    }
+
+    /// Data directory and storage port.
+    pub fn data(&self) -> &dyn DataPort {
+        self
+    }
+
+    /// Vault session port.
+    pub fn vault(&self) -> &dyn VaultSessionPort {
         self
     }
 
@@ -723,5 +741,104 @@ impl SyncPort for AppRuntime {
         })
         .map_err(|err| err.to_string())?;
         Ok(Box::new(RuntimeLanDropSession(server)))
+    }
+}
+
+impl HotkeyPort for AppRuntime {
+    fn update_hotkey(&self, slot: HotkeySlot, new_spec: String) -> Result<(), String> {
+        AppRuntime::update_hotkey(self, slot, new_spec)
+    }
+    fn reset_default_hotkeys(&self) -> Result<(), String> {
+        AppRuntime::reset_default_hotkeys(self)
+    }
+    fn update_quick_paste_hotkey_prefix(
+        &self,
+        next_prefix: QuickPasteHotkeyPrefix,
+    ) -> Result<(), String> {
+        AppRuntime::update_quick_paste_hotkey_prefix(self, next_prefix)
+    }
+    fn is_hotkey_hook_active(&self) -> bool {
+        AppRuntime::is_hotkey_hook_active(self)
+    }
+    fn last_hotkey_issue(&self) -> Option<String> {
+        AppRuntime::last_hotkey_issue(self)
+    }
+    fn start_hotkey_capture(&self) -> Option<Box<dyn HotkeyCaptureSubscription>> {
+        AppRuntime::start_hotkey_capture(self)
+    }
+    fn is_reserved_system_hotkey(&self, spec: &str) -> bool {
+        cbx_platform_shared::is_reserved_system_hotkey(spec)
+    }
+    fn is_valid_hotkey_spec(&self, spec: &str) -> bool {
+        cbx_platform_shared::parse_hotkey(spec).is_ok()
+    }
+}
+
+impl DataPort for AppRuntime {
+    fn storage_breakdown(&self) -> StorageBreakdown {
+        AppRuntime::storage_breakdown(self)
+    }
+    fn data_dir(&self) -> &Path {
+        AppRuntime::data_dir(self)
+    }
+    fn updates_dir(&self) -> &Path {
+        AppRuntime::updates_dir(self)
+    }
+    fn backup_dir(&self) -> PathBuf {
+        AppRuntime::backup_dir(self)
+    }
+    fn data_dir_source(&self) -> DataDirSource {
+        AppRuntime::data_dir_source(self)
+    }
+    fn app_paths_snapshot(&self) -> AppPaths {
+        AppRuntime::app_paths_snapshot(self)
+    }
+    fn stage_storage_switch_and_relaunch(
+        &self,
+        plan: &PlannedStorageSwitch,
+    ) -> Result<(), ClipboardXError> {
+        AppRuntime::stage_storage_switch_and_relaunch(self, plan)
+    }
+    fn apply_imported_cbx_preferences(
+        &self,
+        source_os: Option<OsKind>,
+        restored_cfg_opt: Option<PortablePreferences>,
+    ) {
+        AppRuntime::apply_imported_cbx_preferences(self, source_os, restored_cfg_opt);
+    }
+    fn open_logs_directory(&self) -> Result<(), ClipboardXError> {
+        AppRuntime::open_logs_directory(self)
+    }
+    fn copy_diagnostic_report_to_clipboard(&self) -> Result<(), ClipboardXError> {
+        AppRuntime::copy_diagnostic_report_to_clipboard(self)
+    }
+    fn reclaim_storage_memory(&self) {
+        AppRuntime::reclaim_storage_memory(self);
+    }
+    fn default_ditto_db_path(&self) -> Option<PathBuf> {
+        cbx_storage::detect_default_ditto_db_path()
+    }
+    fn transient_cache_pruner(&self) -> Arc<dyn Fn() -> u64 + Send + Sync> {
+        let data_dir = AppRuntime::data_dir(self).to_path_buf();
+        let updates_dir = AppRuntime::updates_dir(self).to_path_buf();
+        Arc::new(move || super::prune_transient_disk_caches(&data_dir, &updates_dir))
+    }
+}
+
+impl VaultSessionPort for AppRuntime {
+    fn try_unlock_vault_trusted_session(&self) -> Result<bool, VaultFailure> {
+        AppRuntime::try_unlock_vault_trusted_session(self)
+    }
+    fn lock_vault_session(&self) {
+        AppRuntime::lock_vault_session(self);
+    }
+    fn unlock_or_init_vault_with_passphrase(&self, passphrase: &[u8]) -> Result<(), VaultFailure> {
+        AppRuntime::unlock_or_init_vault_with_passphrase(self, passphrase)
+    }
+    fn reset_vault_session(&self) -> Result<(), ClipboardXError> {
+        AppRuntime::reset_vault_session(self)
+    }
+    fn prepare_vault_passphrase_change(&self) -> VaultPassphraseChangePlan {
+        AppRuntime::prepare_vault_passphrase_change(self)
     }
 }

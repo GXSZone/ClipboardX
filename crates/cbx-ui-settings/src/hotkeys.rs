@@ -15,7 +15,7 @@ use cbx_ui_primitives::{
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, FontWeight, MouseButton, Window, div, px};
 
-use cbx_runtime::runtime::HotkeySlot;
+use cbx_ipc::host::HotkeySlot;
 use cbx_ui_core::platform_bridge::ui_weight_bold;
 
 use super::SettingsView;
@@ -83,6 +83,7 @@ impl SettingsView {
                                 };
                                 this.hotkeys.error = target_hotkey.and_then(|spec| {
                                     this.runtime
+                                        .hotkeys()
                                         .update_hotkey(HotkeySlot::Toggle, spec.to_owned())
                                         .err()
                                         .map(|err| {
@@ -151,8 +152,11 @@ impl SettingsView {
                     let handler: SegmentClickHandler =
                         Rc::new(cx.listener(move |this, _, _, cx| {
                             this.stop_hotkey_recording();
-                            this.hotkeys.error =
-                                this.runtime.update_quick_paste_hotkey_prefix(prefix).err();
+                            this.hotkeys.error = this
+                                .runtime
+                                .hotkeys()
+                                .update_quick_paste_hotkey_prefix(prefix)
+                                .err();
                             cx.notify();
                         }));
                     (label, quick_paste_prefix == prefix, handler)
@@ -306,7 +310,7 @@ impl SettingsView {
 
         let hotkey_state = self.cached_capabilities.global_hotkey_state();
         let disabled = !hotkey_state.is_usable();
-        let runtime_issue = self.runtime.last_hotkey_issue();
+        let runtime_issue = self.runtime.hotkeys().last_hotkey_issue();
 
         let rt_reset = Rc::clone(&self.runtime);
         let reset_pill = (!disabled).then(|| {
@@ -319,7 +323,7 @@ impl SettingsView {
                 s,
                 cx.listener(move |this, _, _, cx| {
                     this.stop_hotkey_recording();
-                    this.hotkeys.error = rt_reset.reset_default_hotkeys().err();
+                    this.hotkeys.error = rt_reset.hotkeys().reset_default_hotkeys().err();
                     cx.notify();
                 }),
             )
@@ -369,7 +373,7 @@ impl SettingsView {
                     ))
                 },
             )
-            .when(self.runtime.is_hotkey_hook_active(), |el| {
+            .when(self.runtime.hotkeys().is_hotkey_hook_active(), |el| {
                 el.child(
                     div()
                         .text_size(px(spx(s, SettingsTypography::CONTROL_LABEL_PX)))

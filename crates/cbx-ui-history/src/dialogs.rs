@@ -573,7 +573,7 @@ impl HistoryPanel {
         else {
             return;
         };
-        let default_dir = self.runtime.backup_dir();
+        let default_dir = self.runtime.data().backup_dir();
         let suggested = format!("clipboardx-{}.png", id.0);
         let modal_guard = self.runtime.enter_modal_dialog();
         let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));

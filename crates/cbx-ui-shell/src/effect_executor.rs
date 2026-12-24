@@ -468,7 +468,7 @@ pub(super) fn handle_worker_ui_events(
         match *ev {
             UiEvent::WorkerHistoryReload => {
                 let _ = shell.runtime.history().reload_from_storage_if_changed();
-                shell.runtime.reclaim_storage_memory();
+                shell.runtime.data().reclaim_storage_memory();
             }
             UiEvent::WorkerPausedChanged(paused) => {
                 shell.runtime.capture().sync_remote_paused_state(paused);

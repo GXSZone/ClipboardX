@@ -5,11 +5,9 @@
 
 use std::sync::Arc;
 
+use cbx_domain::HotkeyCaptureSubscription;
 use cbx_domain::{HotkeyEventKind, NativeTrayLabels, TrayAction};
-use cbx_platform::{
-    GlobalHotkeySlots, HotkeyCaptureSubscription, HotkeyRegistrationIssueCallback,
-    HotkeySubscription,
-};
+use cbx_platform::{GlobalHotkeySlots, HotkeyRegistrationIssueCallback, HotkeySubscription};
 
 use super::config_persister::push_toast_to_slot;
 use super::{AppRuntime, UiEvent, WorkerOwnedHotkeySubscription, trigger_ui_wakeup};

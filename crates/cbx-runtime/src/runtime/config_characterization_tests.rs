@@ -3,6 +3,7 @@
 //! production runtime is not modified (a test-only host double is injected into a uniquely owned
 //! headless runtime through `Rc::get_mut`).
 
+use cbx_ipc::host::HotkeySlot;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,7 +22,7 @@ use super::ConfigPersister;
 use crate::daemon::paste_worker::PasteExecutor;
 use crate::daemon::worker_bridge::RelaunchRequestError;
 use crate::runtime::host_client::{ConfigSyncError, HostClient};
-use crate::runtime::{AppRuntime, HotkeySlot, UiEvent};
+use crate::runtime::{AppRuntime, UiEvent};
 use crate::test_support::acquire_headless_ui_test_lock;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;

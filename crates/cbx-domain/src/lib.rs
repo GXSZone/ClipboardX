@@ -15,6 +15,7 @@ mod clip_title;
 pub mod display_space;
 pub mod error;
 pub mod events;
+pub mod hotkey_capture;
 pub mod html_text;
 pub mod interaction;
 pub mod lan_drop;
@@ -73,6 +74,7 @@ pub use events::{
     ForegroundWindowToken, HotkeyEventKind, NativeTrayLabels, OcrOutput, OcrProvider, SecretStore,
     SimulatedKey, SingleInstanceWakeup, TrayAction, UpdateClient, UpdateReleaseInfo,
 };
+pub use hotkey_capture::{CapturedHotkeyEvent, HotkeyCaptureSubscription};
 pub use html_text::{
     extract_visible_text_from_html, is_cf_html_header_line, normalize_html_for_clipboard_write,
 };

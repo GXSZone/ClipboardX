@@ -121,7 +121,7 @@ impl HistoryPanel {
     }
 
     pub(super) fn lock_vault_now(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.runtime.lock_vault_session();
+        self.runtime.vault().lock_vault_session();
         self.selected_vault = None;
         self.revealed_vault_secret = None;
         self.vault_ui.clear_sensitive_editor(window, cx);
@@ -851,7 +851,7 @@ impl HistoryPanel {
                 self.runtime.config().update_config(|c| {
                     c.local.vault_unlock_policy = VaultUnlockPolicy::TrustedDeviceNoPrompt
                 });
-                match self.runtime.try_unlock_vault_trusted_session() {
+                match self.runtime.vault().try_unlock_vault_trusted_session() {
                     Ok(true) => {
                         self.vault_ui.unlock_error = None;
                         self.vault_ui.unlock_key_mismatch = false;
@@ -889,7 +889,7 @@ impl HistoryPanel {
                 }
             }
             VaultAction::ResetVault => {
-                if let Err(err) = self.runtime.reset_vault_session() {
+                if let Err(err) = self.runtime.vault().reset_vault_session() {
                     tracing::warn!(error = %err, "vault reset failed");
                     self.vault_ui.unlock_error = Some(err.to_string());
                     cx.notify();

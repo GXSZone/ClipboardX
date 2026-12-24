@@ -295,7 +295,7 @@ impl SettingsView {
                 false,
                 s,
                 cx.listener(|this, _, _, cx| {
-                    let res = this.runtime.copy_diagnostic_report_to_clipboard();
+                    let res = this.runtime.data().copy_diagnostic_report_to_clipboard();
                     this.toast_diagnostic_result(res, "settings.about.diag_copied_toast", cx);
                 }),
             ))
@@ -312,7 +312,7 @@ impl SettingsView {
                 false,
                 s,
                 cx.listener(|this, _, _, cx| {
-                    let res = this.runtime.open_logs_directory();
+                    let res = this.runtime.data().open_logs_directory();
                     this.toast_diagnostic_result(res, "settings.about.logs_opened_toast", cx);
                 }),
             ))

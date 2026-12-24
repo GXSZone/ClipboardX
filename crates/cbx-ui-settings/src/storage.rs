@@ -14,7 +14,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, FontWeight, Hsla, MouseButton, Window, div, px};
 
 use cbx_config::t;
-use cbx_runtime::runtime::{StorageBreakdown, UiEvent};
+use cbx_ipc::host::StorageBreakdown;
+use cbx_runtime::runtime::UiEvent;
 use cbx_ui_core::platform_bridge::ui_weight_bold;
 
 use super::SettingsView;
@@ -43,7 +44,7 @@ impl SettingsView {
     }
 
     pub(super) fn open_cbx_export_picker(&mut self, cx: &mut Context<'_, Self>) {
-        let backup_dir = self.runtime.backup_dir();
+        let backup_dir = self.runtime.data().backup_dir();
         let modal_guard = self.runtime.enter_modal_dialog();
         let rx = cx.prompt_for_new_path(&backup_dir, Some("clipboardx-backup.cbx"));
         cx.spawn(async move |this, cx| {
@@ -123,6 +124,7 @@ impl SettingsView {
                     |view, result, cx| match result {
                         Ok((stats, restored_cfg_opt)) => {
                             view.runtime
+                                .data()
                                 .apply_imported_cbx_preferences(stats.source_os, restored_cfg_opt);
                             let msg = if stats.vault_skipped_duplicates > 0 {
                                 let key = if stats.config_imported {
@@ -485,8 +487,7 @@ impl SettingsView {
             cx.listener(move |this, _, _, cx| {
                 let rt_bg = Rc::clone(&rt_prune);
                 let engine = rt_bg.history();
-                let data_dir = rt_bg.data_dir().to_path_buf();
-                let updates_dir = rt_bg.updates_dir().to_path_buf();
+                let prune_caches = rt_bg.data().transient_cache_pruner();
                 this.run_settings_background_job(
                     cx,
                     move || {
@@ -505,10 +506,7 @@ impl SettingsView {
                                 );
                             }
                         }
-                        let _ = cbx_runtime::runtime::prune_transient_disk_caches(
-                            &data_dir,
-                            &updates_dir,
-                        );
+                        prune_caches();
                         Ok::<_, cbx_domain::ClipboardXError>(removed)
                     },
                     move |view, result, cx| match result {
@@ -556,16 +554,12 @@ impl SettingsView {
             cx.listener(move |this, _, _, cx| {
                 let before_bytes = this.storage.cached_usage.total_bytes();
                 let engine = rt_reclaim.history();
-                let data_dir = rt_reclaim.data_dir().to_path_buf();
-                let updates_dir = rt_reclaim.updates_dir().to_path_buf();
+                let prune_caches = rt_reclaim.data().transient_cache_pruner();
                 this.run_settings_background_job(
                     cx,
                     move || {
                         let reclaim_outcome = engine.reclaim_disk_space()?;
-                        let transient_reclaimed = cbx_runtime::runtime::prune_transient_disk_caches(
-                            &data_dir,
-                            &updates_dir,
-                        );
+                        let transient_reclaimed = prune_caches();
                         Ok::<(cbx_domain::DiskReclaimOutcome, u64), cbx_domain::ClipboardXError>((
                             reclaim_outcome,
                             transient_reclaimed,

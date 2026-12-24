@@ -303,7 +303,7 @@ fn spawn_smoke_window_lifecycle(
         // Exercise the live allocator release paths (macOS `malloc_zone_pressure_relief(NULL, 0)`,
         // Linux `malloc_trim(0)`; the Windows heap needs no purge) before reopening a second
         // native window so any allocator or heap corruption fails CI immediately.
-        rt_for_cycle.reclaim_storage_memory();
+        rt_for_cycle.data().reclaim_storage_memory();
         rt_for_cycle.platform.system.trim_allocator_caches();
 
         let second_task = cx.update(|cx| {

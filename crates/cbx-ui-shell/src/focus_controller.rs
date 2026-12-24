@@ -277,7 +277,7 @@ impl ShellController {
         for image in full_images {
             release_gpu_image(image, None, cx);
         }
-        self.runtime.reclaim_storage_memory();
+        self.runtime.data().reclaim_storage_memory();
         self.runtime.platform.system.trim_allocator_caches();
     }
 
@@ -340,7 +340,7 @@ impl ShellController {
         }
 
         self.standby_background_dirty_since = None;
-        self.runtime.reclaim_storage_memory();
+        self.runtime.data().reclaim_storage_memory();
         let _ = cleanup_stale_temp_drag_pngs(Duration::from_secs(300));
     }
 
@@ -371,7 +371,7 @@ impl ShellController {
                 if let Some(ctrl) = weak_ctrl.upgrade() {
                     let shell = ctrl.borrow();
                     if shell.active_window.is_none() && !shell.main_window_opening {
-                        shell.runtime.reclaim_storage_memory();
+                        shell.runtime.data().reclaim_storage_memory();
                     }
                 }
             });
@@ -411,7 +411,7 @@ impl ShellController {
                     .map(|dirty_since| now.duration_since(dirty_since));
                 if should_run_standby_background_trim(self.idle_reclaim_tier, dirty_elapsed) {
                     self.standby_background_dirty_since = None;
-                    self.runtime.reclaim_storage_memory();
+                    self.runtime.data().reclaim_storage_memory();
                     self.runtime.platform.system.trim_allocator_caches();
                 }
             }

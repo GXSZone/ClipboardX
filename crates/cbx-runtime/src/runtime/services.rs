@@ -1,7 +1,9 @@
 //! Runtime facade methods for `.cbx` archives, Ditto migration, OCR plugin management,
 //! and background/manual self-update orchestration.
 
-use cbx_ipc::host::{LoadedSyncCredentials, ModalDialogGuard, WebDavSyncUiSnapshot};
+use cbx_ipc::host::{
+    LoadedSyncCredentials, ModalDialogGuard, StorageBreakdown, WebDavSyncUiSnapshot,
+};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -27,8 +29,8 @@ use crate::host::storage_worker::SyncCredentialsStore;
 
 use super::update_worker::{spawn_manual_update_check, spawn_update_download};
 use super::{
-    AppRuntime, PendingToastSlot, StorageBreakdown, UiEvent, UiWakeupSlot, UpdateState, dir_size,
-    file_len, trigger_ui_wakeup,
+    AppRuntime, PendingToastSlot, UiEvent, UiWakeupSlot, UpdateState, dir_size, file_len,
+    trigger_ui_wakeup,
 };
 
 /// Runs a vault passphrase rotation, attachment, or initialization against `engine`.

@@ -20,6 +20,7 @@ mod ui_event_routes;
 mod update_worker;
 mod worker_supervisor;
 
+use cbx_ipc::host::HotkeySlot;
 use cbx_ipc::host::ModalDialogGuard;
 use cbx_ipc::host::OcrDownloadStatus;
 use std::collections::HashSet;
@@ -112,15 +113,6 @@ pub enum UiEvent {
     WorkerShutdown,
 }
 
-/// Identifies one of the four configurable global shortcut bindings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HotkeySlot {
-    Toggle,
-    Compact,
-    Pause,
-    QueueAdvance,
-}
-
 /// Runtime state machine for zero-telemetry background and manual software updates.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum UpdateState {
@@ -173,22 +165,6 @@ impl UpdateState {
             }
             Self::Error(err) => Public::Error(err.clone()),
         }
-    }
-}
-
-/// Breakdown of local encrypted storage disk usage in bytes.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct StorageBreakdown {
-    pub db_bytes: u64,
-    pub blobs_bytes: u64,
-    pub thumbs_bytes: u64,
-}
-
-impl StorageBreakdown {
-    pub fn total_bytes(self) -> u64 {
-        self.db_bytes
-            .saturating_add(self.blobs_bytes)
-            .saturating_add(self.thumbs_bytes)
     }
 }
 

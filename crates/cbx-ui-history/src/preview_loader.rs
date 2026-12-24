@@ -159,7 +159,7 @@ impl HistoryPanel {
             && supports_trusted_vault_keyring()
             && !pre_snap.vault_unlocked
         {
-            let _ = self.runtime.try_unlock_vault_trusted_session();
+            let _ = self.runtime.vault().try_unlock_vault_trusted_session();
         }
 
         if !query.trim().is_empty() || self.fetch_limit > 200 {

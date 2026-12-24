@@ -1,12 +1,11 @@
 use std::time::{Duration, Instant};
 
+use cbx_domain::CapturedHotkeyEvent;
 use cbx_domain::{
     HotkeyEventKind, PassivePanelKeyEvent, ShortcutAction,
     classify_passive_overlay_key_with_residual,
 };
-use cbx_platform_shared::{
-    CapturedHotkeyEvent, HotkeyModifiers, PlannedHookBinding, is_reserved_system_key,
-};
+use cbx_platform_shared::{HotkeyModifiers, PlannedHookBinding, is_reserved_system_key};
 
 use crate::ffi::kbd_hook::{
     RawKeyInput, VK_ESCAPE_U32, VK_F1_U32, VK_F12_U32, format_canonical_hotkey, is_modifier_vk,

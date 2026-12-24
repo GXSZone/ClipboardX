@@ -5,15 +5,20 @@
 //! - Commands report their outcome through the return value or a later event.
 pub mod capture;
 pub mod config;
+pub mod data;
 pub mod history;
+pub mod hotkey;
 pub mod modal;
 pub mod ocr;
 pub mod paste;
 pub mod sync;
 pub mod update;
+pub mod vault;
 pub use capture::CapturePort;
 pub use config::ConfigPort;
+pub use data::{DataPort, StorageBreakdown};
 pub use history::HistoryService;
+pub use hotkey::{HotkeyPort, HotkeySlot};
 pub use modal::ModalDialogGuard;
 pub use ocr::{OcrDownloadStatus, OcrPluginInstaller, OcrPort};
 pub use paste::PastePort;
@@ -22,3 +27,4 @@ pub use sync::{
     WebDavSyncRequest, WebDavSyncUiSnapshot,
 };
 pub use update::{UpdatePort, UpdateStatus};
+pub use vault::VaultSessionPort;
