@@ -88,12 +88,12 @@ impl HistoryPanel {
         let mut parts = Vec::with_capacity(ids.len());
         let mut used_ids = Vec::with_capacity(ids.len());
         for id in ids {
-            let Ok(item) = self.runtime.engine.load_cold_clip(id) else {
+            let Ok(item) = self.runtime.history().load_cold_clip(id) else {
                 continue;
             };
             let text = match item.summary.kind {
                 ClipKind::Text | ClipKind::RichText => {
-                    match self.runtime.engine.load_paste_payload(id, true) {
+                    match self.runtime.history().load_paste_payload(id, true) {
                         Ok(ClipboardPayload::Text { plain }) => plain,
                         _ => item.full_text,
                     }
@@ -182,7 +182,7 @@ impl HistoryPanel {
         id: ClipItemId,
         cx: &mut Context<'_, Self>,
     ) {
-        match self.runtime.engine.toggle_favorite(id) {
+        match self.runtime.history().toggle_favorite(id) {
             Ok(now_favorited) => {
                 self.item_cache.remove(&id);
                 self.refresh_items(cx);
@@ -213,9 +213,9 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) {
         let result = if is_top_pinned {
-            self.runtime.engine.unpin_item(id).map(|_| ())
+            self.runtime.history().unpin_item(id).map(|_| ())
         } else {
-            self.runtime.engine.pin_item(id).map(|_| ())
+            self.runtime.history().pin_item(id).map(|_| ())
         };
         if let Err(err) = result {
             tracing::warn!(
@@ -238,7 +238,7 @@ impl HistoryPanel {
         direction: PinMoveDirection,
         cx: &mut Context<'_, Self>,
     ) {
-        match self.runtime.engine.move_pinned_item(id, direction) {
+        match self.runtime.history().move_pinned_item(id, direction) {
             Ok(_) => {
                 self.item_cache.clear();
                 self.refresh_items(cx);
@@ -256,11 +256,11 @@ impl HistoryPanel {
     pub(super) fn delete_clip_with_undo(&mut self, id: ClipItemId, cx: &mut Context<'_, Self>) {
         let snapshot = self
             .runtime
-            .engine
+            .history()
             .capture_undo_snapshot(id, UNDO_MAX_BLOB_BYTES)
             .ok()
             .flatten();
-        if let Err(err) = self.runtime.engine.delete_item(id) {
+        if let Err(err) = self.runtime.history().delete_item(id) {
             tracing::warn!(error = %err, "delete clip item failed");
             self.show_toast(err.to_string(), cx);
             return;
@@ -290,7 +290,7 @@ impl HistoryPanel {
         log_context: &'static str,
         cx: &mut Context<'_, Self>,
     ) {
-        let engine = self.runtime.engine.clone();
+        let engine = self.runtime.history();
         let budget = default_batch_undo_budget();
         let ids_for_cache = ids.clone();
         cx.spawn(async move |this, cx| {
@@ -404,7 +404,7 @@ impl HistoryPanel {
         cx.notify();
 
         let reversed_snapshots: Vec<_> = batch.items.into_iter().rev().collect();
-        let engine = self.runtime.engine.clone();
+        let engine = self.runtime.history();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -446,7 +446,7 @@ impl HistoryPanel {
         if self.vault_ui.confirm_delete_id == Some(id) {
             self.vault_ui.confirm_delete_id = None;
             self.vault_delete_confirm_task = None;
-            if let Err(err) = self.runtime.engine.delete_vault_entry(id) {
+            if let Err(err) = self.runtime.history().delete_vault_entry(id) {
                 tracing::warn!(error = %err, "delete vault entry failed");
                 self.show_toast(
                     cbx_config::t!(
@@ -522,7 +522,7 @@ impl HistoryPanel {
             return Vec::new();
         }
         self.runtime
-            .engine
+            .history()
             .query_unprotected_ids_for_filter(ViewFilterState {
                 active_tab: self.active_tab,
                 active_group_id: self.active_group,
@@ -658,7 +658,7 @@ impl HistoryPanel {
         );
         cx.notify();
 
-        let engine = self.runtime.engine.clone();
+        let engine = self.runtime.history();
         let ids_for_cache = ids.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -711,7 +711,7 @@ impl HistoryPanel {
         if name.is_empty() {
             return;
         }
-        if let Ok(gid) = self.runtime.engine.create_group(name) {
+        if let Ok(gid) = self.runtime.history().create_group(name) {
             self.group_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.refresh_items(cx);
@@ -720,7 +720,7 @@ impl HistoryPanel {
     }
 
     pub(super) fn copy_file_paths_for_clip(&mut self, id: ClipItemId, cx: &mut Context<'_, Self>) {
-        let Ok(item) = self.runtime.engine.load_cold_clip(id) else {
+        let Ok(item) = self.runtime.history().load_cold_clip(id) else {
             return;
         };
         let paths = extract_file_paths_from_item(&item);
@@ -743,9 +743,9 @@ impl HistoryPanel {
         copy_only: bool,
         cx: &mut Context<'_, Self>,
     ) {
-        let raw = match self.runtime.engine.load_paste_payload(id, true) {
+        let raw = match self.runtime.history().load_paste_payload(id, true) {
             Ok(ClipboardPayload::Text { plain }) => plain,
-            _ => match self.runtime.engine.load_cold_clip(id) {
+            _ => match self.runtime.history().load_cold_clip(id) {
                 Ok(item) => item.full_text,
                 Err(_) => return,
             },

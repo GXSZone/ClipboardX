@@ -203,7 +203,7 @@ fn counterexample_headless_search_opt_in_focus_capsule_hover_collapse_and_slim_c
         let _ = runtime.platform.write_clipboard(&prev);
     }
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[gpui_kit::test]
@@ -295,7 +295,7 @@ fn counterexample_headless_fullscreen_screenshot_capsule_restore_and_in_flight_e
         let _ = runtime.platform.write_clipboard(&prev);
     }
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[gpui_kit::test]
@@ -330,7 +330,7 @@ fn history_panel_new_does_not_resync_already_synced_component_theme(cx: &mut Tes
     );
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[gpui_kit::test]
@@ -352,7 +352,7 @@ fn counterexample_headless_ctrl_t_pins_to_screen_ctrl_p_pins_top_and_ctrl_s_favo
     };
 
     ingest_text(&runtime, "sticker-target-clip", "Editor", 1_700_000_020_000);
-    let _ = runtime.engine.sync_barrier();
+    let _ = runtime.history().sync_barrier();
 
     cx.update(gpui_kit::init);
     let requests: Rc<RefCell<Vec<cbx_ui_core::view_types::PanelRequest>>> =
@@ -474,7 +474,7 @@ fn counterexample_headless_ctrl_t_pins_to_screen_ctrl_p_pins_top_and_ctrl_s_favo
     );
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[cfg_attr(
@@ -577,7 +577,7 @@ fn counterexample_headless_passive_overlay_active_input_promotion_and_type_to_se
     );
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[gpui_kit::test]
@@ -651,7 +651,7 @@ fn counterexample_headless_dual_to_slim_then_immediate_capsule_collapse_preserve
     );
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[cfg_attr(
@@ -794,7 +794,7 @@ fn counterexample_headless_brand_pin_slot_hovers_pins_unpins_and_resets_on_escap
     assert!(!runtime.snapshot_config().portable.sound_on_paste);
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[cfg_attr(
@@ -817,15 +817,15 @@ fn counterexample_headless_passive_overlay_batch_mode_never_flashes_away_and_cle
 
     ingest_text(&runtime, "keep-top-pinned", "Notes", 1_700_000_000_100);
     ingest_text(&runtime, "keep-favorited", "Notes", 1_700_000_000_200);
-    let _ = runtime.engine.sync_barrier();
-    let init_snap = runtime.render_snapshot();
+    let _ = runtime.history().sync_barrier();
+    let init_snap = runtime.history().render_snapshot();
     if let Some(pin_id) = init_snap
         .clips
         .iter()
         .find(|c| c.preview_text.contains("keep-top-pinned"))
         .map(|c| c.id)
     {
-        let _ = runtime.engine.pin_item(pin_id);
+        let _ = runtime.history().pin_item(pin_id);
     }
     if let Some(fav_id) = init_snap
         .clips
@@ -833,7 +833,7 @@ fn counterexample_headless_passive_overlay_batch_mode_never_flashes_away_and_cle
         .find(|c| c.preview_text.contains("keep-favorited"))
         .map(|c| c.id)
     {
-        let _ = runtime.engine.toggle_favorite(fav_id);
+        let _ = runtime.history().toggle_favorite(fav_id);
     }
     for idx in 0..624usize {
         ingest_text(
@@ -843,7 +843,7 @@ fn counterexample_headless_passive_overlay_batch_mode_never_flashes_away_and_cle
             1_700_000_001_000 + idx as i64,
         );
     }
-    let _ = runtime.engine.sync_barrier();
+    let _ = runtime.history().sync_barrier();
 
     cx.update(gpui_kit::init);
     let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
@@ -913,7 +913,7 @@ fn counterexample_headless_passive_overlay_batch_mode_never_flashes_away_and_cle
     redraw_headless(&mut vcx);
     assert!(vcx.debug_bounds("confirm-clear-submit-btn").is_some());
 
-    let rev_before = runtime.render_snapshot().revision;
+    let rev_before = runtime.history().render_snapshot().revision;
     click_debug_selector(&mut vcx, "confirm-clear-submit-btn", Modifiers::none());
     vcx.run_until_parked();
     redraw_headless(&mut vcx);
@@ -921,10 +921,10 @@ fn counterexample_headless_passive_overlay_batch_mode_never_flashes_away_and_cle
     assert!(vcx.debug_bounds("confirm-clear-submit-btn").is_none());
     assert!(!vcx.read(|cx| history.read(cx).test_is_batch_manage_mode()));
     assert_eq!(vcx.read(|cx| history.read(cx).test_visible_clip_count()), 2);
-    assert!(runtime.render_snapshot().revision > rev_before);
+    assert!(runtime.history().render_snapshot().revision > rev_before);
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[cfg_attr(
@@ -1088,7 +1088,7 @@ fn counterexample_headless_tab_shortcuts_cycle_filter_tabs_preserve_search_and_y
     redraw_headless(&mut vcx);
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[gpui_kit::test]
@@ -1293,7 +1293,7 @@ fn counterexample_headless_cmd_ctrl_enter_copies_without_auto_paste_and_dismisse
     );
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[cfg_attr(
@@ -1386,7 +1386,7 @@ fn counterexample_headless_topbar_icon_buttons_show_hover_tooltips_inside_viewpo
     );
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[gpui_kit::test]
@@ -1407,13 +1407,13 @@ fn counterexample_headless_direct_type_to_search_and_vault_copy_shortcut(cx: &mu
     ingest_text(&runtime, "zebra-compiler-note", "Notes", 1_700_400_002_000);
     assert!(
         runtime
-            .engine
+            .history()
             .init_vault_with_passphrase(b"VaultCopyTest!2026", false)
             .is_ok()
     );
     assert!(
         runtime
-            .engine
+            .history()
             .create_vault_entry(VaultEntryDraft {
                 title: "Build Server".to_owned(),
                 username: "deploy".to_owned(),
@@ -1426,7 +1426,7 @@ fn counterexample_headless_direct_type_to_search_and_vault_copy_shortcut(cx: &mu
             })
             .is_ok()
     );
-    let _ = runtime.engine.sync_barrier();
+    let _ = runtime.history().sync_barrier();
 
     cx.update(gpui_kit::init);
     let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
@@ -1489,5 +1489,5 @@ fn counterexample_headless_direct_type_to_search_and_vault_copy_shortcut(cx: &mu
     );
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }

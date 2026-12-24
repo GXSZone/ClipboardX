@@ -320,7 +320,7 @@ impl HistoryPanel {
                 RowEntry::Clip(s) => Some(s),
                 RowEntry::Vault(_) => None,
             })?;
-        let loaded = self.runtime.engine.load_cold_clip(summary.id).ok()?;
+        let loaded = self.runtime.history().load_cold_clip(summary.id).ok()?;
         self.clip_item_to_lan_shared(&loaded)
     }
 
@@ -330,7 +330,11 @@ impl HistoryPanel {
                 let blob_ref = item
                     .primary_blob_ref()
                     .or(item.summary.thumb_ref.as_deref())?;
-                let png_bytes = self.runtime.engine.load_blob_png(blob_ref).ok()?;
+                let png_bytes = self
+                    .runtime
+                    .history()
+                    .load_blob_png(blob_ref.to_owned())
+                    .ok()?;
                 if png_bytes.is_empty() {
                     return None;
                 }

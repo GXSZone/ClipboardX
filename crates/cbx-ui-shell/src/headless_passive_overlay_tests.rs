@@ -232,5 +232,5 @@ fn counterexample_issue63_headless_passive_overlay_routes_navigation_and_avoids_
     verify_native_replay_focuses_without_raw_insert(&mut vcx, &history);
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }

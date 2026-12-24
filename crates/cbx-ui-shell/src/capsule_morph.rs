@@ -757,7 +757,7 @@ impl AppWorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.runtime.engine.set_ui_visible(true);
+        self.runtime.history().set_ui_visible(true);
         self.runtime.notify_panel_summoned_for_sync();
         let now = Instant::now();
         if !from_hover {

@@ -173,3 +173,10 @@ impl VaultFailureKind {
 }
 /// Default maximum number of clip rows materialized per [`RenderSnapshot`].
 pub const DEFAULT_SNAPSHOT_QUERY_LIMIT: usize = 500;
+/// `Send`-safe plan capturing which vault passphrase mutation to run on a background thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VaultPassphraseChangePlan {
+    pub has_passphrase: bool,
+    pub unlocked: bool,
+    pub cache_trusted: bool,
+}

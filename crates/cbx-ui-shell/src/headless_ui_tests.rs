@@ -240,7 +240,7 @@ fn tray_menu_headless_layout_click_actions_shadow_outside_and_escape(cx: &mut Te
     }
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[cfg_attr(
@@ -378,7 +378,7 @@ fn workspace_headless_renders_history_filters_search_and_settings(cx: &mut TestA
     assert!(!vcx.read(|cx| workspace.read(cx).is_on_settings()));
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[gpui_kit::test]
@@ -391,7 +391,7 @@ fn workspace_headless_vault_lock_screen_enforces_lock_and_unlocks(cx: &mut TestA
     let pass = Zeroizing::new("StrongVaultPass!2026".to_owned());
 
     let init_res = runtime
-        .engine
+        .history()
         .init_vault_with_passphrase(pass.as_bytes(), false);
     assert!(
         init_res.is_ok(),
@@ -408,11 +408,11 @@ fn workspace_headless_vault_lock_screen_enforces_lock_and_unlocks(cx: &mut TestA
         note: "release signing account".to_owned(),
         auto_submit: false,
     };
-    let insert_res = runtime.engine.create_vault_entry(draft);
+    let insert_res = runtime.history().create_vault_entry(draft);
     assert!(insert_res.is_ok(), "vault insert failed: {insert_res:?}");
-    let _ = runtime.engine.lock_vault();
-    let _ = runtime.engine.sync_barrier();
-    assert!(!runtime.render_snapshot().vault_unlocked);
+    let _ = runtime.history().lock_vault();
+    let _ = runtime.history().sync_barrier();
+    assert!(!runtime.history().render_snapshot().vault_unlocked);
 
     cx.update(gpui_kit::init);
     let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
@@ -444,7 +444,7 @@ fn workspace_headless_vault_lock_screen_enforces_lock_and_unlocks(cx: &mut TestA
         let _ = window.draw(cx);
     });
     vcx.run_until_parked();
-    assert!(!runtime.render_snapshot().vault_unlocked);
+    assert!(!runtime.history().render_snapshot().vault_unlocked);
     assert_eq!(vcx.read(|cx| history.read(cx).test_visible_row_count()), 0);
     assert!(!vcx.read(|cx| history.read(cx).test_selected_vault_is_some()));
 
@@ -460,12 +460,12 @@ fn workspace_headless_vault_lock_screen_enforces_lock_and_unlocks(cx: &mut TestA
         let _ = window.draw(cx);
     });
     vcx.run_until_parked();
-    assert!(runtime.render_snapshot().vault_unlocked);
+    assert!(runtime.history().render_snapshot().vault_unlocked);
     assert_eq!(vcx.read(|cx| history.read(cx).test_visible_row_count()), 1);
 
     // Re-lock and refresh UI: immediately clears visible vault rows and selection.
-    let _ = runtime.engine.lock_vault();
-    let _ = runtime.engine.sync_barrier();
+    let _ = runtime.history().lock_vault();
+    let _ = runtime.history().sync_barrier();
     vcx.update(|window, cx| {
         history.update(cx, |h, cx| h.refresh_items(cx));
         let _ = window.draw(cx);
@@ -475,7 +475,7 @@ fn workspace_headless_vault_lock_screen_enforces_lock_and_unlocks(cx: &mut TestA
     assert!(!vcx.read(|cx| history.read(cx).test_selected_vault_is_some()));
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[gpui_kit::test]
@@ -536,7 +536,7 @@ fn workspace_headless_delete_and_undo_restores_history_item(cx: &mut TestAppCont
     assert_eq!(vcx.read(|cx| history.read(cx).test_visible_row_count()), 2);
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 fn verify_general_settings_controls(
@@ -610,7 +610,7 @@ fn workspace_headless_general_settings_and_lossless_derived_edit_restore_cycle(
     // Ingest a >8 KiB rich-text + native-format clip to verify full-payload loading and lossless restore.
     let long_plain = format!("HEADER-{}-TAIL", "x".repeat(12_000));
     let native_os = OsKind::from_std_env();
-    let ingest_res = runtime.engine.ingest_event(CapturedClipboardEvent {
+    let ingest_res = runtime.history().ingest_event(CapturedClipboardEvent {
         payload: ClipboardPayload::RichText {
             plain: long_plain.clone(),
             html: Some("<b>rich-table-cell</b>".to_owned()),
@@ -687,7 +687,7 @@ fn workspace_headless_general_settings_and_lossless_derived_edit_restore_cycle(
     });
     vcx.run_until_parked();
 
-    let after_edit = runtime.engine.load_cold_clip(clip_id);
+    let after_edit = runtime.history().load_cold_clip(clip_id);
     assert!(after_edit.is_ok());
     if let Ok(item) = after_edit {
         assert!(item.summary.has_derived_text());
@@ -698,7 +698,7 @@ fn workspace_headless_general_settings_and_lossless_derived_edit_restore_cycle(
         assert!(item.summary.has_native_formats);
     }
     assert_eq!(
-        runtime.engine.load_paste_payload(clip_id, false).ok(),
+        runtime.history().load_paste_payload(clip_id, false).ok(),
         Some(ClipboardPayload::Text {
             plain: "derived-clean-override".to_owned(),
         })
@@ -734,7 +734,7 @@ fn workspace_headless_general_settings_and_lossless_derived_edit_restore_cycle(
     assert!(vcx.debug_bounds("meta-derived-badge").is_none());
     assert!(vcx.debug_bounds("top-restore-original-chip").is_none());
     assert_eq!(
-        runtime.engine.load_paste_payload(clip_id, false).ok(),
+        runtime.history().load_paste_payload(clip_id, false).ok(),
         Some(ClipboardPayload::RichText {
             plain: long_plain,
             html: Some("<b>rich-table-cell</b>".to_owned()),
@@ -753,7 +753,7 @@ fn workspace_headless_general_settings_and_lossless_derived_edit_restore_cycle(
     verify_general_settings_controls(&mut vcx, &workspace, &runtime);
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 fn assert_offline_text_transforms() {
@@ -924,6 +924,7 @@ fn verify_sequential_queue_banner_and_capsule(
 ) {
     // 3. Load sequential paste queue, verify history banner + standby capsule badge (`1/3` -> `2/3` -> clear).
     let clip_ids: Vec<_> = runtime
+        .history()
         .render_snapshot()
         .clips
         .iter()
@@ -1155,7 +1156,7 @@ fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut
     verify_hotkey_and_mouse_trigger_settings(&mut vcx, &workspace, &runtime);
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[cfg_attr(
@@ -1193,6 +1194,7 @@ fn workspace_headless_word_explode_color_picker_tags_and_eviction_pool(cx: &mut 
     );
 
     let initial_clips: Vec<_> = runtime
+        .history()
         .render_snapshot()
         .clips
         .iter()
@@ -1254,7 +1256,7 @@ fn workspace_headless_word_explode_color_picker_tags_and_eviction_pool(cx: &mut 
         redraw_headless(&mut vcx);
 
         assert!(vcx.debug_bounds("screen-color-picker-modal").is_none());
-        let snap_after_pick = runtime.render_snapshot();
+        let snap_after_pick = runtime.history().render_snapshot();
         assert_eq!(snap_after_pick.clips[0].preview_text, "#10B981");
         assert_eq!(snap_after_pick.clips[0].subtype, SmartSubtype::Color);
     }
@@ -1312,10 +1314,17 @@ fn workspace_headless_word_explode_color_picker_tags_and_eviction_pool(cx: &mut 
     // 4. Settings -> Storage & Backup: 72h Pending Eviction Buffer (over-limit stage -> restore all -> purge now).
     // Tightening `retention.max_items` triggers immediate pruning in `CoreEngine::update_config`.
     runtime.update_config(|c| c.portable.retention.max_items = 1);
-    let _ = runtime.engine.sync_barrier();
-    assert_eq!(runtime.render_snapshot().pending_eviction.item_count, 1);
-    assert_eq!(runtime.render_snapshot().total_clip_count, 3);
-    assert_eq!(runtime.engine.prune_retention().unwrap_or(0), 0);
+    let _ = runtime.history().sync_barrier();
+    assert_eq!(
+        runtime
+            .history()
+            .render_snapshot()
+            .pending_eviction
+            .item_count,
+        1
+    );
+    assert_eq!(runtime.history().render_snapshot().total_clip_count, 3);
+    assert_eq!(runtime.history().prune_retention().unwrap_or(0), 0);
 
     vcx.update(|window, cx| {
         workspace.update(cx, |ws, cx| {
@@ -1331,11 +1340,18 @@ fn workspace_headless_word_explode_color_picker_tags_and_eviction_pool(cx: &mut 
         "storage-eviction-restore-all-btn",
         Modifiers::none(),
     );
-    assert_eq!(runtime.render_snapshot().pending_eviction.item_count, 0);
-    assert_eq!(runtime.render_snapshot().total_clip_count, 4);
+    assert_eq!(
+        runtime
+            .history()
+            .render_snapshot()
+            .pending_eviction
+            .item_count,
+        0
+    );
+    assert_eq!(runtime.history().render_snapshot().total_clip_count, 4);
 
-    assert_eq!(runtime.engine.prune_retention().unwrap_or(0), 1);
-    let _ = runtime.engine.sync_barrier();
+    assert_eq!(runtime.history().prune_retention().unwrap_or(0), 1);
+    let _ = runtime.history().sync_barrier();
     redraw_headless(&mut vcx);
 
     click_debug_selector(
@@ -1343,14 +1359,21 @@ fn workspace_headless_word_explode_color_picker_tags_and_eviction_pool(cx: &mut 
         "storage-eviction-purge-now-btn",
         Modifiers::none(),
     );
-    assert_eq!(runtime.render_snapshot().pending_eviction.item_count, 0);
-    assert_eq!(runtime.render_snapshot().total_clip_count, 3);
+    assert_eq!(
+        runtime
+            .history()
+            .render_snapshot()
+            .pending_eviction
+            .item_count,
+        0
+    );
+    assert_eq!(runtime.history().render_snapshot().total_clip_count, 3);
 
     if let Some(prev) = prior_clip {
         let _ = runtime.platform.write_clipboard(&prev);
     }
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[cfg_attr(
@@ -1416,5 +1439,5 @@ fn headless_hotkeys_settings_quick_paste_prefix_selector_and_conflict_banner(
     }
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }

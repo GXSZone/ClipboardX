@@ -52,7 +52,7 @@ impl SettingsView {
                 let _ = this.update(cx, |view, cx| {
                     let pass_str =
                         zeroize::Zeroizing::new(view.storage.cbx_pass_input.read(cx).value().to_string());
-                    let engine = view.runtime.engine.clone();
+                    let engine = view.runtime.history();
                     view.run_settings_background_job(
                         cx,
                         move || {
@@ -113,7 +113,7 @@ impl SettingsView {
                 let pass_str = zeroize::Zeroizing::new(
                     view.storage.cbx_pass_input.read(cx).value().to_string(),
                 );
-                let engine = view.runtime.engine.clone();
+                let engine = view.runtime.history();
                 view.run_settings_background_job(
                     cx,
                     move || {
@@ -170,7 +170,7 @@ impl SettingsView {
         self.storage.status = Some((t!("settings.storage.ditto_importing").into_owned(), false));
         cx.notify();
 
-        let rt_engine = self.runtime.engine.clone();
+        let rt_engine = self.runtime.history();
         self.run_settings_background_job(
             cx,
             move || rt_engine.import_ditto(&path),
@@ -484,7 +484,7 @@ impl SettingsView {
             s,
             cx.listener(move |this, _, _, cx| {
                 let rt_bg = Rc::clone(&rt_prune);
-                let engine = rt_bg.engine.clone();
+                let engine = rt_bg.history();
                 let data_dir = rt_bg.data_dir().to_path_buf();
                 let updates_dir = rt_bg.updates_dir().to_path_buf();
                 this.run_settings_background_job(
@@ -555,7 +555,7 @@ impl SettingsView {
             s,
             cx.listener(move |this, _, _, cx| {
                 let before_bytes = this.storage.cached_usage.total_bytes();
-                let engine = rt_reclaim.engine.clone();
+                let engine = rt_reclaim.history();
                 let data_dir = rt_reclaim.data_dir().to_path_buf();
                 let updates_dir = rt_reclaim.updates_dir().to_path_buf();
                 this.run_settings_background_job(
@@ -624,7 +624,7 @@ impl SettingsView {
             s,
             cx.listener(move |_, _, _, cx| {
                 let rt_bg = Rc::clone(&rt_clear);
-                let engine = rt_bg.engine.clone();
+                let engine = rt_bg.history();
                 let modal_guard = rt_bg.enter_modal_dialog();
                 cx.spawn(async move |this, cx| {
                     let _modal_guard = modal_guard;
@@ -664,7 +664,7 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let s = ui_scale;
-        let pending = self.runtime.render_snapshot().pending_eviction;
+        let pending = self.runtime.history().render_snapshot().pending_eviction;
         let has_staged = pending.item_count > 0;
 
         let (badge_text, badge_bg, badge_fg) = if has_staged {
@@ -751,7 +751,7 @@ impl SettingsView {
                     false,
                     s,
                     cx.listener(move |this, _, _, cx| {
-                        let engine = rt_restore.engine.clone();
+                        let engine = rt_restore.history();
                         let rt_done = Rc::clone(&rt_restore);
                         this.run_settings_background_job(
                             cx,
@@ -782,7 +782,7 @@ impl SettingsView {
                     false,
                     s,
                     cx.listener(move |this, _, _, cx| {
-                        let engine = rt_purge.engine.clone();
+                        let engine = rt_purge.history();
                         let rt_done = Rc::clone(&rt_purge);
                         this.run_settings_background_job(
                             cx,

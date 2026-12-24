@@ -146,7 +146,7 @@ impl HistoryPanel {
             })
             .or_else(|| {
                 self.runtime
-                    .engine
+                    .history()
                     .load_vault_secret(id)
                     .ok()
                     .map(|s| s.username.clone())
@@ -172,7 +172,7 @@ impl HistoryPanel {
         id: VaultEntryId,
         cx: &mut Context<'_, Self>,
     ) -> bool {
-        match self.runtime.engine.load_vault_secret(id) {
+        match self.runtime.history().load_vault_secret(id) {
             Ok(secret) if !secret.password.is_empty() => {
                 match self
                     .runtime
@@ -211,7 +211,7 @@ impl HistoryPanel {
         id: VaultEntryId,
         cx: &mut Context<'_, Self>,
     ) -> bool {
-        match self.runtime.engine.load_vault_secret(id) {
+        match self.runtime.history().load_vault_secret(id) {
             Ok(secret) => {
                 let Some(totp) = evaluate_totp_at(&secret.totp_secret, current_unix_seconds())
                 else {
@@ -306,9 +306,9 @@ impl HistoryPanel {
         }
 
         let res = if let Some(id) = self.vault_ui.editing_id {
-            self.runtime.engine.update_vault_entry(id, draft)
+            self.runtime.history().update_vault_entry(id, draft)
         } else {
-            self.runtime.engine.create_vault_entry(draft).map(|_| ())
+            self.runtime.history().create_vault_entry(draft).map(|_| ())
         };
 
         match res {
@@ -683,7 +683,7 @@ impl HistoryPanel {
                     if was_blind_drag_consumed() {
                         return;
                     }
-                    if let Ok(now_favorited) = runtime_pin.engine.toggle_favorite(id)
+                    if let Ok(now_favorited) = runtime_pin.history().toggle_favorite(id)
                         && super::batch_actions::should_notify_moved_to_favorites(
                             now_favorited,
                             runtime_pin.snapshot_config().portable.hide_favorites_in_all,
@@ -850,7 +850,7 @@ impl HistoryPanel {
                         self.refresh_items(cx);
                     }
                     Ok(false) => {
-                        let snap = self.runtime.render_snapshot();
+                        let snap = self.runtime.history().render_snapshot();
                         self.vault_has_passphrase = snap.vault_has_passphrase;
                         if !snap.vault_exists {
                             self.vault_ui.unlock_key_mismatch = false;
@@ -901,7 +901,7 @@ impl HistoryPanel {
                     self.revealed_vault_secret = None;
                     cx.notify();
                 } else if let Some(id) = self.selected_vault.as_ref().map(|e| e.id) {
-                    match self.runtime.engine.load_vault_secret(id) {
+                    match self.runtime.history().load_vault_secret(id) {
                         Ok(secret) => {
                             self.revealed_vault_secret =
                                 Some((id, Zeroizing::new(secret.password.clone())));
@@ -918,7 +918,7 @@ impl HistoryPanel {
                 }
             }
             VaultAction::ToggleEntrySubmit(id) => {
-                if let Err(err) = self.runtime.engine.toggle_vault_auto_submit(id) {
+                if let Err(err) = self.runtime.history().toggle_vault_auto_submit(id) {
                     tracing::warn!(error = %err, "toggle vault auto-submit failed");
                     self.show_toast(
                         cbx_config::t!(
@@ -947,7 +947,7 @@ impl HistoryPanel {
                 let Some(row_meta) = row_opt else {
                     return;
                 };
-                match self.runtime.engine.load_vault_secret(id) {
+                match self.runtime.history().load_vault_secret(id) {
                     Ok(secret) => {
                         self.vault_ui.open_edit(&row_meta, &secret, window, cx);
                         cx.notify();
@@ -1049,7 +1049,7 @@ impl HistoryPanel {
                         None => {
                             let next = self
                                 .runtime
-                                .engine
+                                .history()
                                 .load_vault_secret_passive(sel.id)
                                 .ok()
                                 .and_then(|secret| evaluate_totp_at(&secret.totp_secret, now));

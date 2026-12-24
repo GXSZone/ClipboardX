@@ -566,7 +566,7 @@ impl AppWorkspaceView {
                         cx.notify();
                     });
                 }
-                if !self.runtime.render_snapshot().vault_unlocked {
+                if !self.runtime.history().render_snapshot().vault_unlocked {
                     self.history.update(cx, |view, cx| {
                         view.clear_vault_editor_if_locked(window, cx);
                     });

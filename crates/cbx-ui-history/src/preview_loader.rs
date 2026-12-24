@@ -154,7 +154,7 @@ impl HistoryPanel {
 
         self.pointer_hovered_index = None;
 
-        let pre_snap = self.runtime.render_snapshot();
+        let pre_snap = self.runtime.history().render_snapshot();
         if tab == FilterTab::Accounts
             && supports_trusted_vault_keyring()
             && !pre_snap.vault_unlocked
@@ -166,7 +166,7 @@ impl HistoryPanel {
             self.runtime.expand_hot_index_if_needed();
         }
 
-        let filter_result = self.runtime.engine.set_filter(ViewFilterState {
+        let filter_result = self.runtime.history().set_filter(ViewFilterState {
             active_tab: tab,
             active_group_id: group,
             search_query: query.clone(),
@@ -175,9 +175,9 @@ impl HistoryPanel {
         });
         // Zero-I/O FIFO barrier ensuring the snapshot read below deterministically reflects any
         // preceding `SetFilter` or `LockVault` command without scanning CAS thumbnails on disk.
-        let barrier_result = self.runtime.engine.sync_barrier();
+        let barrier_result = self.runtime.history().sync_barrier();
 
-        let snap = self.runtime.render_snapshot();
+        let snap = self.runtime.history().render_snapshot();
         self.groups = snap.groups.to_vec();
         let vault_unlocked = snap.vault_unlocked;
         self.vault_initialized = snap.vault_exists;
@@ -360,7 +360,8 @@ impl HistoryPanel {
                     .item_cache
                     .get(&summary.id)
                     .is_some_and(|(it, _)| it.summary.same_persisted_state(summary));
-                if !valid_cached && let Ok(item) = self.runtime.engine.load_cold_clip(summary.id) {
+                if !valid_cached && let Ok(item) = self.runtime.history().load_cold_clip(summary.id)
+                {
                     let prep = PreparedPreview::from_item(&item);
                     self.item_cache.insert(summary.id, (item, prep));
                 }
@@ -523,7 +524,7 @@ impl HistoryPanel {
                     }) {
                     (it.clone(), prep.clone())
                 } else {
-                    let fetched = self.runtime.engine.load_cold_clip(id).ok()?;
+                    let fetched = self.runtime.history().load_cold_clip(id).ok()?;
                     let prep = PreparedPreview::from_item(&fetched);
                     self.item_cache.insert(id, (fetched.clone(), prep.clone()));
                     (fetched, prep)
@@ -614,7 +615,7 @@ impl HistoryPanel {
                 {
                     Some((it.clone(), prep.clone()))
                 } else {
-                    self.runtime.engine.load_cold_clip(id).ok().map(|item| {
+                    self.runtime.history().load_cold_clip(id).ok().map(|item| {
                         let prep = PreparedPreview::from_item(&item);
                         self.item_cache.insert(id, (item.clone(), prep.clone()));
                         (item, prep)
@@ -923,7 +924,7 @@ impl HistoryPanel {
 
         let target_pos = self
             .runtime
-            .engine
+            .history()
             .locate_clip_timeline_index(id, target_tab)
             .ok()
             .flatten();

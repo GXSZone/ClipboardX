@@ -65,7 +65,7 @@ fn headless_refresh_rows_preserves_image_zoom_pan_and_reloads_metadata_updates(
         source_window_title: None,
         captured_at_ms: 1_700_000_100_000,
     };
-    let text_res = runtime.engine.ingest_event(text_event);
+    let text_res = runtime.history().ingest_event(text_event);
     assert!(text_res.is_ok(), "text ingest should succeed: {text_res:?}");
     let Some(text_id) = text_res.ok().flatten() else {
         panic!("expected text clip id");
@@ -83,12 +83,12 @@ fn headless_refresh_rows_preserves_image_zoom_pan_and_reloads_metadata_updates(
         source_window_title: None,
         captured_at_ms: 1_700_000_200_000,
     };
-    let img_res = runtime.engine.ingest_event(img_event);
+    let img_res = runtime.history().ingest_event(img_event);
     assert!(img_res.is_ok(), "image ingest should succeed: {img_res:?}");
     let Some(img_id) = img_res.ok().flatten() else {
         panic!("expected image clip id");
     };
-    let _ = runtime.engine.sync_barrier();
+    let _ = runtime.history().sync_barrier();
 
     cx.update(gpui_kit::init);
     let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
@@ -130,7 +130,7 @@ fn headless_refresh_rows_preserves_image_zoom_pan_and_reloads_metadata_updates(
         "Terminal",
         1_700_000_050_000,
     );
-    let _ = runtime.engine.sync_barrier();
+    let _ = runtime.history().sync_barrier();
     vcx.update(|window, cx| {
         history.update(cx, |h, cx| h.refresh_items(cx));
         let _ = window.draw(cx);
@@ -155,8 +155,8 @@ fn headless_refresh_rows_preserves_image_zoom_pan_and_reloads_metadata_updates(
     //    preserving active zoom/pan state.
     assert!(
         runtime
-            .engine
-            .update_alias(img_id, "screenshot-alias")
+            .history()
+            .update_alias(img_id, "screenshot-alias".to_owned())
             .is_ok()
     );
     assert!(
@@ -165,9 +165,14 @@ fn headless_refresh_rows_preserves_image_zoom_pan_and_reloads_metadata_updates(
             .update_ocr_text(img_id, "recognized-ocr-line")
             .is_ok()
     );
-    assert!(runtime.engine.toggle_favorite(img_id).is_ok());
-    assert!(runtime.engine.add_item_tag(img_id, "design").is_ok());
-    let _ = runtime.engine.sync_barrier();
+    assert!(runtime.history().toggle_favorite(img_id).is_ok());
+    assert!(
+        runtime
+            .history()
+            .add_item_tag(img_id, "design".to_owned())
+            .is_ok()
+    );
+    let _ = runtime.history().sync_barrier();
 
     vcx.update(|window, cx| {
         history.update(cx, |h, cx| h.refresh_items(cx));
@@ -207,11 +212,11 @@ fn headless_refresh_rows_preserves_image_zoom_pan_and_reloads_metadata_updates(
 
     assert!(
         runtime
-            .engine
+            .history()
             .set_derived_text(text_id, Some("edited-derived-body".to_owned()))
             .is_ok()
     );
-    let _ = runtime.engine.sync_barrier();
+    let _ = runtime.history().sync_barrier();
     vcx.update(|window, cx| {
         history.update(cx, |h, cx| h.refresh_items(cx));
         let _ = window.draw(cx);
@@ -231,7 +236,7 @@ fn headless_refresh_rows_preserves_image_zoom_pan_and_reloads_metadata_updates(
         let _ = runtime.platform.write_clipboard(&prev);
     }
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 fn verify_hover_url_preview_wraps(
@@ -313,7 +318,7 @@ fn headless_url_preview_wraps_long_unbroken_links_without_overflow_or_clipping_a
     });
 
     let ingest_url = |url: &str, ts_ms: i64| -> cbx_domain::ClipItemId {
-        let res = runtime.engine.ingest_event(CapturedClipboardEvent {
+        let res = runtime.history().ingest_event(CapturedClipboardEvent {
             payload: ClipboardPayload::Text {
                 plain: url.to_owned(),
             },
@@ -345,7 +350,7 @@ fn headless_url_preview_wraps_long_unbroken_links_without_overflow_or_clipping_a
     let outlook_id = ingest_url(outlook_url, 1_700_001_200_000);
     let params_id = ingest_url(&params_url, 1_700_001_300_000);
     let extreme_id = ingest_url(&extreme_url, 1_700_001_400_000);
-    let _ = runtime.engine.sync_barrier();
+    let _ = runtime.history().sync_barrier();
 
     cx.update(gpui_kit::init);
     let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
@@ -493,7 +498,7 @@ fn headless_url_preview_wraps_long_unbroken_links_without_overflow_or_clipping_a
         let _ = runtime.platform.write_clipboard(&prev);
     }
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 fn verify_summon_passive_hover_and_search(
@@ -635,7 +640,7 @@ fn counterexample_panel_summon_resets_scroll_selection_and_fetch_limit_to_top(
     });
 
     let ingest_text_id = |body: &str, app: &str, ts_ms: i64| -> cbx_domain::ClipItemId {
-        let res = runtime.engine.ingest_event(CapturedClipboardEvent {
+        let res = runtime.history().ingest_event(CapturedClipboardEvent {
             payload: ClipboardPayload::Text {
                 plain: body.to_owned(),
             },
@@ -662,7 +667,7 @@ fn counterexample_panel_summon_resets_scroll_selection_and_fetch_limit_to_top(
         let id = ingest_text_id(&body, "Editor", 1_700_200_000_000 + (i as i64) * 1_000);
         seeded_ids.push(id);
     }
-    let _ = runtime.engine.sync_barrier();
+    let _ = runtime.history().sync_barrier();
 
     cx.update(gpui_kit::init);
     let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
@@ -710,7 +715,7 @@ fn counterexample_panel_summon_resets_scroll_selection_and_fetch_limit_to_top(
 
     // Reverse invariant 1: live refresh while the panel stays visible preserves anchor and scroll.
     let live_new_id = ingest_text_id("live-visible-clip", "Browser", 1_700_200_100_000);
-    let _ = runtime.engine.sync_barrier();
+    let _ = runtime.history().sync_barrier();
     vcx.update(|window, cx| {
         history.update(cx, |h, cx| h.refresh_items(cx));
         let _ = window.draw(cx);
@@ -733,7 +738,7 @@ fn counterexample_panel_summon_resets_scroll_selection_and_fetch_limit_to_top(
     // Explicit counterexample: waking the panel after copying newer clips must reset scroll,
     // active selection, preview, and fetch_limit back to the newest top item (index 0).
     let wake_newest_id = ingest_text_id("wake-newest-clip", "Terminal", 1_700_200_200_000);
-    let _ = runtime.engine.sync_barrier();
+    let _ = runtime.history().sync_barrier();
     vcx.update(|window, cx| {
         workspace.update(cx, |ws, cx| ws.reset_history_for_panel_summon(cx));
         let _ = window.draw(cx);
@@ -773,7 +778,7 @@ fn counterexample_panel_summon_resets_scroll_selection_and_fetch_limit_to_top(
         let _ = runtime.platform.write_clipboard(&prev);
     }
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[cfg_attr(
@@ -821,12 +826,12 @@ fn counterexample_slim_and_dual_fit_use_thumb_cache_and_load_full_only_on_inspec
         source_window_title: None,
         captured_at_ms: 1_700_009_000_000,
     };
-    let img_res = runtime.engine.ingest_event(img_event);
+    let img_res = runtime.history().ingest_event(img_event);
     assert!(img_res.is_ok(), "image ingest should succeed: {img_res:?}");
     let Some(img_id) = img_res.ok().flatten() else {
         panic!("expected image clip id");
     };
-    let _ = runtime.engine.sync_barrier();
+    let _ = runtime.history().sync_barrier();
 
     cx.update(gpui_kit::init);
     let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
@@ -927,7 +932,7 @@ fn counterexample_slim_and_dual_fit_use_thumb_cache_and_load_full_only_on_inspec
         let _ = runtime.platform.write_clipboard(&prev);
     }
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[gpui_kit::test]
@@ -955,7 +960,7 @@ fn counterexample_issue65_hover_preview_persists_independent_image_and_text_zoom
     assert!(encode_res.is_ok());
 
     let img_id = runtime
-        .engine
+        .history()
         .ingest_event(CapturedClipboardEvent {
             payload: ClipboardPayload::Image {
                 png_bytes,
@@ -972,7 +977,7 @@ fn counterexample_issue65_hover_preview_persists_independent_image_and_text_zoom
         .flatten()
         .unwrap_or_else(|| panic!("expected image clip id"));
     let text_id = runtime
-        .engine
+        .history()
         .ingest_event(CapturedClipboardEvent {
             payload: ClipboardPayload::Text {
                 plain: "plain text hover preview sample".to_owned(),
@@ -986,14 +991,14 @@ fn counterexample_issue65_hover_preview_persists_independent_image_and_text_zoom
         .ok()
         .flatten()
         .unwrap_or_else(|| panic!("expected text clip id"));
-    let _ = runtime.engine.sync_barrier();
+    let _ = runtime.history().sync_barrier();
 
     let img_item = runtime
-        .engine
+        .history()
         .load_cold_clip(img_id)
         .unwrap_or_else(|e| panic!("failed to load image clip: {e}"));
     let text_item = runtime
-        .engine
+        .history()
         .load_cold_clip(text_id)
         .unwrap_or_else(|e| panic!("failed to load text clip: {e}"));
 
@@ -1101,7 +1106,7 @@ fn counterexample_issue65_hover_preview_persists_independent_image_and_text_zoom
     assert_eq!(runtime.snapshot_config().window.hover_text_zoom_steps, 1);
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[cfg_attr(
@@ -1147,14 +1152,14 @@ fn counterexample_transient_full_blob_failure_does_not_poison_full_image_cache(
         source_window_title: None,
         captured_at_ms: 1_700_000_700_000,
     };
-    let img_res = runtime.engine.ingest_event(img_event);
+    let img_res = runtime.history().ingest_event(img_event);
     assert!(img_res.is_ok(), "image ingest should succeed: {img_res:?}");
     let Some(img_id) = img_res.ok().flatten() else {
         panic!("expected image clip id");
     };
-    let _ = runtime.engine.sync_barrier();
+    let _ = runtime.history().sync_barrier();
 
-    let cold_item = match runtime.engine.load_cold_clip(img_id) {
+    let cold_item = match runtime.history().load_cold_clip(img_id) {
         Ok(item) => item,
         Err(err) => panic!("load_cold_clip failed: {err}"),
     };
@@ -1235,7 +1240,7 @@ fn counterexample_transient_full_blob_failure_does_not_poison_full_image_cache(
         let _ = runtime.platform.write_clipboard(&prev);
     }
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[gpui_kit::test]
@@ -1251,7 +1256,7 @@ fn counterexample_batch_tag_failure_preserves_tag_input_until_commit_succeeds(
         c.portable.smooth_collapse_animation = false;
     });
 
-    let clip_id = match runtime.engine.create_text_item(
+    let clip_id = match runtime.history().create_text_item(
         "tag-input-preservation-clip".to_owned(),
         String::new(),
         None,
@@ -1259,7 +1264,7 @@ fn counterexample_batch_tag_failure_preserves_tag_input_until_commit_succeeds(
         Ok(id) => id,
         Err(err) => panic!("create_text_item failed: {err}"),
     };
-    let clip_ok = match runtime.engine.create_text_item(
+    let clip_ok = match runtime.history().create_text_item(
         "tag-input-healthy-clip".to_owned(),
         String::new(),
         None,
@@ -1267,7 +1272,7 @@ fn counterexample_batch_tag_failure_preserves_tag_input_until_commit_succeeds(
         Ok(id) => id,
         Err(err) => panic!("create_text_item failed: {err}"),
     };
-    let _ = runtime.engine.sync_barrier();
+    let _ = runtime.history().sync_barrier();
 
     cx.update(gpui_kit::init);
     let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
@@ -1295,7 +1300,7 @@ fn counterexample_batch_tag_failure_preserves_tag_input_until_commit_succeeds(
         let _ = window.draw(cx);
     });
     vcx.run_until_parked();
-    assert!(runtime.engine.delete_item(clip_id).is_ok());
+    assert!(runtime.history().delete_item(clip_id).is_ok());
 
     vcx.update(|window, cx| {
         history.update(cx, |h, cx| {
@@ -1331,14 +1336,14 @@ fn counterexample_batch_tag_failure_preserves_tag_input_until_commit_succeeds(
         "successful batch tag submission must clear the tag input"
     );
     let persisted = runtime
-        .engine
+        .history()
         .load_cold_clip(clip_ok)
         .map(|it| it.summary.tags)
         .unwrap_or_default();
     assert_eq!(persisted, vec!["alpha".to_owned(), "beta".to_owned()]);
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 fn assert_file_image_canvas_rendered(vcx: &mut VisualTestContext, phase: &str) {
@@ -1384,7 +1389,7 @@ fn single_local_image_file_clip_previews_on_image_canvas_and_reloads_after_relea
         source_window_title: None,
         captured_at_ms: 1_700_000_600_000,
     };
-    let Some(file_id) = runtime.engine.ingest_event(event).ok().flatten() else {
+    let Some(file_id) = runtime.history().ingest_event(event).ok().flatten() else {
         panic!("expected single image file clip ingest to succeed");
     };
 
@@ -1466,5 +1471,5 @@ fn single_local_image_file_clip_previews_on_image_canvas_and_reloads_after_relea
     );
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }

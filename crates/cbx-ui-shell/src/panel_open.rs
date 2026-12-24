@@ -181,7 +181,7 @@ impl ShellController {
         };
 
         // Flush deferred snapshots before updating UI so waking from hidden/capsule never renders stale data.
-        self.runtime.engine.set_ui_visible(true);
+        self.runtime.history().set_ui_visible(true);
         self.runtime.notify_panel_summoned_for_sync();
         // Defer window resize/activate outside `handle.update` so Win32 DPI callbacks never re-enter GPUI.
         let res = handle.update(cx, |_, window, cx| {

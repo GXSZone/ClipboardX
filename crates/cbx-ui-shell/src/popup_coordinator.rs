@@ -832,7 +832,7 @@ impl ShellController {
 
     pub(super) fn open_pin_sticker(&mut self, item_id: ClipItemId, cx: &mut App) {
         self.close_hover_preview(cx);
-        let Ok(item) = self.runtime.engine.load_cold_clip(item_id) else {
+        let Ok(item) = self.runtime.history().load_cold_clip(item_id) else {
             return;
         };
         let prepared = PreparedPreview::from_item(&item);
@@ -1009,7 +1009,7 @@ impl ShellController {
         let runtime = Rc::clone(&self.runtime);
         self.pin_stickers.retain(|(_, handle, native, view)| {
             let item_id = view.read(cx).item_id();
-            let alive = if let Ok(latest) = runtime.engine.load_cold_clip(item_id) {
+            let alive = if let Ok(latest) = runtime.history().load_cold_clip(item_id) {
                 let view = view.clone();
                 handle
                     .update(cx, |_, window, cx| {

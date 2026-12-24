@@ -471,7 +471,8 @@ impl SettingsView {
         self.cached_capabilities = self.runtime.capabilities();
         match tab {
             SettingsTab::StorageBackup => {
-                self.storage.cached_total_count = self.runtime.render_snapshot().total_clip_count;
+                self.storage.cached_total_count =
+                    self.runtime.history().render_snapshot().total_clip_count;
                 self.storage.cached_usage = self.runtime.storage_breakdown();
                 self.storage.cached_ditto_path = detect_default_ditto_db_path();
                 self.sync.cached_last_status = self.runtime.load_last_webdav_sync_status();

@@ -51,7 +51,7 @@ fn ingest_text_id(rt: &AppRuntime, text: &str, app_name: &str, ts_ms: i64) -> Op
         source_window_title: None,
         captured_at_ms: ts_ms,
     };
-    let res = rt.engine.ingest_event(event);
+    let res = rt.history().ingest_event(event);
     assert!(
         res.is_ok(),
         "ingest_event should succeed for test fixture: {res:?}"
@@ -88,13 +88,13 @@ fn counterexample_headless_dual_pane_right_click_keeps_context_menu_disabled(
     let pass = "DualCtxVault!2026";
     assert!(
         runtime
-            .engine
+            .history()
             .init_vault_with_passphrase(pass.as_bytes(), false)
             .is_ok()
     );
     assert!(
         runtime
-            .engine
+            .history()
             .create_vault_entry(VaultEntryDraft {
                 title: "GitHub Staging".to_owned(),
                 username: "alice".to_owned(),
@@ -107,7 +107,7 @@ fn counterexample_headless_dual_pane_right_click_keeps_context_menu_disabled(
             })
             .is_ok()
     );
-    let _ = runtime.engine.sync_barrier();
+    let _ = runtime.history().sync_barrier();
 
     cx.update(gpui_kit::init);
     let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
@@ -152,7 +152,7 @@ fn counterexample_headless_dual_pane_right_click_keeps_context_menu_disabled(
     );
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[cfg_attr(
@@ -253,7 +253,7 @@ fn counterexample_headless_slim_mode_right_click_keeps_external_popup_routing_wi
     );
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[test]
@@ -362,12 +362,19 @@ fn counterexample_headless_dual_pane_jump_to_timeline_from_search_loads_deep_his
     let Some(deep_id) = deep_id else {
         return;
     };
-    let group_res = runtime.engine.create_group("TimelineJumpGroup");
+    let group_res = runtime
+        .history()
+        .create_group("TimelineJumpGroup".to_owned());
     assert!(group_res.is_ok());
     let Ok(group_id) = group_res else {
         return;
     };
-    assert!(runtime.engine.assign_group(deep_id, Some(group_id)).is_ok());
+    assert!(
+        runtime
+            .history()
+            .assign_group(deep_id, Some(group_id))
+            .is_ok()
+    );
 
     cx.update(gpui_kit::init);
     let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
@@ -456,7 +463,7 @@ fn counterexample_headless_dual_pane_jump_to_timeline_from_search_loads_deep_his
     );
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[gpui_kit::test]
@@ -580,7 +587,7 @@ fn counterexample_headless_slim_mode_context_menu_jump_to_timeline_and_filter_vi
     }
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[cfg_attr(
@@ -605,7 +612,7 @@ fn counterexample_headless_source_window_title_renders_only_in_right_preview_and
     let ingest_with_title =
         |text: &str, app: &str, title: Option<&str>, ts_ms: i64| -> Option<ClipItemId> {
             runtime
-                .engine
+                .history()
                 .ingest_event(CapturedClipboardEvent {
                     payload: ClipboardPayload::Text {
                         plain: text.to_owned(),
@@ -703,7 +710,7 @@ fn counterexample_headless_source_window_title_renders_only_in_right_preview_and
 
     // 4. Verify slim HoverPreviewPopupView renders `hover-source-window-title` ONLY for titled_id.
     let render_hover_has_title = |target_id: ClipItemId, cx: &mut TestAppContext| -> bool {
-        let Ok(item) = runtime.engine.load_cold_clip(target_id) else {
+        let Ok(item) = runtime.history().load_cold_clip(target_id) else {
             return false;
         };
         let prepared = cbx_ui_history::preview::PreparedPreview::from_item(&item);
@@ -752,7 +759,7 @@ fn counterexample_headless_source_window_title_renders_only_in_right_preview_and
     );
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[gpui_kit::test]
@@ -777,7 +784,7 @@ fn counterexample_headless_timeline_jump_protects_selection_highlight_against_im
             format!("hover-guard-filler-{i:03}")
         };
         let id = runtime
-            .engine
+            .history()
             .ingest_event(CapturedClipboardEvent {
                 payload: ClipboardPayload::Text { plain: body },
                 native_formats: Vec::new(),
@@ -869,7 +876,7 @@ fn counterexample_headless_timeline_jump_protects_selection_highlight_against_im
     );
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[gpui_kit::test]
@@ -897,12 +904,12 @@ fn counterexample_headless_reclicking_active_filter_tab_scrolls_history_and_vaul
 
     // Also populate vault accounts so `FilterTab::Accounts` re-click scroll-to-top is verified.
     let vault_ready = runtime
-        .engine
+        .history()
         .init_vault_with_passphrase(b"TestPassphrase#123", false)
         .is_ok();
     assert!(vault_ready);
     for i in 0..25 {
-        let _ = runtime.engine.create_vault_entry(VaultEntryDraft {
+        let _ = runtime.history().create_vault_entry(VaultEntryDraft {
             title: format!("Account {i:02}"),
             username: format!("user{i:02}@example.test"),
             password: format!("Secret#{i:02}"),
@@ -1002,7 +1009,7 @@ fn counterexample_headless_reclicking_active_filter_tab_scrolls_history_and_vaul
     );
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 fn verify_popover_duplicate_create_and_escape(
@@ -1117,13 +1124,13 @@ fn counterexample_headless_group_popover_supports_inline_create_rename_conflict_
     // 3. Seed a second group and an assigned clip, filter by Work, then test duplicate rename block
     //    and successful inline rename.
     let personal_gid = runtime
-        .engine
-        .create_group("Personal")
+        .history()
+        .create_group("Personal".to_owned())
         .unwrap_or(cbx_domain::GroupId(0));
     let clip_id = ingest_text_id(&runtime, "grouped-ui-clip", "Editor", 1_700_500_000_000);
     assert!(clip_id.is_some());
     if let Some(cid) = clip_id {
-        let _ = runtime.engine.assign_group(cid, Some(work_gid));
+        let _ = runtime.history().assign_group(cid, Some(work_gid));
     }
 
     vcx.update(|window, cx| {
@@ -1238,7 +1245,7 @@ fn counterexample_headless_group_popover_supports_inline_create_rename_conflict_
     });
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[cfg_attr(
@@ -1267,7 +1274,7 @@ fn counterexample_headless_narrow_dual_pane_dock_and_clean_popover_stay_within_b
         "Editor",
         1_700_000_050_000,
     );
-    let _ = runtime.engine.sync_barrier();
+    let _ = runtime.history().sync_barrier();
 
     cx.update(gpui_kit::init);
     let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
@@ -1359,7 +1366,7 @@ fn counterexample_headless_narrow_dual_pane_dock_and_clean_popover_stay_within_b
     }
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[gpui_kit::test]
@@ -1436,5 +1443,5 @@ fn counterexample_headless_border_resize_blocks_capsule_collapse_and_heals_overs
     });
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }

@@ -76,7 +76,7 @@ fn seed_text_clip(rt: &AppRuntime, text: &str, app_name: &str, ts_ms: i64) {
         source_window_title: None,
         captured_at_ms: ts_ms,
     };
-    let res = rt.engine.ingest_event(event);
+    let res = rt.history().ingest_event(event);
     assert!(res.is_ok(), "seed_text_clip failed: {res:?}");
 }
 
@@ -481,7 +481,7 @@ fn headless_lan_drop_modal_lifecycle_http_ingest_and_immediate_port_release(
 
     redraw(&mut vcx);
     assert_eq!(vcx.read(|cx| history.read(cx).test_visible_row_count()), 2);
-    let snap = runtime.render_snapshot();
+    let snap = runtime.history().render_snapshot();
     assert_eq!(snap.total_clip_count, 2);
     assert_eq!(snap.clips[0].preview_text, "mobile-lan-dropped-code-618429");
     assert_eq!(
@@ -542,7 +542,7 @@ fn headless_lan_drop_modal_lifecycle_http_ingest_and_immediate_port_release(
     verify_lan_drop_ttl_and_panel_hide(cx, &mut vcx, &history, &workspace);
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 struct E2eeCredentialFixture<'a> {
@@ -830,9 +830,9 @@ fn verify_e2ee_device_b_pull_and_settings_summary(
         "expected E2EE WebDAV pull sync on Device B to succeed, got {sync_b_status:?}"
     );
 
-    let snap_b = runtime_b.render_snapshot();
+    let snap_b = runtime_b.history().render_snapshot();
     assert_eq!(snap_b.total_clip_count, 1);
-    let pulled_clip = runtime_b.engine.load_cold_clip(snap_b.clips[0].id);
+    let pulled_clip = runtime_b.history().load_cold_clip(snap_b.clips[0].id);
     assert!(pulled_clip.is_ok());
     if let Ok(item) = pulled_clip {
         assert_eq!(item.full_text, secret_clip_plain);
@@ -928,8 +928,10 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
     let e2ee_master_pw = "ClientSideE2eeMaster!9931";
 
     seed_text_clip(&runtime_a, secret_clip_plain, "VSCode", 1_700_000_600_000);
-    if let Some(first_clip) = runtime_a.render_snapshot().clips.first() {
-        let _ = runtime_a.engine.add_item_tag(first_clip.id, "#synced");
+    if let Some(first_clip) = runtime_a.history().render_snapshot().clips.first() {
+        let _ = runtime_a
+            .history()
+            .add_item_tag(first_clip.id, "#synced".to_owned());
     }
 
     cx.update(gpui_kit::init);
@@ -1001,9 +1003,9 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
     verify_e2ee_device_b_pull_and_settings_summary(cx, &runtime_b, &dav, &credentials);
 
     runtime_a.shutdown_gracefully();
-    runtime_a.engine.shutdown();
+    runtime_a.history().shutdown();
     runtime_b.shutdown_gracefully();
-    runtime_b.engine.shutdown();
+    runtime_b.history().shutdown();
 }
 
 #[cfg_attr(
@@ -1128,5 +1130,5 @@ fn headless_main_panel_webdav_sync_entry_respects_visibility_dual_and_slim_modes
     );
 
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }

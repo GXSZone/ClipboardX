@@ -378,7 +378,9 @@ impl HistoryPanel {
                             if self.is_slim {
                                 self.toggle_compact(window, cx);
                             }
-                            if let Ok(secret) = self.runtime.engine.load_vault_secret(row_meta.id) {
+                            if let Ok(secret) =
+                                self.runtime.history().load_vault_secret(row_meta.id)
+                            {
                                 self.vault_ui.open_edit(&row_meta, &secret, window, cx);
                                 cx.notify();
                             }
@@ -408,7 +410,7 @@ impl HistoryPanel {
                 self.retarget_tab_spring(FilterTab::Accounts);
                 self.revealed_vault_secret = None;
                 self.refresh_items_with_scroll(cx, true);
-                if self.runtime.render_snapshot().vault_unlocked {
+                if self.runtime.history().render_snapshot().vault_unlocked {
                     if self.is_slim {
                         self.toggle_compact(window, cx);
                     }

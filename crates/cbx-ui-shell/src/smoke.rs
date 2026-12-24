@@ -83,10 +83,10 @@ pub fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
     };
 
     let smoke_event = smoke_test_event();
-    if let Err(err) = runtime.engine.ingest_event(smoke_event) {
+    if let Err(err) = runtime.history().ingest_event(smoke_event) {
         completed.store(true, Ordering::Release);
         runtime.shutdown_gracefully();
-        runtime.engine.shutdown();
+        runtime.history().shutdown();
         let _ = writeln!(std::io::stderr(), "CLIPBOARDX_SMOKE_STORAGE_ERR: {err}");
         return ExitCode::FAILURE;
     }
@@ -106,7 +106,7 @@ pub fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
                 );
                 completed_in_app.store(true, Ordering::Release);
                 runtime.shutdown_gracefully();
-                runtime.engine.shutdown();
+                runtime.history().shutdown();
                 cx.spawn(async move |cx| cx.update(|cx| cx.quit())).detach();
                 return;
             }
@@ -140,7 +140,7 @@ pub fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
                         .unbind_window_role(WindowRole::Main, Some(expected));
                 }
                 rt.shutdown_gracefully();
-                rt.engine.shutdown();
+                rt.history().shutdown();
                 ok_flag.store(true, Ordering::Release);
                 completed.store(true, Ordering::Release);
                 cx.quit();
@@ -251,7 +251,7 @@ fn spawn_smoke_window_lifecycle(
             completed_fail.store(true, Ordering::Release);
             cx.update(|cx| {
                 rt_for_cycle.shutdown_gracefully();
-                rt_for_cycle.engine.shutdown();
+                rt_for_cycle.history().shutdown();
                 cx.quit();
             });
             return;

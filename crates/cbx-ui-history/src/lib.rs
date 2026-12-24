@@ -603,7 +603,7 @@ impl HistoryPanel {
 
     /// Synchronizes the embedded [`FocusStack`] with the active tab and topmost overlay layer.
     pub(crate) fn sync_focus_stack(&mut self) {
-        let vault_unlocked = self.runtime.render_snapshot().vault_unlocked;
+        let vault_unlocked = self.runtime.history().render_snapshot().vault_unlocked;
         self.focus_stack
             .reset_for_panel_open(self.active_tab, vault_unlocked);
         if let Some(layer) = self.active_overlay().focus_target() {

@@ -467,7 +467,7 @@ pub(super) fn handle_worker_ui_events(
     for ev in updates {
         match *ev {
             UiEvent::WorkerHistoryReload => {
-                let _ = shell.runtime.engine.reload_from_storage_if_changed();
+                let _ = shell.runtime.history().reload_from_storage_if_changed();
                 shell.runtime.reclaim_storage_memory();
             }
             UiEvent::WorkerPausedChanged(paused) => {
@@ -479,7 +479,7 @@ pub(super) fn handle_worker_ui_events(
                 state_changed = true;
             }
             UiEvent::WorkerVaultLocked => {
-                let _ = shell.runtime.engine.lock_vault_local_only();
+                let _ = shell.runtime.history().lock_vault_local_only();
                 shell.on_vault_locked_cleanup(cx);
                 state_changed = true;
             }
@@ -550,7 +550,7 @@ pub(super) fn handle_worker_ui_events(
                 shell.trigger_advance_paste_queue(cx);
             }
             UiEvent::WorkerQueueClipCaptured(id) => {
-                let _ = shell.runtime.engine.reload_from_storage_if_changed();
+                let _ = shell.runtime.history().reload_from_storage_if_changed();
                 if shell.runtime.enqueue_captured_clip_for_queue(id) {
                     state_changed = true;
                 }

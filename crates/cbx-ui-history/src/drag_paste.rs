@@ -419,7 +419,7 @@ impl HistoryPanel {
     ) -> Result<PreparedNativeDrag, String> {
         let item = self
             .runtime
-            .engine
+            .history()
             .load_cold_clip(id)
             .map_err(|err| err.to_string())?;
         let badge = build_native_drag_badge(
@@ -448,8 +448,8 @@ impl HistoryPanel {
                     item.summary.thumb_ref.as_deref(),
                     |hash| {
                         self.runtime
-                            .engine
-                            .load_blob_png(hash)
+                            .history()
+                            .load_blob_png(hash.to_owned())
                             .map_err(|err| err.to_string())
                     },
                 )?;
@@ -612,7 +612,7 @@ impl HistoryPanel {
             && let Some(target_idx) = drag.target_pinned_index
             && self
                 .runtime
-                .engine
+                .history()
                 .move_pinned_to(drag.item_id, target_idx)
                 .is_ok()
         {

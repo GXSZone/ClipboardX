@@ -42,7 +42,7 @@ fn counterexample_slim_topbar_image_zoom_credits_and_settings_width_invariants(
         source_window_title: None,
         captured_at_ms: 1_700_000_500_000,
     };
-    assert!(runtime.engine.ingest_event(img_event).is_ok());
+    assert!(runtime.history().ingest_event(img_event).is_ok());
 
     cx.update(gpui_kit::init);
     let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
@@ -179,7 +179,7 @@ fn counterexample_slim_topbar_image_zoom_credits_and_settings_width_invariants(
         let _ = runtime.platform.write_clipboard(&prev);
     }
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[cfg_attr(
@@ -203,15 +203,15 @@ fn headless_dual_pane_batch_manage_select_delete_undo_and_slim_isolation(cx: &mu
     ingest_text(&runtime, "starred-protected", "Notes", 1_700_000_002_000);
     ingest_text(&runtime, "temp-alpha", "Editor", 1_700_000_003_000);
     ingest_text(&runtime, "temp-beta", "Browser", 1_700_000_004_000);
-    let _ = runtime.engine.sync_barrier();
-    let snap = runtime.render_snapshot();
+    let _ = runtime.history().sync_barrier();
+    let snap = runtime.history().render_snapshot();
     if let Some(pin_id) = snap
         .clips
         .iter()
         .find(|c| c.preview_text.contains("pinned-protected"))
         .map(|c| c.id)
     {
-        let _ = runtime.engine.pin_item(pin_id);
+        let _ = runtime.history().pin_item(pin_id);
     }
     if let Some(fav_id) = snap
         .clips
@@ -219,9 +219,9 @@ fn headless_dual_pane_batch_manage_select_delete_undo_and_slim_isolation(cx: &mu
         .find(|c| c.preview_text.contains("starred-protected"))
         .map(|c| c.id)
     {
-        let _ = runtime.engine.toggle_favorite(fav_id);
+        let _ = runtime.history().toggle_favorite(fav_id);
     }
-    let _ = runtime.engine.sync_barrier();
+    let _ = runtime.history().sync_barrier();
 
     cx.update(gpui_kit::init);
     let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
@@ -275,7 +275,7 @@ fn headless_dual_pane_batch_manage_select_delete_undo_and_slim_isolation(cx: &mu
         let _ = runtime.platform.write_clipboard(&prev);
     }
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }
 
 #[cfg_attr(
@@ -298,8 +298,8 @@ fn counterexample_slim_mode_toolbox_and_shortcut_open_group_popover(cx: &mut Tes
 
     ingest_text(&runtime, "slim-alpha-clip", "Notes", 1_700_300_001_000);
     ingest_text(&runtime, "slim-beta-clip", "Editor", 1_700_300_002_000);
-    let _ = runtime.engine.sync_barrier();
-    let snap = runtime.render_snapshot();
+    let _ = runtime.history().sync_barrier();
+    let snap = runtime.history().render_snapshot();
     let alpha_id = snap
         .clips
         .iter()
@@ -364,8 +364,8 @@ fn counterexample_slim_mode_toolbox_and_shortcut_open_group_popover(cx: &mut Tes
         panic!("expected newly created SlimFocus group in slim popover");
     };
     if let Some(cid) = alpha_id {
-        assert!(runtime.engine.assign_group(cid, Some(group.id)).is_ok());
-        let _ = runtime.engine.sync_barrier();
+        assert!(runtime.history().assign_group(cid, Some(group.id)).is_ok());
+        let _ = runtime.history().sync_barrier();
     }
 
     vcx.update(|window, cx| {
@@ -453,5 +453,5 @@ fn counterexample_slim_mode_toolbox_and_shortcut_open_group_popover(cx: &mut Tes
         let _ = runtime.platform.write_clipboard(&prev);
     }
     runtime.shutdown_gracefully();
-    runtime.engine.shutdown();
+    runtime.history().shutdown();
 }

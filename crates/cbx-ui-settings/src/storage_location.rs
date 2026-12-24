@@ -588,7 +588,7 @@ mod tests {
             assert!(vcx.debug_bounds("settings-copy-data-dir").is_some());
 
             runtime.shutdown_gracefully();
-            runtime.engine.shutdown();
+            runtime.history().shutdown();
         }
     }
 }

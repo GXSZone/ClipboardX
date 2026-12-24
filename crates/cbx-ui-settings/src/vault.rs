@@ -50,18 +50,13 @@ impl SettingsView {
         self.vault.pass_status = None;
         cx.notify();
 
-        let engine = self.runtime.engine.clone();
+        let engine = self.runtime.history();
         let plan = self.runtime.prepare_vault_passphrase_change();
         self.run_settings_background_job_in(
             window,
             cx,
             move || {
-                cbx_runtime::runtime::services::execute_vault_passphrase_change(
-                    &engine,
-                    plan,
-                    old_pass.as_bytes(),
-                    new_pass.as_bytes(),
-                )
+                engine.apply_vault_passphrase_change(plan, old_pass.as_bytes(), new_pass.as_bytes())
             },
             |view, result, window, cx| {
                 view.vault.pass_submitting = false;
@@ -116,7 +111,11 @@ impl SettingsView {
     ) -> AnyElement {
         let s = cfg.ui_scale_factor();
         let bold = ui_weight_bold();
-        let has_envelope = self.runtime.render_snapshot().vault_has_passphrase;
+        let has_envelope = self
+            .runtime
+            .history()
+            .render_snapshot()
+            .vault_has_passphrase;
         let status_card = self.render_vault_status_card(cfg, palette, cx);
         let policy = self.build_vault_policy_segments(cfg, cx);
         let pol_spec = SegmentedTrackSpec {
@@ -198,7 +197,7 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let s = cfg.ui_scale_factor();
-        let snap = self.runtime.render_snapshot();
+        let snap = self.runtime.history().render_snapshot();
         let unlocked = snap.vault_unlocked;
         let has_envelope = snap.vault_has_passphrase;
         let entry_count = snap.vault_rows.len();
@@ -350,13 +349,13 @@ impl SettingsView {
                         if !supports_trusted {
                             return;
                         }
-                        let cur_snap = rt.render_snapshot();
+                        let cur_snap = rt.history().render_snapshot();
                         let res = apply_trusted_policy_transition(
                             VaultUnlockPolicy::TrustedDeviceNoPrompt,
                             cur_snap.vault_unlocked,
                             cur_snap.vault_exists,
                             || {
-                                rt.engine
+                                rt.history()
                                     .enable_vault_trusted_while_unlocked()
                                     .map_err(|e| e.to_string())
                             },
@@ -365,7 +364,7 @@ impl SettingsView {
                                     .map(|_| ())
                                     .map_err(|kind| format!("{kind:?}"))
                             },
-                            || rt.engine.clear_vault_trusted_cache().map_err(|e| e.to_string()),
+                            || rt.history().clear_vault_trusted_cache().map_err(|e| e.to_string()),
                             |policy| {
                                 rt.update_config(|c| {
                                     c.local.vault_unlock_policy = policy;
@@ -394,14 +393,14 @@ impl SettingsView {
                 Rc::new(cx.listener({
                     let rt = Rc::clone(&rt_pol);
                     move |this, _, _, cx| {
-                        let cur_snap = rt.render_snapshot();
+                        let cur_snap = rt.history().render_snapshot();
                         let res = apply_trusted_policy_transition(
                             VaultUnlockPolicy::PromptWithTimeout,
                             cur_snap.vault_unlocked,
                             cur_snap.vault_exists,
                             || Ok(()),
                             || Ok(()),
-                            || rt.engine.clear_vault_trusted_cache().map_err(|e| e.to_string()),
+                            || rt.history().clear_vault_trusted_cache().map_err(|e| e.to_string()),
                             |policy| {
                                 rt.update_config(|c| {
                                     c.local.vault_unlock_policy = policy;
@@ -428,7 +427,7 @@ impl SettingsView {
                 cbx_config::t!("settings.vault_privacy.policy_session_short").into_owned(),
                 cfg.local.vault_unlock_policy == VaultUnlockPolicy::OncePerSession,
                 Rc::new(cx.listener(move |this, _, _, cx| {
-                    let cur_snap = rt_pol.render_snapshot();
+                    let cur_snap = rt_pol.history().render_snapshot();
                     let res = apply_trusted_policy_transition(
                         VaultUnlockPolicy::OncePerSession,
                         cur_snap.vault_unlocked,
@@ -437,7 +436,7 @@ impl SettingsView {
                         || Ok(()),
                         || {
                             rt_pol
-                                .engine
+                                .history()
                                 .clear_vault_trusted_cache()
                                 .map_err(|e| e.to_string())
                         },

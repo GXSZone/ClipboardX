@@ -83,7 +83,7 @@ pub use ocr_plugin::{InstalledOcrPlugin, OcrPluginManifest, OcrPluginProtocol};
 pub use operations::{
     BatchDeleteOutcome, BatchRestoreOutcome, CbxExportStats, CbxImportStats,
     DEFAULT_SNAPSHOT_QUERY_LIMIT, DeletedClipSnapshot, DittoImportStats, NewFormatRecord,
-    UndoCaptureBudget, VaultFailureKind, ViewFilterState,
+    UndoCaptureBudget, VaultFailureKind, VaultPassphraseChangePlan, ViewFilterState,
 };
 pub use quick_paste::{
     QUICK_PASTE_SLOT_COUNT, QUICK_PASTE_SLOT_MAX, QUICK_PASTE_SLOT_MIN, QuickPasteHotkeyPrefix,

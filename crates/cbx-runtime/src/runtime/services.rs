@@ -12,7 +12,9 @@ use cbx_config::{
     AppPaths, DataDirSource, MigrationNoticeKind, PlannedStorageSwitch,
     stage_pending_storage_switch, take_last_migration_notice,
 };
-use cbx_domain::{CbxExportStats, CbxImportStats, DittoImportStats, VaultFailureKind};
+use cbx_domain::{
+    CbxExportStats, CbxImportStats, DittoImportStats, VaultFailureKind, VaultPassphraseChangePlan,
+};
 use cbx_domain::{
     ClipboardPayload, ClipboardWriteBatch, ClipboardXError, PlatformCapabilities, PlatformError,
     PortablePreferences, SelfUpdateStrategy, StorageError, UpdateReleaseInfo, VaultUnlockPolicy,
@@ -31,14 +33,6 @@ use super::{
 
 /// Decrypted `(webdav_password, e2ee_master_passphrase)` pair loaded from the active secret store.
 pub type LoadedSyncCredentials = (Zeroizing<String>, Zeroizing<Vec<u8>>);
-
-/// `Send`-safe plan capturing which vault passphrase mutation to run on a background thread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VaultPassphraseChangePlan {
-    pub has_passphrase: bool,
-    pub unlocked: bool,
-    pub cache_trusted: bool,
-}
 
 /// Runs a vault passphrase rotation, attachment, or initialization against `engine`.
 pub fn execute_vault_passphrase_change(

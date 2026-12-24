@@ -278,7 +278,7 @@ impl HistoryPanel {
         self.sync_pending_toast(cx);
         let copied_badge = self.current_copied_label();
         let is_paused = self.runtime.is_paused();
-        let vault_unlocked = self.runtime.render_snapshot().vault_unlocked;
+        let vault_unlocked = self.runtime.history().render_snapshot().vault_unlocked;
         if !vault_unlocked
             && (self.vault_ui.editor_open
                 || self.selected_vault.is_some()

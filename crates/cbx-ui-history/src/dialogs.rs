@@ -181,7 +181,7 @@ impl HistoryPanel {
             return;
         };
         let text = self.alias_input.read(cx).value().to_string();
-        if let Err(err) = self.runtime.engine.update_alias(id, text) {
+        if let Err(err) = self.runtime.history().update_alias(id, text) {
             tracing::warn!(error = %err, "update alias failed");
             self.show_toast(
                 cbx_config::t!("editor.save_failed_toast", error = err.to_string()).into_owned(),
@@ -191,9 +191,9 @@ impl HistoryPanel {
         }
         let pending_group = self.group_input.read(cx).value().trim().to_owned();
         if !pending_group.is_empty() {
-            match self.runtime.engine.create_group(pending_group) {
+            match self.runtime.history().create_group(pending_group) {
                 Ok(gid) => {
-                    if let Err(err) = self.runtime.engine.assign_group(id, Some(gid)) {
+                    if let Err(err) = self.runtime.history().assign_group(id, Some(gid)) {
                         tracing::warn!(error = %err, "assign newly created group failed");
                         self.show_toast(
                             cbx_config::t!("editor.save_failed_toast", error = err.to_string())
@@ -229,7 +229,7 @@ impl HistoryPanel {
                 .map(str::to_owned)
                 .collect();
             if !clean_tags.is_empty() {
-                if let Err(err) = self.runtime.engine.add_item_tags(id, clean_tags) {
+                if let Err(err) = self.runtime.history().add_item_tags(id, clean_tags) {
                     tracing::warn!(error = %err, "add tags from alias dialog failed");
                     self.show_toast(
                         cbx_config::t!("tags.add_failed_toast", error = err.to_string())
@@ -261,7 +261,7 @@ impl HistoryPanel {
         group_id: Option<GroupId>,
         cx: &mut Context<'_, Self>,
     ) {
-        if let Err(err) = self.runtime.engine.assign_group(item_id, group_id) {
+        if let Err(err) = self.runtime.history().assign_group(item_id, group_id) {
             tracing::warn!(error = %err, "assign group failed");
             self.show_toast(
                 cbx_config::t!("editor.save_failed_toast", error = err.to_string()).into_owned(),
@@ -296,7 +296,7 @@ impl HistoryPanel {
         };
         let name = self.group_input.read(cx).value().trim().to_owned();
         if !name.is_empty()
-            && let Ok(gid) = self.runtime.engine.create_group(name)
+            && let Ok(gid) = self.runtime.history().create_group(name)
         {
             self.group_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
@@ -305,7 +305,7 @@ impl HistoryPanel {
     }
 
     pub(super) fn delete_custom_group(&mut self, gid: GroupId, cx: &mut Context<'_, Self>) {
-        if self.runtime.engine.delete_group(gid).is_ok() {
+        if self.runtime.history().delete_group(gid).is_ok() {
             if self.active_group == Some(gid) {
                 self.active_group = None;
             }
@@ -333,7 +333,7 @@ impl HistoryPanel {
         );
         cx.notify();
 
-        let engine = self.runtime.engine.clone();
+        let engine = self.runtime.history();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -388,7 +388,7 @@ impl HistoryPanel {
             .selected_item
             .clone()
             .filter(|it| it.summary.id == target_id)
-            .or_else(|| self.runtime.engine.load_cold_clip(target_id).ok());
+            .or_else(|| self.runtime.history().load_cold_clip(target_id).ok());
         let Some(item) = item else {
             return;
         };
@@ -403,7 +403,7 @@ impl HistoryPanel {
         self.alias_editing_id = None;
         self.group_editing_id = None;
         self.content_editing_id = Some(item.summary.id);
-        let initial = match self.runtime.engine.load_paste_payload(target_id, true) {
+        let initial = match self.runtime.history().load_paste_payload(target_id, true) {
             Ok(ClipboardPayload::Text { plain }) | Ok(ClipboardPayload::RichText { plain, .. }) => {
                 plain
             }
@@ -460,10 +460,12 @@ impl HistoryPanel {
                 .as_ref()
                 .map(|it| (it.summary.alias.clone(), it.summary.group_id))
                 .unwrap_or_default();
-            self.runtime.engine.create_text_item(next_text, alias, gid)
+            self.runtime
+                .history()
+                .create_text_item(next_text, alias, gid)
         } else {
             self.runtime
-                .engine
+                .history()
                 .set_derived_text(source_id, Some(next_text))
                 .map(|()| source_id)
         };
@@ -518,7 +520,7 @@ impl HistoryPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if let Err(err) = self.runtime.engine.set_derived_text(id, None) {
+        if let Err(err) = self.runtime.history().set_derived_text(id, None) {
             tracing::warn!(error = %err, item_id = id.0, "restore original content failed");
             self.show_toast(
                 cbx_config::t!("editor.save_failed_toast", error = err.to_string()).into_owned(),
@@ -567,7 +569,7 @@ impl HistoryPanel {
 
     pub(super) fn save_image_to_disk(&mut self, id: ClipItemId, cx: &mut Context<'_, Self>) {
         let Ok(ClipboardPayload::Image { png_bytes, .. }) =
-            self.runtime.engine.load_paste_payload(id, false)
+            self.runtime.history().load_paste_payload(id, false)
         else {
             return;
         };

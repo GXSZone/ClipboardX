@@ -341,7 +341,7 @@ impl ShellController {
         self.awaiting_initial_focus = false;
         self.panel_opened_at = None;
         self.blur_started_at = None;
-        self.runtime.engine.set_ui_visible(false);
+        self.runtime.history().set_ui_visible(false);
         if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
             sm.mark_hidden();
         }
@@ -732,7 +732,7 @@ impl ShellController {
                         if history_changed {
                             view.update(cx, |ws, cx| {
                                 ws.history_snapshot_dirty = true;
-                                if !ws.runtime.render_snapshot().vault_unlocked {
+                                if !ws.runtime.history().render_snapshot().vault_unlocked {
                                     ws.history.update(cx, |h, cx| {
                                         h.clear_vault_editor_if_locked(window, cx);
                                     });
@@ -762,7 +762,7 @@ impl ShellController {
                 }
             }
             if history_changed {
-                let vault_unlocked = self.runtime.render_snapshot().vault_unlocked;
+                let vault_unlocked = self.runtime.history().render_snapshot().vault_unlocked;
                 self.sync_vault_lock_transition(vault_unlocked, cx);
                 self.refresh_pin_stickers_from_storage(cx);
                 self.on_history_changed_for_idle_reclaim(cx);

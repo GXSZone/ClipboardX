@@ -167,7 +167,7 @@ impl HistoryPanel {
         }
         let history_res =
             self.runtime
-                .engine
+                .history()
                 .create_text_item(hex.clone(), String::new(), self.active_group);
         if let Err(ref err) = history_res {
             tracing::warn!(error = %err, "failed to persist sampled screen color into history");

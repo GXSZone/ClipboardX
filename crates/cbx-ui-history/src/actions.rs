@@ -369,7 +369,7 @@ impl HistoryPanel {
                 if self.is_slim {
                     self.toggle_compact(window, cx);
                 }
-                match self.runtime.engine.load_vault_secret(row_meta.id) {
+                match self.runtime.history().load_vault_secret(row_meta.id) {
                     Ok(secret) => {
                         self.vault_ui.open_edit(&row_meta, &secret, window, cx);
                         cx.notify();

@@ -392,7 +392,7 @@ impl HistoryPanel {
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
                         if !was_blind_drag_consumed() {
-                            if this.runtime.render_snapshot().vault_unlocked {
+                            if this.runtime.history().render_snapshot().vault_unlocked {
                                 this.vault_ui.open_new(window, cx);
                                 cx.notify();
                             } else {
