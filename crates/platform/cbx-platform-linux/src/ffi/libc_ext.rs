@@ -272,6 +272,28 @@ pub(crate) fn try_renameat2_exchange(a: &Path, b: &Path) -> io::Result<bool> {
 mod tests {
     use super::*;
 
+    /// Position of `mi_option_arena_eager_commit` in the mimalloc v3 `mi_option_e` enum.
+    #[cfg(all(target_os = "linux", feature = "gui-allocator"))]
+    const MI_OPTION_ARENA_EAGER_COMMIT: c_int = 4;
+
+    /// mimalloc defaults to committing whole arenas on overcommit kernels; combined with
+    /// transparent huge pages this kept ~45 MiB of unused anonymous memory resident. The default
+    /// is overridden at compile time in `.cargo/config.toml` because Rust allocates before `main`.
+    #[cfg(all(target_os = "linux", feature = "gui-allocator"))]
+    #[test]
+    fn mimalloc_does_not_eagerly_commit_arenas() {
+        unsafe extern "C" {
+            fn mi_option_get(option: c_int) -> c_long;
+        }
+        // SAFETY: `mi_option_get` is a thread-safe read of a statically linked mimalloc option and
+        // takes no pointers.
+        let value = unsafe { mi_option_get(MI_OPTION_ARENA_EAGER_COMMIT) };
+        assert_eq!(
+            value, 0,
+            "mimalloc arena_eager_commit must be 0 (see `.cargo/config.toml` CFLAGS)"
+        );
+    }
+
     #[test]
     fn timespec_to_micros_handles_bounds_and_negative_values() {
         assert_eq!(timespec_to_micros(-1, 500_000), 0);
