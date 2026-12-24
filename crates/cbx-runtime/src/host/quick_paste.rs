@@ -291,7 +291,7 @@ mod tests {
     fn counterexample_quick_paste_slot_resolution_honors_pin_order_and_never_exposes_vault()
     -> Result<(), ClipboardXError> {
         let dir = test_temp_dir("order_vault");
-        let paths = cbx_engine::AppPaths::from_root(dir.clone());
+        let paths = cbx_config::AppPaths::from_root(dir.clone());
         let cfg = AppConfig::default();
         let (engine, _creds) = crate::host::storage_worker::spawn_isolated_engine_actor_with_cap(
             &paths,

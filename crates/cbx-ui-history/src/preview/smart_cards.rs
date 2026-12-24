@@ -14,7 +14,7 @@ use gpui_kit::{
     AnyElement, App, FontWeight, Hsla, MouseButton, SharedString, StyledText, div, hsla, px,
 };
 
-use cbx_runtime::i18n::is_zh_locale;
+use cbx_config::i18n::is_zh_locale;
 use cbx_ui_core::platform_bridge::ui_weight_bold;
 
 use super::text_code::tokens_to_highlights;
@@ -312,14 +312,14 @@ pub(super) fn render_color_main(
         "Color & WCAG Card"
     };
     let copy_hex_label = if hex_copied {
-        format!("{} ✓", cbx_runtime::t!("preview.copied"))
+        format!("{} ✓", cbx_config::t!("preview.copied"))
     } else if zh {
         "复制 HEX".to_owned()
     } else {
         "Copy HEX".to_owned()
     };
     let copy_rgb_label = if rgb_copied {
-        format!("{} ✓", cbx_runtime::t!("preview.copied"))
+        format!("{} ✓", cbx_config::t!("preview.copied"))
     } else if zh {
         "复制 RGB".to_owned()
     } else {
@@ -511,7 +511,7 @@ fn build_url_query_list(
                                 .truncate()
                                 .text_right()
                                 .child(if show_copied {
-                                    format!("{} ✓", cbx_runtime::t!("preview.copied"))
+                                    format!("{} ✓", cbx_config::t!("preview.copied"))
                                 } else {
                                     v.clone()
                                 }),
@@ -531,9 +531,7 @@ fn build_url_query_list(
                                     .line_height(px(spx(ui_scale, DsType::MICRO_LH)))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.accent_amber_ink)
-                                    .child(
-                                        cbx_runtime::t!("preview.url_param_cleaned").to_string(),
-                                    ),
+                                    .child(cbx_config::t!("preview.url_param_cleaned").to_string()),
                             )
                         }),
                 ),
@@ -669,7 +667,7 @@ pub(super) fn render_url_card(
                             .line_height(px(spx(ui_scale, DsType::CAPTION_LH)))
                             .font_weight(FontWeight::NORMAL)
                             .text_color(palette.text_placeholder)
-                            .child(cbx_runtime::t!("preview.url_params_hint").to_string()),
+                            .child(cbx_config::t!("preview.url_params_hint").to_string()),
                     )
                     .child(
                         div()
@@ -741,14 +739,14 @@ pub(super) fn render_jwt_card(
     let cb_toggle_mask = Rc::clone(&callbacks.on_toggle_reveal_sensitive);
 
     let copy_btn_label = if json_copied {
-        format!("{} ✓", cbx_runtime::t!("preview.copied"))
+        format!("{} ✓", cbx_config::t!("preview.copied"))
     } else if zh {
         "复制 Payload JSON".to_owned()
     } else {
         "Copy Payload JSON".to_owned()
     };
     let mask_btn_label = if masked {
-        cbx_runtime::t!("preview.semantic_reveal").to_string()
+        cbx_config::t!("preview.semantic_reveal").to_string()
     } else if zh {
         "掩码隐藏".to_owned()
     } else {

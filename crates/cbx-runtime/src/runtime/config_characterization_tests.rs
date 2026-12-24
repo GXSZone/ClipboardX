@@ -255,7 +255,7 @@ fn characterization_update_config_persist_failure_rolls_back_memory_and_locale()
     let dir = TempDirGuard::new("persist_fail");
     let (rt, host) = install_fake_host(build_runtime(&dir)?, true)?;
     let previous_locale = rt.snapshot_config().portable.locale;
-    let before_ui_locale = crate::i18n::current_locale().to_string();
+    let before_ui_locale = cbx_config::i18n::current_locale().to_string();
     let _ = rt.drain_ui_events();
 
     host.fail_next_reload(ConfigSyncError::PersistFailed(
@@ -274,7 +274,7 @@ fn characterization_update_config_persist_failure_rolls_back_memory_and_locale()
     assert_eq!(rt.snapshot_config().portable.retention.max_items, 2000);
     assert_eq!(rt.snapshot_config().portable.locale, previous_locale);
     assert_eq!(
-        crate::i18n::current_locale(),
+        cbx_config::i18n::current_locale(),
         before_ui_locale,
         "UI locale is rolled back too"
     );

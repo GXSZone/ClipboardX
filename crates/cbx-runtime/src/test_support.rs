@@ -21,7 +21,7 @@ pub fn acquire_headless_ui_test_lock() -> MutexGuard<'static, ()> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     cbx_ui_primitives::reset_window_input_arbiter();
-    crate::i18n::set_locale("zh-CN");
+    cbx_config::i18n::set_locale("zh-CN");
     guard
 }
 

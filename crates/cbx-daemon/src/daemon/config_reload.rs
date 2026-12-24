@@ -10,8 +10,9 @@ use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
+use cbx_config::{AppPaths, ConfigStore};
 use cbx_domain::{AutoWebDavSyncScheduler, PlatformCapabilities};
-use cbx_engine::{AppPaths, ConfigStore, CoreEngineActor};
+use cbx_engine::CoreEngineActor;
 use cbx_ocr::OcrRuntimeRegistry;
 use cbx_platform::{CaptureGate, HotkeySubscription, PlatformBundle, TrayController};
 
@@ -65,7 +66,7 @@ pub(super) fn apply_daemon_config_reload(
     let prev = ctx.shared_config.load();
     let mut apply_err: Option<String> = None;
 
-    cbx_runtime::i18n::set_locale(reloaded.portable.locale.code());
+    cbx_config::i18n::set_locale(reloaded.portable.locale.code());
     ctx.gate.update_from_config(&reloaded);
     ctx.platform
         .sync_user_app_paste_rules(&ctx.paths.data_dir, &reloaded.portable.app_paste_rules);

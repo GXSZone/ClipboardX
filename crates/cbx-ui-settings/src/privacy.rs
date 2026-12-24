@@ -95,7 +95,7 @@ impl SettingsView {
         self.prompt_single_path(
             true,
             false,
-            cbx_runtime::t!("settings.vault_privacy.blacklist_browse_prompt").into_owned(),
+            cbx_config::t!("settings.vault_privacy.blacklist_browse_prompt").into_owned(),
             cx,
             |view, path, cx| {
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -124,16 +124,16 @@ impl SettingsView {
         let supports_capture = capture_state.is_supported();
         let capture_sub = capture_state
             .reason_locale_key()
-            .map(|k| cbx_runtime::i18n::translate(k).into_owned())
+            .map(|k| cbx_config::i18n::translate(k).into_owned())
             .unwrap_or_else(|| {
-                cbx_runtime::t!("settings.vault_privacy.screen_capture_short_sub").into_owned()
+                cbx_config::t!("settings.vault_privacy.screen_capture_short_sub").into_owned()
             });
 
         let rt_capture = Rc::clone(&self.runtime);
         let sw_row_1 = two_col_row(
             bento_switch_card(
                 "toggle-hide-screen-capture",
-                &cbx_runtime::t!("settings.vault_privacy.screen_capture_label"),
+                &cbx_config::t!("settings.vault_privacy.screen_capture_label"),
                 &capture_sub,
                 supports_capture && cfg.portable.hide_from_screen_capture,
                 !supports_capture,
@@ -157,7 +157,7 @@ impl SettingsView {
                             "screen capture protection application rejected by OS window backend"
                         );
                         this.show_feedback_toast(
-                            cbx_runtime::t!("settings.vault_privacy.screen_capture_apply_failed")
+                            cbx_config::t!("settings.vault_privacy.screen_capture_apply_failed")
                                 .into_owned(),
                             true,
                             cx,
@@ -172,8 +172,8 @@ impl SettingsView {
             ),
             self.config_switch_card(
                 "toggle-filter-sensitive-secrets",
-                &cbx_runtime::t!("settings.vault_privacy.skip_secrets_label"),
-                &cbx_runtime::t!("settings.vault_privacy.skip_secrets_short_sub"),
+                &cbx_config::t!("settings.vault_privacy.skip_secrets_label"),
+                &cbx_config::t!("settings.vault_privacy.skip_secrets_short_sub"),
                 cfg.portable.filter_sensitive_secrets,
                 false,
                 s,
@@ -188,8 +188,8 @@ impl SettingsView {
         let sw_row_2 = two_col_row(
             self.config_switch_card(
                 "toggle-ignore-confidential",
-                &cbx_runtime::t!("settings.vault_privacy.confidential_flag_label"),
-                &cbx_runtime::t!("settings.vault_privacy.confidential_flag_sub"),
+                &cbx_config::t!("settings.vault_privacy.confidential_flag_label"),
+                &cbx_config::t!("settings.vault_privacy.confidential_flag_sub"),
                 cfg.portable.ignore_confidential_clipboard,
                 false,
                 s,
@@ -202,8 +202,8 @@ impl SettingsView {
             ),
             self.config_switch_card(
                 "toggle-ignore-private-browsing",
-                &cbx_runtime::t!("settings.vault_privacy.private_browsing_label"),
-                &cbx_runtime::t!("settings.vault_privacy.private_browsing_short_sub"),
+                &cbx_config::t!("settings.vault_privacy.private_browsing_label"),
+                &cbx_config::t!("settings.vault_privacy.private_browsing_short_sub"),
                 cfg.portable.ignore_private_browsing,
                 false,
                 s,
@@ -219,8 +219,8 @@ impl SettingsView {
         let sw_row_3 = two_col_row(
             bento_switch_card(
                 "toggle-mask-sensitive-preview",
-                &cbx_runtime::t!("settings.vault_privacy.mask_preview_label"),
-                &cbx_runtime::t!("settings.vault_privacy.mask_sensitive_sub"),
+                &cbx_config::t!("settings.vault_privacy.mask_preview_label"),
+                &cbx_config::t!("settings.vault_privacy.mask_sensitive_sub"),
                 cfg.portable.mask_sensitive_preview,
                 false,
                 s,
@@ -235,8 +235,8 @@ impl SettingsView {
             ),
             self.config_switch_card(
                 "toggle-capture-file-manager-files",
-                &cbx_runtime::t!("settings.vault_privacy.capture_file_manager_files"),
-                &cbx_runtime::t!("settings.vault_privacy.capture_file_manager_files_sub"),
+                &cbx_config::t!("settings.vault_privacy.capture_file_manager_files"),
+                &cbx_config::t!("settings.vault_privacy.capture_file_manager_files_sub"),
                 cfg.portable.capture_file_manager_files,
                 false,
                 s,
@@ -265,9 +265,9 @@ impl SettingsView {
             ..SegmentedTrackSpec::settings_compact(s)
         };
         bento_horizontal_card(
-            &cbx_runtime::t!("settings.vault_privacy.otp_expire_title"),
+            &cbx_config::t!("settings.vault_privacy.otp_expire_title"),
             None,
-            Some(&cbx_runtime::t!("settings.vault_privacy.otp_expire_sub")),
+            Some(&cbx_config::t!("settings.vault_privacy.otp_expire_sub")),
             self.config_enum_segmented(
                 "otp-expire-seg",
                 otp_spec,
@@ -277,7 +277,7 @@ impl SettingsView {
                 OTP_EXPIRE_OPTIONS
                     .iter()
                     .copied()
-                    .map(|(secs, key)| (cbx_runtime::t!(key).into_owned(), secs)),
+                    .map(|(secs, key)| (cbx_config::t!(key).into_owned(), secs)),
                 |c, secs| c.portable.auto_expire_otp_seconds = secs,
                 cx,
             ),
@@ -300,7 +300,7 @@ impl SettingsView {
 
         let add_regex_pill = sec_pill_btn(
             "regex-toggle-add-btn",
-            &cbx_runtime::t!("settings.vault_privacy.ignore_regex_add"),
+            &cbx_config::t!("settings.vault_privacy.ignore_regex_add"),
             palette.bg_selected,
             palette.accent_blue,
             Some(bold),
@@ -398,7 +398,7 @@ impl SettingsView {
 
         let add_title_pill = sec_pill_btn(
             "title-toggle-add-btn",
-            &cbx_runtime::t!("settings.vault_privacy.ignore_titles_add"),
+            &cbx_config::t!("settings.vault_privacy.ignore_titles_add"),
             palette.bg_selected,
             palette.accent_blue,
             Some(bold),
@@ -491,7 +491,7 @@ impl SettingsView {
             .gap(px(spx(s, 6.0)))
             .child(sec_pill_btn(
                 "bl-fill-presets-btn",
-                &cbx_runtime::t!("settings.vault_privacy.blacklist_fill_presets"),
+                &cbx_config::t!("settings.vault_privacy.blacklist_fill_presets"),
                 palette.bg_selected,
                 palette.accent_blue,
                 Some(bold),
@@ -507,7 +507,7 @@ impl SettingsView {
             ))
             .child(sec_pill_btn(
                 "bl-browse-app-btn",
-                &cbx_runtime::t!("settings.vault_privacy.blacklist_browse_app"),
+                &cbx_config::t!("settings.vault_privacy.blacklist_browse_app"),
                 palette.bg_control_secondary,
                 palette.text_secondary,
                 None,
@@ -571,7 +571,7 @@ impl SettingsView {
                     )
                     .child(sec_pill_btn(
                         "bl-toggle-add-btn",
-                        &cbx_runtime::t!("settings.vault_privacy.add_btn"),
+                        &cbx_config::t!("settings.vault_privacy.add_btn"),
                         palette.bg_selected,
                         palette.accent_blue,
                         Some(bold),
@@ -610,7 +610,7 @@ impl SettingsView {
                         )))
                         .child(card_action_btn(
                             "bl-input-submit-btn",
-                            &cbx_runtime::t!("preview.alias_save"),
+                            &cbx_config::t!("preview.alias_save"),
                             26.0,
                             10.0,
                             SettingsTypography::CONTROL_LABEL_PX,
@@ -718,7 +718,7 @@ impl SettingsView {
             .flex_col()
             .gap(px(spx(s, 8.0)))
             .child(sec_head(
-                &cbx_runtime::t!("settings.vault_privacy.section_privacy_head"),
+                &cbx_config::t!("settings.vault_privacy.section_privacy_head"),
                 None,
                 s,
                 palette,
@@ -728,21 +728,21 @@ impl SettingsView {
             .child(sw_row_3)
             .child(otp_card)
             .child(sec_head(
-                &cbx_runtime::t!("settings.vault_privacy.ignore_regex_title"),
+                &cbx_config::t!("settings.vault_privacy.ignore_regex_title"),
                 Some(add_regex_pill),
                 s,
                 palette,
             ))
             .child(regex_card)
             .child(sec_head(
-                &cbx_runtime::t!("settings.vault_privacy.ignore_titles_title"),
+                &cbx_config::t!("settings.vault_privacy.ignore_titles_title"),
                 Some(add_title_pill),
                 s,
                 palette,
             ))
             .child(title_card)
             .child(sec_head(
-                &cbx_runtime::t!("settings.vault_privacy.blacklist_title"),
+                &cbx_config::t!("settings.vault_privacy.blacklist_title"),
                 Some(blacklist_actions),
                 s,
                 palette,
@@ -778,15 +778,15 @@ fn validate_and_push_ignore_regex(
 fn format_ignore_regex_error(err: &IgnoreRegexValidationError) -> String {
     match err {
         IgnoreRegexValidationError::Empty => {
-            cbx_runtime::t!("settings.vault_privacy.ignore_regex_empty").into_owned()
+            cbx_config::t!("settings.vault_privacy.ignore_regex_empty").into_owned()
         }
         IgnoreRegexValidationError::TooLong => {
-            cbx_runtime::t!("settings.vault_privacy.ignore_regex_too_long").into_owned()
+            cbx_config::t!("settings.vault_privacy.ignore_regex_too_long").into_owned()
         }
         IgnoreRegexValidationError::Duplicate => {
-            cbx_runtime::t!("settings.vault_privacy.ignore_regex_duplicate").into_owned()
+            cbx_config::t!("settings.vault_privacy.ignore_regex_duplicate").into_owned()
         }
-        IgnoreRegexValidationError::InvalidSyntax(reason) => cbx_runtime::t!(
+        IgnoreRegexValidationError::InvalidSyntax(reason) => cbx_config::t!(
             "settings.vault_privacy.ignore_regex_invalid",
             error = reason
         )

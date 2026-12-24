@@ -51,7 +51,7 @@ impl AppRuntime {
         let snapshot = (*snapshot_arc).clone();
 
         if snapshot.portable.locale != prev_locale {
-            crate::i18n::set_locale(snapshot.portable.locale.code());
+            cbx_config::i18n::set_locale(snapshot.portable.locale.code());
             self.sync_tray_labels();
         }
         if snapshot.local.active_ocr_plugin != prev_ocr_plugin {

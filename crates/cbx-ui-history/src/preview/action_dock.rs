@@ -6,7 +6,7 @@
 
 use std::rc::Rc;
 
-use cbx_runtime::i18n::is_zh_locale;
+use cbx_config::i18n::is_zh_locale;
 
 use cbx_domain::{ClipItem, ClipKind, DsRadius, DsType, LayoutSpec, SmartSubtype};
 use cbx_ui_primitives::{
@@ -370,9 +370,9 @@ fn clean_action_right_cluster(
     let on_edit = Rc::clone(&callbacks.on_edit_content);
     let on_del = Rc::clone(&callbacks.on_delete);
     let pin_tip = if is_top_pinned {
-        cbx_runtime::t!("preview.unpin_top").to_string()
+        cbx_config::t!("preview.unpin_top").to_string()
     } else {
-        cbx_runtime::t!("preview.pin_top").to_string()
+        cbx_config::t!("preview.pin_top").to_string()
     };
 
     // Always expose every right-cluster action ([PinScreen][TopPin][Favorite][Group][Edit][Delete])
@@ -388,7 +388,7 @@ fn clean_action_right_cluster(
             layout.control_height,
             false,
             None,
-            cbx_runtime::t!("context_menu.pin_to_screen").to_string(),
+            cbx_config::t!("context_menu.pin_to_screen").to_string(),
             ui_scale,
             palette,
             move |_, _, _| on_pin_screen(id),
@@ -430,7 +430,7 @@ fn clean_action_right_cluster(
             layout.control_height,
             false,
             is_favorited.then_some((palette.accent_amber_soft, palette.accent_amber)),
-            cbx_runtime::t!("filter.favorites").to_string(),
+            cbx_config::t!("filter.favorites").to_string(),
             ui_scale,
             palette,
             move |_, _, _| on_fav(id),
@@ -449,7 +449,7 @@ fn clean_action_right_cluster(
             layout.control_height,
             false,
             has_alias_or_group.then_some((palette.accent_blue_soft, palette.accent_blue_ink)),
-            cbx_runtime::t!("context_menu.organize_item").to_string(),
+            cbx_config::t!("context_menu.organize_item").to_string(),
             ui_scale,
             palette,
             move |_, win, cx| on_alias(win, cx),
@@ -462,7 +462,7 @@ fn clean_action_right_cluster(
             layout.control_height,
             false,
             None,
-            cbx_runtime::t!("context_menu.edit_content").to_string(),
+            cbx_config::t!("context_menu.edit_content").to_string(),
             ui_scale,
             palette,
             move |_, win, cx| on_edit(win, cx),
@@ -474,7 +474,7 @@ fn clean_action_right_cluster(
         layout.control_height,
         true,
         None,
-        cbx_runtime::t!("context_menu.delete").to_string(),
+        cbx_config::t!("context_menu.delete").to_string(),
         ui_scale,
         palette,
         move |_, _, cx| on_del(id, cx),
@@ -508,9 +508,9 @@ fn append_selected_snippet_actions<T: ParentElement>(
     };
     let selected_copied = props.copied_badge == Some("preview-copy-selected");
     let label = if selected_copied {
-        format!("{} ✓", cbx_runtime::t!("preview.copied"))
+        format!("{} ✓", cbx_config::t!("preview.copied"))
     } else {
-        cbx_runtime::t!("preview.copy_selected").to_string()
+        cbx_config::t!("preview.copy_selected").to_string()
     };
     let cb = Rc::clone(&on_copy_snippet);
     if matches!(
@@ -592,14 +592,14 @@ fn append_url_secondary_actions<T: ParentElement>(
         prep.url_clean.clone()
     };
     let open_target = clean_url.clone();
-    let open_label = cbx_runtime::t!("preview.url_open_short").to_string();
+    let open_label = cbx_config::t!("preview.url_open_short").to_string();
     let clean_copied = props.copied_badge == Some("url-btn-clean");
     let clean_label = if clean_copied {
-        format!("{} ✓", cbx_runtime::t!("preview.copied"))
+        format!("{} ✓", cbx_config::t!("preview.copied"))
     } else {
-        cbx_runtime::t!("preview.url_clean_short").to_string()
+        cbx_config::t!("preview.url_clean_short").to_string()
     };
-    let clean_tip = cbx_runtime::t!("preview.semantic_clean_url").to_string();
+    let clean_tip = cbx_config::t!("preview.semantic_clean_url").to_string();
     match layout.style {
         DockSecondaryStyle::FullLabels => {
             left_group = left_group
@@ -727,7 +727,7 @@ fn append_ocr_actions<T: ParentElement>(
         let ocr_val = ocr_trimmed.to_owned();
         let cb = Rc::clone(&on_copy_snippet);
         let label = if ocr_copied {
-            format!("{} ✓", cbx_runtime::t!("preview.copied"))
+            format!("{} ✓", cbx_config::t!("preview.copied"))
         } else if zh {
             "复制 OCR".to_owned()
         } else {
@@ -753,14 +753,14 @@ fn append_ocr_actions<T: ParentElement>(
                 layout.control_height,
                 false,
                 ocr_copied.then_some((palette.accent_green_soft, palette.accent_green_ink)),
-                cbx_runtime::t!("context_menu.copy_ocr").to_string(),
+                cbx_config::t!("context_menu.copy_ocr").to_string(),
                 ui_scale,
                 palette,
                 move |_, _, cx| cb(SharedString::from("dock-copy-ocr"), ocr_val.clone(), cx),
             ));
         }
     } else if props.ocr_engine_available && !props.ocr_running {
-        let run_label = cbx_runtime::t!("preview.ocr_run").to_string();
+        let run_label = cbx_config::t!("preview.ocr_run").to_string();
         if matches!(
             layout.style,
             DockSecondaryStyle::FullLabels | DockSecondaryStyle::OneSecondaryLabel
@@ -814,10 +814,10 @@ fn append_plain_clean_actions<T: ParentElement>(
     );
     let on_paste_plain = Rc::clone(&callbacks.on_copy);
     let on_toggle_clean = Rc::clone(&callbacks.on_toggle_text_clean);
-    let plain_label = cbx_runtime::t!("footer.paste_plain").to_string();
-    let plain_tip = cbx_runtime::t!("context_menu.paste_plain").to_string();
-    let clean_label = cbx_runtime::t!("preview.clean_short").to_string();
-    let clean_tip = cbx_runtime::t!("context_menu.clean_and_transform").to_string();
+    let plain_label = cbx_config::t!("footer.paste_plain").to_string();
+    let plain_tip = cbx_config::t!("context_menu.paste_plain").to_string();
+    let clean_label = cbx_config::t!("preview.clean_short").to_string();
+    let clean_tip = cbx_config::t!("context_menu.clean_and_transform").to_string();
     match layout.style {
         DockSecondaryStyle::FullLabels => {
             left_group = left_group
@@ -931,7 +931,7 @@ pub(super) fn render_clean_action_bar(
 
     let on_paste = Rc::clone(&callbacks.on_copy);
 
-    let paste_label = cbx_runtime::t!("footer.key_paste").to_string();
+    let paste_label = cbx_config::t!("footer.key_paste").to_string();
     let mut left_group = div()
         .flex_shrink_0()
         .flex()

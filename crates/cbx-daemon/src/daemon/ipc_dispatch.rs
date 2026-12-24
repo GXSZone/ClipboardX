@@ -12,8 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
+use cbx_config::{AppPaths, ConfigStore};
 use cbx_domain::{AppConfig, AutoWebDavSyncScheduler, PlatformCapabilities};
-use cbx_engine::{AppPaths, ConfigStore, CoreEngineActor};
+use cbx_engine::CoreEngineActor;
 use cbx_ocr::OcrRuntimeRegistry;
 use cbx_platform::{CaptureGate, HotkeySubscription, PlatformBundle, TrayController};
 use cbx_shell_fsm::SequentialPasteQueue;

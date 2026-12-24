@@ -441,7 +441,7 @@ fn load_auto_sync_credentials(
                 let (trigger_kind, _) = scheduler.mark_started_plan();
                 let sync_trigger = map_auto_sync_trigger(trigger_kind);
                 let err = cbx_sync::SyncError::InvalidConfig(
-                    crate::t!("sync.missing_e2ee_pass_err").into_owned(),
+                    cbx_config::t!("sync.missing_e2ee_pass_err").into_owned(),
                 );
                 record_auto_sync_failure(
                     data_dir,
@@ -486,8 +486,9 @@ fn load_auto_sync_credentials(
     // Defensive fallback: `creds_loaded` is true only when a snapshot was cached above.
     let (trigger_kind, _) = scheduler.mark_started_plan();
     let sync_trigger = map_auto_sync_trigger(trigger_kind);
-    let err =
-        cbx_sync::SyncError::InvalidConfig(crate::t!("sync.missing_e2ee_pass_err").into_owned());
+    let err = cbx_sync::SyncError::InvalidConfig(
+        cbx_config::t!("sync.missing_e2ee_pass_err").into_owned(),
+    );
     record_auto_sync_failure(
         data_dir,
         last_sync_status,

@@ -15,7 +15,7 @@ use gpui_kit::{
     MouseDownEvent, Render, Window, div, px,
 };
 
-use cbx_runtime::t;
+use cbx_config::t;
 use cbx_ui_core::focus_driver::focus_raw_handle;
 use cbx_ui_core::platform_bridge::{ui_weight_bold, window_shadow_margin};
 use cbx_ui_core::view_ports::TrayMenuPort;

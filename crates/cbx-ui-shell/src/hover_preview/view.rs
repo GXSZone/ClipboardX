@@ -20,9 +20,9 @@ use crate::hover_preview::HoverPreviewPopupView;
 use crate::hover_preview::spec::{
     HOVER_IMAGE_CARD_PADDING, HOVER_IMAGE_INNER_RADIUS, hover_zoom_percent,
 };
-use cbx_runtime::i18n::current_locale;
+use cbx_config::i18n::current_locale;
+use cbx_config::t;
 use cbx_runtime::image_registry::CachedGpuImage;
-use cbx_runtime::t;
 use cbx_ui_core::formatting::format_relative_time;
 use cbx_ui_core::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
 use cbx_ui_history::HoverPreviewContent;

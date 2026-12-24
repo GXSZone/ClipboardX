@@ -36,36 +36,36 @@ impl HistoryPanel {
             let sel_n = self.multi_selection.len();
             format!(
                 "{} · {}",
-                cbx_runtime::t!("multi_select.selected_count", count = sel_n),
-                cbx_runtime::t!("multi_select.footer_hint")
+                cbx_config::t!("multi_select.selected_count", count = sel_n),
+                cbx_config::t!("multi_select.footer_hint")
             )
         } else if is_paused {
-            format!("{count_text} · {}", cbx_runtime::t!("footer.paused"))
+            format!("{count_text} · {}", cbx_config::t!("footer.paused"))
         } else if let Some(gid) = self.active_group
             && let Some(group) = self.groups.iter().find(|g| g.id == gid)
         {
             format!(
                 "{} · {count_text} · {}",
                 group.name,
-                cbx_runtime::t!("groups.filter_active_hint")
+                cbx_config::t!("groups.filter_active_hint")
             )
         } else if is_accounts {
             if vault_unlocked {
                 match ctx.vault_policy {
                     VaultUnlockPolicy::PromptWithTimeout => {
                         let mins = ctx.vault_timeout_minutes.max(1);
-                        cbx_runtime::t!("footer.vault_unlocked_timeout", mins = mins).to_string()
+                        cbx_config::t!("footer.vault_unlocked_timeout", mins = mins).to_string()
                     }
                     VaultUnlockPolicy::OncePerSession
                     | VaultUnlockPolicy::TrustedDeviceNoPrompt => {
-                        cbx_runtime::t!("footer.vault_unlocked_session").to_string()
+                        cbx_config::t!("footer.vault_unlocked_session").to_string()
                     }
                 }
             } else {
-                cbx_runtime::t!("footer.vault_hint").to_string()
+                cbx_config::t!("footer.vault_hint").to_string()
             }
         } else if ctx.is_compact_single_line {
-            let raw = cbx_runtime::t!("footer.slim_compact_hint").to_string();
+            let raw = cbx_config::t!("footer.slim_compact_hint").to_string();
             let hint = if use_cmd {
                 raw
             } else {
@@ -73,9 +73,9 @@ impl HistoryPanel {
             };
             format!("{count_text} · {hint}")
         } else if slim_visual {
-            cbx_runtime::t!("footer.slim_hint").to_string()
+            cbx_config::t!("footer.slim_hint").to_string()
         } else {
-            cbx_runtime::t!("footer.dual_hint").to_string()
+            cbx_config::t!("footer.dual_hint").to_string()
         };
 
         let has_active_group_filter = !is_paused && self.active_group.is_some();
@@ -260,7 +260,7 @@ impl HistoryPanel {
                             cx.stop_propagation();
                             this.undo_last_delete(cx);
                         }))
-                        .child(cbx_runtime::t!("toast.undo_btn").to_string()),
+                        .child(cbx_config::t!("toast.undo_btn").to_string()),
                 )
             })
             .child(

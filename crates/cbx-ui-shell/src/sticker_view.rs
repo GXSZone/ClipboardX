@@ -22,8 +22,8 @@ use crate::pin_sticker::{
     PinStickerView, compute_note_typography, derive_soft_tint_swatch, pin_close_button,
     pin_step_button, pin_sticker_shadows, pin_window_style_spec,
 };
-use cbx_runtime::i18n::current_locale;
-use cbx_runtime::t;
+use cbx_config::i18n::current_locale;
+use cbx_config::t;
 use cbx_ui_core::focus_driver::focus_raw_handle;
 use cbx_ui_core::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
 use cbx_ui_history::preview::{compute_color_formats, tokens_to_highlights};

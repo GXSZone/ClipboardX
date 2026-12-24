@@ -11,7 +11,7 @@ use cbx_ui_primitives::{
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, FontWeight, MouseButton, SharedString, div, px};
 
-use cbx_runtime::i18n::is_zh_locale;
+use cbx_config::i18n::is_zh_locale;
 use cbx_ui_core::formatting::format_relative_time;
 use cbx_ui_core::platform_bridge::ui_weight_bold;
 
@@ -114,7 +114,7 @@ fn render_url_top_meta_bar(
                     jump_cb(jump_id, win, cx);
                 }
             })
-            .child(cbx_runtime::t!("preview.jump_to_timeline").to_string())
+            .child(cbx_config::t!("preview.jump_to_timeline").to_string())
     });
     Some(
         div()
@@ -180,7 +180,7 @@ fn render_url_top_meta_bar(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.accent_blue_ink)
                                 .child(
-                                    cbx_runtime::t!(
+                                    cbx_config::t!(
                                         "preview.url_tracking_cleaned_pill",
                                         count = stripped_count
                                     )
@@ -215,17 +215,17 @@ fn render_image_top_utility_chip(
     let fit_label = if zh {
         "适应窗口".to_owned()
     } else {
-        cbx_runtime::t!("preview.fit_scale").to_string()
+        cbx_config::t!("preview.fit_scale").to_string()
     };
     let actual_label = if image_actual_size && zoom_pct != 100 {
         format!("{zoom_pct}%")
     } else {
-        cbx_runtime::t!("preview.actual_scale").to_string()
+        cbx_config::t!("preview.actual_scale").to_string()
     };
     let save_label = if img_saved {
-        format!("{} ✓", cbx_runtime::t!("settings.saved"))
+        format!("{} ✓", cbx_config::t!("settings.saved"))
     } else {
-        cbx_runtime::t!("preview.save_png").to_string()
+        cbx_config::t!("preview.save_png").to_string()
     };
     Some(
         div()
@@ -361,7 +361,7 @@ fn render_text_top_utility_chips(
                         restore_cb(restore_id, win, cx);
                     }
                 })
-                .child(cbx_runtime::t!("editor.restore_original").to_string())
+                .child(cbx_config::t!("editor.restore_original").to_string())
                 .into_any_element(),
         );
     }
@@ -373,7 +373,7 @@ fn render_text_top_utility_chips(
         let ext_id = summary.id;
         text_chips.push(render_top_utility_chip(
             "top-open-external-editor-chip",
-            cbx_runtime::t!("editor.open_external").to_string(),
+            cbx_config::t!("editor.open_external").to_string(),
             false,
             ui_scale,
             palette,
@@ -386,7 +386,7 @@ fn render_text_top_utility_chips(
             let cb_min = Rc::clone(&callbacks.on_copy_snippet);
             let min_copied = copied_badge == Some("top-json-minify-chip");
             let min_label = if min_copied {
-                format!("{} ✓", cbx_runtime::t!("preview.copied"))
+                format!("{} ✓", cbx_config::t!("preview.copied"))
             } else if zh {
                 "压缩".to_owned()
             } else {
@@ -415,11 +415,11 @@ fn render_text_top_utility_chips(
         };
         let show_copied = copied_badge == Some("top-code-copy-chip");
         let copy_label = if show_copied {
-            format!("{} ✓", cbx_runtime::t!("preview.copied"))
+            format!("{} ✓", cbx_config::t!("preview.copied"))
         } else if summary.subtype == SmartSubtype::Json {
-            cbx_runtime::t!("preview.copy_formatted").to_string()
+            cbx_config::t!("preview.copy_formatted").to_string()
         } else {
-            cbx_runtime::t!("preview.copy").to_string()
+            cbx_config::t!("preview.copy").to_string()
         };
         text_chips.push(render_top_utility_chip(
             "top-code-copy-chip",
@@ -459,9 +459,9 @@ fn render_files_top_utility_chip(
         let joined = format_file_paths_for_copy(&paths);
         let show_copied = copied_badge == Some("top-files-copy-paths");
         let label = if show_copied {
-            format!("{} ✓", cbx_runtime::t!("preview.copied"))
+            format!("{} ✓", cbx_config::t!("preview.copied"))
         } else {
-            cbx_runtime::t!("preview.copy_paths").to_string()
+            cbx_config::t!("preview.copy_paths").to_string()
         };
         Some(render_top_utility_chip(
             "top-files-copy-paths",
@@ -520,7 +520,7 @@ fn top_jump_timeline_chip(
                 spx(ui_scale, 10.5),
                 palette.accent_blue,
             ))
-            .child(cbx_runtime::t!("preview.jump_to_timeline").to_string())
+            .child(cbx_config::t!("preview.jump_to_timeline").to_string())
             .into_any_element()
     })
 }
@@ -528,8 +528,8 @@ fn top_jump_timeline_chip(
 fn top_type_pill_text(item: &ClipItem, prep: &PreparedPreview, zh: bool) -> String {
     let summary = &item.summary;
     match summary.kind {
-        ClipKind::Image => format!("{} · PNG", cbx_runtime::t!("filter.image")),
-        ClipKind::Files => cbx_runtime::t!("filter.files").to_string(),
+        ClipKind::Image => format!("{} · PNG", cbx_config::t!("filter.image")),
+        ClipKind::Files => cbx_config::t!("filter.files").to_string(),
         ClipKind::Text | ClipKind::RichText => match summary.subtype {
             SmartSubtype::Color => "COLOR · WCAG".to_owned(),
             SmartSubtype::Url => "URL".to_owned(),
@@ -552,7 +552,7 @@ fn top_type_pill_text(item: &ClipItem, prep: &PreparedPreview, zh: bool) -> Stri
                 if summary.kind == ClipKind::RichText {
                     "RTF".to_owned()
                 } else {
-                    cbx_runtime::t!("filter.text").to_string()
+                    cbx_config::t!("filter.text").to_string()
                 }
             }
         },
@@ -689,7 +689,7 @@ pub(super) fn render_clean_top_meta(
                             .line_height(px(spx(ui_scale, 14.0)))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.accent_amber_ink)
-                            .child(cbx_runtime::t!("editor.derived_badge").to_string()),
+                            .child(cbx_config::t!("editor.derived_badge").to_string()),
                     )
                 })
                 .when_some(group_name, |el, gname| {
@@ -788,7 +788,7 @@ pub(super) fn render_clean_top_meta(
                         .line_height(px(spx(ui_scale, 12.0)))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.text_muted)
-                        .child(cbx_runtime::t!("preview.source_window").to_string()),
+                        .child(cbx_config::t!("preview.source_window").to_string()),
                 )
                 .child(
                     div()

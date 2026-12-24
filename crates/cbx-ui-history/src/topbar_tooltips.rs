@@ -64,25 +64,25 @@ pub(super) fn resolve_topbar_tooltip_spec(
     match button {
         TopbarIconButton::BrandWindowPin => TopbarTooltipSpec {
             label: if ctx.window_pinned {
-                cbx_runtime::t!("topbar.tooltip_unpin_window").into_owned()
+                cbx_config::t!("topbar.tooltip_unpin_window").into_owned()
             } else {
-                cbx_runtime::t!("topbar.tooltip_pin_window").into_owned()
+                cbx_config::t!("topbar.tooltip_pin_window").into_owned()
             },
             shortcut: None,
         },
         TopbarIconButton::Toolbox => TopbarTooltipSpec {
             label: if ctx.toolbox_open {
-                cbx_runtime::t!("toolbox.tooltip_close").into_owned()
+                cbx_config::t!("toolbox.tooltip_close").into_owned()
             } else {
-                cbx_runtime::t!("toolbox.title").into_owned()
+                cbx_config::t!("toolbox.title").into_owned()
             },
             shortcut: None,
         },
         TopbarIconButton::CompactToggle => TopbarTooltipSpec {
             label: if ctx.slim_visual {
-                cbx_runtime::t!("topbar.tooltip_expand_dual").into_owned()
+                cbx_config::t!("topbar.tooltip_expand_dual").into_owned()
             } else {
-                cbx_runtime::t!("topbar.tooltip_switch_slim").into_owned()
+                cbx_config::t!("topbar.tooltip_switch_slim").into_owned()
             },
             shortcut: Some(
                 ShortcutAction::ToggleCompactMode
@@ -92,14 +92,14 @@ pub(super) fn resolve_topbar_tooltip_spec(
         },
         TopbarIconButton::Settings => TopbarTooltipSpec {
             label: if ctx.has_update_badge {
-                cbx_runtime::t!("topbar.tooltip_settings_update").into_owned()
+                cbx_config::t!("topbar.tooltip_settings_update").into_owned()
             } else {
-                cbx_runtime::t!("topbar.settings").into_owned()
+                cbx_config::t!("topbar.settings").into_owned()
             },
             shortcut: None,
         },
         TopbarIconButton::ClosePanel => TopbarTooltipSpec {
-            label: cbx_runtime::t!("topbar.tooltip_close_panel").into_owned(),
+            label: cbx_config::t!("topbar.tooltip_close_panel").into_owned(),
             shortcut: Some(
                 ShortcutAction::HideOrClearSearch
                     .cheatsheet_label(ctx.primary_is_command)
@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn property_all_topbar_icon_buttons_produce_non_empty_bilingual_tooltips_across_every_state() {
-        let prev_locale = cbx_runtime::i18n::current_locale();
+        let prev_locale = cbx_config::i18n::current_locale();
         let mut unique_ids = HashSet::new();
         for btn in TopbarIconButton::ALL {
             assert!(
@@ -152,7 +152,7 @@ mod tests {
         assert_eq!(unique_ids.len(), 5);
 
         for locale in ["zh-CN", "en-US"] {
-            cbx_runtime::i18n::set_locale(locale);
+            cbx_config::i18n::set_locale(locale);
             for window_pinned in [false, true] {
                 for toolbox_open in [false, true] {
                     for slim_visual in [false, true] {
@@ -197,14 +197,14 @@ mod tests {
                 }
             }
         }
-        cbx_runtime::i18n::set_locale(prev_locale);
+        cbx_config::i18n::set_locale(prev_locale);
     }
 
     #[test]
     fn counterexample_topbar_dynamic_tooltips_reflect_pin_toolbox_compact_and_update_states() {
-        let prev_locale = cbx_runtime::i18n::current_locale();
+        let prev_locale = cbx_config::i18n::current_locale();
         for locale in ["zh-CN", "en-US"] {
-            cbx_runtime::i18n::set_locale(locale);
+            cbx_config::i18n::set_locale(locale);
 
             let base = TopbarTooltipContext::default();
             let pinned = TopbarTooltipContext {
@@ -244,6 +244,6 @@ mod tests {
                 resolve_topbar_tooltip_spec(TopbarIconButton::Settings, upd).label
             );
         }
-        cbx_runtime::i18n::set_locale(prev_locale);
+        cbx_config::i18n::set_locale(prev_locale);
     }
 }

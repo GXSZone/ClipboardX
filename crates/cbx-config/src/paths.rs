@@ -195,11 +195,7 @@ impl AppPaths {
     }
 }
 
-use cbx_domain::{CliValueArity, cli_option_arity};
-pub use cbx_domain::{
-    DATA_DIR_CLI_FLAG, INSTALL_MACOS_UPDATE_CLI_FLAG, OPEN_SETTINGS_CLI_FLAG, PASTE_SLOT_CLI_FLAG,
-    START_MACOS_UPDATE_CLI_FLAG,
-};
+use crate::cli_spec::{CliValueArity, cli_option_arity};
 
 /// Walks options after argv[0] up to the first unbound `--` or positional updater-helper command.
 /// Separate option values travel with their flag even if they resemble another flag, while inline

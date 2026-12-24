@@ -13,8 +13,8 @@ use cbx_ui_primitives::{
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, FontWeight, Hsla, MouseButton, Window, div, px};
 
+use cbx_config::t;
 use cbx_runtime::runtime::{StorageBreakdown, UiEvent};
-use cbx_runtime::t;
 use cbx_ui_core::platform_bridge::ui_weight_bold;
 
 use super::SettingsView;

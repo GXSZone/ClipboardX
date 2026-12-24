@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use cbx_domain::{find_cli_option_spec, public_cli_option_specs, render_cli_help};
+use cbx_config::{find_cli_option_spec, public_cli_option_specs, render_cli_help};
 
 use crate::{collect_rs_files, workspace_root};
 
@@ -312,7 +312,7 @@ fn declarative_cli_spec_stays_synced_with_help_and_bilingual_website_docs() {
         }
         assert_eq!(
             en_flags, expected_public_flags,
-            "`website/src/content/docs/en/cli.md` option table must match `cbx_domain::public_cli_option_specs()` 1:1"
+            "`website/src/content/docs/en/cli.md` option table must match `cbx_config::public_cli_option_specs()` 1:1"
         );
         for flag in &en_flags {
             assert!(

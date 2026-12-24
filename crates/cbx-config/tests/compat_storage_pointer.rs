@@ -6,17 +6,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_domain::ErrorCode;
-use cbx_engine::storage_migration::{
+use cbx_config::storage_migration::{
     MIGRATION_IN_PROGRESS_MARKER, directory_has_incomplete_migration,
 };
-use cbx_engine::{
+use cbx_config::{
     AppPaths, DataDirSource, MigrationNoticeKind, PendingStorageMigration, StorageLocationConfig,
     StorageSwitchMode, directory_contains_existing_dataset, inspect_and_plan_storage_switch,
     load_storage_location_config, reconcile_pending_storage_migration_in,
     save_storage_location_config_atomic, stage_pending_storage_switch,
     storage_location_pointer_path,
 };
+use cbx_domain::ErrorCode;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 

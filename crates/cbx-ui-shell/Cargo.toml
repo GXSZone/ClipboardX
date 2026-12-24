@@ -24,6 +24,7 @@ workspace = true
 cbx-daemon.workspace = true
 cbx-engine.workspace = true
 cbx-domain.workspace = true
+cbx-config.workspace = true
 cbx-platform.workspace = true
 cbx-platform-shared.workspace = true
 cbx-runtime.workspace = true

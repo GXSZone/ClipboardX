@@ -4,8 +4,8 @@
 
 use std::rc::Rc;
 
+use cbx_config::i18n::is_zh_locale;
 use cbx_domain::{ClipItem, ClipItemId};
-use cbx_runtime::i18n::is_zh_locale;
 use cbx_ui_primitives::{KitIcon, ThemePalette, kit_icon, mono_font_family, spx};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -347,7 +347,7 @@ fn render_image_canvas_area(view: &ImageCanvasView<'_>) -> AnyElement {
             .font_family(mono_font_family())
             .text_size(px(spx(ui_scale, 11.0)))
             .text_color(palette.text_muted)
-            .child(cbx_runtime::t!("preview.image_loading").to_string())
+            .child(cbx_config::t!("preview.image_loading").to_string())
             .into_any_element();
     };
     let mut image_el = img(decoded.into_image_source()).rounded(px(spx(ui_scale, 6.0)));
@@ -531,7 +531,7 @@ fn render_image_ocr_subcard(view: &ImageOcrView<'_>) -> AnyElement {
                         .line_height(px(spx(ui_scale, 13.0)))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.accent_purple)
-                        .child(cbx_runtime::t!("preview.ocr_running").to_string())
+                        .child(cbx_config::t!("preview.ocr_running").to_string())
                         .into_any_element()
                 } else if !ocr_engine_available {
                     div()
@@ -544,7 +544,7 @@ fn render_image_ocr_subcard(view: &ImageOcrView<'_>) -> AnyElement {
                         .line_height(px(spx(ui_scale, 13.0)))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.accent_amber_ink)
-                        .child(cbx_runtime::t!("preview.ocr_unavailable_badge").to_string())
+                        .child(cbx_config::t!("preview.ocr_unavailable_badge").to_string())
                         .into_any_element()
                 } else {
                     div()
@@ -568,7 +568,7 @@ fn render_image_ocr_subcard(view: &ImageOcrView<'_>) -> AnyElement {
                             spx(ui_scale, 10.5),
                             palette.text_secondary,
                         ))
-                        .child(cbx_runtime::t!("preview.ocr_run").to_string())
+                        .child(cbx_config::t!("preview.ocr_run").to_string())
                         .into_any_element()
                 })
                 .child(if has_ocr {
@@ -596,7 +596,7 @@ fn render_image_ocr_subcard(view: &ImageOcrView<'_>) -> AnyElement {
                                     palette.text_placeholder
                                 })
                                 .child(if ocr_copied {
-                                    format!("{} ✓", cbx_runtime::t!("preview.copied"))
+                                    format!("{} ✓", cbx_config::t!("preview.copied"))
                                 } else {
                                     engine_caption
                                 }),
@@ -631,11 +631,11 @@ fn render_image_ocr_subcard(view: &ImageOcrView<'_>) -> AnyElement {
                 .child(if has_ocr {
                     ocr_text.to_owned()
                 } else if ocr_running {
-                    cbx_runtime::t!("preview.ocr_running").to_string()
+                    cbx_config::t!("preview.ocr_running").to_string()
                 } else if !ocr_engine_available {
-                    cbx_runtime::t!("preview.ocr_unavailable").to_string()
+                    cbx_config::t!("preview.ocr_unavailable").to_string()
                 } else {
-                    cbx_runtime::t!("preview.ocr_empty").to_string()
+                    cbx_config::t!("preview.ocr_empty").to_string()
                 }),
         )
         .into_any_element()
@@ -691,7 +691,7 @@ pub(super) fn render_files_main(
                         .text_color(palette.accent_amber_ink)
                         .truncate()
                         .child(
-                            cbx_runtime::t!("preview.missing_files_summary", count = missing_count)
+                            cbx_config::t!("preview.missing_files_summary", count = missing_count)
                                 .to_string(),
                         ),
                 ),
@@ -814,7 +814,7 @@ fn render_file_row(
                 .child(if exists {
                     "FILE".to_owned()
                 } else {
-                    cbx_runtime::t!("preview.missing_file").to_string()
+                    cbx_config::t!("preview.missing_file").to_string()
                 }),
         )
         .child(
@@ -839,7 +839,7 @@ fn render_file_row(
                     .text_size(px(spx(ui_scale, 10.0)))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(palette.accent_green_ink)
-                    .child(format!("{} ✓", cbx_runtime::t!("preview.copied"))),
+                    .child(format!("{} ✓", cbx_config::t!("preview.copied"))),
             )
         })
         .when(!exists && !show_copied, |el| {
@@ -853,7 +853,7 @@ fn render_file_row(
                     .text_size(px(spx(ui_scale, 9.0)))
                     .line_height(px(spx(ui_scale, 12.0)))
                     .text_color(palette.text_muted)
-                    .child(cbx_runtime::t!("preview.missing_file_hint").to_string()),
+                    .child(cbx_config::t!("preview.missing_file_hint").to_string()),
             )
         })
         .when(exists && !show_copied, |el| {
@@ -878,7 +878,7 @@ fn render_file_row(
                         cx.stop_propagation();
                         reveal_cb(path_reveal.clone());
                     })
-                    .child(cbx_runtime::t!("preview.reveal_file").to_string()),
+                    .child(cbx_config::t!("preview.reveal_file").to_string()),
             )
         })
 }

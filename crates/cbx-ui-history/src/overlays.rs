@@ -337,7 +337,7 @@ fn render_pin_reorder_row(
                         .line_height(px(spx(ui_scale, DsType::SUB_LH)))
                         .font_weight(FontWeight::NORMAL)
                         .text_color(palette.text_secondary)
-                        .child(cbx_runtime::t!("context_menu.pin_reorder").to_string()),
+                        .child(cbx_config::t!("context_menu.pin_reorder").to_string()),
                 ),
         )
         .child(
@@ -527,7 +527,7 @@ pub fn build_context_menu_with_source(
             sections.push(ContextMenuSection::Item(Box::new(ContextMenuItem::new(
                 "ctx-paste",
                 ContextMenuIcon::App(AppIcon::Paste),
-                cbx_runtime::t!("footer.key_paste").to_string(),
+                cbx_config::t!("footer.key_paste").to_string(),
                 Some(action_badge(ShortcutAction::PasteOrAutofill)),
                 false,
                 ContextMenuItemStyle::PrimaryDefault,
@@ -538,7 +538,7 @@ pub fn build_context_menu_with_source(
                     ContextMenuItem::standard(
                         "ctx-paste-plain",
                         ContextMenuIcon::App(AppIcon::Text),
-                        cbx_runtime::t!("context_menu.paste_plain").to_string(),
+                        cbx_config::t!("context_menu.paste_plain").to_string(),
                         Some(action_badge(ShortcutAction::PastePlainOrPasswordOnly)),
                         ContextMenuAction::ClipPaste { id, plain: true },
                     ),
@@ -548,7 +548,7 @@ pub fn build_context_menu_with_source(
                 ContextMenuItem::standard(
                     "ctx-copy-only",
                     ContextMenuIcon::App(AppIcon::Copy),
-                    cbx_runtime::t!("context_menu.copy_only").to_string(),
+                    cbx_config::t!("context_menu.copy_only").to_string(),
                     Some(action_badge(ShortcutAction::CopyOnly)),
                     ContextMenuAction::ClipCopyOnly(id),
                 ),
@@ -558,7 +558,7 @@ pub fn build_context_menu_with_source(
                     ContextMenuItem::standard(
                         "ctx-copy-paths",
                         ContextMenuIcon::Kit(KitIcon::Folder),
-                        cbx_runtime::t!("context_menu.copy_file_paths").to_string(),
+                        cbx_config::t!("context_menu.copy_file_paths").to_string(),
                         None,
                         ContextMenuAction::ClipCopyFilePaths(id),
                     ),
@@ -569,7 +569,7 @@ pub fn build_context_menu_with_source(
                     ContextMenuItem::standard(
                         "ctx-copy-ocr",
                         ContextMenuIcon::Kit(KitIcon::ScanText),
-                        cbx_runtime::t!("context_menu.copy_ocr").to_string(),
+                        cbx_config::t!("context_menu.copy_ocr").to_string(),
                         Some(action_badge(ShortcutAction::CopyOcrText)),
                         ContextMenuAction::ClipCopyOcr(ocr_text.to_owned()),
                     ),
@@ -579,7 +579,7 @@ pub fn build_context_menu_with_source(
                 sections.push(ContextMenuSection::Item(Box::new(ContextMenuItem::new(
                     "ctx-open-clean-drilldown",
                     ContextMenuIcon::App(AppIcon::Sparkles),
-                    cbx_runtime::t!("context_menu.clean_and_transform").to_string(),
+                    cbx_config::t!("context_menu.clean_and_transform").to_string(),
                     None,
                     true,
                     ContextMenuItemStyle::Standard,
@@ -593,7 +593,7 @@ pub fn build_context_menu_with_source(
                 ContextMenuItem::standard(
                     "ctx-pin-screen",
                     ContextMenuIcon::App(AppIcon::PinScreen),
-                    cbx_runtime::t!("context_menu.pin_to_screen").to_string(),
+                    cbx_config::t!("context_menu.pin_to_screen").to_string(),
                     Some(action_badge(ShortcutAction::PinToScreen)),
                     ContextMenuAction::ClipPinToScreen(id),
                 ),
@@ -602,7 +602,7 @@ pub fn build_context_menu_with_source(
                 ContextMenuItem::standard(
                     "ctx-group",
                     ContextMenuIcon::Kit(KitIcon::Folder),
-                    cbx_runtime::t!("context_menu.organize_item").to_string(),
+                    cbx_config::t!("context_menu.organize_item").to_string(),
                     Some(action_badge(ShortcutAction::MoveToGroup)),
                     ContextMenuAction::ClipAssignGroup,
                 ),
@@ -616,7 +616,7 @@ pub fn build_context_menu_with_source(
                     ContextMenuItem::standard(
                         "ctx-jump-timeline",
                         ContextMenuIcon::App(AppIcon::Clock),
-                        cbx_runtime::t!("context_menu.jump_to_timeline").to_string(),
+                        cbx_config::t!("context_menu.jump_to_timeline").to_string(),
                         None,
                         ContextMenuAction::ClipJumpToTimeline(id),
                     ),
@@ -628,7 +628,7 @@ pub fn build_context_menu_with_source(
                     ContextMenuItem::standard(
                         "ctx-edit-content",
                         ContextMenuIcon::App(AppIcon::Edit),
-                        cbx_runtime::t!("context_menu.edit_content").to_string(),
+                        cbx_config::t!("context_menu.edit_content").to_string(),
                         Some(action_badge(ShortcutAction::EditContentOrVault)),
                         ContextMenuAction::ClipEditContent,
                     ),
@@ -637,7 +637,7 @@ pub fn build_context_menu_with_source(
                     ContextMenuItem::standard(
                         "ctx-open-external",
                         ContextMenuIcon::App(AppIcon::External),
-                        cbx_runtime::t!("context_menu.open_external").to_string(),
+                        cbx_config::t!("context_menu.open_external").to_string(),
                         None,
                         ContextMenuAction::ClipOpenExternalEditor(id),
                     ),
@@ -647,7 +647,7 @@ pub fn build_context_menu_with_source(
                     ContextMenuItem::standard(
                         "ctx-alias",
                         ContextMenuIcon::App(AppIcon::Edit),
-                        cbx_runtime::t!("context_menu.edit_alias").to_string(),
+                        cbx_config::t!("context_menu.edit_alias").to_string(),
                         Some(action_badge(ShortcutAction::EditAlias)),
                         ContextMenuAction::ClipEditAlias,
                     ),
@@ -658,7 +658,7 @@ pub fn build_context_menu_with_source(
             sections.push(ContextMenuSection::Item(Box::new(ContextMenuItem::new(
                 "ctx-del",
                 ContextMenuIcon::Kit(KitIcon::Trash),
-                cbx_runtime::t!("context_menu.delete").to_string(),
+                cbx_config::t!("context_menu.delete").to_string(),
                 Some(action_badge(ShortcutAction::DeleteItem)),
                 false,
                 ContextMenuItemStyle::Danger,
@@ -689,11 +689,11 @@ fn build_vault_context_menu(entry: &VaultRowMeta) -> BuiltContextMenu {
         base_width: VAULT_CONTEXT_MENU_WIDTH,
         clean_source: None,
         sections: vec![
-            ContextMenuSection::Header(cbx_runtime::t!("context_menu.vault_header").to_string()),
+            ContextMenuSection::Header(cbx_config::t!("context_menu.vault_header").to_string()),
             ContextMenuSection::Item(Box::new(ContextMenuItem::new(
                 "ctx-v-autofill",
                 ContextMenuIcon::App(AppIcon::Bolt),
-                cbx_runtime::t!("context_menu.autofill").to_string(),
+                cbx_config::t!("context_menu.autofill").to_string(),
                 Some(action_badge(ShortcutAction::PasteOrAutofill)),
                 false,
                 ContextMenuItemStyle::PrimaryDefault,
@@ -705,7 +705,7 @@ fn build_vault_context_menu(entry: &VaultRowMeta) -> BuiltContextMenu {
             ContextMenuSection::Item(Box::new(ContextMenuItem::standard(
                 "ctx-v-user",
                 ContextMenuIcon::Kit(KitIcon::User),
-                cbx_runtime::t!("context_menu.paste_user").to_string(),
+                cbx_config::t!("context_menu.paste_user").to_string(),
                 Some(action_badge(ShortcutAction::PasteVaultUsername)),
                 ContextMenuAction::VaultAutofill {
                     id: entry.id,
@@ -715,7 +715,7 @@ fn build_vault_context_menu(entry: &VaultRowMeta) -> BuiltContextMenu {
             ContextMenuSection::Item(Box::new(ContextMenuItem::standard(
                 "ctx-v-pass",
                 ContextMenuIcon::App(AppIcon::Key),
-                cbx_runtime::t!("context_menu.paste_pass").to_string(),
+                cbx_config::t!("context_menu.paste_pass").to_string(),
                 Some(action_badge(ShortcutAction::PastePlainOrPasswordOnly)),
                 ContextMenuAction::VaultAutofill {
                     id: entry.id,
@@ -725,7 +725,7 @@ fn build_vault_context_menu(entry: &VaultRowMeta) -> BuiltContextMenu {
             ContextMenuSection::Item(Box::new(ContextMenuItem::standard(
                 "ctx-v-edit",
                 ContextMenuIcon::App(AppIcon::Edit),
-                cbx_runtime::t!("context_menu.edit_vault").to_string(),
+                cbx_config::t!("context_menu.edit_vault").to_string(),
                 Some(action_badge(ShortcutAction::EditContentOrVault)),
                 ContextMenuAction::VaultEdit(entry.clone()),
             ))),
@@ -733,7 +733,7 @@ fn build_vault_context_menu(entry: &VaultRowMeta) -> BuiltContextMenu {
             ContextMenuSection::Item(Box::new(ContextMenuItem::new(
                 "ctx-v-del",
                 ContextMenuIcon::Kit(KitIcon::Trash),
-                cbx_runtime::t!("context_menu.delete_vault").to_string(),
+                cbx_config::t!("context_menu.delete_vault").to_string(),
                 Some(action_badge(ShortcutAction::DeleteItem)),
                 false,
                 ContextMenuItemStyle::Danger,

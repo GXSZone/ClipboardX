@@ -16,6 +16,7 @@ workspace = true
 
 [dependencies]
 cbx-domain.workspace = true
+cbx-config.workspace = true
 cbx-runtime.workspace = true
 cbx-storage.workspace = true
 cbx-ui-core.workspace = true

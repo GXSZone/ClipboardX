@@ -4,8 +4,8 @@
 use std::io::Write;
 use std::process::ExitCode;
 
+use cbx_config::{AppPaths, ConfigStore};
 use cbx_domain::UpdateClient;
-use cbx_engine::{AppPaths, ConfigStore};
 use cbx_updater::GitHubUpdateClient;
 
 use crate::platform_bundle::global_platform_bundle;

@@ -18,11 +18,11 @@ use gpui_kit::{
     ScrollEvent, SharedString, Window, div, point, px, size,
 };
 
+use cbx_config::t;
 use cbx_runtime::image_registry::{
     CachedGpuImage, FULL_GPU_MAX_EDGE, png_dimensions, release_gpu_image,
 };
 use cbx_runtime::runtime::AppRuntime;
-use cbx_runtime::t;
 use cbx_ui_core::focus_driver::focus_raw_handle;
 use cbx_ui_core::platform_bridge::start_sticker_window_drag;
 use cbx_ui_history::preview::PreparedPreview;

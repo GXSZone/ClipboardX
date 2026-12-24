@@ -62,7 +62,7 @@ pub fn render_vault_category_tabs(
         .iter()
         .copied()
         .map(|tab| {
-            let label = cbx_runtime::t!(tab.i18n_key()).into_owned();
+            let label = cbx_config::t!(tab.i18n_key()).into_owned();
             let is_selected = tab == active;
             let cb = Rc::clone(&on_select);
             let handler: SegmentClickHandler = Rc::new(move |_, _, cx| {
@@ -218,7 +218,7 @@ fn render_compact_single_vault_row(
             .line_height(px(spx(s, 10.5)))
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette.text_muted)
-            .child(cbx_runtime::t!("footer.vault_encrypted").into_owned()),
+            .child(cbx_config::t!("footer.vault_encrypted").into_owned()),
     )
     .when(!spec.is_active && spec.ix < 9, |el| {
         let label = shortcut_keycap_label(spec.ix, spec.primary_modifier_is_command);
@@ -302,7 +302,7 @@ fn render_vault_text_col(
     let has_time = !rel_time.is_empty();
     let meta_px = spx(s, DsType::CAPTION_PX);
     let meta_lh = spx(s, DsType::CAPTION_LH);
-    let tag_label = cbx_runtime::t!("row_tag.account");
+    let tag_label = cbx_config::t!("row_tag.account");
 
     let show_inline_tag = !spec.list_item_style.shows_leading_type_badge();
 
@@ -411,8 +411,8 @@ fn render_slim_vault_row(
         let autofill_for_user = actions.on_autofill_inline.clone();
         let copy_pass_cb: Option<VaultEntryActionCb> = actions.on_copy_password_inline.clone();
         let autofill_for_pass = actions.on_autofill_inline.clone();
-        let user_short = cbx_runtime::t!("vault.copy_user_short").into_owned();
-        let pass_short = cbx_runtime::t!("vault.copy_pass_short").into_owned();
+        let user_short = cbx_config::t!("vault.copy_user_short").into_owned();
+        let pass_short = cbx_config::t!("vault.copy_pass_short").into_owned();
 
         div()
             .flex_shrink_0()
@@ -421,7 +421,7 @@ fn render_slim_vault_row(
             .gap(px(spx(s, 3.0)))
             .child(render_slim_quick_action_pill(
                 SharedString::from(format!("vault-inline-autofill-{}", entry_id.0)),
-                cbx_runtime::t!("vault.autofill_short").into_owned(),
+                cbx_config::t!("vault.autofill_short").into_owned(),
                 true,
                 s,
                 palette,

@@ -126,42 +126,42 @@ fn build_settings_input_entities(
     };
 
     let blacklist_input = make_input(
-        cbx_runtime::t!("settings.vault_privacy.blacklist_placeholder").into_owned(),
+        cbx_config::t!("settings.vault_privacy.blacklist_placeholder").into_owned(),
         None,
         false,
         window,
         cx,
     );
     let ignore_regex_input = make_input(
-        cbx_runtime::t!("settings.vault_privacy.ignore_regex_placeholder").into_owned(),
+        cbx_config::t!("settings.vault_privacy.ignore_regex_placeholder").into_owned(),
         None,
         false,
         window,
         cx,
     );
     let ignore_title_input = make_input(
-        cbx_runtime::t!("settings.vault_privacy.ignore_titles_placeholder").into_owned(),
+        cbx_config::t!("settings.vault_privacy.ignore_titles_placeholder").into_owned(),
         None,
         false,
         window,
         cx,
     );
     let cbx_pass_input = make_input(
-        cbx_runtime::t!("settings.storage.cbx_pass_placeholder").into_owned(),
+        cbx_config::t!("settings.storage.cbx_pass_placeholder").into_owned(),
         None,
         true,
         window,
         cx,
     );
     let vault_old_pass_input = make_input(
-        cbx_runtime::t!("settings.vault_privacy.old_pass_placeholder").into_owned(),
+        cbx_config::t!("settings.vault_privacy.old_pass_placeholder").into_owned(),
         None,
         true,
         window,
         cx,
     );
     let vault_new_pass_input = make_input(
-        cbx_runtime::t!("settings.vault_privacy.new_pass_placeholder").into_owned(),
+        cbx_config::t!("settings.vault_privacy.new_pass_placeholder").into_owned(),
         None,
         true,
         window,
@@ -182,14 +182,14 @@ fn build_settings_input_entities(
         cx,
     );
     let external_editor_input = make_input(
-        cbx_runtime::t!("settings.general.external_editor_placeholder").into_owned(),
+        cbx_config::t!("settings.general.external_editor_placeholder").into_owned(),
         Some(&cfg.local.external_editor_command),
         false,
         window,
         cx,
     );
     let app_rule_input = make_input(
-        cbx_runtime::t!("settings.app_rules.input_placeholder").into_owned(),
+        cbx_config::t!("settings.app_rules.input_placeholder").into_owned(),
         None,
         false,
         window,
@@ -507,35 +507,35 @@ impl SettingsView {
         for (input, text) in [
             (
                 &self.privacy.blacklist_input,
-                cbx_runtime::t!("settings.vault_privacy.blacklist_placeholder").into_owned(),
+                cbx_config::t!("settings.vault_privacy.blacklist_placeholder").into_owned(),
             ),
             (
                 &self.privacy.ignore_regex_input,
-                cbx_runtime::t!("settings.vault_privacy.ignore_regex_placeholder").into_owned(),
+                cbx_config::t!("settings.vault_privacy.ignore_regex_placeholder").into_owned(),
             ),
             (
                 &self.privacy.ignore_title_input,
-                cbx_runtime::t!("settings.vault_privacy.ignore_titles_placeholder").into_owned(),
+                cbx_config::t!("settings.vault_privacy.ignore_titles_placeholder").into_owned(),
             ),
             (
                 &self.storage.cbx_pass_input,
-                cbx_runtime::t!("settings.storage.cbx_pass_placeholder").into_owned(),
+                cbx_config::t!("settings.storage.cbx_pass_placeholder").into_owned(),
             ),
             (
                 &self.vault.old_pass_input,
-                cbx_runtime::t!("settings.vault_privacy.old_pass_placeholder").into_owned(),
+                cbx_config::t!("settings.vault_privacy.old_pass_placeholder").into_owned(),
             ),
             (
                 &self.vault.new_pass_input,
-                cbx_runtime::t!("settings.vault_privacy.new_pass_placeholder").into_owned(),
+                cbx_config::t!("settings.vault_privacy.new_pass_placeholder").into_owned(),
             ),
             (
                 &self.external_editor_input,
-                cbx_runtime::t!("settings.general.external_editor_placeholder").into_owned(),
+                cbx_config::t!("settings.general.external_editor_placeholder").into_owned(),
             ),
             (
                 &self.app_rule_input,
-                cbx_runtime::t!("settings.app_rules.input_placeholder").into_owned(),
+                cbx_config::t!("settings.app_rules.input_placeholder").into_owned(),
             ),
         ] {
             set_input_placeholder(input, text, window, cx);
@@ -676,19 +676,19 @@ impl SettingsView {
             }
             CapturedHotkeyEvent::MissingModifier => {
                 self.hotkeys.error = Some(
-                    cbx_runtime::t!("settings.general.hotkey_err_missing_modifier").into_owned(),
+                    cbx_config::t!("settings.general.hotkey_err_missing_modifier").into_owned(),
                 );
             }
             CapturedHotkeyEvent::ReservedBlocked(spec) => {
                 self.stop_hotkey_recording();
                 self.hotkeys.error = Some(
-                    cbx_runtime::t!("settings.general.hotkey_err_reserved", hotkey = spec)
+                    cbx_config::t!("settings.general.hotkey_err_reserved", hotkey = spec)
                         .into_owned(),
                 );
             }
             CapturedHotkeyEvent::Unsupported(raw) => {
                 self.hotkeys.error = Some(
-                    cbx_runtime::t!("settings.general.hotkey_err_unsupported", key = raw)
+                    cbx_config::t!("settings.general.hotkey_err_unsupported", key = raw)
                         .into_owned(),
                 );
             }
@@ -697,7 +697,7 @@ impl SettingsView {
                 self.stop_hotkey_recording();
                 if is_reserved_system_hotkey(&spec) {
                     self.hotkeys.error = Some(
-                        cbx_runtime::t!("settings.general.hotkey_err_reserved", hotkey = spec)
+                        cbx_config::t!("settings.general.hotkey_err_reserved", hotkey = spec)
                             .into_owned(),
                     );
                     return;
@@ -708,7 +708,7 @@ impl SettingsView {
                     }
                     Err(err) => {
                         self.hotkeys.error = Some(
-                            cbx_runtime::t!("settings.general.hotkey_err_conflict", reason = err)
+                            cbx_config::t!("settings.general.hotkey_err_conflict", reason = err)
                                 .into_owned(),
                         );
                     }
@@ -746,15 +746,14 @@ impl SettingsView {
                 }
                 RecordedHotkeyOutcome::MissingModifier => {
                     self.hotkeys.error = Some(
-                        cbx_runtime::t!("settings.general.hotkey_err_missing_modifier")
-                            .into_owned(),
+                        cbx_config::t!("settings.general.hotkey_err_missing_modifier").into_owned(),
                     );
                     cx.notify();
                     cx.stop_propagation();
                 }
                 RecordedHotkeyOutcome::Unsupported(raw) => {
                     self.hotkeys.error = Some(
-                        cbx_runtime::t!("settings.general.hotkey_err_unsupported", key = raw)
+                        cbx_config::t!("settings.general.hotkey_err_unsupported", key = raw)
                             .into_owned(),
                     );
                     cx.notify();
@@ -994,8 +993,7 @@ impl SettingsView {
                                                     .text_color(text_color)
                                                     .truncate()
                                                     .child(
-                                                        cbx_runtime::t!(tab.i18n_key())
-                                                            .into_owned(),
+                                                        cbx_config::t!(tab.i18n_key()).into_owned(),
                                                     ),
                                             ),
                                     )
@@ -1069,7 +1067,7 @@ impl SettingsView {
                     .text_color(palette.text_tertiary)
                     .truncate()
                     .child(
-                        cbx_runtime::t!(
+                        cbx_config::t!(
                             "settings.nav.auto_saved_hint",
                             version = env!("CARGO_PKG_VERSION")
                         )

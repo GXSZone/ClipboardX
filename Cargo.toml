@@ -3,6 +3,8 @@ resolver = "3"
 members = [
     # Domain models, configuration, themes, geometry space, and error contracts
     "crates/cbx-domain",
+    # Process configuration: CLI specs, paths, config store, atomic file writes, and i18n
+    "crates/cbx-config",
 
     # Three-layer OS platform subsystem: shared contracts/algorithms, per-OS isolated crates, and safe facade
     "crates/platform/cbx-platform-shared",
@@ -56,6 +58,7 @@ dbg_macro = "deny"
 
 [workspace.dependencies]
 cbx-domain = { path = "crates/cbx-domain" }
+cbx-config = { path = "crates/cbx-config" }
 cbx-platform-shared = { path = "crates/platform/cbx-platform-shared" }
 cbx-platform-win = { path = "crates/platform/cbx-platform-win" }
 cbx-platform-macos = { path = "crates/platform/cbx-platform-macos" }

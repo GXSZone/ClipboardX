@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use cbx_config::{AppPaths, paths::cli_options};
 use cbx_domain::{ClipboardXError, SingleInstanceWakeup};
-use cbx_engine::{AppPaths, paths::cli_options};
 use cbx_platform::{PlatformBundle, SystemBackend, send_single_instance_wakeup};
 use cbx_updater::{
     UpdateRecoveryNotice, UpdateStartupGuard, begin_startup_session, handle_updater_cli_args,
@@ -66,7 +66,7 @@ pub fn run_daemon_binary() -> ExitCode {
         return delegate_to_ui_binary(&cli_args);
     }
 
-    let cli_data_dir = cbx_engine::extract_cli_data_dir_arg(&cli_args).or_else(|| {
+    let cli_data_dir = cbx_config::extract_cli_data_dir_arg(&cli_args).or_else(|| {
         std::env::var("CLIPBOARDX_DATA_DIR")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -212,15 +212,15 @@ pub fn format_bootstrap_failure_dialog(
     logs_dir: &Path,
 ) -> (String, String, String) {
     let logs_display = logs_dir.display().to_string();
-    let title = cbx_runtime::t!("app.startup_failed_title", locale = locale).into_owned();
-    let message = cbx_runtime::t!(
+    let title = cbx_config::t!("app.startup_failed_title", locale = locale).into_owned();
+    let message = cbx_config::t!(
         "app.startup_failed_message",
         locale = locale,
         error = error_message,
         logs_dir = logs_display
     )
     .into_owned();
-    let open_logs = cbx_runtime::t!("app.startup_failed_open_logs", locale = locale).into_owned();
+    let open_logs = cbx_config::t!("app.startup_failed_open_logs", locale = locale).into_owned();
     (title, message, open_logs)
 }
 
@@ -231,7 +231,7 @@ pub fn present_bootstrap_failure_dialog(
     error_message: &str,
 ) {
     let locale = detect_saved_locale(&paths.config_path);
-    cbx_runtime::i18n::set_locale(locale);
+    cbx_config::i18n::set_locale(locale);
     let (title, message, open_logs_label) =
         format_bootstrap_failure_dialog(locale, error_message, &paths.logs_dir);
     match system.show_native_confirm_dialog(&title, &message, &open_logs_label) {
@@ -384,13 +384,13 @@ pub fn confirm_startup(
 }
 
 fn present_update_recovery_notice(notice: &UpdateRecoveryNotice, system: &dyn SystemBackend) {
-    let title = cbx_runtime::t!("settings.about.recovery_title");
-    let message = cbx_runtime::t!(
+    let title = cbx_config::t!("settings.about.recovery_title");
+    let message = cbx_config::t!(
         "settings.about.recovery_message",
         error = notice.error_message,
         path = notice.retained_previous_path.display()
     );
-    let reveal = cbx_runtime::t!("settings.about.recovery_reveal");
+    let reveal = cbx_config::t!("settings.about.recovery_reveal");
     match system.show_native_confirm_dialog(&title, &message, &reveal) {
         Ok(true) => {
             if let Err(err) = notice.reveal_retained_backup(system) {

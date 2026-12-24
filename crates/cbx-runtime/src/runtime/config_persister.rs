@@ -7,8 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
+use cbx_config::ConfigStore;
 use cbx_domain::{AppConfig, PlatformError};
-use cbx_engine::ConfigStore;
 
 pub use crate::daemon::shared::should_skip_captured_payload;
 
@@ -327,13 +327,13 @@ impl ConfigPersister {
 pub fn toast_message_for_platform_error(err: &PlatformError) -> Option<String> {
     match err {
         PlatformError::ElevatedTargetBlocked => {
-            Some(crate::t!("toast.paste_elevated_blocked").into_owned())
+            Some(cbx_config::t!("toast.paste_elevated_blocked").into_owned())
         }
         PlatformError::SecureInputBlocked => {
-            Some(crate::t!("toast.paste_secure_input_blocked").into_owned())
+            Some(cbx_config::t!("toast.paste_secure_input_blocked").into_owned())
         }
         PlatformError::AccessibilityPermissionDenied => {
-            Some(crate::t!("toast.paste_accessibility_denied").into_owned())
+            Some(cbx_config::t!("toast.paste_accessibility_denied").into_owned())
         }
         _ => None,
     }
@@ -561,7 +561,7 @@ mod tests {
 
     #[test]
     fn platform_paste_errors_map_to_localized_toast_messages() {
-        crate::i18n::set_locale("zh-CN");
+        cbx_config::i18n::set_locale("zh-CN");
         let elevated_zh = toast_message_for_platform_error(&PlatformError::ElevatedTargetBlocked);
         assert!(elevated_zh.as_deref().is_some_and(|s| s.contains("管理员")));
         let secure_zh = toast_message_for_platform_error(&PlatformError::SecureInputBlocked);
@@ -569,7 +569,7 @@ mod tests {
         let ax_zh = toast_message_for_platform_error(&PlatformError::AccessibilityPermissionDenied);
         assert!(ax_zh.as_deref().is_some_and(|s| s.contains("辅助功能")));
 
-        crate::i18n::set_locale("en-US");
+        cbx_config::i18n::set_locale("en-US");
         let elevated_en = toast_message_for_platform_error(&PlatformError::ElevatedTargetBlocked);
         assert!(
             elevated_en
@@ -589,7 +589,7 @@ mod tests {
                 .is_some_and(|s| s.to_ascii_lowercase().contains("accessibility"))
         );
         assert!(toast_message_for_platform_error(&PlatformError::window("other")).is_none());
-        crate::i18n::set_locale("zh-CN");
+        cbx_config::i18n::set_locale("zh-CN");
     }
 
     #[test]

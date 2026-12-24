@@ -95,7 +95,7 @@ impl SettingsView {
                                         .font_family(inter_font_family()),
                                     )
                                     .child(tone_badge(
-                                        cbx_runtime::t!("settings.about.mit_oss_chip").into_owned(),
+                                        cbx_config::t!("settings.about.mit_oss_chip").into_owned(),
                                         palette.bg_surface,
                                         palette.text_tertiary,
                                         SettingsTypography::BADGE_PX,
@@ -110,7 +110,7 @@ impl SettingsView {
                                     .text_color(palette.text_tertiary)
                                     .truncate()
                                     .child(
-                                        cbx_runtime::t!("settings.about.zero_telemetry")
+                                        cbx_config::t!("settings.about.zero_telemetry")
                                             .into_owned(),
                                     ),
                             ),
@@ -157,39 +157,39 @@ impl SettingsView {
             UpdateStatus::Checking => (
                 palette.bg_selected,
                 app_icon(AppIcon::CheckUpdate, spx(s, 13.0), palette.accent_blue),
-                cbx_runtime::t!("settings.about.checking").into_owned(),
-                cbx_runtime::t!("settings.about.idle_title").into_owned(),
+                cbx_config::t!("settings.about.checking").into_owned(),
+                cbx_config::t!("settings.about.idle_title").into_owned(),
             ),
             UpdateStatus::Error(err) => (
                 palette.accent_red_soft,
                 kit_icon(KitIcon::CircleAlert, spx(s, 13.0), palette.accent_red),
-                cbx_runtime::t!("settings.about.check_incomplete").into_owned(),
+                cbx_config::t!("settings.about.check_incomplete").into_owned(),
                 err.clone(),
             ),
             UpdateStatus::AppliedPendingRelaunch(_) => (
                 palette.accent_green_soft,
                 kit_icon(KitIcon::Check, spx(s, 13.0), palette.accent_green),
-                cbx_runtime::t!("settings.about.restarted_msg").into_owned(),
-                cbx_runtime::t!("settings.about.idle_title").into_owned(),
+                cbx_config::t!("settings.about.restarted_msg").into_owned(),
+                cbx_config::t!("settings.about.idle_title").into_owned(),
             ),
             _ => (
                 palette.accent_green_soft,
                 kit_icon(KitIcon::Check, spx(s, 13.0), palette.accent_green),
-                cbx_runtime::t!("settings.about.up_to_date_short").into_owned(),
+                cbx_config::t!("settings.about.up_to_date_short").into_owned(),
                 format!(
                     "v{} · {} · {}",
                     env!("CARGO_PKG_VERSION"),
                     self.cached_capabilities.display_label(),
-                    cbx_runtime::t!("settings.about.idle_title")
+                    cbx_config::t!("settings.about.idle_title")
                 ),
             ),
         };
 
         let rt_check = Rc::clone(&self.runtime);
         let check_label = if is_checking {
-            cbx_runtime::t!("settings.about.connecting_btn").into_owned()
+            cbx_config::t!("settings.about.connecting_btn").into_owned()
         } else {
-            cbx_runtime::t!("settings.about.check_now").into_owned()
+            cbx_config::t!("settings.about.check_now").into_owned()
         };
 
         div()
@@ -290,7 +290,7 @@ impl SettingsView {
                             .child(format!("ClipboardX v{}", env!("CARGO_PKG_VERSION"))),
                     )
                     .child(tone_badge(
-                        cbx_runtime::t!("settings.about.mit_zero_telemetry_badge").into_owned(),
+                        cbx_config::t!("settings.about.mit_zero_telemetry_badge").into_owned(),
                         palette.bg_surface,
                         palette.text_tertiary,
                         SettingsTypography::BADGE_PX,
@@ -357,7 +357,7 @@ impl SettingsView {
                         .text_size(px(spx(s, SettingsTypography::CARD_SUBTITLE_PX)))
                         .line_height(px(spx(s, SettingsTypography::CARD_SUBTITLE_LH)))
                         .text_color(palette.text_tertiary)
-                        .child(cbx_runtime::t!("settings.about.manual_update_hint").into_owned()),
+                        .child(cbx_config::t!("settings.about.manual_update_hint").into_owned()),
                 )
             })
             .into_any_element()
@@ -415,7 +415,7 @@ impl SettingsView {
             )
             .child(card_action_btn(
                 "about-expand-release-notes-btn",
-                &cbx_runtime::t!("settings.about.expand_full_notes"),
+                &cbx_config::t!("settings.about.expand_full_notes"),
                 23.0,
                 9.0,
                 9.5,
@@ -479,7 +479,7 @@ impl SettingsView {
                             Ok(true) => cx.quit(),
                             Ok(false) => {
                                 this.show_feedback_toast(
-                                    cbx_runtime::t!(
+                                    cbx_config::t!(
                                         "settings.about.diag_action_failed_toast",
                                         error = "staged update is not ready"
                                     )
@@ -490,7 +490,7 @@ impl SettingsView {
                             }
                             Err(err) => {
                                 this.show_feedback_toast(
-                                    cbx_runtime::t!(
+                                    cbx_config::t!(
                                         "settings.about.diag_action_failed_toast",
                                         error = err.to_string()
                                     )
@@ -512,7 +512,7 @@ impl SettingsView {
                 let rt_ig = Rc::clone(&rt_ignore);
                 row.child(card_action_btn(
                     "about-update-later-btn",
-                    &cbx_runtime::t!("settings.about.restart_later"),
+                    &cbx_config::t!("settings.about.restart_later"),
                     27.0,
                     10.0,
                     SettingsTypography::CONTROL_LABEL_PX,
@@ -528,7 +528,7 @@ impl SettingsView {
                 ))
                 .child(card_action_btn(
                     "about-update-ignore-btn",
-                    &cbx_runtime::t!("settings.about.ignore_version"),
+                    &cbx_config::t!("settings.about.ignore_version"),
                     27.0,
                     10.0,
                     SettingsTypography::CONTROL_LABEL_PX,
@@ -548,7 +548,7 @@ impl SettingsView {
             .child(div().flex_1())
             .child(card_action_btn(
                 "about-update-recheck-btn",
-                &cbx_runtime::t!("settings.about.recheck_btn"),
+                &cbx_config::t!("settings.about.recheck_btn"),
                 27.0,
                 10.0,
                 SettingsTypography::CONTROL_LABEL_PX,
@@ -580,31 +580,31 @@ pub(super) fn render_about_stack_grid(
         .items_stretch()
         .gap(px(spx(s, 8.0)))
         .child(tech_stack_card(
-            &cbx_runtime::t!("settings.about.stack_engine"),
+            &cbx_config::t!("settings.about.stack_engine"),
             palette.bg_selected,
             palette.accent_blue,
             "Rust 2024 + GPUI",
-            &cbx_runtime::t!("settings.about.stack_engine_val"),
+            &cbx_config::t!("settings.about.stack_engine_val"),
             s,
             bold_weight,
             palette,
         ))
         .child(tech_stack_card(
-            &cbx_runtime::t!("settings.about.stack_crypto"),
+            &cbx_config::t!("settings.about.stack_crypto"),
             palette.accent_green_soft,
             palette.accent_green_ink,
-            &cbx_runtime::t!("settings.about.stack_crypto_val"),
-            &cbx_runtime::t!("settings.about.stack_crypto_sub"),
+            &cbx_config::t!("settings.about.stack_crypto_val"),
+            &cbx_config::t!("settings.about.stack_crypto_sub"),
             s,
             bold_weight,
             palette,
         ))
         .child(tech_stack_card(
-            &cbx_runtime::t!("settings.about.stack_os"),
+            &cbx_config::t!("settings.about.stack_os"),
             palette.accent_purple_soft,
             palette.accent_purple,
-            &cbx_runtime::t!("settings.about.stack_arch_val"),
-            &cbx_runtime::t!("settings.about.stack_arch_sub"),
+            &cbx_config::t!("settings.about.stack_arch_val"),
+            &cbx_config::t!("settings.about.stack_arch_sub"),
             s,
             bold_weight,
             palette,

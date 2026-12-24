@@ -145,7 +145,7 @@ impl HistoryPanel {
             .update(cx, |s, cx| s.set_value(initial_alias, window, cx));
         self.group_input.update(cx, |s, cx| {
             s.set_placeholder(
-                cbx_runtime::t!("groups.create_placeholder").to_string(),
+                cbx_config::t!("groups.create_placeholder").to_string(),
                 window,
                 cx,
             );
@@ -184,7 +184,7 @@ impl HistoryPanel {
         if let Err(err) = self.runtime.engine.update_alias(id, text) {
             tracing::warn!(error = %err, "update alias failed");
             self.show_toast(
-                cbx_runtime::t!("editor.save_failed_toast", error = err.to_string()).into_owned(),
+                cbx_config::t!("editor.save_failed_toast", error = err.to_string()).into_owned(),
                 cx,
             );
             return;
@@ -196,7 +196,7 @@ impl HistoryPanel {
                     if let Err(err) = self.runtime.engine.assign_group(id, Some(gid)) {
                         tracing::warn!(error = %err, "assign newly created group failed");
                         self.show_toast(
-                            cbx_runtime::t!("editor.save_failed_toast", error = err.to_string())
+                            cbx_config::t!("editor.save_failed_toast", error = err.to_string())
                                 .into_owned(),
                             cx,
                         );
@@ -210,7 +210,7 @@ impl HistoryPanel {
                 Err(err) => {
                     tracing::warn!(error = %err, "create group from alias dialog failed");
                     self.show_toast(
-                        cbx_runtime::t!("editor.save_failed_toast", error = err.to_string())
+                        cbx_config::t!("editor.save_failed_toast", error = err.to_string())
                             .into_owned(),
                         cx,
                     );
@@ -232,7 +232,7 @@ impl HistoryPanel {
                 if let Err(err) = self.runtime.engine.add_item_tags(id, clean_tags) {
                     tracing::warn!(error = %err, "add tags from alias dialog failed");
                     self.show_toast(
-                        cbx_runtime::t!("tags.add_failed_toast", error = err.to_string())
+                        cbx_config::t!("tags.add_failed_toast", error = err.to_string())
                             .into_owned(),
                         cx,
                     );
@@ -264,7 +264,7 @@ impl HistoryPanel {
         if let Err(err) = self.runtime.engine.assign_group(item_id, group_id) {
             tracing::warn!(error = %err, "assign group failed");
             self.show_toast(
-                cbx_runtime::t!("editor.save_failed_toast", error = err.to_string()).into_owned(),
+                cbx_config::t!("editor.save_failed_toast", error = err.to_string()).into_owned(),
                 cx,
             );
             return;
@@ -345,14 +345,14 @@ impl HistoryPanel {
                     panel.item_cache.clear();
                     panel.refresh_items_with_scroll(cx, true);
                     panel.show_toast(
-                        cbx_runtime::t!("settings.storage.clear_unpinned_msg", count = removed)
+                        cbx_config::t!("settings.storage.clear_unpinned_msg", count = removed)
                             .to_string(),
                         cx,
                     );
                 }
                 Err(err) => {
                     panel.show_toast(
-                        cbx_runtime::t!(
+                        cbx_config::t!(
                             "settings.storage.clear_unpinned_err",
                             error = err.to_string()
                         )
@@ -478,7 +478,7 @@ impl HistoryPanel {
                     "content edit save failed; preserving open editor"
                 );
                 self.show_toast(
-                    cbx_runtime::t!("editor.save_failed_toast", error = err.to_string())
+                    cbx_config::t!("editor.save_failed_toast", error = err.to_string())
                         .into_owned(),
                     cx,
                 );
@@ -501,7 +501,7 @@ impl HistoryPanel {
                 Err(err) => {
                     tracing::warn!(error = %err, "paste after content edit failed");
                     self.show_toast(
-                        cbx_runtime::t!("preview.copy_failed_toast", error = err.to_string())
+                        cbx_config::t!("preview.copy_failed_toast", error = err.to_string())
                             .into_owned(),
                         cx,
                     );
@@ -521,7 +521,7 @@ impl HistoryPanel {
         if let Err(err) = self.runtime.engine.set_derived_text(id, None) {
             tracing::warn!(error = %err, item_id = id.0, "restore original content failed");
             self.show_toast(
-                cbx_runtime::t!("editor.save_failed_toast", error = err.to_string()).into_owned(),
+                cbx_config::t!("editor.save_failed_toast", error = err.to_string()).into_owned(),
                 cx,
             );
             return;
@@ -537,7 +537,7 @@ impl HistoryPanel {
         self.item_cache.remove(&id);
         self.refresh_items(cx);
         self.show_toast(
-            cbx_runtime::t!("editor.restored_original_toast").to_string(),
+            cbx_config::t!("editor.restored_original_toast").to_string(),
             cx,
         );
     }
@@ -578,11 +578,11 @@ impl HistoryPanel {
         cx.spawn(async move |this, cx| {
             let _modal_guard = modal_guard;
             if let Ok(Ok(Some(path))) = rx.await {
-                if let Err(err) = cbx_engine::write_bytes_atomic(&path, &png_bytes) {
+                if let Err(err) = cbx_config::write_bytes_atomic(&path, &png_bytes) {
                     tracing::warn!(error = %err, "save PNG image failed");
                     let _ = this.update(cx, |panel, cx| {
                         panel.show_toast(
-                            cbx_runtime::t!(
+                            cbx_config::t!(
                                 "preview.save_png_failed_toast",
                                 error = err.to_string()
                             )
@@ -688,18 +688,18 @@ impl HistoryPanel {
         }
         let (title_str, desc_str) = if let Some(scoped_ids) = self.scoped_clear_ids.as_ref() {
             (
-                cbx_runtime::t!("multi_select.clear_scoped_title", count = scoped_ids.len())
+                cbx_config::t!("multi_select.clear_scoped_title", count = scoped_ids.len())
                     .to_string(),
-                cbx_runtime::t!("multi_select.clear_scoped_desc").to_string(),
+                cbx_config::t!("multi_select.clear_scoped_desc").to_string(),
             )
         } else {
             (
-                cbx_runtime::t!("organize.clear_unpinned_title").to_string(),
-                cbx_runtime::t!("organize.clear_unpinned_desc").to_string(),
+                cbx_config::t!("organize.clear_unpinned_title").to_string(),
+                cbx_config::t!("organize.clear_unpinned_desc").to_string(),
             )
         };
-        let cancel_str = cbx_runtime::t!("organize.cancel_esc").to_string();
-        let confirm_str = cbx_runtime::t!("organize.confirm_clear_btn").to_string();
+        let cancel_str = cbx_config::t!("organize.cancel_esc").to_string();
+        let confirm_str = cbx_config::t!("organize.confirm_clear_btn").to_string();
 
         let card = floating_modal_card(
             "confirm-clear-modal-card",
@@ -852,7 +852,7 @@ impl HistoryPanel {
                                     .line_height(px(spx(ui_scale, 16.0)))
                                     .font_weight(ui_weight_bold())
                                     .text_color(palette.text_primary)
-                                    .child(cbx_runtime::t!("editor.title").to_string()),
+                                    .child(cbx_config::t!("editor.title").to_string()),
                             )
                             .child(
                                 div()
@@ -878,7 +878,7 @@ impl HistoryPanel {
                                         .line_height(px(spx(ui_scale, 12.0)))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(palette.accent_amber_ink)
-                                        .child(cbx_runtime::t!("editor.derived_badge").to_string()),
+                                        .child(cbx_config::t!("editor.derived_badge").to_string()),
                                 )
                             }),
                     )
@@ -890,7 +890,7 @@ impl HistoryPanel {
                             .when_some(editing_id.filter(|_| has_derived), |el, eid| {
                                 el.child(editor_toolbar_pill(
                                     "content-edit-restore-btn",
-                                    cbx_runtime::t!("editor.restore_original").to_string(),
+                                    cbx_config::t!("editor.restore_original").to_string(),
                                     palette.accent_amber_soft,
                                     palette.accent_amber_ink,
                                     ui_scale,
@@ -902,7 +902,7 @@ impl HistoryPanel {
                             .when_some(editing_id, |el, eid| {
                                 el.child(editor_toolbar_pill(
                                     "content-edit-external-btn",
-                                    cbx_runtime::t!("editor.open_external").to_string(),
+                                    cbx_config::t!("editor.open_external").to_string(),
                                     palette.bg_control_secondary,
                                     palette.text_secondary,
                                     ui_scale,
@@ -913,7 +913,7 @@ impl HistoryPanel {
                             })
                             .child(editor_toolbar_pill(
                                 "content-edit-format-btn",
-                                cbx_runtime::t!("editor.format").to_string(),
+                                cbx_config::t!("editor.format").to_string(),
                                 palette.bg_control_secondary,
                                 palette.text_secondary,
                                 ui_scale,
@@ -923,7 +923,7 @@ impl HistoryPanel {
                             ))
                             .child(editor_toolbar_pill(
                                 "content-edit-trim-btn",
-                                cbx_runtime::t!("editor.trim").to_string(),
+                                cbx_config::t!("editor.trim").to_string(),
                                 palette.bg_control_secondary,
                                 palette.text_secondary,
                                 ui_scale,
@@ -970,7 +970,7 @@ impl HistoryPanel {
                             .line_height(px(spx(ui_scale, 13.0)))
                             .text_color(palette.accent_blue)
                             .child(
-                                cbx_runtime::t!(
+                                cbx_config::t!(
                                     "editor.status",
                                     lines = line_count,
                                     chars = char_count
@@ -983,7 +983,7 @@ impl HistoryPanel {
                             .text_size(px(spx(ui_scale, 10.0)))
                             .line_height(px(spx(ui_scale, 13.0)))
                             .text_color(palette.text_muted)
-                            .child(cbx_runtime::t!("editor.shortcut_hint").to_string()),
+                            .child(cbx_config::t!("editor.shortcut_hint").to_string()),
                     ),
             )
             .child(self.render_content_editor_actions(palette, ui_scale, cx))
@@ -1021,7 +1021,7 @@ impl HistoryPanel {
                     .gap(px(spx(ui_scale, 6.0)))
                     .child(modal_action_btn(
                         "content-edit-cancel",
-                        cbx_runtime::t!("vault.cancel_btn").to_string(),
+                        cbx_config::t!("vault.cancel_btn").to_string(),
                         30.0,
                         11.0,
                         10.5,
@@ -1035,7 +1035,7 @@ impl HistoryPanel {
                     ))
                     .child(modal_action_btn(
                         "content-edit-save-new",
-                        cbx_runtime::t!("preview.save_as_new").to_string(),
+                        cbx_config::t!("preview.save_as_new").to_string(),
                         30.0,
                         11.0,
                         10.5,
@@ -1055,7 +1055,7 @@ impl HistoryPanel {
                     .gap(px(spx(ui_scale, 6.0)))
                     .child(modal_action_btn(
                         "content-edit-save-in-place",
-                        cbx_runtime::t!("editor.save_in_place").to_string(),
+                        cbx_config::t!("editor.save_in_place").to_string(),
                         30.0,
                         12.0,
                         10.5,
@@ -1069,7 +1069,7 @@ impl HistoryPanel {
                     ))
                     .child(modal_action_btn(
                         "content-edit-save-paste",
-                        cbx_runtime::t!("preview.save_and_paste").to_string(),
+                        cbx_config::t!("preview.save_and_paste").to_string(),
                         30.0,
                         13.0,
                         11.0,

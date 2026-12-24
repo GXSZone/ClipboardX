@@ -121,6 +121,7 @@ ClipboardX 采用 **22-Crate 三层同异分离架构**与严格 DAG 依赖：19
 | Crate | 职责 |
 | :--- | :--- |
 | `cbx-domain` | 唯一事实来源（SSOT）：便携领域模型、`PlatformCapabilities`、主题色表、多屏几何、窗口角色、快捷键、`AppConfig` 与错误契约 |
+| `cbx-config` | 进程配置：声明式 CLI 规格、`AppPaths` 目录解析与存储位置迁移、原子 TOML `ConfigStore`、崩溃安全原子写入与中英文 i18n（`t!`） |
 | `cbx-platform-shared` | 纯安全跨平台基座：8 大正交 OS 后端 Trait 及窗口标识类型、防自回环、错位乱码自愈、多屏 DPI 几何、热键状态机、`QuirkEngine`、拖放编解码与隐私标记规则 |
 | `cbx-platform-win` | Windows 物理隔离后端（`unsafe` 边界）：Win32/DWM/OLE、非空 `HWND_MESSAGE` 单锁剪贴板、`WH_KEYBOARD_LL`、`SendInput`、分层冻帧幕布过渡与 OLE 原生拖出 |
 | `cbx-platform-macos` | macOS 物理隔离后端（`unsafe` 边界）：AppKit/CoreGraphics/AX、`NSPasteboard`、`CGEvent` 原子粘贴、异构 Retina 独立缩放、全屏 Spaces 浮层与 `NSDraggingSession` |

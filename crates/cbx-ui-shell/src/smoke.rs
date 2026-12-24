@@ -10,10 +10,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use cbx_config::AppPaths;
 use cbx_daemon::daemon;
 use cbx_daemon::daemon::launch;
 use cbx_domain::{CapturedClipboardEvent, ClipboardPayload, LayoutSpec, WindowRole};
-use cbx_engine::AppPaths;
 use cbx_platform_shared::NativeWindowHandle;
 use cbx_runtime::runtime::AppRuntime;
 use cbx_ui_core::platform_bridge::{
@@ -49,7 +49,7 @@ pub fn parse_smoke_launch_config(
             || trimmed.eq_ignore_ascii_case("yes")
     });
 
-    let cli_data_dir = cbx_engine::extract_cli_data_dir_arg(args);
+    let cli_data_dir = cbx_config::extract_cli_data_dir_arg(args);
     let data_dir = cli_data_dir.or_else(|| {
         env_data_dir
             .filter(|v| !v.trim().is_empty())

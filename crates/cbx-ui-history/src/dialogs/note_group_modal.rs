@@ -29,7 +29,7 @@ impl HistoryPanel {
             .gap(px(spx(ui_scale, 5.0)))
             .child(modal_group_chip(
                 "group-chip-none".into(),
-                cbx_runtime::t!("groups.ungrouped").to_string(),
+                cbx_config::t!("groups.ungrouped").to_string(),
                 current_gid.is_none(),
                 ui_scale,
                 palette,
@@ -86,7 +86,7 @@ impl HistoryPanel {
                     .line_height(px(spx(ui_scale, DsType::SUB_LH)))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(palette.text_primary)
-                    .child(cbx_runtime::t!("organize.title").to_string()),
+                    .child(cbx_config::t!("organize.title").to_string()),
             )
             .child(
                 div()
@@ -167,7 +167,7 @@ impl HistoryPanel {
                     .line_height(px(spx(ui_scale, DsType::MICRO_LH)))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(palette.text_placeholder)
-                    .child(cbx_runtime::t!("organize.group_label").to_string()),
+                    .child(cbx_config::t!("organize.group_label").to_string()),
             )
             .child(
                 div()
@@ -200,7 +200,7 @@ impl HistoryPanel {
                     )
                     .child(editor_toolbar_pill(
                         "group-create-btn",
-                        cbx_runtime::t!("groups.new_btn").to_string(),
+                        cbx_config::t!("groups.new_btn").to_string(),
                         palette.bg_subcard,
                         palette.accent_blue_ink,
                         ui_scale,
@@ -252,7 +252,7 @@ impl HistoryPanel {
                             this.close_note_and_group_editor(win, cx);
                         }
                     }))
-                    .child(cbx_runtime::t!("vault.cancel_btn").to_string()),
+                    .child(cbx_config::t!("vault.cancel_btn").to_string()),
             )
             .child(
                 div()
@@ -285,7 +285,7 @@ impl HistoryPanel {
                         spx(ui_scale, 12.0),
                         palette.accent_on_primary,
                     ))
-                    .child(cbx_runtime::t!("organize.save_btn").to_string()),
+                    .child(cbx_config::t!("organize.save_btn").to_string()),
             )
             .into_any_element()
     }

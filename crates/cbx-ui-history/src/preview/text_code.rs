@@ -193,9 +193,9 @@ pub(super) fn render_plain_text_main(
                                 )
                             })
                             .child(if plain_copied {
-                                format!("{} ✓", cbx_runtime::t!("preview.copied"))
+                                format!("{} ✓", cbx_config::t!("preview.copied"))
                             } else {
-                                cbx_runtime::t!("footer.paste_plain").to_string()
+                                cbx_config::t!("footer.paste_plain").to_string()
                             }),
                     ),
             )

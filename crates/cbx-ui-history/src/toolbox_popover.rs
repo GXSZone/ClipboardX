@@ -198,25 +198,25 @@ impl HistoryPanel {
             palette.accent_green_ink
         };
         let status_label = if is_paused {
-            cbx_runtime::t!("footer.paused").to_string()
+            cbx_config::t!("footer.paused").to_string()
         } else {
-            cbx_runtime::t!("topbar.listening_active").to_string()
+            cbx_config::t!("topbar.listening_active").to_string()
         };
 
         let pause_label = if is_paused {
-            cbx_runtime::t!("toolbox.resume_monitor").to_string()
+            cbx_config::t!("toolbox.resume_monitor").to_string()
         } else {
-            cbx_runtime::t!("toolbox.pause_monitor").to_string()
+            cbx_config::t!("toolbox.pause_monitor").to_string()
         };
         let queue_label = if recording {
-            cbx_runtime::t!("topbar.tooltip_queue_stop").to_string()
+            cbx_config::t!("topbar.tooltip_queue_stop").to_string()
         } else {
-            cbx_runtime::t!("toolbox.queue_record").to_string()
+            cbx_config::t!("toolbox.queue_record").to_string()
         };
         let batch_label = if batch_active {
-            cbx_runtime::t!("topbar.tooltip_batch_exit").to_string()
+            cbx_config::t!("topbar.tooltip_batch_exit").to_string()
         } else {
-            cbx_runtime::t!("toolbox.batch_manage").to_string()
+            cbx_config::t!("toolbox.batch_manage").to_string()
         };
 
         ToolboxPopoverState {
@@ -264,7 +264,7 @@ impl HistoryPanel {
                     .line_height(px(spx(ui_scale, DsType::CAPTION_LH)))
                     .font_weight(FontWeight::NORMAL)
                     .text_color(palette.text_placeholder)
-                    .child(cbx_runtime::t!("toolbox.title").to_string()),
+                    .child(cbx_config::t!("toolbox.title").to_string()),
             )
             .child(
                 div()
@@ -363,7 +363,7 @@ impl HistoryPanel {
             Some(toolbox_menu_row(
                 "topbar-color-picker-btn",
                 app_icon(AppIcon::Sparkles, icon_sz, palette.text_secondary),
-                cbx_runtime::t!("toolbox.color_picker").to_string(),
+                cbx_config::t!("toolbox.color_picker").to_string(),
                 None,
                 palette.text_primary,
                 None,
@@ -396,7 +396,7 @@ impl HistoryPanel {
                         palette.text_secondary
                     },
                 ),
-                cbx_runtime::t!("toolbox.lan_drop").to_string(),
+                cbx_config::t!("toolbox.lan_drop").to_string(),
                 lan_active.then_some(palette.accent_blue_soft),
                 if lan_active {
                     palette.accent_blue_ink
@@ -445,9 +445,9 @@ impl HistoryPanel {
                 .as_ref()
                 .is_some_and(|s| s.last_error.is_some());
             let sync_badge = if sync_ui.is_syncing {
-                Some(cbx_runtime::t!("sync.toolbox_badge_syncing").into_owned())
+                Some(cbx_config::t!("sync.toolbox_badge_syncing").into_owned())
             } else if sync_failed {
-                Some(cbx_runtime::t!("sync.toolbox_badge_failed").into_owned())
+                Some(cbx_config::t!("sync.toolbox_badge_failed").into_owned())
             } else {
                 sync_ui.last_status.as_ref().map(|s| {
                     cbx_ui_core::formatting::format_relative_sync_age(s.last_attempt_at_ms, now_ms)
@@ -470,7 +470,7 @@ impl HistoryPanel {
             Some(toolbox_menu_row(
                 "topbar-webdav-sync-toolbox-btn",
                 kit_icon(KitIcon::RefreshCw, icon_sz, icon_color),
-                cbx_runtime::t!("sync.toolbox_sync_now").into_owned(),
+                cbx_config::t!("sync.toolbox_sync_now").into_owned(),
                 sync_ui.is_syncing.then_some(palette.accent_blue_soft),
                 label_color,
                 sync_badge,
@@ -500,7 +500,7 @@ impl HistoryPanel {
                         palette.text_secondary
                     },
                 ),
-                cbx_runtime::t!("topbar.group_filter_title").to_string(),
+                cbx_config::t!("topbar.group_filter_title").to_string(),
                 state.group_active.then_some(palette.accent_blue_soft),
                 if state.group_active {
                     palette.accent_blue_ink
@@ -562,7 +562,7 @@ impl HistoryPanel {
         let preferences = toolbox_menu_row(
             "toolbox-settings-btn",
             app_icon(AppIcon::Settings, icon_sz, palette.text_secondary),
-            cbx_runtime::t!("toolbox.preferences").to_string(),
+            cbx_config::t!("toolbox.preferences").to_string(),
             None,
             palette.text_primary,
             Some(state.settings_badge.to_owned()),

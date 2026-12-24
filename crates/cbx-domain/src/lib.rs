@@ -10,7 +10,6 @@
 pub mod autofill;
 pub mod base64;
 pub mod capabilities;
-pub mod cli_spec;
 pub mod clip;
 mod clip_title;
 pub mod display_space;
@@ -41,15 +40,6 @@ pub use capabilities::{
     DesktopCompanionBridgeStatus, DisplaySession, HoverPopupSurfaceStrategy, OsKind,
     PlatformCapabilities, RESIZE_HANDLE_OUTER_HIT_SLOP_LOGICAL, SecretStorePolicy,
     SelfUpdateStrategy, current_release_platform_key, release_platform_key_for,
-};
-pub use cli_spec::{
-    ALL_CLI_OPTION_SPECS, BACKGROUND_CLI_FLAG, CHECK_UPDATE_ONCE_CLI_FLAG, CliOptionSpec,
-    CliValueArity, DAEMON_SMOKE_CLI_FLAG, DATA_DIR_CLI_FLAG, DIAGNOSE_CLI_FLAG, HELP_CLI_FLAG,
-    INSTALL_GNOME_EXTENSION_CLI_FLAG, INSTALL_MACOS_UPDATE_CLI_FLAG, ISOLATED_SECRET_CLI_FLAG,
-    MINIMIZED_CLI_FLAG, OPEN_SETTINGS_CLI_FLAG, PASTE_SLOT_CLI_FLAG, SILENT_CLI_FLAG,
-    SMOKE_TEST_CLI_FLAG, START_MACOS_UPDATE_CLI_FLAG, SYNC_WEBDAV_ONCE_CLI_FLAG, TOGGLE_CLI_FLAG,
-    UI_WORKER_CLI_FLAG, VERSION_CLI_FLAG, cli_option_arity, find_cli_option_spec,
-    public_cli_option_specs, render_cli_help,
 };
 pub use clip::{
     BadgeTone, CANONICAL_MIME_IMAGE_PNG, CANONICAL_MIME_TEXT_HTML, CANONICAL_MIME_TEXT_PLAIN,

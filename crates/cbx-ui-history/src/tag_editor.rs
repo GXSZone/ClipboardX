@@ -274,7 +274,7 @@ impl HistoryPanel {
             Err(err) => {
                 tracing::warn!(error = %err, item_id = item_id.0, "add item tags failed");
                 self.show_toast(
-                    cbx_runtime::t!("tags.add_failed_toast", error = err.to_string()).into_owned(),
+                    cbx_config::t!("tags.add_failed_toast", error = err.to_string()).into_owned(),
                     cx,
                 );
                 false
@@ -291,7 +291,7 @@ impl HistoryPanel {
         if let Err(err) = self.runtime.engine.remove_item_tag(item_id, tag) {
             tracing::warn!(error = %err, item_id = item_id.0, "remove item tag failed");
             self.show_toast(
-                cbx_runtime::t!("tags.remove_failed_toast", error = err.to_string()).into_owned(),
+                cbx_config::t!("tags.remove_failed_toast", error = err.to_string()).into_owned(),
                 cx,
             );
             return;
@@ -398,7 +398,7 @@ impl HistoryPanel {
                             this.clear_tag_search_filters(Some(win), cx);
                         }
                     }))
-                    .child(cbx_runtime::t!("tags.filter_chip_all").to_string()),
+                    .child(cbx_config::t!("tags.filter_chip_all").to_string()),
             );
 
         for tag_info in snap.all_tags.iter() {
@@ -518,7 +518,7 @@ impl HistoryPanel {
                         .line_height(px(spx(ui_scale, 13.0)))
                         .font_weight(ui_weight_bold())
                         .text_color(palette.text_placeholder)
-                        .child(cbx_runtime::t!("tags.context_manage").to_string()),
+                        .child(cbx_config::t!("tags.context_manage").to_string()),
                 )
                 .child(chips)
                 .into_any_element(),
@@ -541,7 +541,7 @@ impl HistoryPanel {
                 .text_size(px(spx(ui_scale, 10.0)))
                 .line_height(px(spx(ui_scale, 13.0)))
                 .text_color(palette.text_placeholder)
-                .child(cbx_runtime::t!("tags.empty_hint").to_string())
+                .child(cbx_config::t!("tags.empty_hint").to_string())
                 .into_any_element()
         } else {
             let mut row = div()
@@ -655,7 +655,7 @@ impl HistoryPanel {
                             .text_size(px(spx(ui_scale, 9.0)))
                             .line_height(px(spx(ui_scale, 12.0)))
                             .text_color(palette.text_placeholder)
-                            .child(cbx_runtime::t!("tags.existing_hint").to_string()),
+                            .child(cbx_config::t!("tags.existing_hint").to_string()),
                     )
                     .child(
                         div()
@@ -686,7 +686,7 @@ impl HistoryPanel {
                     .line_height(px(spx(ui_scale, 12.0)))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(palette.text_placeholder)
-                    .child(cbx_runtime::t!("tags.section_title").to_string()),
+                    .child(cbx_config::t!("tags.section_title").to_string()),
             )
             .child(assigned_row)
             .child(input_row)
@@ -744,7 +744,7 @@ impl HistoryPanel {
                             this.commit_tag_input_add(win, cx);
                         }
                     }))
-                    .child(cbx_runtime::t!("tags.add_btn").to_string()),
+                    .child(cbx_config::t!("tags.add_btn").to_string()),
             )
             .into_any_element()
     }

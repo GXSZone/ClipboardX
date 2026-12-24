@@ -31,7 +31,7 @@ impl AppRuntime {
                 *guard = Some(format!("{}: {}", issue.shortcut, issue.reason));
             }
             if issue.slot == Some(HotkeyEventKind::TogglePanelPressed) {
-                let msg = crate::t!(
+                let msg = cbx_config::t!(
                     "toast.toggle_hotkey_conflict",
                     shortcut = issue.shortcut.as_str()
                 )
@@ -143,21 +143,21 @@ impl AppRuntime {
     /// one-shot privacy bypass, and active UI locale state.
     pub fn current_tray_labels(&self) -> NativeTrayLabels {
         let pause_toggle = if self.is_paused() {
-            crate::t!("tray.resume").into_owned()
+            cbx_config::t!("tray.resume").into_owned()
         } else {
-            crate::t!("tray.pause_manual").into_owned()
+            cbx_config::t!("tray.pause_manual").into_owned()
         };
         let ignore_next_copy = if self.is_ignore_next_copy_armed() {
-            crate::t!("tray.ignore_next_copy_armed").into_owned()
+            cbx_config::t!("tray.ignore_next_copy_armed").into_owned()
         } else {
-            crate::t!("tray.ignore_next_copy").into_owned()
+            cbx_config::t!("tray.ignore_next_copy").into_owned()
         };
         NativeTrayLabels {
-            show_hide: crate::t!("tray.show_hide").into_owned(),
+            show_hide: cbx_config::t!("tray.show_hide").into_owned(),
             pause_toggle,
             ignore_next_copy,
-            settings: crate::t!("tray.settings").into_owned(),
-            quit: crate::t!("tray.quit").into_owned(),
+            settings: cbx_config::t!("tray.settings").into_owned(),
+            quit: cbx_config::t!("tray.quit").into_owned(),
         }
     }
 

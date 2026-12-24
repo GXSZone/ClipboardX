@@ -121,6 +121,7 @@ ClipboardX uses a **22-crate three-tier isolated architecture** with a strict DA
 | Crate | Responsibility |
 | :--- | :--- |
 | `cbx-domain` | Single source of truth (SSOT) for portable domain models, `PlatformCapabilities`, themes, geometry, window roles, shortcuts, `AppConfig`, and error contracts |
+| `cbx-config` | Declarative CLI specs, `AppPaths` directory resolution and storage-location migration, atomic TOML `ConfigStore`, crash-safe atomic file writes, and bilingual i18n (`t!`) |
 | `cbx-platform-shared` | Pure-safe platform foundation defining 8 orthogonal OS backend traits plus window identity types, shared anti-loopback, corruption healing, multi-DPI math, hotkey FSM, quirks, drag codecs, and privacy marker rules |
 | `cbx-platform-win` | Isolated Windows native backend (`unsafe` boundary): Win32/DWM/OLE, non-null `HWND_MESSAGE` single-lock clipboard, `WH_KEYBOARD_LL`, `SendInput`, layered freeze-curtain transitions, and OLE drag-out |
 | `cbx-platform-macos` | Isolated macOS native backend (`unsafe` boundary): AppKit/CoreGraphics/AX, `NSPasteboard`, `CGEvent` atomic paste, heterogeneous Retina scaling, full-screen Spaces overlay, and `NSDraggingSession` |

@@ -189,10 +189,10 @@ mod tests {
         cx.update(gpui_kit::init);
         let dir = cbx_runtime::test_support::IsolatedTestDir::new("settings_state");
         let root = dir.path();
-        let paths = cbx_engine::AppPaths::from_root_with_meta(
+        let paths = cbx_config::AppPaths::from_root_with_meta(
             root.clone(),
             root.clone(),
-            cbx_engine::DataDirSource::Portable,
+            cbx_config::DataDirSource::Portable,
         );
         let Ok(runtime) = AppRuntime::new_for_headless_ui_test_with_paths(paths) else {
             return;

@@ -25,7 +25,7 @@ impl SettingsView {
         self.prompt_single_path(
             true,
             false,
-            cbx_runtime::t!("settings.ocr.choose_zip_prompt").into_owned(),
+            cbx_config::t!("settings.ocr.choose_zip_prompt").into_owned(),
             cx,
             |view, path, cx| {
                 view.runtime.begin_ocr_plugin_change();
@@ -40,7 +40,7 @@ impl SettingsView {
                     |view, install_res, cx| {
                         match view.runtime.finish_ocr_plugin_install(install_res) {
                             Ok(p) => {
-                                let msg = cbx_runtime::t!(
+                                let msg = cbx_config::t!(
                                     "settings.ocr.installed_ok",
                                     name = p.manifest.name,
                                     version = p.manifest.version
@@ -100,14 +100,14 @@ impl SettingsView {
             .flex_col()
             .gap(px(spx(s, 7.5)))
             .child(sec_head(
-                &cbx_runtime::t!("settings.ocr.native_section_head"),
+                &cbx_config::t!("settings.ocr.native_section_head"),
                 None,
                 s,
                 palette,
             ))
             .child(native_section)
             .child(sec_head(
-                &cbx_runtime::t!("settings.ocr.plugin_section_title"),
+                &cbx_config::t!("settings.ocr.plugin_section_title"),
                 None,
                 s,
                 palette,
@@ -123,7 +123,7 @@ impl SettingsView {
                 ))
             })
             .child(sec_head(
-                &cbx_runtime::t!("settings.ocr.platform_strategy_title"),
+                &cbx_config::t!("settings.ocr.platform_strategy_title"),
                 None,
                 s,
                 palette,
@@ -131,7 +131,7 @@ impl SettingsView {
             .child(offline_strategy_card)
             .child(
                 status_banner(
-                    format!("● {}", cbx_runtime::t!("settings.ocr.security_banner")),
+                    format!("● {}", cbx_config::t!("settings.ocr.security_banner")),
                     palette.accent_green_soft,
                     palette.accent_green_ink,
                     s,
@@ -158,7 +158,7 @@ impl SettingsView {
                 palette.accent_green_ink,
                 format!(
                     "● {}",
-                    cbx_runtime::t!("settings.ocr.native_ready_badge", name = native_badge_name)
+                    cbx_config::t!("settings.ocr.native_ready_badge", name = native_badge_name)
                 ),
             )
         } else {
@@ -167,7 +167,7 @@ impl SettingsView {
                 palette.accent_amber_ink,
                 format!(
                     "● {}",
-                    cbx_runtime::t!("settings.ocr.native_unavailable_badge")
+                    cbx_config::t!("settings.ocr.native_unavailable_badge")
                 ),
             )
         };
@@ -186,9 +186,9 @@ impl SettingsView {
         .into_any_element();
 
         let probe_card = bento_horizontal_card(
-            &cbx_runtime::t!("settings.ocr.native_status_label"),
+            &cbx_config::t!("settings.ocr.native_status_label"),
             None,
-            Some(&cbx_runtime::t!("settings.ocr.native_status_sub")),
+            Some(&cbx_config::t!("settings.ocr.native_status_sub")),
             status_pill,
             SettingsTypography::CARD_PAD_Y,
             12.0,
@@ -199,8 +199,8 @@ impl SettingsView {
 
         let auto_ocr_card = self.config_switch_card(
             "toggle-auto-ocr",
-            &cbx_runtime::t!("settings.ocr.auto_native_sub"),
-            &cbx_runtime::t!("settings.ocr.auto_ocr_short_sub"),
+            &cbx_config::t!("settings.ocr.auto_native_sub"),
+            &cbx_config::t!("settings.ocr.auto_ocr_short_sub"),
             cfg.portable.auto_ocr_native,
             false,
             s,
@@ -215,7 +215,7 @@ impl SettingsView {
             ..SegmentedTrackSpec::settings_compact(s)
         };
         let lang_card = bento_horizontal_card(
-            &cbx_runtime::t!("settings.ocr.lang_strategy_title"),
+            &cbx_config::t!("settings.ocr.lang_strategy_title"),
             None,
             None,
             self.config_enum_segmented(
@@ -227,7 +227,7 @@ impl SettingsView {
                 OcrLanguageStrategy::ALL
                     .iter()
                     .copied()
-                    .map(|st| (cbx_runtime::t!(st.i18n_key()).into_owned(), st)),
+                    .map(|st| (cbx_config::t!(st.i18n_key()).into_owned(), st)),
                 |c, st| c.portable.ocr_language_strategy = st,
                 cx,
             ),
@@ -263,7 +263,7 @@ impl SettingsView {
             OcrDownloadStatus::Idle => (
                 palette.accent_blue,
                 palette.accent_on_primary,
-                cbx_runtime::t!("settings.ocr.download_load_btn").into_owned(),
+                cbx_config::t!("settings.ocr.download_load_btn").into_owned(),
                 false,
             ),
             OcrDownloadStatus::Downloading {
@@ -272,20 +272,20 @@ impl SettingsView {
                 total_bytes,
             } => {
                 let label = if stage == "connecting" {
-                    cbx_runtime::t!("settings.ocr.connecting_btn").into_owned()
+                    cbx_config::t!("settings.ocr.connecting_btn").into_owned()
                 } else if stage == "verifying" || stage == "extracting" {
-                    cbx_runtime::t!("settings.ocr.verifying_btn").into_owned()
+                    cbx_config::t!("settings.ocr.verifying_btn").into_owned()
                 } else if let Some(pct) = ocr_download_percent(*downloaded_bytes, *total_bytes) {
-                    cbx_runtime::t!("settings.ocr.downloading_btn", pct = pct).into_owned()
+                    cbx_config::t!("settings.ocr.downloading_btn", pct = pct).into_owned()
                 } else {
-                    cbx_runtime::t!("settings.ocr.connecting_btn").into_owned()
+                    cbx_config::t!("settings.ocr.connecting_btn").into_owned()
                 };
                 (palette.bg_selected, palette.accent_blue, label, true)
             }
             OcrDownloadStatus::Error(_) => (
                 palette.accent_blue,
                 palette.accent_on_primary,
-                cbx_runtime::t!("settings.ocr.retry_download_btn").into_owned(),
+                cbx_config::t!("settings.ocr.retry_download_btn").into_owned(),
                 false,
             ),
         };
@@ -294,11 +294,11 @@ impl SettingsView {
         let rapid_subtitle = if auto_download_supported {
             format!(
                 "{} · {}",
-                cbx_runtime::t!("settings.ocr.rapid_meta"),
-                cbx_runtime::t!("settings.ocr.rapid_sub")
+                cbx_config::t!("settings.ocr.rapid_meta"),
+                cbx_config::t!("settings.ocr.rapid_sub")
             )
         } else {
-            cbx_runtime::t!("settings.ocr.rapid_manual_import_hint").into_owned()
+            cbx_config::t!("settings.ocr.rapid_manual_import_hint").into_owned()
         };
 
         let mut card = bento_subcard(
@@ -317,7 +317,7 @@ impl SettingsView {
                 .justify_between()
                 .gap(px(spx(s, 10.0)))
                 .child(title_subtitle_stack(
-                    cbx_runtime::t!("settings.ocr.rapid_title").into_owned(),
+                    cbx_config::t!("settings.ocr.rapid_title").into_owned(),
                     Some(rapid_subtitle),
                     SettingsTitleStyle::Card,
                     false,
@@ -345,7 +345,7 @@ impl SettingsView {
                     )
                 } else {
                     tone_badge(
-                        cbx_runtime::t!("settings.ocr.rapid_windows_only_badge").into_owned(),
+                        cbx_config::t!("settings.ocr.rapid_windows_only_badge").into_owned(),
                         palette.bg_control_secondary,
                         palette.text_tertiary,
                         SettingsTypography::BADGE_PX,
@@ -417,7 +417,7 @@ impl SettingsView {
             format!(
                 "v{} · {}",
                 plugin.manifest.version,
-                cbx_runtime::t!("settings.ocr.rapid_sub")
+                cbx_config::t!("settings.ocr.rapid_sub")
             )
         } else {
             format!(
@@ -428,9 +428,9 @@ impl SettingsView {
 
         let status_badge = tone_badge(
             if active {
-                cbx_runtime::t!("settings.ocr.enabled_badge").into_owned()
+                cbx_config::t!("settings.ocr.enabled_badge").into_owned()
             } else {
-                cbx_runtime::t!("settings.ocr.installed_badge").into_owned()
+                cbx_config::t!("settings.ocr.installed_badge").into_owned()
             },
             if active {
                 palette.accent_blue_soft
@@ -450,9 +450,9 @@ impl SettingsView {
         let rt_switch = Rc::clone(&self.runtime);
         let id_switch = plugin_id.clone();
         let switch_label = if active {
-            cbx_runtime::t!("settings.ocr.use_native").into_owned()
+            cbx_config::t!("settings.ocr.use_native").into_owned()
         } else {
-            cbx_runtime::t!("settings.ocr.activate_btn").into_owned()
+            cbx_config::t!("settings.ocr.activate_btn").into_owned()
         };
 
         let plugin_for_verify = plugin.clone();
@@ -524,7 +524,7 @@ impl SettingsView {
                 ))
                 .child(card_action_btn(
                     SharedString::from(format!("ocr-verify-sha256-{idx}")),
-                    &cbx_runtime::t!("settings.ocr.verify_sha256_btn"),
+                    &cbx_config::t!("settings.ocr.verify_sha256_btn"),
                     26.0,
                     10.0,
                     9.5,
@@ -546,7 +546,7 @@ impl SettingsView {
                                     let short = digest.get(..12).unwrap_or(&digest);
                                     let msg = format!(
                                         "{} ({short}…)",
-                                        cbx_runtime::t!("settings.ocr.sha256_verified_ok")
+                                        cbx_config::t!("settings.ocr.sha256_verified_ok")
                                     );
                                     this.ocr_status = Some(msg.clone());
                                     this.show_feedback_toast(msg, false, cx);
@@ -563,7 +563,7 @@ impl SettingsView {
                 .child(div().flex_1())
                 .child(card_action_btn(
                     SharedString::from(format!("ocr-uninstall-plugin-{idx}")),
-                    &cbx_runtime::t!("settings.ocr.uninstall_btn"),
+                    &cbx_config::t!("settings.ocr.uninstall_btn"),
                     26.0,
                     10.0,
                     9.5,
@@ -605,8 +605,8 @@ impl SettingsView {
                     .justify_between()
                     .gap(px(spx(s, 8.0)))
                     .child(title_subtitle_stack(
-                        cbx_runtime::t!("settings.ocr.import_card_title").into_owned(),
-                        Some(cbx_runtime::t!("settings.ocr.import_card_sub").into_owned()),
+                        cbx_config::t!("settings.ocr.import_card_title").into_owned(),
+                        Some(cbx_config::t!("settings.ocr.import_card_sub").into_owned()),
                         SettingsTitleStyle::Card,
                         false,
                         s,
@@ -614,7 +614,7 @@ impl SettingsView {
                     ))
                     .child(card_action_btn(
                         "ocr-import-zip-btn",
-                        &cbx_runtime::t!("settings.ocr.import_btn"),
+                        &cbx_config::t!("settings.ocr.import_btn"),
                         26.0,
                         10.5,
                         SettingsTypography::CONTROL_LABEL_PX,
@@ -637,13 +637,13 @@ impl SettingsView {
                     .gap(px(spx(s, 6.0)))
                     .child(platform_strategy_tile(
                         "Windows",
-                        &cbx_runtime::t!("settings.ocr.platform_win_engine"),
+                        &cbx_config::t!("settings.ocr.platform_win_engine"),
                         s,
                         palette,
                     ))
                     .child(platform_strategy_tile(
                         "macOS",
-                        &cbx_runtime::t!("settings.ocr.platform_macos_engine"),
+                        &cbx_config::t!("settings.ocr.platform_macos_engine"),
                         s,
                         palette,
                     ))

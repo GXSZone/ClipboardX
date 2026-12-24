@@ -101,7 +101,7 @@ fn disk_budget_log_cap_migration_exclusions_and_sqlite_wal_limit_enforced() {
         "legacy session-only BoundedLogWriter/MAX_LOG_BYTES_PER_SESSION must remain removed"
     );
 
-    let migration_src = fs::read_to_string(root.join("crates/cbx-engine/src/storage_migration.rs"))
+    let migration_src = fs::read_to_string(root.join("crates/cbx-config/src/storage_migration.rs"))
         .unwrap_or_default();
     assert!(
         migration_src.contains("\"logs\"")

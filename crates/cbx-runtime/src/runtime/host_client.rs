@@ -386,8 +386,11 @@ impl HostClient for PipeRpcHostClient {
                                 &toast_slot,
                                 &ui_tx,
                                 &ui_wakeup,
-                                crate::t!("vault.autofill_failed_toast", error = err.to_string())
-                                    .into_owned(),
+                                cbx_config::t!(
+                                    "vault.autofill_failed_toast",
+                                    error = err.to_string()
+                                )
+                                .into_owned(),
                             );
                         }
                     }
@@ -398,7 +401,7 @@ impl HostClient for PipeRpcHostClient {
                         &toast_slot,
                         &ui_tx,
                         &ui_wakeup,
-                        crate::t!("vault.autofill_failed_toast", error = err.to_string())
+                        cbx_config::t!("vault.autofill_failed_toast", error = err.to_string())
                             .into_owned(),
                     );
                 }
@@ -409,7 +412,7 @@ impl HostClient for PipeRpcHostClient {
                 &toast_on_err,
                 &ui_tx_on_err,
                 &ui_wakeup_on_err,
-                crate::t!("vault.autofill_failed_toast", error = err.to_string()).into_owned(),
+                cbx_config::t!("vault.autofill_failed_toast", error = err.to_string()).into_owned(),
             );
         }
     }

@@ -1,4 +1,4 @@
-//! 22-crate workspace convergence, strict DAG edges, lean dependency hygiene,
+//! Exact workspace crate set, strict DAG edges, strict DAG edges, lean dependency hygiene,
 //! single focus/storage boundaries across UI crates, and thin-daemon zero-UI/GPU isolation.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,11 +11,12 @@ use crate::{
 };
 
 #[test]
-fn workspace_converges_to_exact_22_crates_with_zero_legacy_crates() {
+fn workspace_converges_to_declared_crate_set_with_zero_legacy_crates() {
     let root = workspace_root();
     let members = parse_workspace_members(&root);
     let expected: BTreeSet<&str> = BTreeSet::from([
         "crates/cbx-domain",
+        "crates/cbx-config",
         "crates/platform/cbx-platform-shared",
         "crates/platform/cbx-platform-win",
         "crates/platform/cbx-platform-macos",
@@ -41,8 +42,9 @@ fn workspace_converges_to_exact_22_crates_with_zero_legacy_crates() {
     let actual: BTreeSet<&str> = members.iter().map(String::as_str).collect();
     assert_eq!(
         members.len(),
-        22,
-        "workspace must contain exactly 22 crates, found {}: {:?}",
+        expected.len(),
+        "workspace must contain exactly {} crates, found {}: {:?}",
+        expected.len(),
         members.len(),
         members
     );
@@ -83,7 +85,7 @@ fn workspace_converges_to_exact_22_crates_with_zero_legacy_crates() {
 }
 
 #[test]
-fn strict_22_crate_dag_and_zero_cross_os_platform_dependencies() {
+fn strict_crate_dag_and_zero_cross_os_platform_dependencies() {
     let root = workspace_root();
     let members = parse_workspace_members(&root);
     let mut manifests: BTreeMap<String, (String, CrateManifest)> = BTreeMap::new();
@@ -103,7 +105,7 @@ fn strict_22_crate_dag_and_zero_cross_os_platform_dependencies() {
     }
 
     let internal_names: BTreeSet<String> = manifests.keys().cloned().collect();
-    assert_eq!(internal_names.len(), 22);
+    assert_eq!(internal_names.len(), members.len());
 
     let os_impl_names = BTreeSet::from([
         "cbx-platform-win".to_owned(),
@@ -161,13 +163,17 @@ fn strict_22_crate_dag_and_zero_cross_os_platform_dependencies() {
                 );
             }
             let allowed: BTreeSet<&str> = match name.as_str() {
-                "cbx-storage" | "cbx-ocr" | "cbx-shell-fsm" | "cbx-ipc" | "cbx-ui-primitives" => {
+                "cbx-config" | "cbx-ocr" | "cbx-shell-fsm" | "cbx-ipc" | "cbx-ui-primitives" => {
                     BTreeSet::from(["cbx-domain"])
                 }
+                "cbx-storage" => BTreeSet::from(["cbx-domain", "cbx-config"]),
                 "cbx-updater" => BTreeSet::from(["cbx-domain", "cbx-platform-shared"]),
-                "cbx-sync" => BTreeSet::from(["cbx-domain", "cbx-storage"]),
-                "cbx-engine" => BTreeSet::from(["cbx-domain", "cbx-storage", "cbx-sync"]),
+                "cbx-sync" => BTreeSet::from(["cbx-domain", "cbx-config", "cbx-storage"]),
+                "cbx-engine" => {
+                    BTreeSet::from(["cbx-domain", "cbx-config", "cbx-storage", "cbx-sync"])
+                }
                 "cbx-ui-core" => BTreeSet::from([
+                    "cbx-config",
                     "cbx-domain",
                     "cbx-platform-shared",
                     "cbx-runtime",
@@ -176,6 +182,7 @@ fn strict_22_crate_dag_and_zero_cross_os_platform_dependencies() {
                     "cbx-ui-primitives",
                 ]),
                 "cbx-ui-vault" => BTreeSet::from([
+                    "cbx-config",
                     "cbx-domain",
                     "cbx-runtime",
                     "cbx-storage",
@@ -183,6 +190,7 @@ fn strict_22_crate_dag_and_zero_cross_os_platform_dependencies() {
                     "cbx-ui-primitives",
                 ]),
                 "cbx-ui-history" => BTreeSet::from([
+                    "cbx-config",
                     "cbx-engine",
                     "cbx-domain",
                     "cbx-platform",
@@ -195,6 +203,7 @@ fn strict_22_crate_dag_and_zero_cross_os_platform_dependencies() {
                     "cbx-ui-vault",
                 ]),
                 "cbx-ui-settings" => BTreeSet::from([
+                    "cbx-config",
                     "cbx-engine",
                     "cbx-domain",
                     "cbx-ocr",
@@ -207,6 +216,7 @@ fn strict_22_crate_dag_and_zero_cross_os_platform_dependencies() {
                     "cbx-ui-primitives",
                 ]),
                 "cbx-ui-shell" => BTreeSet::from([
+                    "cbx-config",
                     "cbx-daemon",
                     "cbx-engine",
                     "cbx-domain",
@@ -224,6 +234,7 @@ fn strict_22_crate_dag_and_zero_cross_os_platform_dependencies() {
                     "cbx-updater",
                 ]),
                 "cbx-runtime" => BTreeSet::from([
+                    "cbx-config",
                     "cbx-domain",
                     "cbx-platform",
                     "cbx-platform-shared",
@@ -237,6 +248,7 @@ fn strict_22_crate_dag_and_zero_cross_os_platform_dependencies() {
                     "cbx-ui-primitives",
                 ]),
                 "cbx-daemon" => BTreeSet::from([
+                    "cbx-config",
                     "cbx-domain",
                     "cbx-platform",
                     "cbx-platform-shared",
@@ -595,6 +607,7 @@ fn thin_daemon_host_forbids_gpu_and_ui_toolkit_imports() {
         "cbx-engine",
         "cbx-runtime",
         "cbx-domain",
+        "cbx-config",
         "cbx-ipc",
         "cbx-shell-fsm",
         "mimalloc",
@@ -650,7 +663,7 @@ fn thin_daemon_host_forbids_gpu_and_ui_toolkit_imports() {
     collect_rs_files(&runtime_host_dir, &mut files);
     files.push(root.join("crates/cbx-app/src/daemon_main.rs"));
     files.push(root.join("crates/cbx-runtime/src/diagnose.rs"));
-    files.push(root.join("crates/cbx-runtime/src/i18n.rs"));
+    files.push(root.join("crates/cbx-config/src/i18n.rs"));
     files.push(root.join("crates/cbx-runtime/src/logging.rs"));
     files.push(root.join("crates/cbx-runtime/src/platform_bundle.rs"));
     assert!(

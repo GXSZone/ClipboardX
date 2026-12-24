@@ -10,10 +10,10 @@ use std::rc::{Rc, Weak};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use cbx_config::AppPaths;
 use cbx_daemon::daemon;
 use cbx_daemon::daemon::launch;
 use cbx_domain::{SettingsTab, WindowBlurBehavior};
-use cbx_engine::AppPaths;
 use cbx_runtime::logging;
 use cbx_shell_fsm::{
     ExternalContextHoverTracker, HoverAimTracker, IdleReclaimTier, MouseHoldTriggerFsm,
@@ -205,7 +205,7 @@ impl ShellController {
 }
 
 pub(crate) fn should_preinit_logging_for_cli(args: &[String]) -> bool {
-    cbx_engine::paths::cli_options(args).any(|(arg, _)| {
+    cbx_config::paths::cli_options(args).any(|(arg, _)| {
         !matches!(
             arg,
             "--data-dir"
@@ -373,7 +373,7 @@ pub fn run_ui_binary(bin_name: &str) -> ExitCode {
     }
 
     if use_thin_daemon {
-        let cli_data_dir = cbx_engine::extract_cli_data_dir_arg(&cli_args);
+        let cli_data_dir = cbx_config::extract_cli_data_dir_arg(&cli_args);
         let exit_code = match launch::run_daemon(
             paths.clone(),
             cli_data_dir.as_deref(),

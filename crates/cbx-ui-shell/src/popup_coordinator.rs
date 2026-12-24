@@ -38,9 +38,9 @@ use crate::pin_sticker::{
 use crate::popup_hover_open::HoverPreviewOpenCtx;
 use crate::tray_menu::{TrayMenuCommand, TrayMenuView, tray_menu_scaled_size};
 use crate::{FloatingStage, HOVER_OPEN_DEBOUNCE_MS, HOVER_SCRUB_COALESCE_MS, ShellController};
+use cbx_config::t;
 use cbx_runtime::image_registry::release_gpu_image;
 use cbx_runtime::runtime::UiEvent;
-use cbx_runtime::t;
 use cbx_ui_core::platform_bridge::{
     apply_borderless_window_chrome, bind_gpui_frame_window_role, bind_gpui_popup_window_role,
     extract_native_window_handle, hover_popup_canvas_size, hover_popup_shadow_margin,

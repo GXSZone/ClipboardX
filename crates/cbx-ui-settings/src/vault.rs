@@ -41,7 +41,7 @@ impl SettingsView {
         let new_pass =
             zeroize::Zeroizing::new(self.vault.new_pass_input.read(cx).value().to_string());
         if new_pass.len() < 4 {
-            let msg = cbx_runtime::t!("vault.passphrase_too_short").into_owned();
+            let msg = cbx_config::t!("vault.passphrase_too_short").into_owned();
             self.vault.pass_status = Some((msg, false));
             cx.notify();
             return;
@@ -75,7 +75,7 @@ impl SettingsView {
                             .update(cx, |s, cx| s.set_value("", window, cx));
                         view.vault.pass_changing = false;
                         let msg =
-                            cbx_runtime::t!("settings.vault_privacy.pass_updated").into_owned();
+                            cbx_config::t!("settings.vault_privacy.pass_updated").into_owned();
                         view.vault.pass_status = Some((msg.clone(), true));
                         view.focus_self(window, cx);
                         view.show_feedback_toast(msg, false, cx);
@@ -83,17 +83,17 @@ impl SettingsView {
                     Err(kind) => {
                         let msg = match kind {
                             cbx_engine::VaultFailureKind::PassphraseTooShort => {
-                                cbx_runtime::t!("vault.passphrase_too_short").into_owned()
+                                cbx_config::t!("vault.passphrase_too_short").into_owned()
                             }
                             cbx_engine::VaultFailureKind::KeyMismatch => {
-                                cbx_runtime::t!("vault.key_mismatch").into_owned()
+                                cbx_config::t!("vault.key_mismatch").into_owned()
                             }
                             cbx_engine::VaultFailureKind::Locked => {
-                                cbx_runtime::t!("vault.status_locked_pill").into_owned()
+                                cbx_config::t!("vault.status_locked_pill").into_owned()
                             }
                             cbx_engine::VaultFailureKind::WrongPassphrase
                             | cbx_engine::VaultFailureKind::Other(_) => {
-                                cbx_runtime::t!("vault.wrong_passphrase").into_owned()
+                                cbx_config::t!("vault.wrong_passphrase").into_owned()
                             }
                         };
                         view.vault.pass_status = Some((msg.clone(), false));
@@ -126,7 +126,7 @@ impl SettingsView {
         };
 
         let unlock_policy_card = bento_horizontal_card(
-            &cbx_runtime::t!("settings.vault_privacy.unlock_strategy_label"),
+            &cbx_config::t!("settings.vault_privacy.unlock_strategy_label"),
             None,
             Some(&policy.policy_sub),
             segmented_track_bar("vault-policy-seg", pol_spec, bold, policy.items, palette),
@@ -139,8 +139,8 @@ impl SettingsView {
 
         let restore_card = self.config_switch_card(
             "toggle-restore-after-fill",
-            &cbx_runtime::t!("settings.vault_privacy.restore_clipboard"),
-            &cbx_runtime::t!("settings.vault_privacy.restore_clipboard_sub"),
+            &cbx_config::t!("settings.vault_privacy.restore_clipboard"),
+            &cbx_config::t!("settings.vault_privacy.restore_clipboard_sub"),
             cfg.portable.restore_clipboard_after_autofill,
             false,
             s,
@@ -170,7 +170,7 @@ impl SettingsView {
                 el.child(status_banner(msg, bg, fg, s, false))
             })
             .child(sec_head(
-                &cbx_runtime::t!("settings.vault_privacy.section_unlock_head"),
+                &cbx_config::t!("settings.vault_privacy.section_unlock_head"),
                 None,
                 s,
                 palette,
@@ -181,7 +181,7 @@ impl SettingsView {
                 |el| el.child(self.render_vault_timeout_subcard(cfg, s, bold, palette, cx)),
             )
             .child(sec_head(
-                &cbx_runtime::t!("settings.vault_privacy.section_autofill_head"),
+                &cbx_config::t!("settings.vault_privacy.section_autofill_head"),
                 None,
                 s,
                 palette,
@@ -211,18 +211,18 @@ impl SettingsView {
         let status_headline = if unlocked {
             format!(
                 "vault.db {} · {}",
-                cbx_runtime::t!("vault.status_unlocked"),
-                cbx_runtime::t!("vault.count_entries", count = entry_count)
+                cbx_config::t!("vault.status_unlocked"),
+                cbx_config::t!("vault.count_entries", count = entry_count)
             )
         } else {
-            cbx_runtime::t!("vault.status_locked_pill").into_owned()
+            cbx_config::t!("vault.status_locked_pill").into_owned()
         };
-        let status_sub = cbx_runtime::t!("settings.vault_privacy.vault_envelope_sub");
+        let status_sub = cbx_config::t!("settings.vault_privacy.vault_envelope_sub");
 
         let pw_btn_label = if has_envelope {
-            cbx_runtime::t!("settings.vault_privacy.change_pass").into_owned()
+            cbx_config::t!("settings.vault_privacy.change_pass").into_owned()
         } else {
-            cbx_runtime::t!("settings.vault_privacy.set_pass").into_owned()
+            cbx_config::t!("settings.vault_privacy.set_pass").into_owned()
         };
 
         let rt_lock = Rc::clone(&self.runtime);
@@ -298,7 +298,7 @@ impl SettingsView {
                     ))
                     .child(card_action_btn(
                         "settings-vault-lock-now",
-                        &cbx_runtime::t!("settings.vault_privacy.lock_now"),
+                        &cbx_config::t!("settings.vault_privacy.lock_now"),
                         26.0,
                         9.5,
                         SettingsTypography::CONTROL_LABEL_PX,
@@ -310,7 +310,7 @@ impl SettingsView {
                         s,
                         cx.listener(move |this, _, _, cx| {
                             rt_lock.lock_vault_session();
-                            let msg = cbx_runtime::t!("settings.vault_privacy.locked_wiped_toast")
+                            let msg = cbx_config::t!("settings.vault_privacy.locked_wiped_toast")
                                 .into_owned();
                             this.show_feedback_toast(msg, false, cx);
                         }),
@@ -329,9 +329,9 @@ impl SettingsView {
         let supports_trusted = secret_store_state.is_supported();
         let policy_sub = secret_store_state
             .reason_locale_key()
-            .map(|k| cbx_runtime::i18n::translate(k).into_owned())
+            .map(|k| cbx_config::i18n::translate(k).into_owned())
             .unwrap_or_else(|| {
-                cbx_runtime::t!("settings.vault_privacy.unlock_strategy_sub").into_owned()
+                cbx_config::t!("settings.vault_privacy.unlock_strategy_sub").into_owned()
             });
 
         let timeout_seg_label = match cfg.portable.locale {
@@ -341,7 +341,7 @@ impl SettingsView {
         let rt_pol = Rc::clone(&self.runtime);
         let items: Vec<(String, bool, SegmentClickHandler)> = vec![
             (
-                cbx_runtime::t!("settings.vault_privacy.policy_trusted_short").into_owned(),
+                cbx_config::t!("settings.vault_privacy.policy_trusted_short").into_owned(),
                 supports_trusted
                     && cfg.local.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt,
                 Rc::new(cx.listener({
@@ -375,7 +375,7 @@ impl SettingsView {
                         if let Err(err) = res {
                             tracing::warn!(error = %err, "failed to enable trusted vault unlock policy");
                             this.show_feedback_toast(
-                                cbx_runtime::t!(
+                                cbx_config::t!(
                                     "settings.vault_privacy.trusted_enable_failed_toast",
                                     error = err
                                 )
@@ -411,7 +411,7 @@ impl SettingsView {
                         if let Err(err) = res {
                             tracing::warn!(error = %err, "failed to clear trusted vault cache when switching to timeout policy");
                             this.show_feedback_toast(
-                                cbx_runtime::t!(
+                                cbx_config::t!(
                                     "settings.vault_privacy.trusted_clear_failed_toast",
                                     error = err
                                 )
@@ -425,7 +425,7 @@ impl SettingsView {
                 })),
             ),
             (
-                cbx_runtime::t!("settings.vault_privacy.policy_session_short").into_owned(),
+                cbx_config::t!("settings.vault_privacy.policy_session_short").into_owned(),
                 cfg.local.vault_unlock_policy == VaultUnlockPolicy::OncePerSession,
                 Rc::new(cx.listener(move |this, _, _, cx| {
                     let cur_snap = rt_pol.render_snapshot();
@@ -450,7 +450,7 @@ impl SettingsView {
                     if let Err(err) = res {
                         tracing::warn!(error = %err, "failed to clear trusted vault cache when switching to session policy");
                         this.show_feedback_toast(
-                            cbx_runtime::t!(
+                            cbx_config::t!(
                                 "settings.vault_privacy.trusted_clear_failed_toast",
                                 error = err
                             )
@@ -541,7 +541,7 @@ impl SettingsView {
                 )))
                 .child(card_action_btn(
                     "vault-save-pass-btn",
-                    &cbx_runtime::t!("preview.alias_save"),
+                    &cbx_config::t!("preview.alias_save"),
                     28.0,
                     12.0,
                     10.0,

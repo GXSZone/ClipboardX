@@ -101,17 +101,17 @@ fn write_bytes_atomic_impl(
         Ok(())
     })();
     if let Err(err) = write_res {
-        crate::fault_log::remove_file(&tmp_path, "atomic write cleanup");
+        remove_temp_file(&tmp_path);
         return Err(err);
     }
 
     if if_absent && target.exists() {
-        crate::fault_log::remove_file(&tmp_path, "atomic write cleanup");
+        remove_temp_file(&tmp_path);
         return Ok(());
     }
 
     if let Err(err) = rename_replacing_with_retry(&tmp_path, target) {
-        crate::fault_log::remove_file(&tmp_path, "atomic write cleanup");
+        remove_temp_file(&tmp_path);
         if if_absent && target.exists() {
             return Ok(());
         }
@@ -182,6 +182,15 @@ fn enforce_owner_only_permissions(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Removes a leftover temp file after a failed or redundant write, logging failures other
+/// than an already-absent path instead of discarding them.
+fn remove_temp_file(path: &Path) {
+    if let Err(err) = fs::remove_file(path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(error = %err, path = %path.display(), "atomic write cleanup failed");
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

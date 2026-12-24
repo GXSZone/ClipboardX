@@ -18,8 +18,8 @@ use gpui_kit::{
 use crate::hover_preview::HoverPreviewPopupView;
 use crate::hover_preview::PreparedPreview;
 use crate::hover_preview::view::HoverPreviewRenderParams;
-use cbx_runtime::i18n::current_locale;
-use cbx_runtime::t;
+use cbx_config::i18n::current_locale;
+use cbx_config::t;
 use cbx_ui_core::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
 use cbx_ui_history::preview::{
     compute_color_formats, format_unix_timestamp_with_offset, parse_url_parts, tokens_to_highlights,

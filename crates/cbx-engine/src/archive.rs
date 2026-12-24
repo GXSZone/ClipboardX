@@ -15,13 +15,13 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use cbx_config::{rename_replacing_with_retry, unique_temp_path};
 use cbx_domain::{
     AppConfig, ArchiveError, ClipboardXError, GroupId, OsKind, PortablePreferences, VaultEntryDraft,
 };
 use cbx_storage::{
     AEAD_NONCE_LEN, AEAD_TAG_LEN, AeadEnvelope, AeadEnvelopeKey, HistoryStore, ImportClipOptions,
-    MIN_AEAD_PASSPHRASE_BYTES, NewClipRecord, generate_aead_nonce, generate_aead_salt,
-    rename_replacing_with_retry, sha256_hex, unique_temp_path,
+    MIN_AEAD_PASSPHRASE_BYTES, NewClipRecord, generate_aead_nonce, generate_aead_salt, sha256_hex,
 };
 use zeroize::Zeroizing;
 use zip::write::SimpleFileOptions;

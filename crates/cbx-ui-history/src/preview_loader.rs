@@ -932,8 +932,7 @@ impl HistoryPanel {
         };
         if !is_timeline_jump_within_fetch_ceiling(pos) {
             self.show_toast(
-                cbx_runtime::t!("toast.timeline_jump_too_deep", limit = MAX_FETCH_LIMIT)
-                    .to_string(),
+                cbx_config::t!("toast.timeline_jump_too_deep", limit = MAX_FETCH_LIMIT).to_string(),
                 cx,
             );
             return false;

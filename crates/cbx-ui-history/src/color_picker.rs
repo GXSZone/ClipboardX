@@ -68,7 +68,7 @@ impl HistoryPanel {
 
     pub fn notify_color_picker_unavailable(&mut self, cx: &mut Context<'_, Self>) {
         self.show_toast(
-            cbx_runtime::t!("color_picker.unavailable_toast").to_string(),
+            cbx_config::t!("color_picker.unavailable_toast").to_string(),
             cx,
         );
     }
@@ -247,7 +247,7 @@ impl HistoryPanel {
                             .line_height(px(spx(ui_scale, 18.0)))
                             .font_weight(ui_weight_bold())
                             .text_color(palette.text_primary)
-                            .child(cbx_runtime::t!("color_picker.title").to_string()),
+                            .child(cbx_config::t!("color_picker.title").to_string()),
                     )
                     .child(settings_close_button(
                         "color-picker-close-btn",
@@ -274,7 +274,7 @@ impl HistoryPanel {
                     .text_size(px(spx(ui_scale, 9.5)))
                     .line_height(px(spx(ui_scale, 13.5)))
                     .text_color(palette.text_muted)
-                    .child(cbx_runtime::t!("color_picker.hint").to_string()),
+                    .child(cbx_config::t!("color_picker.hint").to_string()),
             )
             .child(self.render_color_picker_footer_actions(ui_scale, palette, cx));
 
@@ -394,7 +394,7 @@ impl HistoryPanel {
         let center_contrast = reticle_contrast_color(center_color);
         let hex_str = center_color.to_hex_uppercase();
         let rgb_str = center_color.to_rgb_css();
-        let coords_str = cbx_runtime::t!(
+        let coords_str = cbx_config::t!(
             "color_picker.coords_label",
             x = grid.center_x,
             y = grid.center_y
@@ -482,7 +482,7 @@ impl HistoryPanel {
                             this.refresh_color_picker_at_cursor(cx);
                         }
                     }))
-                    .child(cbx_runtime::t!("color_picker.refresh_btn").to_string()),
+                    .child(cbx_config::t!("color_picker.refresh_btn").to_string()),
             )
             .into_any_element()
     }
@@ -525,7 +525,7 @@ impl HistoryPanel {
                             this.close_color_picker(win, cx);
                         }
                     }))
-                    .child(cbx_runtime::t!("color_picker.cancel_btn").to_string()),
+                    .child(cbx_config::t!("color_picker.cancel_btn").to_string()),
             )
             .child(
                 div()
@@ -552,7 +552,7 @@ impl HistoryPanel {
                             this.commit_active_color_picker(win, cx);
                         }
                     }))
-                    .child(cbx_runtime::t!("color_picker.sample_btn").to_string()),
+                    .child(cbx_config::t!("color_picker.sample_btn").to_string()),
             )
             .into_any_element()
     }
@@ -583,21 +583,21 @@ fn format_color_pick_commit_toast(
     history_res: Result<(), String>,
 ) -> String {
     match (clipboard_res, history_res) {
-        (Ok(()), Ok(())) => cbx_runtime::t!("color_picker.picked_toast", hex = hex).into_owned(),
-        (Ok(()), Err(err)) => cbx_runtime::t!(
+        (Ok(()), Ok(())) => cbx_config::t!("color_picker.picked_toast", hex = hex).into_owned(),
+        (Ok(()), Err(err)) => cbx_config::t!(
             "color_picker.picked_clipboard_only_toast",
             hex = hex,
             error = err
         )
         .into_owned(),
-        (Err(err), Ok(())) => cbx_runtime::t!(
+        (Err(err), Ok(())) => cbx_config::t!(
             "color_picker.picked_history_only_toast",
             hex = hex,
             error = err
         )
         .into_owned(),
         (Err(_), Err(_)) => {
-            cbx_runtime::t!("color_picker.pick_failed_toast", hex = hex).into_owned()
+            cbx_config::t!("color_picker.pick_failed_toast", hex = hex).into_owned()
         }
     }
 }

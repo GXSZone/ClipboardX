@@ -43,7 +43,7 @@ pub(super) fn derived_badge_pill(
         .line_height(px(spx(ui_scale, 11.0)))
         .font_weight(FontWeight::MEDIUM)
         .text_color(palette.accent_amber_ink)
-        .child(cbx_runtime::t!("editor.derived_badge").to_string())
+        .child(cbx_config::t!("editor.derived_badge").to_string())
         .into_any_element()
 }
 

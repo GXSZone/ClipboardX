@@ -12,7 +12,7 @@ use proptest::prelude::*;
 const NOW: i64 = 1_800_000_000_000;
 
 fn just_now() -> String {
-    cbx_runtime::t!("preview.just_now").to_string()
+    cbx_config::t!("preview.just_now").to_string()
 }
 
 fn rank_relative_time(label: &str) -> u64 {

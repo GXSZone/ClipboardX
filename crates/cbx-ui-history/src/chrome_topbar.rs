@@ -329,13 +329,13 @@ impl HistoryPanel {
             (
                 palette.accent_green,
                 palette.accent_green_ink,
-                cbx_runtime::t!("vault.status_unlocked").to_string(),
+                cbx_config::t!("vault.status_unlocked").to_string(),
             )
         } else {
             (
                 palette.accent_amber,
                 palette.accent_amber_ink,
-                cbx_runtime::t!("vault.status_locked_pill").to_string(),
+                cbx_config::t!("vault.status_locked_pill").to_string(),
             )
         };
         div()
@@ -406,7 +406,7 @@ impl HistoryPanel {
                             .line_height(px(spx(ui_scale, DsType::CAPTION_LH)))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.accent_on_primary)
-                            .child(cbx_runtime::t!("topbar.new_account").to_string()),
+                            .child(cbx_config::t!("topbar.new_account").to_string()),
                     ),
             )
             .into_any_element()
@@ -428,9 +428,9 @@ impl HistoryPanel {
             palette.accent_green
         };
         let status_text = if is_paused {
-            cbx_runtime::t!("footer.paused").to_string()
+            cbx_config::t!("footer.paused").to_string()
         } else {
-            cbx_runtime::t!("topbar.listening_active").to_string()
+            cbx_config::t!("topbar.listening_active").to_string()
         };
         let active_group_name = self
             .active_group
@@ -506,43 +506,43 @@ impl HistoryPanel {
             (
                 palette.accent_blue_ink,
                 None,
-                cbx_runtime::t!("sync.topbar_syncing").into_owned(),
+                cbx_config::t!("sync.topbar_syncing").into_owned(),
             )
         } else if is_rate_limited {
             (
                 palette.accent_amber_ink,
                 Some(palette.accent_amber),
-                cbx_runtime::t!("sync.topbar_rate_limited").into_owned(),
+                cbx_config::t!("sync.topbar_rate_limited").into_owned(),
             )
         } else if sync_has_error {
             (
                 palette.accent_red,
                 Some(palette.accent_red),
-                cbx_runtime::t!("sync.topbar_error").into_owned(),
+                cbx_config::t!("sync.topbar_error").into_owned(),
             )
         } else if sync_ui.last_status.is_some() {
             (
                 palette.text_placeholder,
                 None,
-                cbx_runtime::t!("sync.topbar_synced").into_owned(),
+                cbx_config::t!("sync.topbar_synced").into_owned(),
             )
         } else {
             (
                 palette.text_placeholder,
                 None,
-                cbx_runtime::t!("sync.topbar_ready").into_owned(),
+                cbx_config::t!("sync.topbar_ready").into_owned(),
             )
         };
         let tooltip_label = if sync_ui.is_syncing {
-            cbx_runtime::t!("sync.topbar_tooltip_syncing").into_owned()
+            cbx_config::t!("sync.topbar_tooltip_syncing").into_owned()
         } else if let Some(ref rec) = sync_ui.last_status {
             let (summary, _) = cbx_ui_core::formatting::format_last_sync_summary(rec);
             format!(
                 "{summary} · {}",
-                cbx_runtime::t!("sync.topbar_tooltip_click_hint")
+                cbx_config::t!("sync.topbar_tooltip_click_hint")
             )
         } else {
-            cbx_runtime::t!("sync.topbar_tooltip_idle").into_owned()
+            cbx_config::t!("sync.topbar_tooltip_idle").into_owned()
         };
         let pill = div()
             .id("topbar-webdav-sync-pill")

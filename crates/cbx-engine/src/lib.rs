@@ -2,7 +2,6 @@
 
 //! Pure-safe core search, content inspection, SoA hot-index, and single-writer actor engine
 //! for ClipboardX:
-//! - Capability-driven OS directory resolution ([`AppPaths`]) and atomic TOML [`ConfigStore`]
 //! - Offline `O(1)` streaming subtype inspection, color/URL/timestamp/JWT/Base64/syntax parsers,
 //!   semantic detectors, and panic-isolated untrusted payload bulkheads
 //! - Hybrid frecency + foreground-app search fusion, pinyin indexing, and bounded regex evaluation
@@ -15,7 +14,6 @@ pub mod archive;
 pub mod clip_ops;
 pub mod coalescer;
 pub mod cold_query;
-pub mod config;
 pub mod ditto;
 pub mod engine;
 pub mod hot_index;
@@ -24,7 +22,6 @@ pub mod ingest_coalesce;
 pub mod inspector;
 pub mod isolation_bulkhead;
 pub mod parsers;
-pub mod paths;
 pub mod pinyin_index;
 pub mod record_builder;
 pub mod redaction;
@@ -34,7 +31,6 @@ pub mod semantic;
 #[cfg(feature = "sync")]
 pub mod service_sync;
 pub mod snapshot;
-pub mod storage_migration;
 pub mod text_hygiene;
 pub mod text_transforms;
 pub mod vault_service;
@@ -42,7 +38,7 @@ pub mod word_segmenter;
 
 pub use actor::{CoreEngineActor, EngineCommand};
 pub use archive::{CbxArchive, CbxExportStats, CbxImportStats, merge_imported_preferences_for_os};
-pub use cbx_storage::{detect_default_ditto_db_path, write_bytes_atomic};
+pub use cbx_storage::detect_default_ditto_db_path;
 #[cfg(feature = "sync")]
 pub use cbx_sync::{
     E2eeSyncCoordinator, InMemorySyncTransport, LanDropConfig, LanDropIngestError, LanDropServer,
@@ -56,7 +52,6 @@ pub use clip_ops::{
 };
 pub use coalescer::{ClipboardCoalescer, CoalesceDecision};
 pub use cold_query::{query_summaries, query_summaries_with_search_context};
-pub use config::ConfigStore;
 pub use ditto::{DittoImportStats, convert_dib_to_png_isolated, import_ditto_database};
 pub use engine::{
     CoreEngine, DEFAULT_SNAPSHOT_QUERY_LIMIT, EngineWakeup, ViewFilterState,
@@ -84,10 +79,6 @@ pub use parsers::{
     decode_base64_bytes, decode_base64_utf8, decode_jwt, format_unix_timestamp,
     format_unix_timestamp_with_offset, parse_url_parts, tokenize_syntax,
 };
-pub use paths::{
-    AppPaths, DataDirSource, PORTABLE_DATA_SUBDIR, PORTABLE_MARKER_FILES,
-    STORAGE_LOCATION_POINTER_FILE, detect_portable_data_dir, extract_cli_data_dir_arg,
-};
 pub use pinyin_index::build_pinyin_index;
 pub use redaction::{
     DeterministicSpanDetector, LayeredPreviewRedactor, MAX_REDACTION_SCAN_BYTES, RedactionPolicy,
@@ -109,14 +100,6 @@ pub use service_sync::LAN_QUICK_DROP_SOURCE_APP;
 #[cfg(feature = "sync")]
 pub use service_sync::{WebDavSyncExecutionResult, WebDavSyncOptions};
 pub use snapshot::{RenderSnapshot, SnapshotReadHandle};
-pub use storage_migration::{
-    MigrationNotice, MigrationNoticeKind, PendingStorageMigration, PlannedStorageSwitch,
-    StorageLocationConfig, StorageSwitchMode, StorageSwitchValidationError,
-    directory_contains_existing_dataset, estimate_migratable_bytes,
-    inspect_and_plan_storage_switch, load_storage_location_config, plan_restore_default_storage,
-    reconcile_pending_storage_migration_in, save_storage_location_config_atomic,
-    stage_pending_storage_switch, storage_location_pointer_path, take_last_migration_notice,
-};
 pub use text_hygiene::{
     extract_source_window_title_from_meta, format_bytes, is_high_confidence_secret_text,
     matches_any_ignore_regex, merge_plain_texts_in_order, sanitize_captured_source_window_title,

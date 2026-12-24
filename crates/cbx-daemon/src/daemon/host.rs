@@ -17,12 +17,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
+use cbx_config::{AppPaths, ConfigStore};
 use cbx_domain::AutoWebDavSyncScheduler;
 use cbx_domain::{
     AppConfig, ClipItemId, ClipboardXError, HotkeyEventKind, PlatformCapabilities, SettingsTab,
     SingleInstanceWakeup,
 };
-use cbx_engine::{AppPaths, ConfigStore, CoreEngineActor, EngineWakeup};
+use cbx_engine::{CoreEngineActor, EngineWakeup};
 use cbx_ocr::{ChildCommandConfigurator, OcrRuntimeRegistry};
 use cbx_platform::{
     CaptureGate, ClipboardWatchSubscription, HotkeySubscription, PlatformBundle,
@@ -773,7 +774,7 @@ fn bootstrap_thin_daemon(
     let config_store = ConfigStore::new(paths.config_path.clone());
     let mut initial_config = config_store.load_or_default_for_os(caps.os_kind())?;
     initial_config.normalize_legacy_fields();
-    cbx_runtime::i18n::set_locale(initial_config.portable.locale.code());
+    cbx_config::i18n::set_locale(initial_config.portable.locale.code());
 
     if !smoke_mode {
         let _ = prune_stale_updates_dir(&paths.updates_dir, Duration::from_secs(60 * 60));

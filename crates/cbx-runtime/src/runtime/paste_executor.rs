@@ -156,7 +156,7 @@ impl PasteExecutor {
                         &toast_slot,
                         &ui_tx,
                         &ui_wakeup,
-                        crate::t!("vault.autofill_failed_toast", error = err.to_string())
+                        cbx_config::t!("vault.autofill_failed_toast", error = err.to_string())
                             .into_owned(),
                     );
                     return;
@@ -181,11 +181,11 @@ impl PasteExecutor {
                     tracing::warn!(error = %err, "vault autofill failed");
                     let msg = if let ClipboardXError::Platform(ref perr) = err {
                         toast_message_for_platform_error(perr).unwrap_or_else(|| {
-                            crate::t!("vault.autofill_failed_toast", error = perr.to_string())
+                            cbx_config::t!("vault.autofill_failed_toast", error = perr.to_string())
                                 .into_owned()
                         })
                     } else {
-                        crate::t!("vault.autofill_failed_toast", error = err.to_string())
+                        cbx_config::t!("vault.autofill_failed_toast", error = err.to_string())
                             .into_owned()
                     };
                     push_toast_to_slot(&toast_slot, &ui_tx, &ui_wakeup, msg);
@@ -197,7 +197,7 @@ impl PasteExecutor {
                 &toast_on_err,
                 &ui_tx_on_err,
                 &ui_wakeup_on_err,
-                crate::t!("vault.autofill_failed_toast", error = err.to_string()).into_owned(),
+                cbx_config::t!("vault.autofill_failed_toast", error = err.to_string()).into_owned(),
             );
         }
     }

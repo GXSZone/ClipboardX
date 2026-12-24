@@ -253,7 +253,7 @@ impl HistoryPanel {
                                 Err(err) => {
                                     tracing::warn!(error = %err, "shortcut copy-only failed");
                                     self.show_toast(
-                                        cbx_runtime::t!(
+                                        cbx_config::t!(
                                             "preview.copy_failed_toast",
                                             error = err.to_string()
                                         )
@@ -298,7 +298,7 @@ impl HistoryPanel {
                                         "shortcut copy-only-and-dismiss failed"
                                     );
                                     self.show_toast(
-                                        cbx_runtime::t!(
+                                        cbx_config::t!(
                                             "preview.copy_failed_toast",
                                             error = err.to_string()
                                         )
@@ -334,7 +334,7 @@ impl HistoryPanel {
                         Err(err) => {
                             tracing::warn!(error = %err, "shortcut copy OCR text failed");
                             self.show_toast(
-                                cbx_runtime::t!(
+                                cbx_config::t!(
                                     "preview.copy_failed_toast",
                                     error = err.to_string()
                                 )

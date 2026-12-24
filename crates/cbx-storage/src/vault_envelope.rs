@@ -12,7 +12,7 @@ use crate::aead_envelope::{
     AEAD_KEY_LEN, AEAD_NONCE_LEN, AeadEnvelope, AeadEnvelopeKey, generate_aead_nonce,
     generate_aead_salt, validate_aead_passphrase,
 };
-use crate::fs_atomic::write_bytes_atomic_owner_only;
+use cbx_config::fs_atomic::write_bytes_atomic_owner_only;
 
 pub(crate) const DEK_LEN: usize = AEAD_KEY_LEN;
 const ENVELOPE_AAD: &[u8] = b"clipboardx.vault.envelope.v1";

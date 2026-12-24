@@ -3,14 +3,14 @@
 
 use std::collections::BTreeSet;
 
+use cbx_config::ConfigStore;
+use cbx_config::config::{
+    WINDOW_STATE_FILE_NAME, apply_os_hotkey_defaults_for_missing_keys, migrate_legacy_ui_font_scale,
+};
 use cbx_domain::{
     AppConfig, HotkeyTriggerMode, ListItemStyle, Locale, OsKind, PassivePanelKeyEvent,
     PlatformCapabilities, SHORTCUT_SPECS, SettingsTab, ShortcutAction, UpdateChannel,
     classify_passive_overlay_key, resolve_panel_shortcut,
-};
-use cbx_engine::ConfigStore;
-use cbx_engine::config::{
-    WINDOW_STATE_FILE_NAME, apply_os_hotkey_defaults_for_missing_keys, migrate_legacy_ui_font_scale,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;

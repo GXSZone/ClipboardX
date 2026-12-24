@@ -6,8 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::fs_atomic::write_bytes_atomic;
 use cbx_domain::{AppConfig, ClipboardXError, OsKind, WindowGeometryState};
-use cbx_storage::write_bytes_atomic;
 
 /// Filename storing transient per-machine window coordinates, sizes, and compact-mode state.
 pub const WINDOW_STATE_FILE_NAME: &str = "window-state.toml";

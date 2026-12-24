@@ -33,7 +33,7 @@ impl AppRuntime {
         if total > 0 {
             let hotkey = self.snapshot_config().portable.queue_paste_hotkey.clone();
             self.push_toast(
-                crate::t!("queue.enqueued_toast", total = total, hotkey = hotkey).into_owned(),
+                cbx_config::t!("queue.enqueued_toast", total = total, hotkey = hotkey).into_owned(),
             );
             self.notify_ui(UiEvent::HistoryUpdated);
         }
@@ -61,7 +61,8 @@ impl AppRuntime {
                 "failed to synchronize sequential paste queue recording state with host"
             );
             self.push_toast(
-                crate::t!("queue.recording_failed_toast", error = err.to_string()).into_owned(),
+                cbx_config::t!("queue.recording_failed_toast", error = err.to_string())
+                    .into_owned(),
             );
             self.notify_ui(UiEvent::HistoryUpdated);
             return current;
@@ -73,7 +74,9 @@ impl AppRuntime {
             .unwrap_or(target);
         if next {
             let hotkey = self.snapshot_config().portable.queue_paste_hotkey.clone();
-            self.push_toast(crate::t!("queue.recording_on_toast", hotkey = hotkey).into_owned());
+            self.push_toast(
+                cbx_config::t!("queue.recording_on_toast", hotkey = hotkey).into_owned(),
+            );
         }
         self.notify_ui(UiEvent::HistoryUpdated);
         next
@@ -114,7 +117,7 @@ impl AppRuntime {
                 "failed to stop daemon paste queue recording while clearing queue"
             );
             self.push_toast(
-                crate::t!("queue.clear_failed_toast", error = err.to_string()).into_owned(),
+                cbx_config::t!("queue.clear_failed_toast", error = err.to_string()).into_owned(),
             );
             self.notify_ui(UiEvent::HistoryUpdated);
             return false;
@@ -130,7 +133,7 @@ impl AppRuntime {
             .unwrap_or(snap.is_active());
         self.host.notify_paste_queue_changed(0);
         if was_active {
-            self.push_toast(crate::t!("queue.cleared_toast").into_owned());
+            self.push_toast(cbx_config::t!("queue.cleared_toast").into_owned());
         }
         self.notify_ui(UiEvent::HistoryUpdated);
         true
@@ -209,7 +212,7 @@ impl AppRuntime {
         // The UI owns the consumer. Capture may append or compact consumed slots during I/O.
         let Some(item_id) = queue()?.peek() else {
             let hotkey = self.snapshot_config().portable.queue_paste_hotkey.clone();
-            self.push_toast(crate::t!("queue.empty_hint_toast", hotkey = hotkey).into_owned());
+            self.push_toast(cbx_config::t!("queue.empty_hint_toast", hotkey = hotkey).into_owned());
             self.notify_ui(UiEvent::HistoryUpdated);
             return Ok(QueueAdvanceOutcome::Empty);
         };
@@ -253,7 +256,7 @@ impl AppRuntime {
                     item_id = item_id.0,
                     "sequential queue clipboard preparation failed"
                 );
-                self.push_toast(crate::t!("queue.failed_toast").into_owned());
+                self.push_toast(cbx_config::t!("queue.failed_toast").into_owned());
             })?;
 
         if cfg.portable.paste_mode == PasteActionMode::AutoPaste && self.capabilities().auto_paste {
@@ -264,7 +267,7 @@ impl AppRuntime {
                     "sequential queue auto-paste failed; keeping current slot"
                 );
                 self.push_toast(
-                    crate::t!("queue.auto_paste_failed_toast", error = err.to_string())
+                    cbx_config::t!("queue.auto_paste_failed_toast", error = err.to_string())
                         .into_owned(),
                 );
                 self.notify_ui(UiEvent::HistoryUpdated);
@@ -293,7 +296,7 @@ impl AppRuntime {
         } = outcome
         {
             self.push_toast(
-                crate::t!("queue.completed_toast", total = completed_total).into_owned(),
+                cbx_config::t!("queue.completed_toast", total = completed_total).into_owned(),
             );
         }
         self.notify_ui(UiEvent::HistoryUpdated);
@@ -375,7 +378,7 @@ mod tests {
             ));
             assert_eq!(
                 rt.take_pending_toast(),
-                Some(crate::t!("queue.failed_toast").into_owned())
+                Some(cbx_config::t!("queue.failed_toast").into_owned())
             );
             let retry = rt.advance_sequential_paste_queue_with(|_| Ok(()));
             assert!(
@@ -431,7 +434,7 @@ mod tests {
             );
             assert_ne!(
                 toast,
-                crate::t!(
+                cbx_config::t!(
                     "queue.recording_on_toast",
                     hotkey = rt.snapshot_config().portable.queue_paste_hotkey
                 )
@@ -479,7 +482,7 @@ mod tests {
                 assert!(toast.contains("pipe closed"), "{toast}");
                 assert_ne!(
                     toast,
-                    crate::t!("queue.completed_toast", total = 1).into_owned()
+                    cbx_config::t!("queue.completed_toast", total = 1).into_owned()
                 );
 
                 let ok = rt.advance_sequential_paste_queue_with_ops(|_| Ok(()), |_| Ok(()));
@@ -513,7 +516,7 @@ mod tests {
             assert_eq!(snap.badge_fraction(), (1, 1));
             let toast = rt.take_pending_toast().unwrap_or_default();
             assert!(toast.contains("broken pipe"), "{toast}");
-            assert_ne!(toast, crate::t!("queue.cleared_toast").into_owned());
+            assert_ne!(toast, cbx_config::t!("queue.cleared_toast").into_owned());
 
             // Control: once host acknowledges stop, queue and recording clear cleanly.
             assert!(rt.clear_sequential_paste_queue_with(|| Ok(())));
@@ -522,7 +525,7 @@ mod tests {
             assert_eq!(snap_after.total, 0);
             assert_eq!(
                 rt.take_pending_toast(),
-                Some(crate::t!("queue.cleared_toast").into_owned())
+                Some(cbx_config::t!("queue.cleared_toast").into_owned())
             );
         })
     }

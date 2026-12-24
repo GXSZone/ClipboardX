@@ -28,14 +28,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
+use cbx_config::{AppPaths, ConfigStore};
 use cbx_domain::{
     AppConfig, ClipItemId, ClipboardXError, ForegroundWindowToken, HotkeyEventKind,
     PlatformCapabilities, QuickPasteHotkeyPrefix, SettingsTab, SingleInstanceWakeup,
     UpdateReleaseInfo,
 };
 use cbx_engine::{
-    AppPaths, ConfigStore, CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP, EngineCommand,
-    EngineWakeup, RenderSnapshot, SnapshotReadHandle,
+    CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP, EngineCommand, EngineWakeup, RenderSnapshot,
+    SnapshotReadHandle,
 };
 use cbx_ocr::{ChildCommandConfigurator, OcrPluginManager, OcrRuntimeRegistry};
 use cbx_platform::{
@@ -387,7 +388,7 @@ impl AppRuntime {
         let config_store = ConfigStore::new(paths.config_path.clone());
         let mut config = config_store.load_or_default()?;
         config.normalize_legacy_fields();
-        crate::i18n::set_locale(config.portable.locale.code());
+        cbx_config::i18n::set_locale(config.portable.locale.code());
 
         let suppressor = platform.suppressor.clone();
         platform.sync_user_app_paste_rules(&paths.data_dir, &config.portable.app_paste_rules);

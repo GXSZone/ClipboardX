@@ -124,13 +124,13 @@ impl HistoryPanel {
         let (merged, used_ids) = self.collect_multi_selected_plain_text(separator);
         self.exit_batch_manage_mode(cx);
         if merged.is_empty() {
-            self.show_toast(cbx_runtime::t!("toast.merge_paste_empty").to_string(), cx);
+            self.show_toast(cbx_config::t!("toast.merge_paste_empty").to_string(), cx);
             return;
         }
         if let Err(err) = self.runtime.execute_raw_text_paste(merged) {
             tracing::warn!(error = %err, "multi-select merge paste failed");
             self.show_toast(
-                cbx_runtime::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
+                cbx_config::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
                 cx,
             );
             return;
@@ -156,13 +156,13 @@ impl HistoryPanel {
         let (merged, used_ids) = self.collect_multi_selected_plain_text(separator);
         self.exit_batch_manage_mode(cx);
         if merged.is_empty() {
-            self.show_toast(cbx_runtime::t!("toast.merge_paste_empty").to_string(), cx);
+            self.show_toast(cbx_config::t!("toast.merge_paste_empty").to_string(), cx);
             return;
         }
         if let Err(err) = self.runtime.execute_raw_text_copy_only(merged) {
             tracing::warn!(error = %err, "multi-select merge copy-only failed");
             self.show_toast(
-                cbx_runtime::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
+                cbx_config::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
                 cx,
             );
             return;
@@ -195,7 +195,7 @@ impl HistoryPanel {
                     .iter()
                     .any(|r| matches!(r, RowEntry::Clip(s) if s.id == id));
                 if should_notify_moved_to_favorites(now_favorited, hide_fav, still_visible) {
-                    self.show_toast(cbx_runtime::t!("toast.moved_to_favorites").into_owned(), cx);
+                    self.show_toast(cbx_config::t!("toast.moved_to_favorites").into_owned(), cx);
                 }
             }
             Err(err) => {
@@ -272,7 +272,7 @@ impl HistoryPanel {
                 .push_at(UndoBatch::new(vec![snap], now), now);
             let modifier = primary_shortcut_modifier_label();
             self.show_undo_toast(
-                cbx_runtime::t!("toast.deleted_undo_single", modifier = modifier).to_string(),
+                cbx_config::t!("toast.deleted_undo_single", modifier = modifier).to_string(),
                 cx,
             );
         }
@@ -338,10 +338,10 @@ impl HistoryPanel {
                                 .push_at(UndoBatch::new(snapshots, now), now);
                             let modifier = primary_shortcut_modifier_label();
                             let msg = if deleted_count == 1 {
-                                cbx_runtime::t!("toast.deleted_undo_single", modifier = modifier)
+                                cbx_config::t!("toast.deleted_undo_single", modifier = modifier)
                                     .to_string()
                             } else {
-                                cbx_runtime::t!(
+                                cbx_config::t!(
                                     "toast.deleted_undo_batch",
                                     count = deleted_count,
                                     modifier = modifier
@@ -351,7 +351,7 @@ impl HistoryPanel {
                             panel.show_undo_toast(msg, cx);
                         } else if deleted_count > 0 || reset_scroll {
                             panel.show_toast(
-                                cbx_runtime::t!(
+                                cbx_config::t!(
                                     "settings.storage.clear_unpinned_msg",
                                     count = deleted_count as u64
                                 )
@@ -418,9 +418,9 @@ impl HistoryPanel {
                     }
                     if restored_count > 0 {
                         let msg = if restored_count == 1 {
-                            cbx_runtime::t!("toast.undo_restored_single").to_string()
+                            cbx_config::t!("toast.undo_restored_single").to_string()
                         } else {
-                            cbx_runtime::t!("toast.undo_restored_batch", count = restored_count)
+                            cbx_config::t!("toast.undo_restored_batch", count = restored_count)
                                 .to_string()
                         };
                         panel.show_toast(msg, cx);
@@ -448,7 +448,7 @@ impl HistoryPanel {
             if let Err(err) = self.runtime.engine.delete_vault_entry(id) {
                 tracing::warn!(error = %err, "delete vault entry failed");
                 self.show_toast(
-                    cbx_runtime::t!(
+                    cbx_config::t!(
                         "settings.about.diag_action_failed_toast",
                         error = err.to_string()
                     )
@@ -546,7 +546,7 @@ impl HistoryPanel {
                 self.scoped_clear_ids = None;
                 self.confirm_clear_open = false;
                 self.show_toast(
-                    cbx_runtime::t!("multi_select.clear_scoped_empty").to_string(),
+                    cbx_config::t!("multi_select.clear_scoped_empty").to_string(),
                     cx,
                 );
                 return;
@@ -560,7 +560,7 @@ impl HistoryPanel {
                 self.scoped_clear_ids = None;
                 self.confirm_clear_open = false;
                 self.show_toast(
-                    cbx_runtime::t!("multi_select.clear_scoped_empty").to_string(),
+                    cbx_config::t!("multi_select.clear_scoped_empty").to_string(),
                     cx,
                 );
                 return;
@@ -614,7 +614,7 @@ impl HistoryPanel {
         self.batch_group_modal_open = true;
         self.group_input.update(cx, |s, cx| {
             s.set_placeholder(
-                cbx_runtime::t!("groups.create_placeholder").to_string(),
+                cbx_config::t!("groups.create_placeholder").to_string(),
                 window,
                 cx,
             );
@@ -679,14 +679,14 @@ impl HistoryPanel {
                                 .map(|g| g.name.clone())
                         });
                         let msg = if let Some(gname) = group_name {
-                            cbx_runtime::t!(
+                            cbx_config::t!(
                                 "multi_select.assigned_group_toast",
                                 count = updated,
                                 group = gname
                             )
                             .to_string()
                         } else {
-                            cbx_runtime::t!("multi_select.removed_group_toast", count = updated)
+                            cbx_config::t!("multi_select.removed_group_toast", count = updated)
                                 .to_string()
                         };
                         panel.show_toast(msg, cx);
@@ -732,7 +732,7 @@ impl HistoryPanel {
             tracing::warn!(error = %err, "copy file paths to clipboard failed");
             return;
         }
-        self.show_toast(cbx_runtime::t!("toast.copied_file_paths").to_string(), cx);
+        self.show_toast(cbx_config::t!("toast.copied_file_paths").to_string(), cx);
     }
 
     pub(super) fn clean_transform_text_clip(
@@ -756,12 +756,12 @@ impl HistoryPanel {
                 Ok(()) => {
                     self.runtime.commit_clip_usage(id);
                     self.record_copied_feedback("clean".to_owned(), cx);
-                    self.show_toast(cbx_runtime::t!("preview.copied").to_string(), cx);
+                    self.show_toast(cbx_config::t!("preview.copied").to_string(), cx);
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "clean-transform copy-only failed");
                     self.show_toast(
-                        cbx_runtime::t!("preview.copy_failed_toast", error = err.to_string())
+                        cbx_config::t!("preview.copy_failed_toast", error = err.to_string())
                             .into_owned(),
                         cx,
                     );
@@ -772,7 +772,7 @@ impl HistoryPanel {
         if let Err(err) = self.runtime.execute_raw_text_paste(transformed) {
             tracing::warn!(error = %err, "clean-transform paste failed");
             self.show_toast(
-                cbx_runtime::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
+                cbx_config::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
                 cx,
             );
             return;

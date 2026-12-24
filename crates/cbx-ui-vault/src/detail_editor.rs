@@ -79,11 +79,11 @@ pub(super) fn render_entry_detail_card(
     let on_reveal = Rc::clone(on_action);
     let on_toggle_submit = Rc::clone(on_action);
 
-    let copy_label = cbx_runtime::t!("preview.copy").into_owned();
+    let copy_label = cbx_config::t!("preview.copy").into_owned();
     let reveal_label = if props.reveal_password {
-        cbx_runtime::t!("vault.hide").into_owned()
+        cbx_config::t!("vault.hide").into_owned()
     } else {
-        cbx_runtime::t!("vault.show").into_owned()
+        cbx_config::t!("vault.show").into_owned()
     };
 
     let user_card = render_detail_field_subcard(
@@ -146,7 +146,7 @@ pub(super) fn render_entry_detail_card(
 
     let trimmed_note = entry.note.trim();
     let note_card = (!trimmed_note.is_empty()).then(|| {
-        let note_title = cbx_runtime::t!("vault.note_card_label").into_owned();
+        let note_title = cbx_config::t!("vault.note_card_label").into_owned();
         render_detail_field_subcard(
             &note_title,
             div()
@@ -228,7 +228,7 @@ fn render_detail_totp_card(
         let grouped_code = props
             .active_totp
             .map_or_else(|| "••• •••".to_owned(), |snap| snap.grouped.clone());
-        let totp_title = cbx_runtime::t!("vault.totp_label").into_owned();
+        let totp_title = cbx_config::t!("vault.totp_label").into_owned();
         let mut totp_actions = Vec::with_capacity(2);
         if let Some(snap) = props.active_totp {
             totp_actions.push(
@@ -322,7 +322,7 @@ fn render_detail_header(
     on_toggle_submit: VaultActionHandler,
 ) -> AnyElement {
     let (cat_bg, cat_fg) = category_pill_colors(entry.category, palette);
-    let cat_label = cbx_runtime::t!(entry.category.i18n_key()).into_owned();
+    let cat_label = cbx_config::t!(entry.category.i18n_key()).into_owned();
     let entry_id = entry.id;
     let en = is_english_locale();
 
@@ -522,13 +522,13 @@ fn render_responsive_vault_action_dock(
     let on_lock = Rc::clone(on_action);
     let on_delete = Rc::clone(on_action);
 
-    let autofill_label = cbx_runtime::t!("vault.autofill_short").into_owned();
-    let edit_label = cbx_runtime::t!("preview.edit").into_owned();
-    let lock_label = cbx_runtime::t!("vault.lock_btn").into_owned();
+    let autofill_label = cbx_config::t!("vault.autofill_short").into_owned();
+    let edit_label = cbx_config::t!("preview.edit").into_owned();
+    let lock_label = cbx_config::t!("vault.lock_btn").into_owned();
     let delete_label = if confirm_delete {
-        cbx_runtime::t!("vault.confirm_delete").into_owned()
+        cbx_config::t!("vault.confirm_delete").into_owned()
     } else {
-        cbx_runtime::t!("preview.delete").into_owned()
+        cbx_config::t!("preview.delete").into_owned()
     };
 
     let primary_icon = if tier == ActionDockTier::Compact {
@@ -675,9 +675,9 @@ pub(super) fn render_editor_card(
     let en = is_english_locale();
 
     let heading = if state.editing_id.is_some() {
-        cbx_runtime::t!("vault.edit_encrypted_title").into_owned()
+        cbx_config::t!("vault.edit_encrypted_title").into_owned()
     } else {
-        cbx_runtime::t!("vault.new_encrypted_title").into_owned()
+        cbx_config::t!("vault.new_encrypted_title").into_owned()
     };
 
     let (strength_segs, strength_label) = evaluate_password_strength(password_value);
@@ -786,7 +786,7 @@ fn render_editor_category_pills(
         .children(VaultCategory::ALL.iter().copied().map(|cat| {
             let active = state.editor_category == cat;
             let cb = Rc::clone(on_set_cat);
-            let label = cbx_runtime::t!(cat.i18n_key()).into_owned();
+            let label = cbx_config::t!(cat.i18n_key()).into_owned();
             div()
                 .id(SharedString::from(format!(
                     "vault-editor-cat-{}",
@@ -875,7 +875,7 @@ fn render_editor_password_header(
                         on_gen(VaultAction::GeneratePassword, w, cx);
                     }
                 })
-                .child(cbx_runtime::t!("vault.generate_strong_short").into_owned()),
+                .child(cbx_config::t!("vault.generate_strong_short").into_owned()),
         )
         .into_any_element()
 }
@@ -950,7 +950,7 @@ fn render_editor_auto_submit_card(
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text_secondary)
                 .truncate()
-                .child(cbx_runtime::t!("vault.auto_submit_label").into_owned()),
+                .child(cbx_config::t!("vault.auto_submit_label").into_owned()),
         )
         .child(scaled_toggle_track(auto_submit, s, palette))
         .into_any_element()
@@ -970,7 +970,7 @@ fn render_editor_fields_body(
         auto_submit_card,
     } = extras;
     let en = is_english_locale();
-    let title_label = cbx_runtime::t!("vault.title_label").into_owned();
+    let title_label = cbx_config::t!("vault.title_label").into_owned();
     let user_label = if en {
         "Username / Email".to_owned()
     } else {
@@ -981,9 +981,9 @@ fn render_editor_fields_body(
     } else {
         "强密码".to_owned()
     };
-    let url_label = cbx_runtime::t!("vault.url_label").into_owned();
-    let totp_label = cbx_runtime::t!("vault.totp_secret_label").into_owned();
-    let note_label = cbx_runtime::t!("vault.note_card_label").into_owned();
+    let url_label = cbx_config::t!("vault.url_label").into_owned();
+    let totp_label = cbx_config::t!("vault.totp_secret_label").into_owned();
+    let note_label = cbx_config::t!("vault.note_card_label").into_owned();
 
     div()
         .w_full()
@@ -1121,7 +1121,7 @@ fn render_editor_footer(
                         on_cancel(VaultAction::CancelEditor, w, cx);
                     }
                 })
-                .child(cbx_runtime::t!("vault.cancel_btn").into_owned()),
+                .child(cbx_config::t!("vault.cancel_btn").into_owned()),
         )
         .child(
             div()
@@ -1148,7 +1148,7 @@ fn render_editor_footer(
                         on_save(VaultAction::SaveEditor, w, cx);
                     }
                 })
-                .child(cbx_runtime::t!("vault.save_encrypted_btn").into_owned()),
+                .child(cbx_config::t!("vault.save_encrypted_btn").into_owned()),
         )
         .into_any_element()
 }

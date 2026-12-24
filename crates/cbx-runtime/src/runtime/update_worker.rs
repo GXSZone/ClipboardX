@@ -43,7 +43,7 @@ pub fn save_or_clear_pending_update(data_dir: &Path, info: Option<&UpdateRelease
         info: release.clone(),
     };
     if let Ok(raw) = serde_json::to_vec(&payload) {
-        let _ = cbx_storage::write_bytes_atomic(&path, &raw);
+        let _ = cbx_config::write_bytes_atomic(&path, &raw);
     }
 }
 

@@ -8,14 +8,17 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use cbx_config::{
+    AppPaths, DataDirSource, MigrationNoticeKind, PlannedStorageSwitch,
+    stage_pending_storage_switch, take_last_migration_notice,
+};
 use cbx_domain::{
     ClipboardPayload, ClipboardWriteBatch, ClipboardXError, PlatformCapabilities, PlatformError,
     PortablePreferences, SelfUpdateStrategy, StorageError, UpdateReleaseInfo, VaultUnlockPolicy,
 };
 use cbx_engine::{
-    AppPaths, CbxExportStats, CbxImportStats, CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP,
-    DataDirSource, DittoImportStats, MigrationNoticeKind, PlannedStorageSwitch, VaultFailureKind,
-    merge_imported_preferences_for_os, stage_pending_storage_switch, take_last_migration_notice,
+    CbxExportStats, CbxImportStats, CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP, DittoImportStats,
+    VaultFailureKind, merge_imported_preferences_for_os,
 };
 use cbx_updater::{UpdateApplyOutcome, detect_self_update_strategy};
 use zeroize::Zeroizing;
@@ -405,18 +408,22 @@ impl AppRuntime {
         let path_str = notice.target_dir.display().to_string();
         let msg = match notice.kind {
             MigrationNoticeKind::Migrated => {
-                crate::t!("settings.storage.migration_done_toast", path = path_str).into_owned()
+                cbx_config::t!("settings.storage.migration_done_toast", path = path_str)
+                    .into_owned()
             }
             MigrationNoticeKind::AttachedExisting => {
-                crate::t!("settings.storage.migration_attached_toast", path = path_str).into_owned()
+                cbx_config::t!("settings.storage.migration_attached_toast", path = path_str)
+                    .into_owned()
             }
             MigrationNoticeKind::RestoredDefault => {
-                crate::t!("settings.storage.migration_restored_toast", path = path_str).into_owned()
+                cbx_config::t!("settings.storage.migration_restored_toast", path = path_str)
+                    .into_owned()
             }
             MigrationNoticeKind::RolledBackError => {
                 let err = notice.detail.unwrap_or_else(|| "I/O error".to_owned());
                 tracing::error!(error = %err, "storage directory migration rolled back on startup");
-                crate::t!("settings.storage.migration_rolled_back_toast", error = err).into_owned()
+                cbx_config::t!("settings.storage.migration_rolled_back_toast", error = err)
+                    .into_owned()
             }
         };
         self.push_toast(msg);
@@ -651,7 +658,7 @@ impl AppRuntime {
         let endpoint_url = cfg.local.webdav_endpoint_url.trim().to_owned();
         if endpoint_url.is_empty() {
             if emit_toast {
-                self.push_toast(crate::t!("sync.missing_endpoint_err").into_owned());
+                self.push_toast(cbx_config::t!("sync.missing_endpoint_err").into_owned());
             }
             return false;
         }
@@ -688,7 +695,7 @@ impl AppRuntime {
                 let (password, e2ee_passphrase, seeded_key) = match creds_store.load_with_cache() {
                     Ok(Some((pw, pass, cached))) if !pass.is_empty() => (pw, pass, cached),
                     _ => {
-                        let msg = crate::t!("sync.missing_e2ee_pass_err").into_owned();
+                        let msg = cbx_config::t!("sync.missing_e2ee_pass_err").into_owned();
                         let err = cbx_sync::SyncError::InvalidConfig(msg.clone());
                         let prev = last_status_slot.lock().ok().and_then(|g| g.clone());
                         let outcome = cbx_sync::persist_webdav_sync_outcome(
@@ -758,7 +765,7 @@ impl AppRuntime {
                             }
                             if emit_toast {
                                 sink.push_toast(
-                                    crate::t!(
+                                    cbx_config::t!(
                                         "sync.sync_ok",
                                         pushed = report.pushed_events,
                                         pulled = report.pulled_events
@@ -885,7 +892,8 @@ impl AppRuntime {
             Err(err) => {
                 tracing::warn!(error = %err, "failed to open external release page");
                 self.push_toast(
-                    crate::t!("settings.about.diag_action_failed_toast", error = err).to_string(),
+                    cbx_config::t!("settings.about.diag_action_failed_toast", error = err)
+                        .to_string(),
                 );
                 false
             }
@@ -996,7 +1004,7 @@ impl AppRuntime {
                         let msg = match &err {
                             crate::daemon::worker_bridge::RelaunchRequestError::AckUncertain(
                                 detail,
-                            ) => crate::t!(
+                            ) => cbx_config::t!(
                                 "settings.about.update_relaunch_unconfirmed_toast",
                                 error = detail
                             )
@@ -1006,7 +1014,7 @@ impl AppRuntime {
                             )
                             | crate::daemon::worker_bridge::RelaunchRequestError::Rejected(
                                 detail,
-                            ) => crate::t!(
+                            ) => cbx_config::t!(
                                 "settings.about.update_relaunch_failed_toast",
                                 error = detail
                             )
@@ -1029,7 +1037,7 @@ impl AppRuntime {
                     tracing::warn!(error = %err, "pre-update-handoff config flush failed");
                 }
                 if let Err(err) = self.host.request_quit_for_update() {
-                    let msg = crate::t!(
+                    let msg = cbx_config::t!(
                         "settings.about.update_relaunch_failed_toast",
                         error = err.to_string()
                     )
@@ -1140,7 +1148,7 @@ impl AppRuntime {
         snapshot: &cbx_domain::AppConfig,
     ) {
         self.config.store(Arc::new(previous.clone()));
-        crate::i18n::set_locale(previous.portable.locale.code());
+        cbx_config::i18n::set_locale(previous.portable.locale.code());
         self.sync_tray_labels();
         self.capture_gate.update_from_config(previous);
         self.platform

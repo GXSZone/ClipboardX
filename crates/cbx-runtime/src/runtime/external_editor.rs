@@ -183,7 +183,7 @@ fn run_external_editor_session(deps: ExternalEditorSessionDeps) {
             &toast_slot,
             &ui_tx,
             &ui_wakeup,
-            crate::t!(
+            cbx_config::t!(
                 "editor.external_launch_failed_toast",
                 error = err.to_string()
             )
@@ -201,7 +201,7 @@ fn run_external_editor_session(deps: ExternalEditorSessionDeps) {
                     &toast_slot,
                     &ui_tx,
                     &ui_wakeup,
-                    crate::t!("editor.external_launch_failed_toast", error = err).into_owned(),
+                    cbx_config::t!("editor.external_launch_failed_toast", error = err).into_owned(),
                 );
                 return;
             }
@@ -225,7 +225,7 @@ fn run_external_editor_session(deps: ExternalEditorSessionDeps) {
                     &toast_slot,
                     &ui_tx,
                     &ui_wakeup,
-                    crate::t!(
+                    cbx_config::t!(
                         "editor.external_launch_failed_toast",
                         error = format!("{program} ({code_desc})")
                     )
@@ -244,7 +244,7 @@ fn run_external_editor_session(deps: ExternalEditorSessionDeps) {
                 &toast_slot,
                 &ui_tx,
                 &ui_wakeup,
-                crate::t!(
+                cbx_config::t!(
                     "editor.external_launch_failed_toast",
                     error = format!("{program}: {err}")
                 )
@@ -263,7 +263,7 @@ fn run_external_editor_session(deps: ExternalEditorSessionDeps) {
             &toast_slot,
             &ui_tx,
             &ui_wakeup,
-            crate::t!("editor.external_async_opened_toast").into_owned(),
+            cbx_config::t!("editor.external_async_opened_toast").into_owned(),
         );
         return;
     }
@@ -303,7 +303,7 @@ fn commit_external_editor_scratch_file(
                     toast_slot,
                     ui_tx,
                     ui_wakeup,
-                    crate::t!(
+                    cbx_config::t!(
                         "editor.external_writeback_failed_toast",
                         error = err.to_string(),
                         path = scratch_path.display().to_string()
@@ -337,7 +337,7 @@ fn commit_external_editor_scratch_file(
             toast_slot,
             ui_tx,
             ui_wakeup,
-            crate::t!(
+            cbx_config::t!(
                 "editor.external_writeback_failed_toast",
                 error = err.to_string(),
                 path = scratch_path.display().to_string()
@@ -351,7 +351,7 @@ fn commit_external_editor_scratch_file(
         toast_slot,
         ui_tx,
         ui_wakeup,
-        crate::t!("editor.external_updated_toast").into_owned(),
+        cbx_config::t!("editor.external_updated_toast").into_owned(),
     );
     let _ = ui_tx.send(UiEvent::HistoryUpdated);
     trigger_ui_wakeup(ui_wakeup);
@@ -374,7 +374,7 @@ where
                 &toast_on_err,
                 &ui_tx_on_err,
                 &ui_wakeup_on_err,
-                crate::t!(
+                cbx_config::t!(
                     "editor.external_launch_failed_toast",
                     error = err.to_string()
                 )

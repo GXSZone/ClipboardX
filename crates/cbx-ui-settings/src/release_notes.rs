@@ -63,12 +63,12 @@ impl SettingsView {
                 ParsedReleaseNotes {
                     summary_quote: None,
                     sections: vec![ReleaseNotesSection {
-                        title: cbx_runtime::t!("settings.about.whats_new").into_owned(),
+                        title: cbx_config::t!("settings.about.whats_new").into_owned(),
                         tone: ReleaseSectionTone::FeatureBlue,
                         items: vec![ReleaseNoteItem {
                             indent_level: 0,
                             bullet: ReleaseBulletKind::Bullet,
-                            text: cbx_runtime::t!("settings.about.no_notes_fallback").into_owned(),
+                            text: cbx_config::t!("settings.about.no_notes_fallback").into_owned(),
                         }],
                     }],
                 },
@@ -200,7 +200,7 @@ impl SettingsView {
                                     .truncate()
                                     .child(format!(
                                         "v{target_ver} {}",
-                                        cbx_runtime::t!("settings.about.release_notes_title")
+                                        cbx_config::t!("settings.about.release_notes_title")
                                     )),
                             )
                             .child(
@@ -222,7 +222,7 @@ impl SettingsView {
                     .items_center()
                     .gap(px(spx(s, 6.0)))
                     .child(tone_badge(
-                        cbx_runtime::t!("settings.about.verified_sig_badge").into_owned(),
+                        cbx_config::t!("settings.about.verified_sig_badge").into_owned(),
                         palette.accent_green_soft,
                         palette.accent_green_ink,
                         SettingsTypography::BADGE_PX,
@@ -295,7 +295,7 @@ impl SettingsView {
                                 Ok(true) => cx.quit(),
                                 Ok(false) => {
                                     this.show_feedback_toast(
-                                        cbx_runtime::t!(
+                                        cbx_config::t!(
                                             "settings.about.diag_action_failed_toast",
                                             error = "staged update is not ready"
                                         )
@@ -306,7 +306,7 @@ impl SettingsView {
                                 }
                                 Err(err) => {
                                     this.show_feedback_toast(
-                                        cbx_runtime::t!(
+                                        cbx_config::t!(
                                             "settings.about.diag_action_failed_toast",
                                             error = err.to_string()
                                         )
@@ -325,7 +325,7 @@ impl SettingsView {
                 .when(!is_downloading, |row| {
                     row.child(card_action_btn(
                         "about-full-notes-later-btn",
-                        &cbx_runtime::t!("settings.about.restart_later"),
+                        &cbx_config::t!("settings.about.restart_later"),
                         28.0,
                         10.0,
                         SettingsTypography::CONTROL_LABEL_PX,
@@ -341,7 +341,7 @@ impl SettingsView {
                     ))
                     .child(card_action_btn(
                         "about-full-notes-ignore-btn",
-                        &cbx_runtime::t!("settings.about.ignore_version"),
+                        &cbx_config::t!("settings.about.ignore_version"),
                         28.0,
                         10.0,
                         SettingsTypography::CONTROL_LABEL_PX,
@@ -362,7 +362,7 @@ impl SettingsView {
         } else {
             card_action_btn(
                 "about-full-notes-back-btn",
-                &cbx_runtime::t!("settings.about.back_to_about"),
+                &cbx_config::t!("settings.about.back_to_about"),
                 28.0,
                 13.0,
                 SettingsTypography::CONTROL_LABEL_PX,

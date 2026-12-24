@@ -10,11 +10,11 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use cbx_config::{AppPaths, DataDirSource};
 use cbx_domain::{
     CapabilityState, ClipboardAccessPermission, ClipboardWatchMode, DesktopCompanionBridgeStatus,
     DisplaySession, PlatformCapabilities, ScreenRect, SecretStorePolicy,
 };
-use cbx_engine::{AppPaths, DataDirSource};
 use cbx_platform::PlatformBundle;
 use serde::Serialize;
 

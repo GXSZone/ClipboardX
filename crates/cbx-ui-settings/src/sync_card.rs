@@ -93,35 +93,35 @@ pub(super) fn build_sync_input_entities(
     // opening Settings never decrypts WebDAV or E2EE passphrases into resident UI memory eagerly.
     SyncInputEntities {
         endpoint: new_prefilled_input(
-            cbx_runtime::t!("sync.endpoint_placeholder").into_owned(),
+            cbx_config::t!("sync.endpoint_placeholder").into_owned(),
             Some(&cfg.local.webdav_endpoint_url),
             false,
             window,
             cx,
         ),
         username: new_prefilled_input(
-            cbx_runtime::t!("sync.username_placeholder").into_owned(),
+            cbx_config::t!("sync.username_placeholder").into_owned(),
             Some(&cfg.local.webdav_username),
             false,
             window,
             cx,
         ),
         remote_dir: new_prefilled_input(
-            cbx_runtime::t!("sync.remote_dir_placeholder").into_owned(),
+            cbx_config::t!("sync.remote_dir_placeholder").into_owned(),
             Some(&cfg.local.webdav_remote_dir),
             false,
             window,
             cx,
         ),
         webdav_pass: new_prefilled_input(
-            cbx_runtime::t!("sync.password_placeholder").into_owned(),
+            cbx_config::t!("sync.password_placeholder").into_owned(),
             None,
             true,
             window,
             cx,
         ),
         e2ee_pass: new_prefilled_input(
-            cbx_runtime::t!("sync.e2ee_pass_placeholder").into_owned(),
+            cbx_config::t!("sync.e2ee_pass_placeholder").into_owned(),
             None,
             true,
             window,
@@ -220,7 +220,7 @@ impl SettingsView {
         ] {
             set_input_placeholder(
                 input,
-                cbx_runtime::i18n::translate(key).into_owned(),
+                cbx_config::i18n::translate(key).into_owned(),
                 window,
                 cx,
             );
@@ -340,7 +340,7 @@ impl SettingsView {
             && !matches_saved_legacy_e2ee_passphrase(&creds_store, &vals.e2ee_passphrase)
         {
             self.sync.status = Some((
-                cbx_runtime::t!("sync.missing_e2ee_pass_err").into_owned(),
+                cbx_config::t!("sync.missing_e2ee_pass_err").into_owned(),
                 true,
             ));
             cx.notify();
@@ -366,7 +366,7 @@ impl SettingsView {
                 Ok(()) => {
                     view.runtime.invalidate_webdav_sync_caches();
                     view.finish_sync_action(
-                        cbx_runtime::t!("sync.creds_saved_ok").into_owned(),
+                        cbx_config::t!("sync.creds_saved_ok").into_owned(),
                         false,
                         true,
                         cx,
@@ -385,7 +385,7 @@ impl SettingsView {
         let vals = self.read_sync_form_values(cx);
         if vals.endpoint_url.is_empty() {
             self.sync.status = Some((
-                cbx_runtime::t!("sync.missing_endpoint_err").into_owned(),
+                cbx_config::t!("sync.missing_endpoint_err").into_owned(),
                 true,
             ));
             cx.notify();
@@ -424,20 +424,20 @@ impl SettingsView {
                 (Ok(()), Ok(true)) => {
                     view.runtime.invalidate_webdav_sync_caches();
                     view.finish_sync_action(
-                        cbx_runtime::t!("sync.test_ok_saved").into_owned(),
+                        cbx_config::t!("sync.test_ok_saved").into_owned(),
                         false,
                         true,
                         cx,
                     )
                 }
                 (Ok(()), Ok(false)) => view.finish_sync_action(
-                    cbx_runtime::t!("sync.test_ok").into_owned(),
+                    cbx_config::t!("sync.test_ok").into_owned(),
                     false,
                     true,
                     cx,
                 ),
                 (Ok(()), Err(err)) => view.finish_sync_action(
-                    cbx_runtime::t!("sync.test_ok_creds_save_failed", error = err.to_string())
+                    cbx_config::t!("sync.test_ok_creds_save_failed", error = err.to_string())
                         .into_owned(),
                     true,
                     true,
@@ -455,7 +455,7 @@ impl SettingsView {
         let vals = self.read_sync_form_values(cx);
         if vals.endpoint_url.is_empty() {
             self.sync.status = Some((
-                cbx_runtime::t!("sync.missing_endpoint_err").into_owned(),
+                cbx_config::t!("sync.missing_endpoint_err").into_owned(),
                 true,
             ));
             cx.notify();
@@ -466,7 +466,7 @@ impl SettingsView {
             && !matches_saved_legacy_e2ee_passphrase(&creds_store, &vals.e2ee_passphrase)
         {
             self.sync.status = Some((
-                cbx_runtime::t!("sync.missing_e2ee_pass_err").into_owned(),
+                cbx_config::t!("sync.missing_e2ee_pass_err").into_owned(),
                 true,
             ));
             cx.notify();
@@ -533,13 +533,13 @@ impl SettingsView {
                         match save_result {
                             Ok(_) => {
                                 let message = if credentials_saved {
-                                    cbx_runtime::t!(
+                                    cbx_config::t!(
                                         "sync.sync_ok_saved",
                                         pushed = report.pushed_events,
                                         pulled = report.pulled_events
                                     )
                                 } else {
-                                    cbx_runtime::t!(
+                                    cbx_config::t!(
                                         "sync.sync_ok",
                                         pushed = report.pushed_events,
                                         pulled = report.pulled_events
@@ -548,7 +548,7 @@ impl SettingsView {
                                 view.finish_sync_action(message.into_owned(), false, false, cx);
                             }
                             Err(err) => {
-                                let message = cbx_runtime::t!(
+                                let message = cbx_config::t!(
                                     "sync.sync_ok_creds_save_failed",
                                     pushed = report.pushed_events,
                                     pulled = report.pulled_events,
@@ -595,8 +595,8 @@ impl SettingsView {
         let rt_summon = Rc::clone(&self.runtime);
         let pull_on_summon_card = bento_switch_card(
             "sync-pull-on-summon-toggle",
-            &cbx_runtime::t!("sync.pull_on_summon_label"),
-            &cbx_runtime::t!("sync.pull_on_summon_sub"),
+            &cbx_config::t!("sync.pull_on_summon_label"),
+            &cbx_config::t!("sync.pull_on_summon_sub"),
             cfg.local.webdav_pull_on_summon,
             false,
             s,
@@ -689,7 +689,7 @@ impl SettingsView {
             .flex_col()
             .gap(px(spx(s, 8.0)))
             .child(sec_head(
-                &cbx_runtime::t!("sync.section_title"),
+                &cbx_config::t!("sync.section_title"),
                 None,
                 s,
                 palette,
@@ -715,9 +715,9 @@ impl SettingsView {
             .copied()
             .map(|preset| {
                 let label = match preset {
-                    WebDavSyncCadence::OnDemand => cbx_runtime::t!("sync.cadence_on_demand"),
-                    WebDavSyncCadence::PowerSaver => cbx_runtime::t!("sync.cadence_power_saver"),
-                    WebDavSyncCadence::Realtime => cbx_runtime::t!("sync.cadence_realtime"),
+                    WebDavSyncCadence::OnDemand => cbx_config::t!("sync.cadence_on_demand"),
+                    WebDavSyncCadence::PowerSaver => cbx_config::t!("sync.cadence_power_saver"),
+                    WebDavSyncCadence::Realtime => cbx_config::t!("sync.cadence_realtime"),
                 }
                 .into_owned();
                 let rt = Rc::clone(&rt_cadence);
@@ -731,9 +731,9 @@ impl SettingsView {
             .collect();
 
         let cadence_sub = match cfg.local.webdav_sync_cadence {
-            WebDavSyncCadence::OnDemand => cbx_runtime::t!("sync.cadence_on_demand_sub"),
-            WebDavSyncCadence::PowerSaver => cbx_runtime::t!("sync.cadence_power_saver_sub"),
-            WebDavSyncCadence::Realtime => cbx_runtime::t!("sync.cadence_realtime_sub"),
+            WebDavSyncCadence::OnDemand => cbx_config::t!("sync.cadence_on_demand_sub"),
+            WebDavSyncCadence::PowerSaver => cbx_config::t!("sync.cadence_power_saver_sub"),
+            WebDavSyncCadence::Realtime => cbx_config::t!("sync.cadence_realtime_sub"),
         }
         .into_owned();
 
@@ -748,7 +748,7 @@ impl SettingsView {
         .id("sync-cadence-card")
         .debug_selector(|| "sync-cadence-card".to_owned())
         .child(title_subtitle_stack(
-            cbx_runtime::t!("sync.cadence_label").into_owned(),
+            cbx_config::t!("sync.cadence_label").into_owned(),
             Some(cadence_sub),
             SettingsTitleStyle::Card,
             false,
@@ -781,8 +781,8 @@ impl SettingsView {
             .justify_between()
             .gap(px(spx(s, 10.0)))
             .child(title_subtitle_stack(
-                cbx_runtime::t!("sync.card_title").into_owned(),
-                Some(cbx_runtime::t!("sync.card_sub").into_owned()),
+                cbx_config::t!("sync.card_title").into_owned(),
+                Some(cbx_config::t!("sync.card_sub").into_owned()),
                 SettingsTitleStyle::Card,
                 false,
                 s,
@@ -817,7 +817,7 @@ impl SettingsView {
                             .line_height(px(spx(s, SettingsTypography::CONTROL_LABEL_LH)))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.text_secondary)
-                            .child(cbx_runtime::t!("sync.enable_label").into_owned()),
+                            .child(cbx_config::t!("sync.enable_label").into_owned()),
                     )
                     .child(scaled_toggle_track(
                         cfg.local.webdav_sync_enabled,
@@ -844,7 +844,7 @@ impl SettingsView {
             .gap(px(spx(s, 7.0)))
             .child(card_action_btn(
                 "sync-save-creds-btn",
-                &cbx_runtime::t!("sync.save_creds_btn"),
+                &cbx_config::t!("sync.save_creds_btn"),
                 27.0,
                 10.0,
                 SettingsTypography::CONTROL_LABEL_PX,
@@ -858,7 +858,7 @@ impl SettingsView {
             ))
             .child(card_action_btn(
                 "sync-test-conn-btn",
-                &cbx_runtime::t!("sync.test_btn"),
+                &cbx_config::t!("sync.test_btn"),
                 27.0,
                 10.0,
                 SettingsTypography::CONTROL_LABEL_PX,
@@ -872,7 +872,7 @@ impl SettingsView {
             ))
             .child(card_action_btn(
                 "sync-run-now-btn",
-                &cbx_runtime::t!("sync.sync_now_btn"),
+                &cbx_config::t!("sync.sync_now_btn"),
                 27.0,
                 10.0,
                 SettingsTypography::CONTROL_LABEL_PX,
@@ -901,7 +901,7 @@ impl SettingsView {
                 .unwrap_or(SyncBusyAction::SyncingBidirectional)
                 .status_locale_key();
             Some((
-                cbx_runtime::i18n::translate(key).into_owned(),
+                cbx_config::i18n::translate(key).into_owned(),
                 palette.accent_blue_soft,
                 palette.accent_blue,
             ))

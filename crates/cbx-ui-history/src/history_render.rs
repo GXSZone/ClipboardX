@@ -92,9 +92,9 @@ impl Render for HistoryPanel {
         );
 
         let count_text = if drawer.is_accounts {
-            cbx_runtime::t!("vault.count_entries", count = self.total_count).to_string()
+            cbx_config::t!("vault.count_entries", count = self.total_count).to_string()
         } else {
-            cbx_runtime::t!("search.count_items", count = self.total_count).to_string()
+            cbx_config::t!("search.count_items", count = self.total_count).to_string()
         };
 
         self.sync_preview_cache_load(layout.show_right, window, cx);

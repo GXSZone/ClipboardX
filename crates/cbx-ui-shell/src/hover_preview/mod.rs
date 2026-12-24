@@ -348,7 +348,7 @@ impl HoverPreviewPopupView {
         if let Err(err) = self.runtime.write_clipboard_with_copy_cue(&payload) {
             tracing::warn!(error = %err, "hover preview copy to clipboard failed");
             self.runtime.push_toast(
-                cbx_runtime::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
+                cbx_config::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
             );
             return;
         }

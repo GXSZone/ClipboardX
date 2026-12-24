@@ -421,21 +421,21 @@ pub fn build_daemon_tray_labels(
     ignore_next_armed: bool,
 ) -> cbx_domain::NativeTrayLabels {
     let pause_toggle = if paused {
-        crate::t!("tray.resume").into_owned()
+        cbx_config::t!("tray.resume").into_owned()
     } else {
-        crate::t!("tray.pause_manual").into_owned()
+        cbx_config::t!("tray.pause_manual").into_owned()
     };
     let ignore_next_copy = if ignore_next_armed {
-        crate::t!("tray.ignore_next_copy_armed").into_owned()
+        cbx_config::t!("tray.ignore_next_copy_armed").into_owned()
     } else {
-        crate::t!("tray.ignore_next_copy").into_owned()
+        cbx_config::t!("tray.ignore_next_copy").into_owned()
     };
     cbx_domain::NativeTrayLabels {
-        show_hide: crate::t!("tray.show_hide").into_owned(),
+        show_hide: cbx_config::t!("tray.show_hide").into_owned(),
         pause_toggle,
         ignore_next_copy,
-        settings: crate::t!("tray.settings").into_owned(),
-        quit: crate::t!("tray.quit").into_owned(),
+        settings: cbx_config::t!("tray.settings").into_owned(),
+        quit: cbx_config::t!("tray.quit").into_owned(),
     }
 }
 
@@ -471,7 +471,7 @@ pub fn run_daemon_sync_once_subprocess(
     };
     let ui_bin = super::shared::resolve_sibling_ui_binary(&cur);
     let mut cmd = std::process::Command::new(ui_bin);
-    cmd.arg(cbx_domain::SYNC_WEBDAV_ONCE_CLI_FLAG)
+    cmd.arg(cbx_config::SYNC_WEBDAV_ONCE_CLI_FLAG)
         .arg(format!("--sync-trigger={trigger_token}"))
         .arg(format!("--sync-direction={direction_token}"));
     if let Some(dir) = data_dir_arg {

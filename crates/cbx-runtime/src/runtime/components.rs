@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender};
 
+use cbx_config::DataDirSource;
 use cbx_domain::ForegroundWindowToken;
-use cbx_engine::DataDirSource;
 
 use super::{PendingToastSlot, UiEvent, UiWakeupSlot};
 
@@ -27,7 +27,7 @@ pub struct RuntimePaths {
 
 impl RuntimePaths {
     /// Builds the runtime filesystem layout from resolved application paths.
-    pub fn from_app_paths(paths: &cbx_engine::AppPaths) -> Self {
+    pub fn from_app_paths(paths: &cbx_config::AppPaths) -> Self {
         Self {
             data_dir: paths.data_dir.clone(),
             bootstrap_dir: paths.bootstrap_dir.clone(),

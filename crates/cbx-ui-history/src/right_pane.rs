@@ -154,11 +154,11 @@ impl HistoryPanel {
         if let Some(username) = username_opt.filter(|u| !u.is_empty()) {
             let payload = ClipboardPayload::Text { plain: username };
             match self.runtime.write_clipboard_with_copy_cue(&payload) {
-                Ok(()) => self.show_toast(cbx_runtime::t!("preview.copied").to_string(), cx),
+                Ok(()) => self.show_toast(cbx_config::t!("preview.copied").to_string(), cx),
                 Err(err) => {
                     tracing::warn!(error = %err, "copy vault username failed");
                     self.show_toast(
-                        cbx_runtime::t!("preview.copy_failed_toast", error = err.to_string())
+                        cbx_config::t!("preview.copy_failed_toast", error = err.to_string())
                             .into_owned(),
                         cx,
                     );
@@ -179,13 +179,13 @@ impl HistoryPanel {
                     .write_vault_secret_to_clipboard(&secret.password)
                 {
                     Ok(()) => {
-                        self.show_toast(cbx_runtime::t!("preview.copied").to_string(), cx);
+                        self.show_toast(cbx_config::t!("preview.copied").to_string(), cx);
                         true
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "copy vault password failed");
                         self.show_toast(
-                            cbx_runtime::t!("preview.copy_failed_toast", error = err.to_string())
+                            cbx_config::t!("preview.copy_failed_toast", error = err.to_string())
                                 .into_owned(),
                             cx,
                         );
@@ -197,7 +197,7 @@ impl HistoryPanel {
             Err(err) => {
                 tracing::warn!(error = %err, "load vault secret for password copy failed");
                 self.show_toast(
-                    cbx_runtime::t!("preview.copy_failed_toast", error = err.to_string())
+                    cbx_config::t!("preview.copy_failed_toast", error = err.to_string())
                         .into_owned(),
                     cx,
                 );
@@ -219,13 +219,13 @@ impl HistoryPanel {
                 };
                 match self.runtime.write_vault_secret_to_clipboard(&totp.digits) {
                     Ok(()) => {
-                        self.show_toast(cbx_runtime::t!("preview.copied").to_string(), cx);
+                        self.show_toast(cbx_config::t!("preview.copied").to_string(), cx);
                         true
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "copy vault TOTP code failed");
                         self.show_toast(
-                            cbx_runtime::t!("preview.copy_failed_toast", error = err.to_string())
+                            cbx_config::t!("preview.copy_failed_toast", error = err.to_string())
                                 .into_owned(),
                             cx,
                         );
@@ -236,7 +236,7 @@ impl HistoryPanel {
             Err(err) => {
                 tracing::warn!(error = %err, "load vault secret for TOTP copy failed");
                 self.show_toast(
-                    cbx_runtime::t!("preview.copy_failed_toast", error = err.to_string())
+                    cbx_config::t!("preview.copy_failed_toast", error = err.to_string())
                         .into_owned(),
                     cx,
                 );
@@ -272,15 +272,15 @@ impl HistoryPanel {
                 let (is_mismatch, message) = match kind {
                     cbx_engine::VaultFailureKind::PassphraseTooShort => (
                         false,
-                        cbx_runtime::t!("vault.passphrase_too_short").to_string(),
+                        cbx_config::t!("vault.passphrase_too_short").to_string(),
                     ),
                     cbx_engine::VaultFailureKind::KeyMismatch => {
-                        (true, cbx_runtime::t!("vault.key_mismatch").to_string())
+                        (true, cbx_config::t!("vault.key_mismatch").to_string())
                     }
                     cbx_engine::VaultFailureKind::WrongPassphrase
                     | cbx_engine::VaultFailureKind::Locked
                     | cbx_engine::VaultFailureKind::Other(_) => {
-                        (false, cbx_runtime::t!("vault.wrong_passphrase").to_string())
+                        (false, cbx_config::t!("vault.wrong_passphrase").to_string())
                     }
                 };
                 self.vault_ui.unlock_key_mismatch = is_mismatch;
@@ -293,7 +293,7 @@ impl HistoryPanel {
     pub(super) fn save_vault_editor(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let draft = self.vault_ui.read_draft(cx);
         if draft.title.trim().is_empty() || draft.username.trim().is_empty() {
-            let is_zh = cbx_runtime::i18n::current_locale()
+            let is_zh = cbx_config::i18n::current_locale()
                 .to_ascii_lowercase()
                 .starts_with("zh");
             self.vault_ui.editor_error = Some(if is_zh {
@@ -495,7 +495,7 @@ impl HistoryPanel {
                         tracing::warn!(error = %err, "preview snippet clipboard write failed");
                         let _ = weak_snippet.update(cx, |panel, cx| {
                             panel.show_toast(
-                                cbx_runtime::t!(
+                                cbx_config::t!(
                                     "preview.copy_failed_toast",
                                     error = err.to_string()
                                 )
@@ -691,7 +691,7 @@ impl HistoryPanel {
                         )
                     {
                         runtime_pin
-                            .push_toast(cbx_runtime::t!("toast.moved_to_favorites").into_owned());
+                            .push_toast(cbx_config::t!("toast.moved_to_favorites").into_owned());
                     }
                     runtime_pin.notify_ui(UiEvent::HistoryUpdated);
                 }
@@ -855,14 +855,14 @@ impl HistoryPanel {
                         if !snap.vault_exists {
                             self.vault_ui.unlock_key_mismatch = false;
                             self.vault_ui.unlock_error =
-                                Some(cbx_runtime::t!("vault.init_hint").to_string());
+                                Some(cbx_config::t!("vault.init_hint").to_string());
                         } else {
                             self.vault_ui.unlock_key_mismatch = !self.vault_has_passphrase;
                             self.vault_ui.unlock_error =
                                 Some(if self.vault_ui.unlock_key_mismatch {
-                                    cbx_runtime::t!("vault.key_mismatch").to_string()
+                                    cbx_config::t!("vault.key_mismatch").to_string()
                                 } else {
-                                    cbx_runtime::t!("vault.unlock_hint").to_string()
+                                    cbx_config::t!("vault.unlock_hint").to_string()
                                 });
                         }
                         cx.notify();
@@ -870,7 +870,7 @@ impl HistoryPanel {
                     Err(_) => {
                         self.vault_ui.unlock_key_mismatch = true;
                         self.vault_ui.unlock_error =
-                            Some(cbx_runtime::t!("vault.key_mismatch").to_string());
+                            Some(cbx_config::t!("vault.key_mismatch").to_string());
                         cx.notify();
                     }
                 }
@@ -921,7 +921,7 @@ impl HistoryPanel {
                 if let Err(err) = self.runtime.engine.toggle_vault_auto_submit(id) {
                     tracing::warn!(error = %err, "toggle vault auto-submit failed");
                     self.show_toast(
-                        cbx_runtime::t!(
+                        cbx_config::t!(
                             "settings.about.diag_action_failed_toast",
                             error = err.to_string()
                         )

@@ -384,13 +384,13 @@ pub fn render_preview_card(
     let Some(item) = props.item else {
         let (title_text, hint_text) = if props.has_items {
             (
-                cbx_runtime::t!("preview.idle_title").to_string(),
-                cbx_runtime::t!("preview.idle_hint").to_string(),
+                cbx_config::t!("preview.idle_title").to_string(),
+                cbx_config::t!("preview.idle_hint").to_string(),
             )
         } else {
             (
-                cbx_runtime::t!("search.empty_title").to_string(),
-                cbx_runtime::t!("search.empty_hint").to_string(),
+                cbx_config::t!("search.empty_title").to_string(),
+                cbx_config::t!("search.empty_hint").to_string(),
             )
         };
         let empty_center = div()

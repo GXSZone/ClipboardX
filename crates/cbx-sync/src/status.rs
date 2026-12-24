@@ -242,7 +242,7 @@ pub fn save_webdav_sync_status(
     let target = webdav_sync_status_path(data_dir);
     let bytes = serde_json::to_vec_pretty(record)
         .map_err(|err| std::io::Error::other(format!("serialize sync status: {err}")))?;
-    cbx_storage::write_bytes_atomic(&target, &bytes)
+    cbx_config::write_bytes_atomic(&target, &bytes)
         .map_err(|err| std::io::Error::other(err.to_string()))
 }
 

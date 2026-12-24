@@ -411,13 +411,13 @@ pub(super) fn update_primary_action_label(
     is_ready: bool,
 ) -> String {
     if matches!(strategy, SelfUpdateStrategy::ExternalManual) {
-        cbx_runtime::t!("settings.about.open_download_page").into_owned()
+        cbx_config::t!("settings.about.open_download_page").into_owned()
     } else if is_downloading {
-        cbx_runtime::t!("settings.about.connecting_btn").into_owned()
+        cbx_config::t!("settings.about.connecting_btn").into_owned()
     } else if is_ready {
-        cbx_runtime::t!("settings.about.restart_install").into_owned()
+        cbx_config::t!("settings.about.restart_install").into_owned()
     } else {
-        cbx_runtime::t!("settings.about.download_btn").into_owned()
+        cbx_config::t!("settings.about.download_btn").into_owned()
     }
 }
 
@@ -432,10 +432,10 @@ pub(super) fn update_status_pill_label(
     if matches!(strategy, SelfUpdateStrategy::ExternalManual) {
         format!(
             "● {}",
-            cbx_runtime::t!("settings.about.manual_update_badge", version = version)
+            cbx_config::t!("settings.about.manual_update_badge", version = version)
         )
     } else if is_downloading {
-        format!("● {}", cbx_runtime::t!("settings.about.downloading"))
+        format!("● {}", cbx_config::t!("settings.about.downloading"))
     } else if is_ready {
         match locale {
             Locale::ZhCn => format!("● v{version} 已验签就绪"),
@@ -444,7 +444,7 @@ pub(super) fn update_status_pill_label(
     } else {
         format!(
             "● {}",
-            cbx_runtime::t!("settings.about.banner_available", version = version)
+            cbx_config::t!("settings.about.banner_available", version = version)
         )
     }
 }
@@ -653,12 +653,12 @@ mod tests {
             SelfUpdateStrategy::LinuxDualBinaryTarSwap,
             SelfUpdateStrategy::ExternalManual,
         ];
-        let manual_primary = cbx_runtime::t!("settings.about.open_download_page").into_owned();
-        let restart_primary = cbx_runtime::t!("settings.about.restart_install").into_owned();
-        let download_primary = cbx_runtime::t!("settings.about.download_btn").into_owned();
-        let connecting_primary = cbx_runtime::t!("settings.about.connecting_btn").into_owned();
-        let manual_banner = format!("{} →", cbx_runtime::t!("settings.about.banner_manual_btn"));
-        let restart_banner = format!("{} →", cbx_runtime::t!("settings.about.banner_restart_btn"));
+        let manual_primary = cbx_config::t!("settings.about.open_download_page").into_owned();
+        let restart_primary = cbx_config::t!("settings.about.restart_install").into_owned();
+        let download_primary = cbx_config::t!("settings.about.download_btn").into_owned();
+        let connecting_primary = cbx_config::t!("settings.about.connecting_btn").into_owned();
+        let manual_banner = format!("{} →", cbx_config::t!("settings.about.banner_manual_btn"));
+        let restart_banner = format!("{} →", cbx_config::t!("settings.about.banner_restart_btn"));
 
         for strategy in all_strategies {
             for is_downloading in [false, true] {

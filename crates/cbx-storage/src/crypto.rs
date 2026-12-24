@@ -15,7 +15,7 @@ use rand::RngExt;
 use sha2::{Digest, Sha256};
 
 use crate::compress::{compress_lz77, decompress_lz77, is_likely_precompressed};
-use crate::fs_atomic::write_bytes_atomic_if_absent;
+use cbx_config::fs_atomic::write_bytes_atomic_if_absent;
 
 const PLAIN_COMPRESSED_MAGIC: &[u8; 4] = b"CXPZ";
 const THUMB_MAX_EDGE: u32 = 256;

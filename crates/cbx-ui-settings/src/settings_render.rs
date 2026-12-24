@@ -24,8 +24,8 @@ impl Render for SettingsView {
         } else if self.active_tab == SettingsTab::AboutUpdates && self.credits_expanded {
             self.render_full_island_credits(&cfg, &palette, cx)
         } else {
-            let title = cbx_runtime::t!(self.active_tab.i18n_key()).into_owned();
-            let subtitle = cbx_runtime::t!(self.active_tab.subtitle_i18n_key()).into_owned();
+            let title = cbx_config::t!(self.active_tab.i18n_key()).into_owned();
+            let subtitle = cbx_config::t!(self.active_tab.subtitle_i18n_key()).into_owned();
             let content = match self.active_tab {
                 SettingsTab::GeneralPaste => self.render_general(&cfg, &palette, cx),
                 SettingsTab::WindowSticker => self.render_window_sticker(&cfg, &palette, cx),
