@@ -188,6 +188,7 @@ impl HistoryPanel {
                 self.refresh_items(cx);
                 let hide_fav = self
                     .runtime
+                    .config()
                     .snapshot_config()
                     .portable
                     .hide_favorites_in_all;

@@ -744,6 +744,7 @@ impl PinStickerView {
         if ev.click_count >= 2 {
             if self
                 .runtime
+                .config()
                 .snapshot_config()
                 .portable
                 .pin_double_click_close

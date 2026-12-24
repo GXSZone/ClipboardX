@@ -151,7 +151,7 @@ fn counterexample_headless_dual_pane_right_click_keeps_context_menu_disabled(
         None
     );
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -252,7 +252,7 @@ fn counterexample_headless_slim_mode_right_click_keeps_external_popup_routing_wi
         "Escape while external context menu is open must not hide the main panel"
     );
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -462,7 +462,7 @@ fn counterexample_headless_dual_pane_jump_to_timeline_from_search_loads_deep_his
         "returning to unfiltered All timeline must hide `top-jump-timeline-chip`"
     );
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -586,7 +586,7 @@ fn counterexample_headless_slim_mode_context_menu_jump_to_timeline_and_filter_vi
         );
     }
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -758,7 +758,7 @@ fn counterexample_headless_source_window_title_renders_only_in_right_preview_and
         "slim HoverPreviewPopupView must suppress `hover-source-window-title` for masked sensitive clips"
     );
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -875,7 +875,7 @@ fn counterexample_headless_timeline_jump_protects_selection_highlight_against_im
         "hover must update active_index immediately once pointer moves beyond the 6pt deadzone"
     );
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -1008,7 +1008,7 @@ fn counterexample_headless_reclicking_active_filter_tab_scrolls_history_and_vaul
         "re-clicking active Accounts tab must scroll vault list back to top"
     );
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -1244,7 +1244,7 @@ fn counterexample_headless_group_popover_supports_inline_create_rename_conflict_
         );
     });
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -1365,7 +1365,7 @@ fn counterexample_headless_narrow_dual_pane_dock_and_clean_popover_stay_within_b
         );
     }
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -1442,6 +1442,6 @@ fn counterexample_headless_border_resize_blocks_capsule_collapse_and_heals_overs
         );
     });
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }

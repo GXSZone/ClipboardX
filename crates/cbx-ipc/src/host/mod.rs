@@ -6,22 +6,26 @@
 pub mod capture;
 pub mod config;
 pub mod data;
+pub mod events;
 pub mod history;
 pub mod hotkey;
 pub mod modal;
 pub mod ocr;
 pub mod paste;
+pub mod shell;
 pub mod sync;
 pub mod update;
 pub mod vault;
 pub use capture::CapturePort;
 pub use config::ConfigPort;
 pub use data::{DataPort, StorageBreakdown};
+pub use events::UiEvent;
 pub use history::HistoryService;
 pub use hotkey::{HotkeyPort, HotkeySlot};
 pub use modal::ModalDialogGuard;
 pub use ocr::{OcrDownloadStatus, OcrPluginInstaller, OcrPort};
 pub use paste::PastePort;
+pub use shell::ShellPort;
 pub use sync::{
     LanDropSession, LoadedSyncCredentials, SyncPort, SyncRunFailure, SyncService,
     WebDavSyncRequest, WebDavSyncUiSnapshot,

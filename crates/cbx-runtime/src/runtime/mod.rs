@@ -23,6 +23,7 @@ mod worker_supervisor;
 use cbx_ipc::host::HotkeySlot;
 use cbx_ipc::host::ModalDialogGuard;
 use cbx_ipc::host::OcrDownloadStatus;
+use cbx_ipc::host::UiEvent;
 use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
@@ -36,8 +37,7 @@ use cbx_config::{AppPaths, ConfigStore};
 use cbx_domain::RenderSnapshot;
 use cbx_domain::{
     AppConfig, ClipItemId, ClipboardXError, ForegroundWindowToken, HotkeyEventKind,
-    PlatformCapabilities, QuickPasteHotkeyPrefix, SettingsTab, SingleInstanceWakeup,
-    UpdateReleaseInfo,
+    PlatformCapabilities, QuickPasteHotkeyPrefix, SingleInstanceWakeup, UpdateReleaseInfo,
 };
 use cbx_engine::{
     CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP, EngineCommand, EngineWakeup, SnapshotReadHandle,
@@ -85,32 +85,6 @@ pub fn trigger_ui_wakeup(slot: &UiWakeupSlot) {
     if let Some(cb) = cb {
         cb();
     }
-}
-
-/// Events sent from background listeners, engine snapshots, or settings to the GPUI UI loop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UiEvent {
-    HistoryUpdated,
-    ConfigUpdated,
-    UpdateStateChanged,
-    ToastUpdated,
-    ActivateExistingInstance,
-    TogglePanelFromCli,
-    QuickPasteSlotFromCli(u8),
-    ShutdownAndRelaunch,
-    WorkerShowPanel,
-    WorkerTogglePanel,
-    WorkerTogglePanelReleased,
-    WorkerToggleCompact,
-    WorkerAdvancePasteQueue,
-    WorkerQueueClipCaptured(ClipItemId),
-    WorkerHotkeyIssueUpdated,
-    WorkerOpenSettings(Option<SettingsTab>),
-    WorkerHistoryReload,
-    WorkerPausedChanged(bool),
-    WorkerIgnoreNextCopyChanged(bool),
-    WorkerVaultLocked,
-    WorkerShutdown,
 }
 
 /// Runtime state machine for zero-telemetry background and manual software updates.

@@ -15,7 +15,7 @@ use gpui_kit::{AnyElement, App, Context, FontWeight, Hsla, MouseButton, Window, 
 
 use cbx_config::t;
 use cbx_ipc::host::StorageBreakdown;
-use cbx_runtime::runtime::UiEvent;
+use cbx_ipc::host::UiEvent;
 use cbx_ui_core::platform_bridge::ui_weight_bold;
 
 use super::SettingsView;
@@ -45,7 +45,7 @@ impl SettingsView {
 
     pub(super) fn open_cbx_export_picker(&mut self, cx: &mut Context<'_, Self>) {
         let backup_dir = self.runtime.data().backup_dir();
-        let modal_guard = self.runtime.enter_modal_dialog();
+        let modal_guard = self.runtime.shell().enter_modal_dialog();
         let rx = cx.prompt_for_new_path(&backup_dir, Some("clipboardx-backup.cbx"));
         cx.spawn(async move |this, cx| {
             let _modal_guard = modal_guard;
@@ -181,7 +181,7 @@ impl SettingsView {
                 // Always refresh metrics and history UI even on mid-stream errors because earlier
                 // groups or records may already have been committed into SQLite.
                 view.refresh_tab_metrics(SettingsTab::StorageBackup);
-                view.runtime.notify_ui(UiEvent::HistoryUpdated);
+                view.runtime.shell().notify_ui(UiEvent::HistoryUpdated);
                 match result {
                     Ok(stats) => {
                         let msg = if stats.skipped_unsupported > 0 {
@@ -518,7 +518,7 @@ impl SettingsView {
                                 view.storage.cached_total_count,
                                 view.storage.cached_usage.total_bytes(),
                             );
-                            rt_bg.notify_ui(UiEvent::HistoryUpdated);
+                            rt_bg.shell().notify_ui(UiEvent::HistoryUpdated);
                             view.set_storage_feedback(msg, false, true, cx);
                         }
                         Err(err) => {
@@ -619,7 +619,7 @@ impl SettingsView {
             cx.listener(move |_, _, _, cx| {
                 let rt_bg = Rc::clone(&rt_clear);
                 let engine = rt_bg.history();
-                let modal_guard = rt_bg.enter_modal_dialog();
+                let modal_guard = rt_bg.shell().enter_modal_dialog();
                 cx.spawn(async move |this, cx| {
                     let _modal_guard = modal_guard;
                     let result = cx
@@ -632,7 +632,7 @@ impl SettingsView {
                             let msg = t!("settings.storage.clear_unpinned_msg", count = removed)
                                 .into_owned();
                             view.refresh_tab_metrics(SettingsTab::StorageBackup);
-                            rt_bg.notify_ui(UiEvent::HistoryUpdated);
+                            rt_bg.shell().notify_ui(UiEvent::HistoryUpdated);
                             view.set_storage_feedback(msg, false, true, cx);
                         }
                         Err(err) => {
@@ -756,7 +756,7 @@ impl SettingsView {
                             },
                             move |view, result, cx| {
                                 view.refresh_tab_metrics(SettingsTab::StorageBackup);
-                                rt_done.notify_ui(UiEvent::HistoryUpdated);
+                                rt_done.shell().notify_ui(UiEvent::HistoryUpdated);
                                 let (msg, is_error) = format_eviction_restore_feedback(result);
                                 view.set_storage_feedback(msg, is_error, false, cx);
                             },
@@ -800,7 +800,7 @@ impl SettingsView {
                             },
                             move |view, result, cx| {
                                 view.refresh_tab_metrics(SettingsTab::StorageBackup);
-                                rt_done.notify_ui(UiEvent::HistoryUpdated);
+                                rt_done.shell().notify_ui(UiEvent::HistoryUpdated);
                                 match result {
                                     Ok(purged) => {
                                         let msg = t!(

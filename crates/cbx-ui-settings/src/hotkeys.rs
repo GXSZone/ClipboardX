@@ -72,6 +72,7 @@ impl SettingsView {
                                     Some("Win+V")
                                 } else if this
                                     .runtime
+                                    .config()
                                     .snapshot_config()
                                     .portable
                                     .toggle_hotkey

@@ -280,7 +280,7 @@ impl ShellController {
             req.open_settings_immediately || presentation.currently_on_settings;
         let keep_topmost = resolve_visible_panel_topmost(
             target_on_settings,
-            self.runtime.has_active_modal_dialog(),
+            self.runtime.shell().has_active_modal_dialog(),
             presentation.is_favorite,
         );
         self.last_applied_topmost = Some(keep_topmost);
@@ -645,7 +645,7 @@ impl ShellController {
         let target_on_settings = latest_settings.is_some() || env.open_settings_immediately;
         let keep_topmost = resolve_visible_panel_topmost(
             target_on_settings,
-            self.runtime.has_active_modal_dialog(),
+            self.runtime.shell().has_active_modal_dialog(),
             false,
         );
         self.last_applied_topmost = Some(keep_topmost);

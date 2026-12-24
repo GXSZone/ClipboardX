@@ -18,8 +18,8 @@ use crate::preview::{
     PreviewRenderProps, SaveImageAction, SnippetCopyAction, StringAction, ToggleTopPinAction,
     WindowAction, render_preview_card,
 };
+use cbx_ipc::host::UiEvent;
 use cbx_runtime::image_registry::CachedGpuImage;
-use cbx_runtime::runtime::UiEvent;
 use cbx_ui_core::platform_bridge::supports_trusted_vault_keyring;
 use cbx_ui_vault::{VaultAction, VaultActionHandler, VaultPaneProps, render_vault_right_pane};
 
@@ -176,6 +176,7 @@ impl HistoryPanel {
             Ok(secret) if !secret.password.is_empty() => {
                 match self
                     .runtime
+                    .paste()
                     .write_vault_secret_to_clipboard(&secret.password)
                 {
                     Ok(()) => {
@@ -257,6 +258,7 @@ impl HistoryPanel {
         let pass = Zeroizing::new(self.vault_ui.passphrase_input.read(cx).value().to_string());
         match self
             .runtime
+            .vault()
             .unlock_or_init_vault_with_passphrase(pass.as_bytes())
         {
             Ok(()) => {
@@ -704,9 +706,10 @@ impl HistoryPanel {
                         )
                     {
                         runtime_pin
+                            .shell()
                             .push_toast(cbx_config::t!("toast.moved_to_favorites").into_owned());
                     }
-                    runtime_pin.notify_ui(UiEvent::HistoryUpdated);
+                    runtime_pin.shell().notify_ui(UiEvent::HistoryUpdated);
                 }
             }),
             on_toggle_top_pin: Rc::new({
@@ -791,7 +794,7 @@ impl HistoryPanel {
                     if was_blind_drag_consumed() {
                         return;
                     }
-                    runtime_ext.open_in_external_editor(id);
+                    runtime_ext.shell().open_in_external_editor(id);
                 }
             }),
             on_toggle_text_clean: Rc::new({

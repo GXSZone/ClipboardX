@@ -85,7 +85,7 @@ pub fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
     let smoke_event = smoke_test_event();
     if let Err(err) = runtime.history().ingest_event(smoke_event) {
         completed.store(true, Ordering::Release);
-        runtime.shutdown_gracefully();
+        runtime.shell().shutdown_gracefully();
         runtime.history().shutdown();
         let _ = writeln!(std::io::stderr(), "CLIPBOARDX_SMOKE_STORAGE_ERR: {err}");
         return ExitCode::FAILURE;
@@ -98,14 +98,14 @@ pub fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
     build_gpui_application().run(move |cx| {
         init_gpui_kit_with_fonts(cx);
 
-        if runtime.capabilities().uses_native_tray_menu {
+        if runtime.shell().capabilities().uses_native_tray_menu {
             if !runtime.ensure_tray_created() {
                 let _ = writeln!(
                     std::io::stderr(),
                     "CLIPBOARDX_SMOKE_TRAY_ERR: tray creation failed"
                 );
                 completed_in_app.store(true, Ordering::Release);
-                runtime.shutdown_gracefully();
+                runtime.shell().shutdown_gracefully();
                 runtime.history().shutdown();
                 cx.spawn(async move |cx| cx.update(|cx| cx.quit())).detach();
                 return;
@@ -139,7 +139,7 @@ pub fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
                         .window_frame
                         .unbind_window_role(WindowRole::Main, Some(expected));
                 }
-                rt.shutdown_gracefully();
+                rt.shell().shutdown_gracefully();
                 rt.history().shutdown();
                 ok_flag.store(true, Ordering::Release);
                 completed.store(true, Ordering::Release);
@@ -250,7 +250,7 @@ fn spawn_smoke_window_lifecycle(
         let Ok(first_handle) = first_task.await else {
             completed_fail.store(true, Ordering::Release);
             cx.update(|cx| {
-                rt_for_cycle.shutdown_gracefully();
+                rt_for_cycle.shell().shutdown_gracefully();
                 rt_for_cycle.history().shutdown();
                 cx.quit();
             });

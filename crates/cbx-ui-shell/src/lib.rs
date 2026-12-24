@@ -78,8 +78,9 @@ use crate::effect_executor::{
 use crate::hover_preview::HoverPreviewPopupView;
 use crate::pin_sticker::PinStickerView;
 use crate::tray_menu::TrayMenuCommand;
+use cbx_ipc::host::UiEvent;
 use cbx_runtime::image_registry::release_gpu_image;
-use cbx_runtime::runtime::{AppRuntime, UiEvent};
+use cbx_runtime::runtime::AppRuntime;
 use cbx_ui_history::{HoverPreviewRequest, HoverPreviewTarget, PanelRequest};
 
 pub(crate) use effect_executor::{
@@ -415,7 +416,7 @@ impl ShellController {
                         });
                         let topmost = resolve_visible_panel_topmost(
                             on_settings,
-                            self.runtime.has_active_modal_dialog(),
+                            self.runtime.shell().has_active_modal_dialog(),
                             pinned,
                         );
                         self.last_applied_topmost = Some(topmost);
@@ -603,7 +604,7 @@ impl ShellController {
                 }
                 HotkeyEventKind::TogglePausePressed => {
                     let _ = self.runtime.capture().toggle_pause();
-                    self.runtime.notify_ui(UiEvent::HistoryUpdated);
+                    self.runtime.shell().notify_ui(UiEvent::HistoryUpdated);
                 }
                 HotkeyEventKind::AdvancePasteQueuePressed => {
                     self.trigger_advance_paste_queue(cx);
@@ -698,7 +699,7 @@ impl ShellController {
                 if !self.main_window_hidden {
                     let topmost = resolve_visible_panel_topmost(
                         on_settings,
-                        self.runtime.has_active_modal_dialog(),
+                        self.runtime.shell().has_active_modal_dialog(),
                         is_favorite,
                     );
                     self.last_applied_topmost = Some(topmost);

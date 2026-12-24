@@ -235,7 +235,7 @@ fn headless_refresh_rows_preserves_image_zoom_pan_and_reloads_metadata_updates(
     if let Some(prev) = prior_clip {
         let _ = runtime.platform.write_clipboard(&prev);
     }
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -497,7 +497,7 @@ fn headless_url_preview_wraps_long_unbroken_links_without_overflow_or_clipping_a
     if let Some(prev) = prior_clip {
         let _ = runtime.platform.write_clipboard(&prev);
     }
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -777,7 +777,7 @@ fn counterexample_panel_summon_resets_scroll_selection_and_fetch_limit_to_top(
     if let Some(prev) = prior_clip {
         let _ = runtime.platform.write_clipboard(&prev);
     }
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -931,7 +931,7 @@ fn counterexample_slim_and_dual_fit_use_thumb_cache_and_load_full_only_on_inspec
     if let Some(prev) = prior_clip {
         let _ = runtime.platform.write_clipboard(&prev);
     }
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -1133,7 +1133,7 @@ fn counterexample_issue65_hover_preview_persists_independent_image_and_text_zoom
         1
     );
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -1267,7 +1267,7 @@ fn counterexample_transient_full_blob_failure_does_not_poison_full_image_cache(
     if let Some(prev) = prior_clip {
         let _ = runtime.platform.write_clipboard(&prev);
     }
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -1370,7 +1370,7 @@ fn counterexample_batch_tag_failure_preserves_tag_input_until_commit_succeeds(
         .unwrap_or_default();
     assert_eq!(persisted, vec!["alpha".to_owned(), "beta".to_owned()]);
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -1500,6 +1500,6 @@ fn single_local_image_file_clip_previews_on_image_canvas_and_reloads_after_relea
         "missing local image file must fall back to the plain file list"
     );
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }

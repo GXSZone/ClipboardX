@@ -816,7 +816,7 @@ impl AppWorkspaceView {
         }
         let keep_topmost = cbx_shell_fsm::resolve_visible_panel_topmost(
             opening_settings,
-            self.runtime.has_active_modal_dialog(),
+            self.runtime.shell().has_active_modal_dialog(),
             self.window_pinned,
         );
         let primary_logical = cx.primary_display().map(|d| {

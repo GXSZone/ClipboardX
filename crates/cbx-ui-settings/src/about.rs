@@ -413,7 +413,7 @@ impl SettingsView {
                             .platform
                             .system
                             .install_desktop_companion_bridge();
-                        this.cached_capabilities = this.runtime.capabilities();
+                        this.cached_capabilities = this.runtime.shell().capabilities();
                         match res {
                             Ok(report) => {
                                 let toast = if report.status_after.is_active() {
@@ -462,7 +462,7 @@ impl SettingsView {
                 false,
                 s,
                 cx.listener(|this, _, _, cx| {
-                    this.cached_capabilities = this.runtime.capabilities();
+                    this.cached_capabilities = this.runtime.shell().capabilities();
                     this.show_feedback_toast(
                         cbx_config::t!("settings.about.companion_bridge_toast_rechecked")
                             .into_owned(),

@@ -544,7 +544,7 @@ fn headless_lan_drop_modal_lifecycle_http_ingest_and_immediate_port_release(
 
     verify_lan_drop_ttl_and_panel_hide(cx, &mut vcx, &history, &workspace);
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -1031,9 +1031,9 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
     );
     verify_e2ee_device_b_pull_and_settings_summary(cx, &runtime_b, &dav, &credentials);
 
-    runtime_a.shutdown_gracefully();
+    runtime_a.shell().shutdown_gracefully();
     runtime_a.history().shutdown();
-    runtime_b.shutdown_gracefully();
+    runtime_b.shell().shutdown_gracefully();
     runtime_b.history().shutdown();
 }
 
@@ -1159,6 +1159,6 @@ fn headless_main_panel_webdav_sync_entry_respects_visibility_dual_and_slim_modes
         "slim toolbox popover must render WebDAV Sync Now row when enabled"
     );
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }

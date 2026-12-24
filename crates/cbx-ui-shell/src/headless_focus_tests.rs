@@ -202,7 +202,7 @@ fn counterexample_headless_search_opt_in_focus_capsule_hover_collapse_and_slim_c
     if let Some(prev) = prior_clip {
         let _ = runtime.platform.write_clipboard(&prev);
     }
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -294,7 +294,7 @@ fn counterexample_headless_fullscreen_screenshot_capsule_restore_and_in_flight_e
     if let Some(prev) = prior_clip {
         let _ = runtime.platform.write_clipboard(&prev);
     }
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -329,7 +329,7 @@ fn history_panel_new_does_not_resync_already_synced_component_theme(cx: &mut Tes
         "HistoryPanel::new must rely on AppWorkspaceView's prior sync_component_theme instead of re-invoking ComponentTheme::change"
     );
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -342,7 +342,7 @@ fn counterexample_headless_ctrl_t_pins_to_screen_ctrl_p_pins_top_and_ctrl_s_favo
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
     };
-    let is_cmd = runtime.capabilities().primary_modifier_is_command;
+    let is_cmd = runtime.shell().capabilities().primary_modifier_is_command;
     let (chord_c, chord_t, chord_p, chord_s, badge_c, badge_t, badge_p, badge_s) = if is_cmd {
         ("cmd-c", "cmd-t", "cmd-p", "cmd-s", "⌘C", "⌘T", "⌘P", "⌘S")
     } else {
@@ -473,7 +473,7 @@ fn counterexample_headless_ctrl_t_pins_to_screen_ctrl_p_pins_top_and_ctrl_s_favo
         "favoriting an item hidden from All must display a clarifying Toast"
     );
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -576,7 +576,7 @@ fn counterexample_headless_passive_overlay_active_input_promotion_and_type_to_se
         "quick"
     );
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -650,7 +650,7 @@ fn counterexample_headless_dual_to_slim_then_immediate_capsule_collapse_preserve
         "persisted config must record compact mode immediately at frame 0"
     );
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -793,7 +793,7 @@ fn counterexample_headless_brand_pin_slot_hovers_pins_unpins_and_resets_on_escap
     assert!(!runtime.config().snapshot_config().portable.sound_on_copy);
     assert!(!runtime.config().snapshot_config().portable.sound_on_paste);
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -923,7 +923,7 @@ fn counterexample_headless_passive_overlay_batch_mode_never_flashes_away_and_cle
     assert_eq!(vcx.read(|cx| history.read(cx).test_visible_clip_count()), 2);
     assert!(runtime.history().render_snapshot().revision > rev_before);
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -1087,7 +1087,7 @@ fn counterexample_headless_tab_shortcuts_cycle_filter_tabs_preserve_search_and_y
     });
     redraw_headless(&mut vcx);
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -1143,7 +1143,7 @@ fn counterexample_headless_cmd_ctrl_enter_copies_without_auto_paste_and_dismisse
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
     };
-    let is_cmd = runtime.capabilities().primary_modifier_is_command;
+    let is_cmd = runtime.shell().capabilities().primary_modifier_is_command;
     let (chord_copy_only, chord_copy_dismiss, chord_edit) = if is_cmd {
         ("cmd-c", "cmd-enter", "cmd-e")
     } else {
@@ -1292,7 +1292,7 @@ fn counterexample_headless_cmd_ctrl_enter_copies_without_auto_paste_and_dismisse
         "Ctrl/Cmd+Enter inside content editor must save the edit rather than dismissing the panel"
     );
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -1385,7 +1385,7 @@ fn counterexample_headless_topbar_icon_buttons_show_hover_tooltips_inside_viewpo
         "clicking topbar-brand-pin-btn must toggle window pin cleanly with tooltip attached"
     );
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -1488,6 +1488,6 @@ fn counterexample_headless_direct_type_to_search_and_vault_copy_shortcut(cx: &mu
         Some("vault_password".to_owned())
     );
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }

@@ -239,7 +239,7 @@ fn tray_menu_headless_layout_click_actions_shadow_outside_and_escape(cx: &mut Te
         let _ = cx.update(|cx| handle.update(cx, |_, window, _| window.remove_window()));
     }
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -383,7 +383,7 @@ fn workspace_headless_renders_history_filters_search_and_settings(cx: &mut TestA
     vcx.run_until_parked();
     assert!(!vcx.read(|cx| workspace.read(cx).is_on_settings()));
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -480,7 +480,7 @@ fn workspace_headless_vault_lock_screen_enforces_lock_and_unlocks(cx: &mut TestA
     assert_eq!(vcx.read(|cx| history.read(cx).test_visible_row_count()), 0);
     assert!(!vcx.read(|cx| history.read(cx).test_selected_vault_is_some()));
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -541,7 +541,7 @@ fn workspace_headless_delete_and_undo_restores_history_item(cx: &mut TestAppCont
     vcx.run_until_parked();
     assert_eq!(vcx.read(|cx| history.read(cx).test_visible_row_count()), 2);
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -778,7 +778,7 @@ fn workspace_headless_general_settings_and_lossless_derived_edit_restore_cycle(
 
     verify_general_settings_controls(&mut vcx, &workspace, &runtime);
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -1199,7 +1199,7 @@ fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut
     verify_app_paste_rules_ui(&mut vcx, &workspace, &runtime);
     verify_hotkey_and_mouse_trigger_settings(&mut vcx, &workspace, &runtime);
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -1420,7 +1420,7 @@ fn workspace_headless_word_explode_color_picker_tags_and_eviction_pool(cx: &mut 
     if let Some(prev) = prior_clip {
         let _ = runtime.platform.write_clipboard(&prev);
     }
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -1469,7 +1469,7 @@ fn headless_hotkeys_settings_quick_paste_prefix_selector_and_conflict_banner(
     });
     vcx.run_until_parked();
 
-    if runtime.capabilities().supports_quick_paste_hotkeys {
+    if runtime.shell().capabilities().supports_quick_paste_hotkeys {
         assert!(vcx.debug_bounds("quick-paste-hotkeys-section").is_some());
         assert!(vcx.debug_bounds("quick-paste-conflict-banner").is_none());
 
@@ -1490,6 +1490,6 @@ fn headless_hotkeys_settings_quick_paste_prefix_selector_and_conflict_banner(
         assert!(vcx.debug_bounds("quick-paste-wayland-banner").is_some());
     }
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }

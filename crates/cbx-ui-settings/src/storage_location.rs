@@ -129,7 +129,7 @@ pub(super) fn format_switch_confirmation_dialog(
 
 impl SettingsView {
     pub(super) fn open_storage_dir_picker(&mut self, cx: &mut Context<'_, Self>) {
-        let modal_guard = self.runtime.enter_modal_dialog();
+        let modal_guard = self.runtime.shell().enter_modal_dialog();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -163,7 +163,7 @@ impl SettingsView {
     }
 
     pub(super) fn trigger_restore_default_storage_dir(&mut self, cx: &mut Context<'_, Self>) {
-        let modal_guard = self.runtime.enter_modal_dialog();
+        let modal_guard = self.runtime.shell().enter_modal_dialog();
         let paths_snapshot = self.runtime.data().app_paths_snapshot();
         let target_default = paths_snapshot.bootstrap_dir.clone();
         let system = Arc::clone(&self.runtime.platform.system);
@@ -592,7 +592,7 @@ mod tests {
             assert!(vcx.debug_bounds("settings-open-data-dir").is_some());
             assert!(vcx.debug_bounds("settings-copy-data-dir").is_some());
 
-            runtime.shutdown_gracefully();
+            runtime.shell().shutdown_gracefully();
             runtime.history().shutdown();
         }
     }

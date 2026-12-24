@@ -300,7 +300,7 @@ impl SettingsView {
                 this.submit_app_paste_rule(win, cx);
             });
 
-        let cached_capabilities = runtime.capabilities();
+        let cached_capabilities = runtime.shell().capabilities();
         let cached_update_strategy = runtime.updates().self_update_strategy();
         let running_apps = runtime.platform.window_focus.list_running_desktop_apps();
 
@@ -477,7 +477,7 @@ impl SettingsView {
     }
 
     pub(crate) fn refresh_tab_metrics(&mut self, tab: SettingsTab) {
-        self.cached_capabilities = self.runtime.capabilities();
+        self.cached_capabilities = self.runtime.shell().capabilities();
         match tab {
             SettingsTab::StorageBackup => {
                 self.storage.cached_total_count =

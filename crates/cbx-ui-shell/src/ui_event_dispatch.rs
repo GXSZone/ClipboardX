@@ -7,7 +7,8 @@ use gpui_kit::App;
 
 use super::effect_executor::handle_worker_ui_events;
 use super::{ShellController, is_panel_visible_on_target_monitor};
-use cbx_runtime::runtime::{UiEvent, UiEventRoute, classify_ui_event};
+use cbx_ipc::host::UiEvent;
+use cbx_runtime::runtime::{UiEventRoute, classify_ui_event};
 
 /// Coalesced refresh flags produced by draining one UI event batch.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

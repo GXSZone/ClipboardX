@@ -352,6 +352,7 @@ impl HistoryPanel {
         };
         if let Err(err) = self
             .runtime
+            .paste()
             .write_clipboard_with_copy_cue(&ClipboardPayload::Text { plain: url })
         {
             tracing::warn!(error = %err, "copy LAN drop URL to clipboard failed");

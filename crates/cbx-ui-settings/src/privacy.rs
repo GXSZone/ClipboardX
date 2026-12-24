@@ -9,7 +9,7 @@ use cbx_ui_primitives::{ThemePalette, reset_blind_drag_click_guard, was_blind_dr
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, FontWeight, MouseButton, SharedString, Window, div, px};
 
-use cbx_runtime::runtime::UiEvent;
+use cbx_ipc::host::UiEvent;
 use cbx_ui_core::focus_driver::focus_text_input;
 use cbx_ui_core::platform_bridge::ui_weight_bold;
 
@@ -47,6 +47,7 @@ impl SettingsView {
         let raw = self.privacy.ignore_regex_input.read(cx).value().to_string();
         let mut candidate_list = self
             .runtime
+            .config()
             .snapshot_config()
             .portable
             .ignore_regex_rules
@@ -230,7 +231,7 @@ impl SettingsView {
                     rt_mask.config().update_config(|c| {
                         c.portable.mask_sensitive_preview = !c.portable.mask_sensitive_preview;
                     });
-                    rt_mask.notify_ui(UiEvent::HistoryUpdated);
+                    rt_mask.shell().notify_ui(UiEvent::HistoryUpdated);
                     cx.notify();
                 }),
             ),

@@ -526,7 +526,7 @@ impl HistoryPanel {
                     runtime_for_drag.paste().commit_clip_usage(id);
                     runtime_for_drag.paste().emit_paste_sound_cue_if_enabled();
                     if prepared.missing_file_count > 0 {
-                        runtime_for_drag.push_toast(
+                        runtime_for_drag.shell().push_toast(
                             cbx_config::t!(
                                 "toast.drag_skipped_missing_files",
                                 count = prepared.missing_file_count

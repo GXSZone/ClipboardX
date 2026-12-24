@@ -297,7 +297,7 @@ impl AppWorkspaceView {
     }
 
     pub fn is_transient_hold_exempt(&self, cx: &App) -> bool {
-        self.runtime.has_active_modal_dialog()
+        self.runtime.shell().has_active_modal_dialog()
             || crate::is_main_window_user_resizing()
             || self.history.read(cx).is_transient_hold_exempt(cx)
     }
@@ -741,6 +741,7 @@ impl AppWorkspaceView {
         }
         let delay_ms = self
             .runtime
+            .config()
             .snapshot_config()
             .portable
             .capsule_collapse_delay_ms;

@@ -212,6 +212,7 @@ impl HistoryPanel {
                 if shift && summary.kind == ClipKind::Image && !summary.ocr_text.trim().is_empty() {
                     match self
                         .runtime
+                        .paste()
                         .execute_raw_text_paste(summary.ocr_text.trim().to_owned())
                     {
                         Ok(()) => {
@@ -220,7 +221,7 @@ impl HistoryPanel {
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, "image OCR text paste failed");
-                            self.runtime.push_toast(
+                            self.runtime.shell().push_toast(
                                 cbx_config::t!(
                                     "preview.copy_failed_toast",
                                     error = err.to_string()
@@ -235,7 +236,7 @@ impl HistoryPanel {
                     Ok(()) => (self.on_request)(PanelRequest::AfterPaste),
                     Err(err) => {
                         tracing::warn!(error = %err, "paste execution failed");
-                        self.runtime.push_toast(
+                        self.runtime.shell().push_toast(
                             cbx_config::t!("preview.copy_failed_toast", error = err.to_string())
                                 .into_owned(),
                         );

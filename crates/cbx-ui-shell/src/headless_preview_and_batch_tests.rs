@@ -180,7 +180,7 @@ fn counterexample_slim_topbar_image_zoom_credits_and_settings_width_invariants(
     if let Some(prev) = prior_clip {
         let _ = runtime.platform.write_clipboard(&prev);
     }
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -276,7 +276,7 @@ fn headless_dual_pane_batch_manage_select_delete_undo_and_slim_isolation(cx: &mu
     if let Some(prev) = prior_clip {
         let _ = runtime.platform.write_clipboard(&prev);
     }
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -454,6 +454,6 @@ fn counterexample_slim_mode_toolbox_and_shortcut_open_group_popover(cx: &mut Tes
     if let Some(prev) = prior_clip {
         let _ = runtime.platform.write_clipboard(&prev);
     }
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }

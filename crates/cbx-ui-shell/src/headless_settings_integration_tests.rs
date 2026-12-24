@@ -115,7 +115,7 @@ fn headless_release_notes_summary_and_full_island_render_structured_markdown(
     if let Some(prev) = prior_clip {
         let _ = runtime.platform.write_clipboard(&prev);
     }
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
 
@@ -233,6 +233,6 @@ fn window_sticker_settings_switches_screen_center_and_follow_cursor_monitor(
             .follow_cursor_monitor
     );
 
-    runtime.shutdown_gracefully();
+    runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }

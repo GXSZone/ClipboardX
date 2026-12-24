@@ -1,7 +1,7 @@
 //! Single exhaustive routing table for [`UiEvent`]. Every variant maps to exactly one
 //! [`UiEventRoute`] here, so adding a variant forces an explicit routing decision at compile time.
 
-use super::UiEvent;
+use cbx_ipc::host::UiEvent;
 
 /// Where the shell event pump sends a [`UiEvent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +55,6 @@ pub const fn classify_ui_event(ev: UiEvent) -> UiEventRoute {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::UiEvent;
     use cbx_domain::ClipItemId;
 
     #[test]

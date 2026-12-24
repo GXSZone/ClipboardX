@@ -392,14 +392,14 @@ pub(super) fn can_exit_ephemeral_ui_worker(shell: &ShellController, cx: &App) ->
             main_window_opening: shell.main_window_opening,
             has_pin_stickers: !shell.pin_stickers.is_empty(),
             has_color_loupe: shell.color_loupe_window.is_some() || shell.color_loupe_opening,
-            has_active_modal_dialog: shell.runtime.has_active_modal_dialog(),
+            has_active_modal_dialog: shell.runtime.shell().has_active_modal_dialog(),
             has_active_download,
             has_in_flight_ocr: shell.runtime.ocr().has_in_flight_ocr(),
             has_in_flight_sync: shell.runtime.sync().has_in_flight_sync(),
             has_native_drag: cbx_platform::is_native_drag_active(),
             has_ready_update: shell.runtime.updates().has_ready_update(),
             has_active_paste_queue,
-            has_active_external_editor: shell.runtime.has_active_external_editor(),
+            has_active_external_editor: shell.runtime.shell().has_active_external_editor(),
         },
     )
 }
@@ -459,10 +459,10 @@ pub(super) fn handoff_and_exit_ephemeral_ui_worker(shell: &mut ShellController, 
 /// local history/status chrome should refresh.
 pub(super) fn handle_worker_ui_events(
     shell: &mut ShellController,
-    updates: &[cbx_runtime::runtime::UiEvent],
+    updates: &[cbx_ipc::host::UiEvent],
     cx: &mut App,
 ) -> bool {
-    use cbx_runtime::runtime::UiEvent;
+    use cbx_ipc::host::UiEvent;
     let mut state_changed = false;
     for ev in updates {
         match *ev {

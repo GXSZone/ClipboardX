@@ -637,7 +637,7 @@ impl HistoryPanel {
             || self.is_color_picker_open()
             || self.has_active_ime_composition(cx)
             || self.is_dragging_clip()
-            || self.runtime.has_active_modal_dialog()
+            || self.runtime.shell().has_active_modal_dialog()
     }
 
     pub fn is_blur_exempt(&self, cx: &App) -> bool {
@@ -871,6 +871,7 @@ impl HistoryPanel {
         let target_idx = filter_tab_index(tab) as f32;
         if self
             .runtime
+            .config()
             .snapshot_config()
             .portable
             .smooth_collapse_animation

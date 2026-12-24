@@ -18,7 +18,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Entity, FontWeight, MouseButton, Window, div, px};
 use zeroize::Zeroizing;
 
-use cbx_runtime::runtime::UiEvent;
+use cbx_ipc::host::UiEvent;
 
 use super::SettingsView;
 use super::shared::{
@@ -508,6 +508,7 @@ impl SettingsView {
             let _ = this.update(cx, |view, cx| {
                 let record = view
                     .runtime
+                    .sync()
                     .record_manual_webdav_sync_outcome(result.as_ref().copied());
                 view.sync.cached_last_status = Some(record);
                 match (result, save_result) {
@@ -517,8 +518,8 @@ impl SettingsView {
                             view.runtime.sync().notify_sync_config_changed();
                         }
                         view.refresh_tab_metrics(SettingsTab::StorageBackup);
-                        view.runtime.notify_ui(UiEvent::HistoryUpdated);
-                        view.runtime.notify_ui(UiEvent::UpdateStateChanged);
+                        view.runtime.shell().notify_ui(UiEvent::HistoryUpdated);
+                        view.runtime.shell().notify_ui(UiEvent::UpdateStateChanged);
                         match save_result {
                             Ok(_) => {
                                 let message = if credentials_saved {
@@ -548,7 +549,7 @@ impl SettingsView {
                         }
                     }
                     (Err(err), _) => {
-                        view.runtime.notify_ui(UiEvent::UpdateStateChanged);
+                        view.runtime.shell().notify_ui(UiEvent::UpdateStateChanged);
                         view.finish_sync_action(err.to_string(), true, false, cx);
                     }
                 }

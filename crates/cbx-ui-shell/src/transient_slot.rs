@@ -254,7 +254,7 @@ impl ShellController {
         self.close_external_context_menu(cx);
         self.close_color_loupe_picker(cx);
         self.destroy_main_window(cx);
-        self.runtime.shutdown_gracefully();
+        self.runtime.shell().shutdown_gracefully();
         cx.quit();
     }
 }

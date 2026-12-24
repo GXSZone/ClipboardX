@@ -88,7 +88,7 @@ impl HistoryPanel {
 
     /// Pulls any queued transient Toast notification from `AppRuntime` and schedules auto-dismissal.
     pub fn sync_pending_toast(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(msg) = self.runtime.take_pending_toast() else {
+        let Some(msg) = self.runtime.shell().take_pending_toast() else {
             return;
         };
         self.show_toast(msg, cx);
@@ -163,7 +163,7 @@ impl HistoryPanel {
         }
 
         if !query.trim().is_empty() || self.fetch_limit > 200 {
-            self.runtime.expand_hot_index_if_needed();
+            self.runtime.shell().expand_hot_index_if_needed();
         }
 
         let filter_result = self.runtime.history().set_filter(ViewFilterState {
@@ -857,6 +857,7 @@ impl HistoryPanel {
     pub(super) fn can_jump_clip_to_timeline(&self, clip_is_favorited: bool) -> bool {
         let hide_fav = self
             .runtime
+            .config()
             .snapshot_config()
             .portable
             .hide_favorites_in_all;
@@ -890,6 +891,7 @@ impl HistoryPanel {
     ) -> bool {
         let hide_fav = self
             .runtime
+            .config()
             .snapshot_config()
             .portable
             .hide_favorites_in_all;

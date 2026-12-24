@@ -186,6 +186,7 @@ impl HoverPreviewPopupView {
 
         let mask_sensitive = self
             .runtime
+            .config()
             .snapshot_config()
             .portable
             .mask_sensitive_preview

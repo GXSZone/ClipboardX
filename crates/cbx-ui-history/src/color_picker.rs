@@ -161,6 +161,7 @@ impl HistoryPanel {
         let hex = color.to_hex_uppercase();
         let clipboard_res = self
             .runtime
+            .paste()
             .write_clipboard_with_copy_cue(&ClipboardPayload::Text { plain: hex.clone() });
         if let Err(ref err) = clipboard_res {
             tracing::warn!(error = %err, "failed to write sampled screen color to clipboard");

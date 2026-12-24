@@ -4,6 +4,7 @@
 //! wait across single-instance wakeup fallback, confidential clipboard scrubbing, vault idle
 //! expiration, active OTP expiry, and periodic retention/WAL/cache sweeps.
 
+use cbx_ipc::host::UiEvent;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -26,7 +27,7 @@ use crate::runtime::update_worker::{
     next_periodic_update_delay, trigger_periodic_update_check_once,
 };
 use crate::runtime::worker_supervisor::{ActorWeakSender, SelfHealingActor};
-use crate::runtime::{UiEvent, UiWakeupSlot, UpdateState, trigger_ui_wakeup};
+use crate::runtime::{UiWakeupSlot, UpdateState, trigger_ui_wakeup};
 
 const WAKEUP_SIGNAL_FALLBACK_POLL: Duration = Duration::from_millis(280);
 const VAULT_TIMEOUT_SWEEP_INTERVAL: Duration = Duration::from_secs(2);

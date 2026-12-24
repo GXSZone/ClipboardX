@@ -39,8 +39,8 @@ use crate::popup_hover_open::HoverPreviewOpenCtx;
 use crate::tray_menu::{TrayMenuCommand, TrayMenuView, tray_menu_scaled_size};
 use crate::{FloatingStage, HOVER_OPEN_DEBOUNCE_MS, HOVER_SCRUB_COALESCE_MS, ShellController};
 use cbx_config::t;
+use cbx_ipc::host::UiEvent;
 use cbx_runtime::image_registry::release_gpu_image;
-use cbx_runtime::runtime::UiEvent;
 use cbx_ui_core::platform_bridge::{
     apply_borderless_window_chrome, bind_gpui_frame_window_role, bind_gpui_popup_window_role,
     extract_native_window_handle, hover_popup_canvas_size, hover_popup_shadow_margin,
@@ -169,6 +169,7 @@ impl ShellController {
             let cursor_pos = self.runtime.platform.display.cursor_screen_pos();
             let hide_capture = self
                 .runtime
+                .config()
                 .snapshot_config()
                 .portable
                 .hide_from_screen_capture;
@@ -262,15 +263,16 @@ impl ShellController {
             TrayAction::TogglePause => {
                 self.close_tray_menu(cx);
                 let _ = self.runtime.capture().toggle_pause();
-                self.runtime.notify_ui(UiEvent::HistoryUpdated);
+                self.runtime.shell().notify_ui(UiEvent::HistoryUpdated);
             }
             TrayAction::IgnoreNextCopy => {
                 self.close_tray_menu(cx);
                 self.runtime.capture().ignore_next_copy();
                 self.last_tray_ignore_next_armed = true;
                 self.runtime
+                    .shell()
                     .push_toast(t!("toast.ignore_next_copy_armed").into_owned());
-                self.runtime.notify_ui(UiEvent::HistoryUpdated);
+                self.runtime.shell().notify_ui(UiEvent::HistoryUpdated);
             }
             TrayAction::OpenSettings => {
                 self.show_settings_inline(cx);

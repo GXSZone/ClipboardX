@@ -11,22 +11,24 @@ use cbx_domain::{
     CapturedClipboardEvent, CbxExportStats, CbxImportStats, ClipItem, ClipItemId, ClipboardPayload,
     ClipboardXError, DeletedClipSnapshot, DiskReclaimOutcome, DittoImportStats, FilterTab,
     ForegroundWindowToken, GroupId, HotkeyCaptureSubscription, InstalledOcrPlugin, LanDropConfig,
-    LanSharedClip, OsKind, PinMoveDirection, PlatformError, PortablePreferences,
-    QuickPasteHotkeyPrefix, QuickPasteTargetOverride, RenderSnapshot, SelfUpdateStrategy,
-    StorageError, SyncDirection, SyncRunReport, UndoCaptureBudget, UpdateReleaseInfo,
-    VaultEntryDraft, VaultEntryId, VaultFailureKind as VaultFailure, VaultFailureKind,
-    VaultPassphraseChangePlan, VaultSecretDetail, ViewFilterState, WebDavSyncStatusRecord,
+    LanSharedClip, OsKind, PinMoveDirection, PlatformCapabilities, PlatformError,
+    PortablePreferences, QuickPasteHotkeyPrefix, QuickPasteTargetOverride, RenderSnapshot,
+    SelfUpdateStrategy, StorageError, SyncDirection, SyncRunReport, UndoCaptureBudget,
+    UpdateReleaseInfo, VaultEntryDraft, VaultEntryId, VaultFailureKind as VaultFailure,
+    VaultFailureKind, VaultPassphraseChangePlan, VaultSecretDetail, ViewFilterState,
+    WebDavSyncStatusRecord,
 };
 use cbx_engine::{CoreEngineActor, SnapshotReadHandle, WebDavSyncOptions};
 use cbx_sync::{LanDropServer, LanReceivedItem};
 use zeroize::Zeroizing;
 
-use super::{SyncCredentialsStore, UiEvent};
+use super::SyncCredentialsStore;
 use cbx_ipc::host::{
     CapturePort, ConfigPort, DataPort, HistoryService, HotkeyPort, HotkeySlot, LanDropSession,
     LoadedSyncCredentials, ModalDialogGuard, OcrDownloadStatus, OcrPluginInstaller, OcrPort,
-    PastePort, StorageBreakdown, SyncPort, SyncRunFailure, SyncService, UpdatePort, UpdateStatus,
-    VaultSessionPort, WebDavSyncRequest, WebDavSyncUiSnapshot,
+    PastePort, ShellPort, StorageBreakdown, SyncPort, SyncRunFailure, SyncService,
+    UiEvent as HostUiEvent, UpdatePort, UpdateStatus, VaultSessionPort, WebDavSyncRequest,
+    WebDavSyncUiSnapshot,
 };
 use cbx_ocr::OcrPluginManager;
 use cbx_shell_fsm::{PasteQueueSnapshot, QueueAdvanceOutcome};
@@ -78,6 +80,11 @@ impl AppRuntime {
 
     /// Vault session port.
     pub fn vault(&self) -> &dyn VaultSessionPort {
+        self
+    }
+
+    /// Shell services port (UI events, toasts, modal state, lifecycle, capabilities).
+    pub fn shell(&self) -> &dyn ShellPort {
         self
     }
 
@@ -729,7 +736,7 @@ impl SyncPort for AppRuntime {
                         cbx_config::t!("lan_drop.received_text_toast")
                     };
                     sink.push_toast(toast.into_owned());
-                    sink.notify_ui(UiEvent::HistoryUpdated);
+                    sink.notify_ui(HostUiEvent::HistoryUpdated);
                     on_received();
                     Ok(())
                 }
@@ -840,5 +847,38 @@ impl VaultSessionPort for AppRuntime {
     }
     fn prepare_vault_passphrase_change(&self) -> VaultPassphraseChangePlan {
         AppRuntime::prepare_vault_passphrase_change(self)
+    }
+}
+
+impl ShellPort for AppRuntime {
+    fn notify_ui(&self, event: HostUiEvent) {
+        AppRuntime::notify_ui(self, event);
+    }
+    fn push_toast(&self, message: String) {
+        AppRuntime::push_toast(self, message);
+    }
+    fn take_pending_toast(&self) -> Option<String> {
+        AppRuntime::take_pending_toast(self)
+    }
+    fn has_active_modal_dialog(&self) -> bool {
+        AppRuntime::has_active_modal_dialog(self)
+    }
+    fn enter_modal_dialog(&self) -> ModalDialogGuard {
+        AppRuntime::enter_modal_dialog(self)
+    }
+    fn shutdown_gracefully(&self) {
+        AppRuntime::shutdown_gracefully(self);
+    }
+    fn capabilities(&self) -> PlatformCapabilities {
+        AppRuntime::capabilities(self)
+    }
+    fn expand_hot_index_if_needed(&self) {
+        AppRuntime::expand_hot_index_if_needed(self);
+    }
+    fn open_in_external_editor(&self, id: ClipItemId) {
+        AppRuntime::open_in_external_editor(self, id);
+    }
+    fn has_active_external_editor(&self) -> bool {
+        AppRuntime::has_active_external_editor(self)
     }
 }

@@ -558,7 +558,7 @@ impl SettingsView {
         work: impl FnOnce() -> T + Send + 'static,
         on_done: impl FnOnce(&mut Self, T, &mut Context<'_, Self>) + 'static,
     ) {
-        let modal_guard = self.runtime.enter_modal_dialog();
+        let modal_guard = self.runtime.shell().enter_modal_dialog();
         cx.spawn(async move |this, cx| {
             let _modal_guard = modal_guard;
             let result = cx.background_executor().spawn(async move { work() }).await;
@@ -578,7 +578,7 @@ impl SettingsView {
         work: impl FnOnce() -> T + Send + 'static,
         on_done: impl FnOnce(&mut Self, T, &mut Window, &mut Context<'_, Self>) + 'static,
     ) {
-        let modal_guard = self.runtime.enter_modal_dialog();
+        let modal_guard = self.runtime.shell().enter_modal_dialog();
         cx.spawn_in(window, async move |this, cx| {
             let _modal_guard = modal_guard;
             let result = cx.background_executor().spawn(async move { work() }).await;
@@ -598,7 +598,7 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
         on_selected: impl FnOnce(&mut Self, PathBuf, &mut Context<'_, Self>) + 'static,
     ) {
-        let modal_guard = self.runtime.enter_modal_dialog();
+        let modal_guard = self.runtime.shell().enter_modal_dialog();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files,
             directories,

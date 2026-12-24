@@ -126,6 +126,7 @@ impl ShellController {
         let mut interval = if !active_gesture
             && self
                 .runtime
+                .config()
                 .snapshot_config()
                 .portable
                 .mouse_trigger_button
@@ -333,7 +334,7 @@ impl ShellController {
                 main_window_opening: self.main_window_opening,
                 on_settings,
                 blur_exempt,
-                has_active_modal_dialog: self.runtime.has_active_modal_dialog(),
+                has_active_modal_dialog: self.runtime.shell().has_active_modal_dialog(),
             });
         if teardown_hidden_window {
             self.teardown_hidden_main_window_for_deep_idle(cx);
@@ -508,7 +509,7 @@ impl ShellController {
         }
         let keep_topmost = resolve_visible_panel_topmost(
             on_settings,
-            self.runtime.has_active_modal_dialog(),
+            self.runtime.shell().has_active_modal_dialog(),
             is_favorite,
         );
         self.last_applied_topmost = Some(keep_topmost);
@@ -838,7 +839,7 @@ impl ShellController {
                 && !ws_pointer_over
                 && ws_hover_left.is_some());
 
-        let has_modal = self.runtime.has_active_modal_dialog();
+        let has_modal = self.runtime.shell().has_active_modal_dialog();
         let user_resizing = crate::is_main_window_user_resizing();
         if user_resizing {
             self.blur_started_at = None;

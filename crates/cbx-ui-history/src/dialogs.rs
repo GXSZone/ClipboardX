@@ -554,7 +554,7 @@ impl HistoryPanel {
         if self.content_editing_id == Some(id) {
             self.close_content_editor(window, cx);
         }
-        self.runtime.open_in_external_editor(id);
+        self.runtime.shell().open_in_external_editor(id);
     }
 
     pub(super) fn close_content_editor(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -575,7 +575,7 @@ impl HistoryPanel {
         };
         let default_dir = self.runtime.data().backup_dir();
         let suggested = format!("clipboardx-{}.png", id.0);
-        let modal_guard = self.runtime.enter_modal_dialog();
+        let modal_guard = self.runtime.shell().enter_modal_dialog();
         let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
         cx.spawn(async move |this, cx| {
             let _modal_guard = modal_guard;
