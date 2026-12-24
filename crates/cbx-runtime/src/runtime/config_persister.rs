@@ -726,7 +726,9 @@ mod tests {
             persister.flush().is_err(),
             "OS autostart failure must surface as a persistence error"
         );
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::Acquire), 1);
+        // The worker may run the queued save and the flush as one batch or as two, so the
+        // failing registration ran at least once.
+        assert!(attempts.load(std::sync::atomic::Ordering::Acquire) >= 1);
         assert_eq!(
             persister
                 .generations
