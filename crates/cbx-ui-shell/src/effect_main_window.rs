@@ -167,6 +167,7 @@ pub(crate) fn schedule_main_window_placement(
                     platform
                         .window_frame
                         .bring_main_window_to_front(keep_topmost);
+                    cbx_runtime::perf_trace::mark("native_show_activate");
                     if let Some(ch) = replay_search_char {
                         for _ in 0..4 {
                             if platform.input.replay_search_char(ch).is_some() {
@@ -182,6 +183,7 @@ pub(crate) fn schedule_main_window_placement(
                     platform
                         .window_frame
                         .show_main_window_passive_key(keep_topmost);
+                    cbx_runtime::perf_trace::mark("native_show_passive_key");
                 }
                 Some(MainWindowShowAction::ShowNoActivate {
                     keep_topmost,
@@ -191,6 +193,7 @@ pub(crate) fn schedule_main_window_placement(
                     platform
                         .window_frame
                         .show_main_window_no_activate(keep_topmost);
+                    cbx_runtime::perf_trace::mark("native_show_no_activate");
                     if passive_epoch != 0 {
                         platform
                             .input

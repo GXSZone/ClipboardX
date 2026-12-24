@@ -71,6 +71,7 @@ impl AppRuntime {
         )?;
         let wakeup = Arc::clone(&self.ui.ui_wakeup);
         let _ = sub.set_wakeup_callback(Arc::new(move || {
+            crate::perf_trace::mark("hotkey_wakeup");
             trigger_ui_wakeup(&wakeup);
         }));
         Ok(sub)

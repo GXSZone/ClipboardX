@@ -561,6 +561,7 @@ impl ShellController {
             match ev {
                 HotkeyEventKind::TogglePanelPressed => match toggle_outcome {
                     TriggerOutcome::Show => {
+                        cbx_runtime::perf_trace::mark("toggle_show");
                         let armed_hotkey_hold = self
                             .runtime
                             .platform
@@ -581,6 +582,7 @@ impl ShellController {
                         }
                     }
                     TriggerOutcome::Hide => {
+                        cbx_runtime::perf_trace::mark("toggle_hide");
                         self.dismiss_panel_explicitly(360, cx);
                     }
                     TriggerOutcome::None => {}

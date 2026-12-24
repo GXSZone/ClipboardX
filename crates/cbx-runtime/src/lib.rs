@@ -12,6 +12,7 @@ pub mod diagnose;
 pub mod host;
 pub mod i18n;
 pub mod logging;
+pub mod perf_trace;
 pub mod platform_bundle;
 
 #[cfg(feature = "gui")]
