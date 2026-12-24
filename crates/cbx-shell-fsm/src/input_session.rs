@@ -8,6 +8,8 @@
 
 use cbx_domain::{ForegroundWindowToken, PassivePanelKeyEvent};
 
+use crate::policy::PanelFocusMode;
+
 /// Monotonic summon session id (`0` = no summon yet).
 pub type SessionId = u64;
 
@@ -17,18 +19,16 @@ pub const REPLAY_QUEUE_CAP: usize = 64;
 /// Platform facts the session needs to choose between passive capture and activation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionPolicy {
-    /// The platform can capture keys for a visible, non-activated panel.
-    pub passive_overlay: bool,
-    /// The platform can replay a captured printable key into the activated panel so the native
-    /// IME composes it; otherwise the character is inserted literally.
-    pub native_key_replay: bool,
+    /// The platform can capture keys for a visible, non-activated panel through a low-level hook.
+    /// Without it a passive summon still shows the panel without forcing activation, and the
+    /// window receives keys only once the platform gives it focus.
+    pub passive_capture: bool,
 }
 
 /// How a summon wants to take input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SummonKind {
-    /// Keep the external app focused and capture navigation keys (falls back to activation when
-    /// the platform has no passive capture).
+    /// Keep the external app focused and capture navigation keys where the platform can.
     Passive,
     /// Activate the panel right away (settings, explicit text entry).
     Active,
@@ -54,6 +54,9 @@ pub enum CancelReason {
 pub struct KeyStroke {
     pub seq: u64,
     pub key: PassivePanelKeyEvent,
+    /// The platform can replay this key into the activated panel so the native IME composes it;
+    /// otherwise a search character is inserted literally.
+    pub native_replay: bool,
 }
 
 /// Observable input phase.
@@ -66,7 +69,8 @@ pub enum InputPhase {
         session: SessionId,
         kind: SummonKind,
     },
-    /// Visible without activation; the passive hook routes keys to the panel.
+    /// Visible without activation; where capture is armed the passive hook routes keys to the
+    /// panel.
     Passive { session: SessionId },
     /// Activation requested; captured keys wait in the replay queue.
     Activating { session: SessionId },
@@ -101,10 +105,12 @@ pub enum InputEvent {
     Hide,
     /// The panel window gained or lost OS keyboard focus.
     OwnFocus { session: SessionId, gained: bool },
-    /// A key captured by the passive hook.
+    /// A key captured by the passive hook; `native_replay` tells whether the platform can
+    /// replay it after activation.
     PassiveKey {
         session: SessionId,
         key: PassivePanelKeyEvent,
+        native_replay: bool,
     },
     /// Something inside the panel needs real keyboard focus (click into a field, settings).
     Promote,
@@ -152,7 +158,8 @@ pub enum InputEffect {
     RequestActivation {
         session: SessionId,
     },
-    /// Replay captured keys after activation, in order.
+    /// Deliver captured keys after activation, in order: actions go to the panel, replayable
+    /// characters are replayed natively, the rest are inserted literally.
     ReplayKeys {
         session: SessionId,
         strokes: Vec<KeyStroke>,
@@ -251,6 +258,33 @@ impl InputSession {
         }
     }
 
+    /// Focus mode the window chrome and dismissal policies apply for the current phase.
+    pub const fn panel_focus_mode(&self) -> PanelFocusMode {
+        match self.phase {
+            InputPhase::Summoning {
+                kind: SummonKind::Active,
+                ..
+            }
+            | InputPhase::Activating { .. }
+            | InputPhase::Editing { .. }
+            | InputPhase::Composing { .. } => PanelFocusMode::ActiveInput,
+            InputPhase::Bystander { .. }
+            | InputPhase::Restoring {
+                keep_visible: true, ..
+            } => PanelFocusMode::PinnedBystander,
+            InputPhase::Dormant
+            | InputPhase::Summoning {
+                kind: SummonKind::Passive,
+                ..
+            }
+            | InputPhase::Passive { .. }
+            | InputPhase::Restoring {
+                keep_visible: false,
+                ..
+            } => PanelFocusMode::PassiveOverlay,
+        }
+    }
+
     /// Whether the panel holds (or has requested) OS keyboard focus.
     const fn holds_os_focus(&self) -> bool {
         matches!(
@@ -286,8 +320,12 @@ impl InputSession {
             InputEvent::OwnFocus { session, gained } if self.admits(session) => {
                 self.on_own_focus(gained, &mut fx);
             }
-            InputEvent::PassiveKey { session, key } if self.admits(session) => {
-                let stroke = self.mint_stroke(key);
+            InputEvent::PassiveKey {
+                session,
+                key,
+                native_replay,
+            } if self.admits(session) => {
+                let stroke = self.mint_stroke(key, native_replay);
                 self.on_key(stroke, &mut fx);
             }
             InputEvent::Promote => {
@@ -301,7 +339,7 @@ impl InputSession {
             InputEvent::ActivationFailed { session } if self.admits(session) => {
                 if matches!(self.phase, InputPhase::Activating { .. }) {
                     self.replay.clear();
-                    if self.policy.passive_overlay {
+                    if self.policy.passive_capture {
                         self.enter_passive(&mut fx);
                     } else {
                         self.enter_bystander(&mut fx);
@@ -347,11 +385,12 @@ impl InputSession {
         fx
     }
 
-    fn mint_stroke(&mut self, key: PassivePanelKeyEvent) -> KeyStroke {
+    fn mint_stroke(&mut self, key: PassivePanelKeyEvent, native_replay: bool) -> KeyStroke {
         self.next_seq = self.next_seq.wrapping_add(1);
         KeyStroke {
             seq: self.next_seq,
             key,
+            native_replay,
         }
     }
 
@@ -382,20 +421,16 @@ impl InputSession {
         self.replay.clear();
         self.session = self.session.wrapping_add(1).max(1);
         self.anchor = anchor;
-        let passive = kind == SummonKind::Passive && self.policy.passive_overlay;
-        let kind = if passive {
-            SummonKind::Passive
-        } else {
-            SummonKind::Active
-        };
-        if passive {
+        let passive = kind == SummonKind::Passive;
+        let capture = passive && self.policy.passive_capture;
+        if capture {
             self.capture_armed = true;
             fx.push(InputEffect::ArmPassiveCapture {
                 session: self.session,
             });
         }
         fx.push(InputEffect::ClickActivation {
-            activates: !passive,
+            activates: !capture,
         });
         fx.push(InputEffect::Show {
             session: self.session,
@@ -435,7 +470,9 @@ impl InputSession {
                     });
                 }
             }
-            (InputPhase::Summoning { .. } | InputPhase::Passive { .. }, true) => {
+            (InputPhase::Summoning { .. } | InputPhase::Passive { .. }, true)
+                if self.capture_armed =>
+            {
                 self.disarm(fx);
                 self.pre_show.clear();
                 fx.push(InputEffect::ClickActivation { activates: true });
@@ -468,7 +505,7 @@ impl InputSession {
                     }
                 }
                 PassivePanelKeyEvent::TypeToSearch(_) => {
-                    if self.policy.native_key_replay {
+                    if stroke.native_replay {
                         fx.push(InputEffect::FocusSearch { session });
                         self.replay.push(stroke);
                     } else {
@@ -479,7 +516,7 @@ impl InputSession {
             },
             InputPhase::Activating { .. } => {
                 let replays_natively = matches!(stroke.key, PassivePanelKeyEvent::TypeToSearch(_))
-                    && self.policy.native_key_replay;
+                    && stroke.native_replay;
                 if self.replay.is_empty() && !replays_natively {
                     fx.push(InputEffect::RouteToPanel { session, stroke });
                 } else if self.replay.len() < REPLAY_QUEUE_CAP {

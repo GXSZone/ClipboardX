@@ -3,8 +3,7 @@ use cbx_domain::{ForegroundWindowToken, PassivePanelKeyEvent, ShortcutAction};
 use super::*;
 
 const POLICY: SessionPolicy = SessionPolicy {
-    passive_overlay: true,
-    native_key_replay: true,
+    passive_capture: true,
 };
 const ANCHOR: ForegroundWindowToken = ForegroundWindowToken(0x42);
 
@@ -22,7 +21,11 @@ fn shown_passive() -> InputSession {
 
 fn key(s: &mut InputSession, key: PassivePanelKeyEvent) -> Vec<InputEffect> {
     let session = s.current_session();
-    s.step(InputEvent::PassiveKey { session, key })
+    s.step(InputEvent::PassiveKey {
+        session,
+        key,
+        native_replay: true,
+    })
 }
 
 fn replayed_chars(fx: &[InputEffect]) -> Vec<PassivePanelKeyEvent> {
@@ -249,10 +252,9 @@ fn pinned_paste_keeps_the_panel_as_a_bystander() {
 }
 
 #[test]
-fn platforms_without_passive_capture_activate_on_summon() {
+fn platforms_without_passive_capture_show_passively_without_arming() {
     let mut s = InputSession::new(SessionPolicy {
-        passive_overlay: false,
-        native_key_replay: false,
+        passive_capture: false,
     });
     let fx = s.step(InputEvent::Summon {
         kind: SummonKind::Passive,
@@ -262,8 +264,35 @@ fn platforms_without_passive_capture_activate_on_summon() {
     assert!(!fx.contains(&InputEffect::ArmPassiveCapture { session }));
     assert!(fx.contains(&InputEffect::Show {
         session,
-        activate: true
+        activate: false
     }));
     let _ = s.step(InputEvent::Shown { session });
+    assert_eq!(s.phase(), InputPhase::Passive { session });
+    // The window may hold OS focus here; that does not change the summon kind.
+    let _ = s.step(InputEvent::OwnFocus {
+        session,
+        gained: true,
+    });
+    assert_eq!(s.phase(), InputPhase::Passive { session });
+    let _ = s.step(InputEvent::Promote);
     assert_eq!(s.phase(), InputPhase::Activating { session });
+}
+
+#[test]
+fn focus_mode_follows_the_phase() {
+    use crate::policy::PanelFocusMode;
+
+    let mut s = shown_passive();
+    assert_eq!(s.panel_focus_mode(), PanelFocusMode::PassiveOverlay);
+    let _ = s.step(InputEvent::Promote);
+    assert_eq!(s.panel_focus_mode(), PanelFocusMode::ActiveInput);
+    let _ = s.step(InputEvent::Yield);
+    assert_eq!(s.panel_focus_mode(), PanelFocusMode::PinnedBystander);
+    let _ = s.step(InputEvent::Hide);
+    assert_eq!(s.panel_focus_mode(), PanelFocusMode::PassiveOverlay);
+    let _ = s.step(InputEvent::Summon {
+        kind: SummonKind::Active,
+        anchor: None,
+    });
+    assert_eq!(s.panel_focus_mode(), PanelFocusMode::ActiveInput);
 }

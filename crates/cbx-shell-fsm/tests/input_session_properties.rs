@@ -28,7 +28,7 @@ enum Op {
     ShowFailed(bool),
     Hide,
     OwnFocus(bool, bool),
-    Key(bool, u8),
+    Key(bool, u8, bool),
     Promote,
     ActivationFailed(bool),
     ImeStarted,
@@ -50,7 +50,7 @@ fn arb_op() -> impl Strategy<Value = Op> {
         1 => arb_stale().prop_map(Op::ShowFailed),
         2 => Just(Op::Hide),
         4 => (arb_stale(), any::<bool>()).prop_map(|(a, b)| Op::OwnFocus(a, b)),
-        6 => (arb_stale(), 0u8..6).prop_map(|(a, k)| Op::Key(a, k)),
+        6 => (arb_stale(), 0u8..6, any::<bool>()).prop_map(|(a, k, r)| Op::Key(a, k, r)),
         2 => Just(Op::Promote),
         1 => arb_stale().prop_map(Op::ActivationFailed),
         1 => Just(Op::ImeStarted),
@@ -107,12 +107,13 @@ fn materialize(op: Op, session: &InputSession) -> (InputEvent, bool) {
             let (session, s) = pick(stale);
             (InputEvent::OwnFocus { session, gained }, s)
         }
-        Op::Key(stale, k) => {
+        Op::Key(stale, k, native_replay) => {
             let (session, s) = pick(stale);
             (
                 InputEvent::PassiveKey {
                     session,
                     key: key_for(k),
+                    native_replay,
                 },
                 s,
             )
@@ -306,34 +307,23 @@ fn run_policy(policy: SessionPolicy) {
 }
 
 #[test]
-fn property_input_session_invariants_hold_with_passive_capture_and_native_replay() {
+fn property_input_session_invariants_hold_with_passive_capture() {
     run_policy(SessionPolicy {
-        passive_overlay: true,
-        native_key_replay: true,
-    });
-}
-
-#[test]
-fn property_input_session_invariants_hold_with_passive_capture_and_literal_insert() {
-    run_policy(SessionPolicy {
-        passive_overlay: true,
-        native_key_replay: false,
+        passive_capture: true,
     });
 }
 
 #[test]
 fn property_input_session_invariants_hold_without_passive_capture() {
     run_policy(SessionPolicy {
-        passive_overlay: false,
-        native_key_replay: false,
+        passive_capture: false,
     });
 }
 
 #[test]
 fn property_replay_queue_is_capped_and_keeps_the_first_keys() {
     let mut machine = InputSession::new(SessionPolicy {
-        passive_overlay: true,
-        native_key_replay: true,
+        passive_capture: true,
     });
     let _ = machine.step(InputEvent::Summon {
         kind: SummonKind::Passive,
@@ -348,6 +338,7 @@ fn property_replay_queue_is_capped_and_keeps_the_first_keys() {
         let _ = machine.step(InputEvent::PassiveKey {
             session,
             key: PassivePanelKeyEvent::TypeToSearch(ch),
+            native_replay: true,
         });
     }
     let fx = machine.step(InputEvent::OwnFocus {
