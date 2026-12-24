@@ -6,6 +6,7 @@
 //! and coordinates active-drag lifecycle flags via `mark_native_drag_started` / `mark_native_drag_finished`.
 
 use cbx_domain::NativeDragData;
+#[cfg(not(target_os = "macos"))]
 use cbx_domain::{NativeDragBadgeVisual, NativeDragOutcome};
 #[cfg(not(target_os = "macos"))]
 use cbx_platform_shared::DragBackend;
