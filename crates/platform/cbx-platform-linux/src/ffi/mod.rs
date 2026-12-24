@@ -13,7 +13,6 @@ pub(crate) mod eis_keymap;
 pub(crate) mod eis_wire;
 pub(crate) mod gnome_bridge;
 pub(crate) mod gnome_extension;
-pub(crate) mod gpu_affinity;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod libc_ext;
 pub(crate) mod portal;

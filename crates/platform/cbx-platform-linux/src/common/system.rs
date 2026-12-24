@@ -44,15 +44,6 @@ pub use crate::ffi::gnome_extension::{
     is_gnome_desktop_env, is_valid_gnome_bridge_token, read_gnome_bridge_token_at,
     resolve_gnome_bridge_token_path_from_env, resolve_gnome_extensions_root,
 };
-pub use crate::ffi::gpu_affinity::{
-    DrmGpuDevice, DrmRuntimeStatus, ExistingGpuEnv, GpuVendorClass, PCI_VENDOR_AMD,
-    PCI_VENDOR_INTEL, PCI_VENDOR_NVIDIA, VulkanIcdEntry, VulkanImplicitLayerEntry,
-    arch_hint_matches_target, classify_vulkan_artifact_vendor, detect_gpu_env_overrides_at,
-    infer_vulkan_arch_hint, is_pure_suspended_idle_gpu, is_wgpu_renderer_explicitly_requested,
-    parse_drm_hex_id, parse_drm_runtime_status, plan_linux_gpu_affinity_overrides,
-    scan_drm_gpus_in, scan_vulkan_icds_in, scan_vulkan_implicit_layers_in,
-    vulkan_search_dirs_from_env,
-};
 pub use crate::ffi::portal_clipboard::{
     PORTAL_CLIPBOARD_OPT_IN_ENV, PortalMimeTypesWireShape, PortalSelectionOwnerEvent,
     default_portal_clipboard_token_path, is_portal_clipboard_opt_in_enabled,
@@ -806,17 +797,6 @@ impl SystemBackend for LinuxSystemBackend {
 
     fn native_ocr_provider(&self) -> Arc<dyn OcrProvider> {
         Arc::new(LinuxTesseractOcrProvider::new())
-    }
-
-    fn ui_worker_launch_env_overrides(&self) -> Vec<(String, String)> {
-        #[cfg(target_os = "linux")]
-        {
-            crate::ffi::gpu_affinity::detect_linux_ui_worker_gpu_env_overrides()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Vec::new()
-        }
     }
 
     fn default_text_editor_command(&self, file_path: &Path) -> (String, Vec<String>) {

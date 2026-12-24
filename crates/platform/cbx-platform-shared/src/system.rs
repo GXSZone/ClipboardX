@@ -99,13 +99,6 @@ pub trait SystemBackend: Send + Sync {
     /// Plays a non-blocking, short feedback sound cue when enabled by user preferences.
     fn play_sound_cue(&self, _cue: SoundCue) {}
 
-    /// Returns optional platform-specific environment overrides applied strictly to ephemeral UI
-    /// worker subprocesses (for example, Linux hybrid-GPU Vulkan ICD/device affinity shielding so
-    /// suspended discrete GPUs are not woken by Vulkan loader enumeration).
-    fn ui_worker_launch_env_overrides(&self) -> Vec<(String, String)> {
-        Vec::new()
-    }
-
     /// Resolves the OS default blocking text-editor executable and arguments for `file_path`
     /// when the user has not configured a custom external editor command.
     fn default_text_editor_command(&self, file_path: &Path) -> (String, Vec<String>) {

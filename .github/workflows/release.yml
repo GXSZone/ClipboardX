@@ -317,7 +317,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist AppDir/usr/bin AppDir/usr/lib AppDir/usr/share/icons/hicolor/256x256/apps AppDir/usr/share/icons/hicolor/scalable/apps
-          tar -C target/release -czf dist/clipboardx-linux-x86_64.tar.gz ${{ matrix.bin }}
+          # Transition: v0.8.24 tarball installs update through an updater that requires a
+          # `clipboardx-daemon` entry, so the first single-binary release also ships a copy of
+          # `clipboardx` under that name. The architecture axiom
+          # `tarball_daemon_compat_copy_ships_in_one_release_only` fails once the version moves
+          # past that release; then delete the copy and this comment.
+          cp target/release/${{ matrix.bin }} target/release/clipboardx-daemon
+          tar -C target/release -czf dist/clipboardx-linux-x86_64.tar.gz ${{ matrix.bin }} clipboardx-daemon
           cp target/release/${{ matrix.bin }} AppDir/usr/bin/clipboardx
           chmod +x AppDir/usr/bin/clipboardx
 

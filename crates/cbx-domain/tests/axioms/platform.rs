@@ -1,4 +1,5 @@
-//! Platform isolation, zero lateral sibling capability imports, unsafe quarantine, zero `target_os` / `cfg(unix|windows)` in business crates, zero implicit
+//! Platform isolation, zero lateral sibling capability imports, unsafe quarantine, zero
+//! `target_os` / `cfg(unix|windows)` in business crates, zero implicit
 //! platform branching (`.is_wayland()` / `.is_x11()` / `OsKind::` match) in `cbx-app` and
 //! `cbx-shell-fsm`, SAFETY comments, and three-OS packaging/sandbox verification gates.
 
@@ -730,4 +731,84 @@ fn counterexample_forced_eviction_detector_flags_api_calls_and_ignores_comments(
     );
     assert!(forced_eviction_api_hits(&strip_production_code(&test_only)).is_empty());
     assert!(forced_eviction_api_hits(&strip_production_code("malloc_trim(0);")).is_empty());
+}
+
+fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = raw.trim().trim_start_matches('v').splitn(3, '.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.split(['-', '+']).next()?.parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn workspace_package_version(root: &Path) -> Option<(u64, u64, u64)> {
+    let cargo = fs::read_to_string(root.join("Cargo.toml")).ok()?;
+    let section = cargo.split("[workspace.package]").nth(1)?;
+    let line = section
+        .lines()
+        .find(|l| l.trim_start().starts_with("version"))?;
+    parse_semver_triple(line.split('"').nth(1)?)
+}
+
+/// Returns the version of the first released CHANGELOG section mentioning `marker`.
+fn first_changelog_version_mentioning(changelog: &str, marker: &str) -> Option<(u64, u64, u64)> {
+    let mut current = None;
+    let mut found = None;
+    for line in changelog.lines() {
+        if let Some(rest) = line.strip_prefix("## [") {
+            current = rest.split(']').next().and_then(parse_semver_triple);
+        } else if line.contains(marker)
+            && let Some(version) = current
+        {
+            found = Some(found.map_or(version, |f: (u64, u64, u64)| f.min(version)));
+        }
+    }
+    found
+}
+
+/// The Linux tarball carries a `clipboardx-daemon` copy for exactly one release so v0.8.24
+/// tarball installs can update; the release after that must drop it.
+#[test]
+fn tarball_daemon_compat_copy_ships_in_one_release_only() {
+    const LAST_DUAL_BINARY_VERSION: (u64, u64, u64) = (0, 8, 24);
+    const CHANGELOG_MARKER: &str = "`clipboardx-daemon` 过渡副本";
+    let root = workspace_root();
+    let release =
+        fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap_or_default();
+    let ships_copy = release.contains("target/release/clipboardx-daemon");
+    if !ships_copy {
+        return;
+    }
+    let Some(version) = workspace_package_version(&root) else {
+        panic!("workspace package version must parse as MAJOR.MINOR.PATCH");
+    };
+    if version <= LAST_DUAL_BINARY_VERSION {
+        return;
+    }
+    let changelog = fs::read_to_string(root.join("CHANGELOG.md")).unwrap_or_default();
+    match first_changelog_version_mentioning(&changelog, CHANGELOG_MARKER) {
+        None => panic!(
+            "the release shipping the tarball `clipboardx-daemon` copy must say so in its CHANGELOG section (mention {CHANGELOG_MARKER})"
+        ),
+        Some(transition) => assert!(
+            version <= transition,
+            "v{}.{}.{} already shipped the tarball `clipboardx-daemon` transition copy; remove it from release.yml",
+            transition.0,
+            transition.1,
+            transition.2
+        ),
+    }
+}
+
+#[test]
+fn changelog_transition_lookup_and_version_parsing() {
+    assert_eq!(parse_semver_triple("0.8.24"), Some((0, 8, 24)));
+    assert_eq!(parse_semver_triple("v0.9.0-rc.1"), Some((0, 9, 0)));
+    assert_eq!(parse_semver_triple("0.9"), None);
+    let log = "## [v0.9.1] - x\n- copy gone\n## [v0.9.0] - x\n- ships `clipboardx-daemon` 过渡副本\n## [v0.8.24] - x\n";
+    assert_eq!(
+        first_changelog_version_mentioning(log, "`clipboardx-daemon` 过渡副本"),
+        Some((0, 9, 0))
+    );
+    assert_eq!(first_changelog_version_mentioning(log, "absent"), None);
 }

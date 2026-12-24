@@ -46,6 +46,8 @@
 
 ## 3. 多 Agent 协作、Git 纪律与发版准则
 
+> **待办（单二进制过渡）**：第一个单进程版本的 Linux `.tar.gz` 额外附带一份名为 `clipboardx-daemon` 的 `clipboardx` 副本，供 v0.8.24 的旧更新器完成升级；该版本的 CHANGELOG 必须写明“`clipboardx-daemon` 过渡副本”。之后的下一个版本必须从 [release.yml](../../.github/workflows/release.yml) 删除这份副本，公理 `tarball_daemon_compat_copy_ships_in_one_release_only` 会在版本号越过过渡版后报错提醒。
+
 1. **Worktree 会话独占**：并发 Agent 须使用独立 git worktree，严禁共用 checkout/index 或清理其他会话文件；避免单机并发从零冷编译完整 workspace。
 2. **提交前“图货核对”**：每次 commit 后、推送前核对 `git show --stat HEAD` 与 `git log -1 --format=%B`，确认无夹带无关文件或误删测试，且 Commit Body 非空。
 3. **过程文档零入库**：临时规划、草稿、报告严禁写入仓库目录（`.trae/`、`docs/superpowers/`、`docs/architecture/`、`docs/arch-v2/` 已由 `.gitignore` 与公理双重拦截）。
