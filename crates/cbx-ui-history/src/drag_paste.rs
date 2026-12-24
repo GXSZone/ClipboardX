@@ -3,11 +3,10 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
 
+use cbx_domain::NativeDragBadgeVisual;
 use cbx_domain::{ClipItemId, ClipKind, RgbColor, SmartSubtype};
-use cbx_platform::{NativeDragData, NativeDragOutcome, write_temp_drag_png};
-use cbx_platform_shared::NativeDragBadgeVisual;
+use cbx_domain::{NativeDragData, NativeDragOutcome};
 use cbx_ui_primitives::{ThemePalette, extract_color_swatch_hsla};
 use gpui_kit::{Context, Hsla, MouseButton, MouseMoveEvent, MouseUpEvent, Rgba, Window};
 
@@ -454,7 +453,10 @@ impl HistoryPanel {
                     },
                 )?;
                 used_thumb_fallback = fell_back;
-                let temp_path = write_temp_drag_png(&png_bytes, &format!("clip-{}", id.0))
+                let temp_path = self
+                    .runtime
+                    .desktop()
+                    .write_temp_drag_png(&png_bytes, &format!("clip-{}", id.0))
                     .map_err(|err| err.to_string())?;
                 NativeDragData::Files(vec![temp_path])
             }
@@ -512,7 +514,7 @@ impl HistoryPanel {
                 cx,
             );
         }
-        let drag_backend = Arc::clone(&self.runtime.platform.drag);
+        let drag_backend = self.runtime.desktop();
         let runtime_for_drag = std::rc::Rc::clone(&self.runtime);
         cx.notify();
         // Defer modal OS native drag execution to the top-level foreground executor tick so it
@@ -565,12 +567,7 @@ impl HistoryPanel {
         }
 
         let horizontal_pull_out = dx.abs() >= 36.0 && dx.abs() > dy.abs() * 1.35;
-        let outside_panel = self
-            .runtime
-            .platform
-            .window_focus
-            .is_cursor_over_main_window()
-            == Some(false);
+        let outside_panel = self.runtime.desktop().is_cursor_over_main_window() == Some(false);
         if !drag.is_top_pinned || outside_panel || horizontal_pull_out {
             self.launch_native_drag_for_clip(drag.item_id, cx);
             return;

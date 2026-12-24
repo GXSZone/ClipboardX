@@ -293,7 +293,7 @@ fn build_vault_row_actions(
 impl HistoryPanel {
     pub(super) fn arm_hover_selection_deadzone(&mut self, now: Instant) {
         self.pointer_hovered_index = None;
-        let cursor = self.runtime.platform.display.cursor_screen_pos();
+        let cursor = self.runtime.desktop().cursor_screen_pos();
         self.hover_deadzone.arm(cursor, now);
     }
 
@@ -324,7 +324,7 @@ impl HistoryPanel {
         now: Instant,
         cx: &mut Context<'_, Self>,
     ) {
-        let screen_cursor = self.runtime.platform.display.cursor_screen_pos();
+        let screen_cursor = self.runtime.desktop().cursor_screen_pos();
         self.handle_row_hover_at(idx, entered, now, screen_cursor, cx);
     }
 

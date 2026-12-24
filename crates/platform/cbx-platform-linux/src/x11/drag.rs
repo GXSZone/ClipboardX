@@ -8,7 +8,8 @@
 
 use std::time::Duration;
 
-use cbx_platform_shared::{DragBackend, NativeDragData, NativeDragOutcome};
+use cbx_domain::{NativeDragData, NativeDragOutcome};
+use cbx_platform_shared::DragBackend;
 
 /// Maximum duration to keep serving `SelectionRequest` events after sending `XdndDrop` while
 /// waiting for the target window's `XdndFinished` confirmation.
@@ -99,9 +100,9 @@ mod imp {
     use std::ffi::{CString, c_int, c_long, c_uint, c_ulong, c_void};
     use std::time::{Duration, Instant};
 
+    use cbx_domain::{NativeDragData, NativeDragOutcome};
     use cbx_platform_shared::{
-        ActiveNativeDragGuard, NativeDragData, NativeDragOutcome, encode_uri_list, is_http_url,
-        x11_keymap_has_keycode,
+        ActiveNativeDragGuard, encode_uri_list, is_http_url, x11_keymap_has_keycode,
     };
 
     use super::{

@@ -302,7 +302,7 @@ impl SettingsView {
 
         let cached_capabilities = runtime.shell().capabilities();
         let cached_update_strategy = runtime.updates().self_update_strategy();
-        let running_apps = runtime.platform.window_focus.list_running_desktop_apps();
+        let running_apps = runtime.desktop().list_running_desktop_apps();
 
         let cached_last_sync_status = runtime.sync().load_last_webdav_sync_status();
         let cached_ditto_path = runtime.data().default_ditto_db_path();
@@ -493,11 +493,7 @@ impl SettingsView {
                 self.cached_update_strategy = self.runtime.updates().self_update_strategy();
             }
             SettingsTab::GeneralPaste | SettingsTab::PrivacyFilter => {
-                self.privacy.running_apps = self
-                    .runtime
-                    .platform
-                    .window_focus
-                    .list_running_desktop_apps();
+                self.privacy.running_apps = self.runtime.desktop().list_running_desktop_apps();
             }
             SettingsTab::WindowSticker
             | SettingsTab::Hotkeys
@@ -649,12 +645,7 @@ impl SettingsView {
                                 view.stop_hotkey_recording();
                                 return false;
                             };
-                            if !view
-                                .runtime
-                                .platform
-                                .window_focus
-                                .is_own_process_foreground()
-                            {
+                            if !view.runtime.desktop().is_own_process_foreground() {
                                 view.stop_hotkey_recording();
                                 cx.notify();
                                 return false;

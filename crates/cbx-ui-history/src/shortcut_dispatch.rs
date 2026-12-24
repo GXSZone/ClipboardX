@@ -534,8 +534,7 @@ impl HistoryPanel {
             ShortcutAction::FocusSearch => {
                 (self.on_request)(PanelRequest::CloseExternalContextMenu);
                 self.runtime
-                    .platform
-                    .window_frame
+                    .desktop()
                     .set_main_window_no_activate_click(false);
                 self.focus_for_trigger(SearchFocusTrigger::ExplicitShortcut, window, cx);
                 true

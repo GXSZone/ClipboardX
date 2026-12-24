@@ -9,14 +9,15 @@ use cbx_config::{AppPaths, DataDirSource, PlannedStorageSwitch};
 use cbx_domain::{
     AppConfig, AppPasteRule, AutofillAction, BatchDeleteOutcome, BatchRestoreOutcome,
     CapturedClipboardEvent, CbxExportStats, CbxImportStats, ClipItem, ClipItemId, ClipboardPayload,
-    ClipboardXError, DeletedClipSnapshot, DiskReclaimOutcome, DittoImportStats, FilterTab,
-    ForegroundWindowToken, GroupId, HotkeyCaptureSubscription, InstalledOcrPlugin, LanDropConfig,
-    LanSharedClip, OsKind, PinMoveDirection, PlatformCapabilities, PlatformError,
+    ClipboardXError, CompanionBridgeInstallReport, DeletedClipSnapshot, DiskReclaimOutcome,
+    DittoImportStats, FilterTab, ForegroundWindowToken, GroupId, HotkeyCaptureSubscription,
+    InstalledOcrPlugin, LanDropConfig, LanSharedClip, NativeDragBadgeVisual, NativeDragData,
+    NativeDragOutcome, OsKind, PinMoveDirection, PlatformCapabilities, PlatformError,
     PortablePreferences, QuickPasteHotkeyPrefix, QuickPasteTargetOverride, RenderSnapshot,
-    SelfUpdateStrategy, StorageError, SyncDirection, SyncRunReport, UndoCaptureBudget,
-    UpdateReleaseInfo, VaultEntryDraft, VaultEntryId, VaultFailureKind as VaultFailure,
-    VaultFailureKind, VaultPassphraseChangePlan, VaultSecretDetail, ViewFilterState,
-    WebDavSyncStatusRecord,
+    ScreenPixelGrid, ScreenPoint, ScreenRect, SelfUpdateStrategy, SoundCue, StorageError,
+    SyncDirection, SyncRunReport, UndoCaptureBudget, UpdateReleaseInfo, VaultEntryDraft,
+    VaultEntryId, VaultFailureKind as VaultFailure, VaultFailureKind, VaultPassphraseChangePlan,
+    VaultSecretDetail, ViewFilterState, WebDavSyncStatusRecord,
 };
 use cbx_engine::{CoreEngineActor, SnapshotReadHandle, WebDavSyncOptions};
 use cbx_sync::{LanDropServer, LanReceivedItem};
@@ -24,13 +25,14 @@ use zeroize::Zeroizing;
 
 use super::SyncCredentialsStore;
 use cbx_ipc::host::{
-    CapturePort, ConfigPort, DataPort, HistoryService, HotkeyPort, HotkeySlot, LanDropSession,
-    LoadedSyncCredentials, ModalDialogGuard, OcrDownloadStatus, OcrPluginInstaller, OcrPort,
-    PastePort, ShellPort, StorageBreakdown, SyncPort, SyncRunFailure, SyncService,
+    CapturePort, ConfigPort, DataPort, DesktopPort, HistoryService, HotkeyPort, HotkeySlot,
+    LanDropSession, LoadedSyncCredentials, ModalDialogGuard, OcrDownloadStatus, OcrPluginInstaller,
+    OcrPort, PastePort, ShellPort, StorageBreakdown, SyncPort, SyncRunFailure, SyncService,
     UiEvent as HostUiEvent, UpdatePort, UpdateStatus, VaultSessionPort, WebDavSyncRequest,
     WebDavSyncUiSnapshot,
 };
 use cbx_ocr::OcrPluginManager;
+use cbx_platform::PlatformBundle;
 use cbx_shell_fsm::{PasteQueueSnapshot, QueueAdvanceOutcome};
 
 impl AppRuntime {
@@ -86,6 +88,11 @@ impl AppRuntime {
     /// Shell services port (UI events, toasts, modal state, lifecycle, capabilities).
     pub fn shell(&self) -> &dyn ShellPort {
         self
+    }
+
+    /// Desktop integration port, safe to move into background jobs.
+    pub fn desktop(&self) -> Arc<dyn DesktopPort> {
+        Arc::new(PlatformDesktop(Arc::clone(&self.platform)))
     }
 
     /// OCR port.
@@ -880,5 +887,106 @@ impl ShellPort for AppRuntime {
     }
     fn has_active_external_editor(&self) -> bool {
         AppRuntime::has_active_external_editor(self)
+    }
+}
+
+/// Desktop port backed by the platform bundle.
+struct PlatformDesktop(Arc<PlatformBundle>);
+
+impl DesktopPort for PlatformDesktop {
+    fn cursor_screen_pos(&self) -> Option<ScreenPoint> {
+        self.0.display.cursor_screen_pos()
+    }
+    fn monitor_work_area_at(&self, x: i32, y: i32) -> Option<ScreenRect> {
+        self.0.display.monitor_work_area_at(x, y)
+    }
+    fn monitor_scale_factor_at(&self, x: i32, y: i32) -> Option<f32> {
+        self.0.display.monitor_scale_factor_at(x, y)
+    }
+    fn is_left_mouse_button_down(&self) -> bool {
+        self.0.input.is_left_mouse_button_down()
+    }
+    fn is_any_mouse_button_down(&self) -> bool {
+        self.0.input.is_any_mouse_button_down()
+    }
+    fn supports_screen_color_picker(&self) -> bool {
+        self.0.supports_screen_color_picker()
+    }
+    fn sample_cursor_pixel_grid(&self, radius: u32) -> Option<ScreenPixelGrid> {
+        self.0.sample_cursor_pixel_grid(radius)
+    }
+    fn sample_screen_pixel_grid(&self, x: i32, y: i32, radius: u32) -> Option<ScreenPixelGrid> {
+        self.0.sample_screen_pixel_grid(x, y, radius)
+    }
+    fn is_own_process_foreground(&self) -> bool {
+        self.0.window_focus.is_own_process_foreground()
+    }
+    fn is_cursor_over_main_window(&self) -> Option<bool> {
+        self.0.window_focus.is_cursor_over_main_window()
+    }
+    fn list_running_desktop_apps(&self) -> Vec<String> {
+        self.0.window_focus.list_running_desktop_apps()
+    }
+    fn open_external_url(&self, url: &str) -> Result<(), PlatformError> {
+        self.0.system.open_external_url(url)
+    }
+    fn reveal_file_in_os(&self, raw_path: &str) -> Result<(), PlatformError> {
+        self.0.system.reveal_file_in_os(raw_path)
+    }
+    fn show_native_confirm_dialog(
+        &self,
+        title: &str,
+        message: &str,
+        confirm_label: &str,
+    ) -> std::io::Result<bool> {
+        self.0
+            .system
+            .show_native_confirm_dialog(title, message, confirm_label)
+    }
+    fn play_sound_cue(&self, cue: SoundCue) {
+        self.0.system.play_sound_cue(cue);
+    }
+    fn trim_allocator_caches(&self) {
+        self.0.system.trim_allocator_caches();
+    }
+    fn install_desktop_companion_bridge(
+        &self,
+    ) -> Result<CompanionBridgeInstallReport, PlatformError> {
+        self.0.system.install_desktop_companion_bridge()
+    }
+    fn supports_native_win_v_takeover(&self) -> bool {
+        self.0.supports_native_win_v_takeover()
+    }
+    fn is_native_win_v_takeover_enabled(&self) -> bool {
+        self.0.is_native_win_v_takeover_enabled()
+    }
+    fn set_native_win_v_takeover(&self, enabled: bool) -> Result<(), PlatformError> {
+        self.0.set_native_win_v_takeover(enabled)
+    }
+    fn set_main_window_capture_protection(&self, enabled: bool) -> bool {
+        self.0
+            .window_frame
+            .set_main_window_capture_protection(enabled)
+    }
+    fn set_main_window_no_activate_click(&self, enabled: bool) {
+        self.0
+            .window_frame
+            .set_main_window_no_activate_click(enabled);
+    }
+    fn replay_search_char(&self, ch: char) -> Option<Result<(), PlatformError>> {
+        self.0.input.replay_search_char(ch)
+    }
+    fn start_native_drag_with_badge(
+        &self,
+        data: &NativeDragData,
+        badge: Option<&NativeDragBadgeVisual>,
+    ) -> NativeDragOutcome {
+        self.0.drag.start_native_drag_with_badge(data, badge)
+    }
+    fn write_temp_drag_png(&self, png_bytes: &[u8], file_stem: &str) -> std::io::Result<PathBuf> {
+        cbx_platform::write_temp_drag_png(png_bytes, file_stem)
+    }
+    fn is_native_drag_active(&self) -> bool {
+        cbx_platform::is_native_drag_active()
     }
 }

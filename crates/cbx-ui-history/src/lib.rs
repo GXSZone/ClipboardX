@@ -38,7 +38,6 @@ use cbx_domain::{
     ClipItem, ClipItemId, ClipKind, ClipSummary, FilterTab, Group, GroupId, ListItemStyle,
     SmartSubtype, TextTransformKind, VaultEntryId, VaultRowMeta,
 };
-use cbx_platform::is_native_drag_active;
 use cbx_shell_fsm::{FocusStack, FocusTarget, SearchFocusTrigger, should_focus_search_input};
 use cbx_ui_primitives::{
     SpringConfig, SpringState, ThemePalette, allows_search_focus, lerp_f32, spx,
@@ -623,7 +622,7 @@ impl HistoryPanel {
     pub fn is_dragging_clip(&self) -> bool {
         self.row_icon_drag.is_some()
             || self.native_drag_in_flight.load(Ordering::Acquire)
-            || is_native_drag_active()
+            || self.runtime.desktop().is_native_drag_active()
     }
 
     /// Returns `true` when focus loss should be ignored (temporarily pinned window, editing form,
@@ -937,7 +936,7 @@ impl HistoryPanel {
             cx.background_executor()
                 .timer(Duration::from_millis(350))
                 .await;
-            runtime.platform.system.trim_allocator_caches();
+            runtime.desktop().trim_allocator_caches();
         }));
     }
 }

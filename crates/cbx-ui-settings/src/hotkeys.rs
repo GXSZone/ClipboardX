@@ -35,9 +35,9 @@ impl SettingsView {
     ) -> Option<AnyElement> {
         let disabled = !self.cached_capabilities.global_hotkey_state().is_usable();
 
-        let supports_win_v = self.runtime.platform.supports_native_win_v_takeover();
+        let supports_win_v = self.runtime.desktop().supports_native_win_v_takeover();
         let win_v_active = supports_win_v
-            && self.runtime.platform.is_native_win_v_takeover_enabled()
+            && self.runtime.desktop().is_native_win_v_takeover_enabled()
             && cfg.portable.toggle_hotkey.eq_ignore_ascii_case("Win+V");
         supports_win_v.then(|| {
             div()
@@ -66,7 +66,11 @@ impl SettingsView {
                         }
                         this.stop_hotkey_recording();
                         let next_enable = !win_v_active;
-                        match this.runtime.platform.set_native_win_v_takeover(next_enable) {
+                        match this
+                            .runtime
+                            .desktop()
+                            .set_native_win_v_takeover(next_enable)
+                        {
                             Ok(()) => {
                                 let target_hotkey = if next_enable {
                                     Some("Win+V")

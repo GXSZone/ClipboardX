@@ -6,6 +6,7 @@
 pub mod capture;
 pub mod config;
 pub mod data;
+pub mod desktop;
 pub mod events;
 pub mod history;
 pub mod hotkey;
@@ -19,6 +20,7 @@ pub mod vault;
 pub use capture::CapturePort;
 pub use config::ConfigPort;
 pub use data::{DataPort, StorageBreakdown};
+pub use desktop::DesktopPort;
 pub use events::UiEvent;
 pub use history::HistoryService;
 pub use hotkey::{HotkeyPort, HotkeySlot};

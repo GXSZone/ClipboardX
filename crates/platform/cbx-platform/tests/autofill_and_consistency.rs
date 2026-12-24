@@ -13,13 +13,13 @@ use cbx_domain::{
     ForegroundWindowToken, HotkeyEventKind, HoverPopupPlacement, NativeTrayLabels,
     PlatformCapabilities, PlatformError, ScreenPoint, ScreenRect, SimulatedKey, WindowResizeEdge,
 };
+use cbx_domain::{NativeDragData, NativeDragOutcome};
 use cbx_platform::{
     AutofillTargetDriver, CaptureGate, ClipboardBackend, ClipboardWatchSubscription,
     DesktopBackend, DisplayBackend, DragBackend, ForegroundWindowProbe,
-    HotkeyRegistrationIssueCallback, HotkeySubscription, InputBackend, NativeDragData,
-    NativeDragOutcome, PasteShortcut, PlatformBackends, PlatformBundle, SelfWriteSuppressor,
-    ShutdownFlushHook, ShutdownHookGuard, SystemBackend, TrayController, WindowFocusBackend,
-    WindowFrameBackend,
+    HotkeyRegistrationIssueCallback, HotkeySubscription, InputBackend, PasteShortcut,
+    PlatformBackends, PlatformBundle, SelfWriteSuppressor, ShutdownFlushHook, ShutdownHookGuard,
+    SystemBackend, TrayController, WindowFocusBackend, WindowFrameBackend,
 };
 
 struct MockState {

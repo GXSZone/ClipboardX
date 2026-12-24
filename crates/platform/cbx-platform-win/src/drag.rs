@@ -3,7 +3,8 @@
 //! `CF_HDROP`, and optional `28×28` rounded floating cursor badges (`IDragSourceHelper`) via
 //! self-contained COM `IDataObject`, `IDropSource`, and `IEnumFORMATETC` vtables.
 
-use cbx_platform_shared::{DragBackend, NativeDragBadgeVisual, NativeDragData, NativeDragOutcome};
+use cbx_domain::{NativeDragBadgeVisual, NativeDragData, NativeDragOutcome};
+use cbx_platform_shared::DragBackend;
 
 /// Windows native implementation of [`DragBackend`].
 #[derive(Debug, Default, Clone, Copy)]
@@ -17,10 +18,10 @@ impl WinDragBackend {
 
 #[cfg(target_os = "windows")]
 mod win_drag {
+    use cbx_domain::{NativeDragBadgeVisual, NativeDragData, NativeDragOutcome};
     use cbx_platform_shared::{
-        ActiveNativeDragGuard, DRAG_BADGE_BITMAP_DIM, NativeDragBadgeVisual, NativeDragData,
-        NativeDragOutcome, encode_drop_files, encode_unicode_text, is_http_url,
-        rasterize_drag_badge_bgra,
+        ActiveNativeDragGuard, DRAG_BADGE_BITMAP_DIM, encode_drop_files, encode_unicode_text,
+        is_http_url, rasterize_drag_badge_bgra,
     };
     use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, VK_LBUTTON};

@@ -139,7 +139,7 @@ impl SettingsView {
             )),
         });
         let paths_snapshot = self.runtime.data().app_paths_snapshot();
-        let system = Arc::clone(&self.runtime.platform.system);
+        let system = self.runtime.desktop();
 
         cx.spawn(async move |this, cx| {
             let _modal_guard = modal_guard;
@@ -166,7 +166,7 @@ impl SettingsView {
         let modal_guard = self.runtime.shell().enter_modal_dialog();
         let paths_snapshot = self.runtime.data().app_paths_snapshot();
         let target_default = paths_snapshot.bootstrap_dir.clone();
-        let system = Arc::clone(&self.runtime.platform.system);
+        let system = self.runtime.desktop();
 
         cx.spawn(async move |this, cx| {
             let _modal_guard = modal_guard;
@@ -188,7 +188,7 @@ impl SettingsView {
         paths_snapshot: cbx_config::AppPaths,
         candidate_dir: PathBuf,
         restore_default: bool,
-        system: Arc<dyn cbx_platform_shared::SystemBackend>,
+        system: Arc<dyn cbx_ipc::host::DesktopPort>,
         cx: &mut gpui_kit::AsyncApp,
     ) {
         let plan_res = cx
@@ -340,7 +340,7 @@ impl SettingsView {
                     false,
                     s,
                     cx.listener(move |this, _, _, cx| {
-                        match rt_open.platform.system.reveal_file_in_os(&dir_for_open) {
+                        match rt_open.desktop().reveal_file_in_os(&dir_for_open) {
                             Ok(()) => {
                                 let msg = cbx_config::t!("settings.storage.opened_data_dir_toast")
                                     .into_owned();

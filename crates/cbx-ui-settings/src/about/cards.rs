@@ -42,7 +42,7 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let s = ui_scale;
-        let system = &self.runtime.platform.system;
+        let system = &self.runtime.desktop();
         div()
             .w_full()
             .min_h(px(spx(s, 62.0)))
@@ -259,7 +259,7 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let s = ui_scale;
-        let system = &self.runtime.platform.system;
+        let system = &self.runtime.desktop();
         div()
             .w_full()
             .min_h(px(spx(s, 36.0)))

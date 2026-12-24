@@ -521,7 +521,7 @@ impl HistoryPanel {
                 if was_blind_drag_consumed() {
                     return;
                 }
-                if let Err(err) = runtime_url.platform.system.open_external_url(&url) {
+                if let Err(err) = runtime_url.desktop().open_external_url(&url) {
                     tracing::warn!(error = %err, "open external URL failed");
                 }
             }),
@@ -529,7 +529,7 @@ impl HistoryPanel {
                 if was_blind_drag_consumed() {
                     return;
                 }
-                if let Err(err) = runtime_reveal.platform.system.reveal_file_in_os(&path) {
+                if let Err(err) = runtime_reveal.desktop().reveal_file_in_os(&path) {
                     tracing::warn!(error = %err, "reveal file in OS failed");
                 }
             }),

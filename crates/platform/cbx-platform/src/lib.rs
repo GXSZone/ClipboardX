@@ -5,6 +5,7 @@
 //! with conditional target OS platform crate wiring, verified two-stage auto-paste orchestration,
 //! and account vault autofill execution.
 
+use cbx_domain::{NativeDragBadgeVisual, NativeDragData, NativeDragOutcome};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::thread;

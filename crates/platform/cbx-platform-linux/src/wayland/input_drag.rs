@@ -9,10 +9,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cbx_domain::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
+use cbx_domain::{NativeDragBadgeVisual, NativeDragData, NativeDragOutcome};
 use cbx_platform_shared::{
     DragBackend, GlobalHotkeySlots, HotkeyRegistrationIssue, HotkeyRegistrationIssueCallback,
-    HotkeySubscription, InputBackend, NativeDragBadgeVisual, NativeDragData, NativeDragOutcome,
-    PasteShortcut, validate_global_hotkey_slots,
+    HotkeySubscription, InputBackend, PasteShortcut, validate_global_hotkey_slots,
 };
 
 pub use crate::ffi::eis::{

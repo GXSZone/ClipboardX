@@ -398,7 +398,7 @@ impl HistoryPanel {
                 != next.as_ref().map(|it| it.summary.id);
         self.selected_item = next;
         if dropped_large {
-            self.runtime.platform.system.trim_allocator_caches();
+            self.runtime.desktop().trim_allocator_caches();
         }
     }
 

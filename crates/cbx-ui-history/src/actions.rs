@@ -678,7 +678,7 @@ impl HistoryPanel {
 
         let primary_is_cmd = self
             .runtime
-            .platform
+            .shell()
             .capabilities()
             .primary_modifier_is_command;
         let unhandled_super_or_raw_ctrl = (!primary_is_cmd && mods.platform)
@@ -733,8 +733,7 @@ impl HistoryPanel {
         if window.is_window_active()
             && self
                 .runtime
-                .platform
-                .input
+                .desktop()
                 .replay_search_char(ch)
                 .is_some_and(|res| res.is_ok())
         {

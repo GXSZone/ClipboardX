@@ -9,7 +9,7 @@ use cbx_domain::{
     AppConfig, CapabilityDegradeReason, CapabilityState, DesktopCompanionBridgeStatus, LayoutSpec,
     Locale, PlatformCapabilities, SelfUpdateStrategy, UpdateChannel, UpdateReleaseInfo,
 };
-use cbx_platform::SystemBackend;
+use cbx_ipc::host::DesktopPort;
 use cbx_ui_primitives::{
     KitIcon, ThemePalette, inter_font_family, kit_icon, reset_blind_drag_click_guard,
     was_blind_drag_consumed,
@@ -408,11 +408,7 @@ impl SettingsView {
                     false,
                     s,
                     cx.listener(|this, _, _, cx| {
-                        let res = this
-                            .runtime
-                            .platform
-                            .system
-                            .install_desktop_companion_bridge();
+                        let res = this.runtime.desktop().install_desktop_companion_bridge();
                         this.cached_capabilities = this.runtime.shell().capabilities();
                         match res {
                             Ok(report) => {
@@ -519,7 +515,7 @@ impl SettingsView {
     ) -> AnyElement {
         let s = cfg.ui_scale_factor();
         let bold = ui_weight_bold();
-        let system = Arc::clone(&self.runtime.platform.system);
+        let system = self.runtime.desktop();
         let credits = [
             (
                 "GPUI & gpui-component",
@@ -781,7 +777,7 @@ fn external_pill_btn(
     label: &str,
     url: &'static str,
     latin_font: bool,
-    system: Arc<dyn SystemBackend>,
+    system: Arc<dyn DesktopPort>,
     ui_scale: f32,
     palette: &ThemePalette,
 ) -> AnyElement {

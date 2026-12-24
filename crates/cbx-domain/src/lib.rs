@@ -19,6 +19,7 @@ pub mod hotkey_capture;
 pub mod html_text;
 pub mod interaction;
 pub mod lan_drop;
+pub mod native_drag;
 pub mod ocr_plugin;
 pub mod operations;
 pub mod quick_paste;
@@ -84,6 +85,7 @@ pub use interaction::{
     blind_drag_threshold_sq_phys, extract_hotkey_main_key_lower, is_modifier_key_token,
 };
 pub use lan_drop::{DEFAULT_LAN_DROP_TTL_SECS, LanDropConfig, LanSharedClip};
+pub use native_drag::{NativeDragBadgeVisual, NativeDragData, NativeDragOutcome};
 pub use ocr_plugin::{InstalledOcrPlugin, OcrPluginManifest, OcrPluginProtocol};
 pub use operations::{
     BatchDeleteOutcome, BatchRestoreOutcome, CbxExportStats, CbxImportStats,

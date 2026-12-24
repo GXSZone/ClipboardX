@@ -5,9 +5,10 @@
 //! synthesizes `NSLeftMouseDragged` events when async executors drain `[NSApp currentEvent]`,
 //! and coordinates active-drag lifecycle flags via `mark_native_drag_started` / `mark_native_drag_finished`.
 
-use cbx_platform_shared::NativeDragData;
+use cbx_domain::NativeDragData;
+use cbx_domain::{NativeDragBadgeVisual, NativeDragOutcome};
 #[cfg(not(target_os = "macos"))]
-use cbx_platform_shared::{DragBackend, NativeDragBadgeVisual, NativeDragOutcome};
+use cbx_platform_shared::DragBackend;
 
 /// `NSDragOperationCopy` (`1`).
 pub const NS_DRAG_OPERATION_COPY: usize = 1;
@@ -123,11 +124,11 @@ mod macos_impl {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use cbx_domain::WindowRole;
+    use cbx_domain::{NativeDragBadgeVisual, NativeDragData, NativeDragOutcome};
     use cbx_platform_shared::global_window_roles;
     use cbx_platform_shared::{
-        DRAG_BADGE_BITMAP_DIM, DragBackend, NativeDragBadgeVisual, NativeDragData,
-        NativeDragOutcome, is_http_url, mark_native_drag_finished, mark_native_drag_started,
-        rasterize_drag_badge_rgba,
+        DRAG_BADGE_BITMAP_DIM, DragBackend, is_http_url, mark_native_drag_finished,
+        mark_native_drag_started, rasterize_drag_badge_rgba,
     };
 
     use super::{

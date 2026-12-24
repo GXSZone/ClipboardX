@@ -219,9 +219,8 @@ unsafe fn assert_drop_source_query_contract(drop_ptr: *mut c_void) {
 
 #[test]
 fn owned_gdi_bitmap_validates_dimensions_and_reclaims_or_attaches_cleanly() {
-    use cbx_platform_shared::{
-        DRAG_BADGE_BITMAP_DIM, NativeDragBadgeVisual, rasterize_drag_badge_bgra,
-    };
+    use cbx_domain::NativeDragBadgeVisual;
+    use cbx_platform_shared::{DRAG_BADGE_BITMAP_DIM, rasterize_drag_badge_bgra};
     use windows::Win32::Graphics::Gdi::{BITMAP, GetObjectType, GetObjectW, OBJ_BITMAP};
 
     assert!(OwnedGdiBitmap::create_top_down_bgra32(0, 28, &[]).is_none());

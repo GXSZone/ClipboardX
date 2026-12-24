@@ -13,13 +13,13 @@ use cbx_domain::{
     HoverPopupPlacement, NativeTrayLabels, PlatformCapabilities, PlatformError, RgbColor,
     ScreenPixelGrid, ScreenPoint, ScreenRect, SimulatedKey, WindowResizeEdge,
 };
+use cbx_domain::{NativeDragBadgeVisual, NativeDragData, NativeDragOutcome};
 use cbx_platform::{
     CaptureGate, ClipboardBackend, ClipboardWatchSubscription, DesktopBackend, DisplayBackend,
     DragBackend, ForegroundWindowProbe, HotkeyRegistrationIssueCallback, HotkeySubscription,
-    InputBackend, NativeDragBadgeVisual, NativeDragData, NativeDragOutcome, PasteShortcut,
-    PasteTiming, PlatformBackends, PlatformBundle, SelfWriteSuppressor, ShutdownFlushHook,
-    ShutdownHookGuard, SystemBackend, TrayController, WindowFocusBackend, WindowFrameBackend,
-    clamp_color_picker_grid_radius,
+    InputBackend, PasteShortcut, PasteTiming, PlatformBackends, PlatformBundle,
+    SelfWriteSuppressor, ShutdownFlushHook, ShutdownHookGuard, SystemBackend, TrayController,
+    WindowFocusBackend, WindowFrameBackend, clamp_color_picker_grid_radius,
 };
 
 struct SharedMockState {

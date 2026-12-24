@@ -3,7 +3,6 @@
 
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use cbx_domain::{AppConfig, LayoutSpec, Locale};
 use cbx_ui_primitives::{
@@ -87,7 +86,7 @@ impl SettingsView {
         let header = self.render_release_notes_header(&target_ver, header_sub, s, palette, cx);
         let markdown_body =
             render_release_notes_markdown_body(parsed, cfg.portable.locale, s, palette);
-        let system_open = Arc::clone(&self.runtime.platform.system);
+        let system_open = self.runtime.desktop();
         let left_actions = self.render_release_notes_left_actions(bold, s, palette, cx);
 
         let bottom_bar = div()

@@ -173,7 +173,7 @@ impl HistoryPanel {
         let q_snap = self.runtime.paste().paste_queue_snapshot();
         let recording = q_snap.capture_recording;
         let has_pending_queue = q_snap.has_pending_items();
-        let supports_color_picker = self.runtime.platform.supports_screen_color_picker();
+        let supports_color_picker = self.runtime.desktop().supports_screen_color_picker();
         let is_accounts = self.active_tab == FilterTab::Accounts;
         let batch_active = self.is_dual_batch_mode();
         let group_active = self.active_group.is_some();

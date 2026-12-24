@@ -2,48 +2,15 @@
 //! `CF_HDROP`, Cocoa `NSDraggingSession`, X11 XDND `text/uri-list`), temporary PNG staging,
 //! and self-healing active-drag state guards.
 
+use cbx_domain::{NativeDragBadgeVisual, NativeDragData, NativeDragOutcome};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Payload transferred from ClipboardX to an external desktop application via native drag-and-drop.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NativeDragData {
-    Text(String),
-    Files(Vec<PathBuf>),
-}
-
-/// Visual specification for the floating `28×28` rounded type badge that follows the cursor
-/// during cross-window native drag-out.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NativeDragBadgeVisual {
-    pub label: String,
-    pub bg_rgb: u32,
-    pub fg_rgb: u32,
-}
-
-impl NativeDragBadgeVisual {
-    pub fn new(label: impl Into<String>, bg_rgb: u32, fg_rgb: u32) -> Self {
-        Self {
-            label: label.into(),
-            bg_rgb,
-            fg_rgb,
-        }
-    }
-}
-
 /// Pixel width and height of the floating native drag badge bitmap (`28 × 28`).
 pub const DRAG_BADGE_BITMAP_DIM: usize = 28;
 const DRAG_BADGE_CORNER_RADIUS: f32 = 7.0;
-
-/// Terminal outcome of a native OS drag-and-drop operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum NativeDragOutcome {
-    Dropped,
-    Cancelled,
-    Unsupported,
-}
 
 /// Cross-application OS-native drag-out backend contract.
 pub trait DragBackend: Send + Sync {

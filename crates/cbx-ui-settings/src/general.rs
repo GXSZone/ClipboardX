@@ -387,7 +387,7 @@ impl SettingsView {
                     let mut enabled_now = false;
                     rt.config().update_config(|c| enabled_now = toggle(c));
                     if enabled_now {
-                        rt.platform.system.play_sound_cue(cue);
+                        rt.desktop().play_sound_cue(cue);
                     }
                     cx.notify();
                 }),

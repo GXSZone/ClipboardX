@@ -102,9 +102,8 @@ pub use display::{
 };
 pub use drag::{
     ActiveNativeDragGuard, DRAG_BADGE_BITMAP_DIM, DROPFILES_HEADER_BYTES, DragBackend,
-    NATIVE_DRAG_STALE_TIMEOUT_MS, NativeDragBadgeVisual, NativeDragData, NativeDragOutcome,
-    cleanup_stale_temp_drag_pngs, cleanup_temp_drag_dir_older_than, encode_drop_files,
-    encode_unicode_text, encode_uri_list, is_drag_timestamp_stale, is_http_url,
+    NATIVE_DRAG_STALE_TIMEOUT_MS, cleanup_stale_temp_drag_pngs, cleanup_temp_drag_dir_older_than,
+    encode_drop_files, encode_unicode_text, encode_uri_list, is_drag_timestamp_stale, is_http_url,
     is_native_drag_active, mark_native_drag_finished, mark_native_drag_started,
     rasterize_drag_badge_bgra, rasterize_drag_badge_rgba, temp_drag_dir, write_temp_drag_png,
     write_temp_drag_png_in,

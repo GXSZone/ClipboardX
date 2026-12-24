@@ -150,8 +150,7 @@ impl SettingsView {
                         .portable
                         .hide_from_screen_capture;
                     let applied = rt_capture
-                        .platform
-                        .window_frame
+                        .desktop()
                         .set_main_window_capture_protection(next_enabled);
                     if !applied {
                         tracing::warn!(
@@ -581,11 +580,8 @@ impl SettingsView {
                         cx.listener(|this, _, window, cx| {
                             this.privacy.blacklist_adding = !this.privacy.blacklist_adding;
                             if this.privacy.blacklist_adding {
-                                this.privacy.running_apps = this
-                                    .runtime
-                                    .platform
-                                    .window_focus
-                                    .list_running_desktop_apps();
+                                this.privacy.running_apps =
+                                    this.runtime.desktop().list_running_desktop_apps();
                                 focus_text_input(&this.privacy.blacklist_input, None, window, cx);
                             }
                             cx.notify();
