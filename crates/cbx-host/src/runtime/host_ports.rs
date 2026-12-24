@@ -915,6 +915,9 @@ impl DesktopPort for PlatformDesktop {
     fn reveal_file_in_os(&self, raw_path: &str) -> Result<(), PlatformError> {
         self.0.system.reveal_file_in_os(raw_path)
     }
+    fn open_accessibility_settings(&self) -> Result<(), PlatformError> {
+        self.0.system.open_accessibility_settings()
+    }
     fn show_native_confirm_dialog(
         &self,
         title: &str,

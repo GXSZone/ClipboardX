@@ -42,7 +42,7 @@
 | macOS `NonactivatingPanel` 被动 keyWindow、焦点排空栅栏与辅助浮窗透明阴影 | `crates/platform/cbx-platform-macos/src/focus.rs` |
 | macOS 合成输入、辅助功能提示与 `CGEvent` 过滤 | `crates/platform/cbx-platform-macos/src/input.rs` |
 | macOS 托盘与状态栏菜单 | `crates/platform/cbx-platform-macos/src/desktop.rs` |
-| macOS Vision OCR、Keychain 签名探针、`.app` 原子交换与 `malloc_zone_pressure_relief` 内存回收 | `crates/platform/cbx-platform-macos/src/system.rs` + `crates/platform/cbx-platform-macos/src/ffi/memory.rs` |
+| macOS Vision OCR、Keychain 签名探针、`.app` 原子交换、`malloc_zone_pressure_relief` 内存回收与辅助功能设置深链 | `crates/platform/cbx-platform-macos/src/system.rs` + `crates/platform/cbx-platform-macos/src/ffi/memory.rs` |
 | Linux 托盘（纯 Rust KSNI D-Bus）、自启与单实例唤醒 | `crates/platform/cbx-platform-linux/src/common/desktop.rs` |
 | Linux X11 像素采样与纯 Wayland 诚实能力门控 | `crates/platform/cbx-platform-linux/src/common/display.rs` + `crates/platform/cbx-platform-linux/src/ffi/x11_pixel_sampler.rs` |
 | Linux X11 错误隔离、剪贴板读写与 `INCR` 增量传输 | `crates/platform/cbx-platform-linux/src/x11/clipboard.rs` + `crates/platform/cbx-platform-linux/src/ffi/{x11,x11_conn,x11_clipboard,x11_incr}.rs` |

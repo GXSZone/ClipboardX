@@ -6,8 +6,9 @@
 use std::sync::Arc;
 
 use cbx_domain::{
-    AppConfig, CapabilityDegradeReason, CapabilityState, DesktopCompanionBridgeStatus, LayoutSpec,
-    Locale, PlatformCapabilities, SelfUpdateStrategy, UpdateChannel, UpdateReleaseInfo,
+    AppConfig, CapabilityBlockReason, CapabilityDegradeReason, CapabilityState,
+    DesktopCompanionBridgeStatus, LayoutSpec, Locale, PlatformCapabilities, SelfUpdateStrategy,
+    UpdateChannel, UpdateReleaseInfo,
 };
 use cbx_ipc::host::DesktopPort;
 use cbx_ui_primitives::{
@@ -94,16 +95,57 @@ impl SettingsView {
                 |el, card| el.child(card),
             )
             .child(self.render_diagnostics_logs_card(s, bold, palette, cx))
-            .when_some(env_warning, |el, warn| {
-                el.child(status_banner(
-                    warn,
-                    palette.accent_amber_soft,
-                    palette.accent_amber_ink,
-                    s,
-                    false,
-                ))
+            .when_some(env_warning, |el, hint| {
+                el.child(self.render_environment_hint(hint, s, palette))
             })
             .into_any_element()
+    }
+
+    /// Renders the capability warning banner; an Accessibility permission hint opens the OS
+    /// settings page when clicked.
+    fn render_environment_hint(
+        &self,
+        hint: EnvironmentHint,
+        ui_scale: f32,
+        palette: &ThemePalette,
+    ) -> AnyElement {
+        if !hint.opens_accessibility_settings {
+            return status_banner(
+                hint.message,
+                palette.accent_amber_soft,
+                palette.accent_amber_ink,
+                ui_scale,
+                false,
+            )
+            .into_any_element();
+        }
+        let message = format!(
+            "{}{}",
+            hint.message,
+            cbx_config::t!("capabilities.open_accessibility_settings")
+        );
+        let desktop = self.host.desktop();
+        status_banner(
+            message,
+            palette.accent_amber_soft,
+            palette.accent_amber_ink,
+            ui_scale,
+            false,
+        )
+        .id("capability-accessibility-hint")
+        .cursor_pointer()
+        .hover(|st| st.opacity(0.86))
+        .on_mouse_down(MouseButton::Left, |_, _, _| {
+            reset_blind_drag_click_guard();
+        })
+        .on_click(move |_, _, _| {
+            if !was_blind_drag_consumed()
+                && let Err(err) = desktop.open_accessibility_settings()
+            {
+                tracing::warn!(error = %err, "failed to open accessibility settings");
+            }
+        })
+        .into_any_element()
     }
 
     fn render_credits_btn(
@@ -687,29 +729,65 @@ impl SettingsView {
     }
 }
 
+/// Capability warning shown at the bottom of the About page.
+struct EnvironmentHint {
+    message: String,
+    /// The warning is about a missing Accessibility permission the OS settings can grant.
+    opens_accessibility_settings: bool,
+}
+
+impl EnvironmentHint {
+    fn for_state(message: String, state: CapabilityState) -> Self {
+        Self {
+            message,
+            opens_accessibility_settings: matches!(
+                state,
+                CapabilityState::Degraded {
+                    reason: CapabilityDegradeReason::RequiresAccessibilityPermission
+                } | CapabilityState::Unsupported {
+                    reason: CapabilityBlockReason::MissingAccessibilityPermission
+                }
+            ),
+        }
+    }
+}
+
 fn resolve_environment_capability_hint(
     caps: &PlatformCapabilities,
     update_strategy: SelfUpdateStrategy,
-) -> Option<String> {
+) -> Option<EnvironmentHint> {
     let watch_state = caps.clipboard_watch_state();
     let paste_state = caps.auto_paste_state();
+    let translated = |key: &str| cbx_config::i18n::translate(key).into_owned();
     match watch_state {
-        CapabilityState::Unsupported { reason } => {
-            Some(cbx_config::i18n::translate(reason.locale_key()).into_owned())
-        }
+        CapabilityState::Unsupported { reason } => Some(EnvironmentHint::for_state(
+            translated(reason.locale_key()),
+            watch_state,
+        )),
         CapabilityState::Degraded { reason }
             if reason == CapabilityDegradeReason::RequiresClipboardAccessPermission =>
         {
-            Some(cbx_config::i18n::translate(reason.locale_key()).into_owned())
+            Some(EnvironmentHint::for_state(
+                translated(reason.locale_key()),
+                watch_state,
+            ))
         }
         CapabilityState::Supported | CapabilityState::Degraded { .. } => {
             if let Some(reason_key) = paste_state.reason_locale_key() {
-                Some(cbx_config::i18n::translate(reason_key).into_owned())
+                Some(EnvironmentHint::for_state(
+                    translated(reason_key),
+                    paste_state,
+                ))
             } else if let Some(reason_key) = watch_state.reason_locale_key() {
-                Some(cbx_config::i18n::translate(reason_key).into_owned())
+                Some(EnvironmentHint::for_state(
+                    translated(reason_key),
+                    watch_state,
+                ))
             } else {
-                (!update_strategy.supports_in_app_update())
-                    .then(|| cbx_config::t!("settings.about.readonly_install_hint").into_owned())
+                (!update_strategy.supports_in_app_update()).then(|| EnvironmentHint {
+                    message: cbx_config::t!("settings.about.readonly_install_hint").into_owned(),
+                    opens_accessibility_settings: false,
+                })
             }
         }
     }
@@ -808,4 +886,27 @@ fn external_pill_btn(
         })
         .child(label.to_owned())
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use cbx_domain::{CapabilityBlockReason, CapabilityDegradeReason, CapabilityState};
+
+    use super::EnvironmentHint;
+
+    #[test]
+    fn only_accessibility_permission_hints_open_the_settings_page() {
+        let opens =
+            |state| EnvironmentHint::for_state(String::new(), state).opens_accessibility_settings;
+        assert!(opens(CapabilityState::Degraded {
+            reason: CapabilityDegradeReason::RequiresAccessibilityPermission
+        }));
+        assert!(opens(CapabilityState::Unsupported {
+            reason: CapabilityBlockReason::MissingAccessibilityPermission
+        }));
+        assert!(!opens(CapabilityState::Degraded {
+            reason: CapabilityDegradeReason::RequiresClipboardAccessPermission
+        }));
+        assert!(!opens(CapabilityState::Supported));
+    }
 }

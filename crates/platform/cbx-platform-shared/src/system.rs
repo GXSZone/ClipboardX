@@ -79,6 +79,14 @@ pub trait SystemBackend: Send + Sync {
     /// Reveals or selects a local file/directory in the OS native file manager.
     fn reveal_file_in_os(&self, raw_path: &str) -> Result<(), PlatformError>;
 
+    /// Opens the OS Accessibility permission settings page; platforms without one return an
+    /// `unsupported` error.
+    fn open_accessibility_settings(&self) -> Result<(), PlatformError> {
+        Err(PlatformError::unsupported(
+            "OS accessibility settings page is unavailable on this platform".to_owned(),
+        ))
+    }
+
     /// Returns the platform's built-in native OCR provider (WinRT / macOS Vision / unavailable).
     fn native_ocr_provider(&self) -> Arc<dyn OcrProvider> {
         Arc::new(UnavailableNativeOcrProvider)

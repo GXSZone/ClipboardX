@@ -36,6 +36,8 @@ pub trait DesktopPort: Send + Sync {
     fn open_external_url(&self, url: &str) -> Result<(), PlatformError>;
     /// Shows `raw_path` in the file manager.
     fn reveal_file_in_os(&self, raw_path: &str) -> Result<(), PlatformError>;
+    /// Opens the OS Accessibility permission settings, where the platform has such a page.
+    fn open_accessibility_settings(&self) -> Result<(), PlatformError>;
     /// Shows a blocking native yes/no dialog; returns whether the user confirmed.
     fn show_native_confirm_dialog(
         &self,
