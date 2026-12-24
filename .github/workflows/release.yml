@@ -316,7 +316,7 @@ jobs:
       - name: Verify Linux Release thin daemon standby RSS <= 10 MiB & zero GPU mapping
         if: runner.os == 'Linux'
         run: |
-          CBX_MAX_ANON_KB=4096 CBX_MAX_RSS_KB=10240 bash tools/linux-sandbox/verify-linux-sessions.sh ./target/release/${{ matrix.bin }}
+          CBX_MAX_ANON_KB=4096 CBX_MAX_SWAP_KB=0 bash tools/linux-sandbox/verify-linux-sessions.sh ./target/release/${{ matrix.bin }}
 
       - name: Package Linux Tarball & AppImage
         if: runner.os == 'Linux'

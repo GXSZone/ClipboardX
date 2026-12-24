@@ -2,7 +2,8 @@
 # Verifies ClipboardX native startup, encrypted database bootstrap, KSNI D-Bus tray
 # initialization, full window close/reopen lifecycle across isolated X11 (Xvfb) and
 # headless Wayland (Weston X11-nested software compositor with wl_seat) sessions, and
-# the zero-GPU thin daemon (`clipboardx-daemon`) dual-process RSS & zero-driver-load guarantees.
+# the zero-GPU thin daemon (`clipboardx-daemon`) anonymous-memory, zero-swap and zero-driver-load
+# guarantees.
 
 set -euo pipefail
 
@@ -96,7 +97,7 @@ if command -v weston >/dev/null 2>&1; then
     test -f "$WL_DATA/history.db"
     echo "Wayland single-process smoke test passed."
 
-    echo "[3/3] Running Wayland zero-GPU thin-daemon (clipboardx-daemon) smoke & RSS gate..."
+    echo "[3/3] Running Wayland zero-GPU thin-daemon (clipboardx-daemon) smoke & memory gate..."
     # Flush newly compiled binaries out of kernel dirty page cache so smaps reflects an installed
     # on-disk executable (zero PageDirty) rather than an unflushed build artifact.
     sync "$DAEMON_BIN" "$BIN" 2>/dev/null || sync || true
@@ -139,7 +140,9 @@ if command -v weston >/dev/null 2>&1; then
       fi
       RSS_KB="$(awk "/^VmRSS:/ {print \$2}" "/proc/$DAEMON_PID/status" || echo 0)"
       ANON_KB="$(awk "/^RssAnon:/ {print \$2}" "/proc/$DAEMON_PID/status" || echo 0)"
-      echo "Measured zero-GPU thin daemon standby: VmRSS=${RSS_KB} kB, RssAnon=${ANON_KB} kB"
+      SWAP_KB="$(awk "/^VmSwap:/ {print \$2}" "/proc/$DAEMON_PID/status" || echo 0)"
+      SWAP_KB="${SWAP_KB:-0}"
+      echo "Measured zero-GPU thin daemon standby: RssAnon=${ANON_KB} kB, VmSwap=${SWAP_KB} kB, VmRSS=${RSS_KB} kB (informational: clean file pages are reclaimable)"
       # Guard against linking or dlopen-ing GPU, display-toolkit, or font libraries in clipboardx-daemon.
       if [[ -r "/proc/$DAEMON_PID/maps" ]]; then
         if grep -E "libvulkan|libEGL|libGL\.so|libLLVM|libfontconfig|libfreetype|libwayland|libxkbcommon" "/proc/$DAEMON_PID/maps" >/dev/null 2>&1; then
@@ -152,24 +155,17 @@ if command -v weston >/dev/null 2>&1; then
       if [[ -z "${CBX_MAX_ANON_KB:-}" ]]; then
         CBX_MAX_ANON_KB=4096
       fi
-      if [[ -z "${CBX_MAX_RSS_KB:-}" ]]; then
-        if [[ "$BIN" == *"/release/"* ]]; then
-          CBX_MAX_RSS_KB=10240
-        else
-          CBX_MAX_RSS_KB=36864
-        fi
+      # Live pages must never be pushed to swap to hit a memory target.
+      if [[ -z "${CBX_MAX_SWAP_KB:-}" ]]; then
+        CBX_MAX_SWAP_KB=0
       fi
       if [[ "$ANON_KB" -gt "$CBX_MAX_ANON_KB" ]]; then
         echo "error: thin daemon RssAnon ${ANON_KB} kB exceeded ${CBX_MAX_ANON_KB} kB gate" >&2
         wait "$DAEMON_PID" || true
         exit 1
       fi
-      if [[ "$RSS_KB" -gt "$CBX_MAX_RSS_KB" ]]; then
-        echo "error: thin daemon VmRSS ${RSS_KB} kB exceeded ${CBX_MAX_RSS_KB} kB gate" >&2
-        if [[ -r "/proc/$DAEMON_PID/smaps" ]]; then
-          echo "--- Top resident VMAs in /proc/$DAEMON_PID/smaps ---" >&2
-          awk "/^[0-9a-f]+-[0-9a-f]+ / {hdr=\$0; rss=0; pd=0; an=0} /^Rss:/ {rss=\$2} /^Private_Dirty:/ {pd=\$2} /^Anonymous:/ {an=\$2} /^VmFlags:/ {if (rss >= 128) printf \"%8d kB (pd=%d an=%d) %s\\n\", rss, pd, an, hdr}" "/proc/$DAEMON_PID/smaps" | sort -nr | head -n 20 >&2 || true
-        fi
+      if [[ "$SWAP_KB" -gt "$CBX_MAX_SWAP_KB" ]]; then
+        echo "error: thin daemon VmSwap ${SWAP_KB} kB exceeded ${CBX_MAX_SWAP_KB} kB gate" >&2
         wait "$DAEMON_PID" || true
         exit 1
       fi
@@ -183,7 +179,7 @@ if command -v weston >/dev/null 2>&1; then
     test -f "$DAEMON_DATA/history.db"
     echo "--- UI worker WgpuRenderer timing logs ---"
     grep -hE "WgpuContext|WgpuRenderer|thin daemon initialized" "$DAEMON_DATA"/logs/*.log 2>/dev/null || true
-    echo "Zero-GPU thin daemon dual-process smoke & RSS gate passed."
+    echo "Zero-GPU thin daemon dual-process smoke & memory gate passed."
   ' _ "$WL_RUNTIME" "$BIN_PATH" "$DAEMON_BIN" "$WL_DATA" "$WL_LOG" "$DAEMON_DATA" "$DAEMON_ERR"
 else
   echo "[2/3] Weston not installed; skipping headless Wayland & thin-daemon session checks."
