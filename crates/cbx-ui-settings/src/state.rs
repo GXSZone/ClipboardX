@@ -180,15 +180,15 @@ mod tests {
 
     use super::*;
     use crate::SettingsView;
-    use cbx_runtime::runtime::AppRuntime;
+    use cbx_host::runtime::AppRuntime;
 
     #[gpui_kit::test]
     fn counterexample_tab_switch_clears_color_error_tracks_all_inputs_and_lazy_loads_sync_secrets(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        let _lock = cbx_runtime::test_support::acquire_headless_ui_test_lock();
+        let _lock = cbx_ui_core::test_support::acquire_headless_ui_test_lock();
         cx.update(gpui_kit::init);
-        let dir = cbx_runtime::test_support::IsolatedTestDir::new("settings_state");
+        let dir = cbx_host::test_support::IsolatedTestDir::new("settings_state");
         let root = dir.path();
         let paths = cbx_config::AppPaths::from_root_with_meta(
             root.clone(),

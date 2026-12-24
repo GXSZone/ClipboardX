@@ -4,10 +4,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use cbx_domain::{Locale, SettingsTab, UpdateReleaseInfo, WindowPopupPosition};
-use cbx_runtime::runtime::UpdateState;
-use cbx_runtime::test_support::{
-    IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime,
-};
+use cbx_host::runtime::UpdateState;
+use cbx_host::test_support::{IsolatedTestDir, build_test_runtime};
+use cbx_ui_core::test_support::acquire_headless_ui_test_lock;
 use cbx_ui_core::test_support::{click_debug_selector, redraw_headless};
 use gpui_kit::{AppContext, Modifiers, TestAppContext, VisualTestContext, px, size};
 

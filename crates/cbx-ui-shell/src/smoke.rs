@@ -11,11 +11,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use cbx_config::AppPaths;
-use cbx_daemon::daemon;
-use cbx_daemon::daemon::launch;
 use cbx_domain::{CapturedClipboardEvent, ClipboardPayload, LayoutSpec, WindowRole};
+use cbx_host::cli;
+use cbx_host::launch;
+use cbx_host::runtime::AppRuntime;
 use cbx_platform_shared::NativeWindowHandle;
-use cbx_runtime::runtime::AppRuntime;
 use cbx_ui_core::platform_bridge::{
     apply_borderless_window_chrome, bind_gpui_frame_window_role, main_panel_window_kind,
     mount_borderless_window_root, resolve_window_role_app_id, window_shadow_margin,
@@ -41,7 +41,7 @@ pub fn parse_smoke_launch_config(
     env_smoke: Option<&str>,
     env_data_dir: Option<&str>,
 ) -> SmokeLaunchConfig {
-    let cli_smoke = daemon::has_flag(args, "--smoke-test");
+    let cli_smoke = cli::has_flag(args, "--smoke-test");
     let env_smoke_on = env_smoke.is_some_and(|v| {
         let trimmed = v.trim();
         trimmed == "1"
@@ -367,8 +367,8 @@ mod tests {
 
     use super::{parse_smoke_launch_config, smoke_test_event, smoke_window_options};
     use crate::startup::should_preinit_logging_for_cli;
-    use cbx_daemon::daemon::{self, launch};
     use cbx_domain::ClipboardPayload;
+    use cbx_host::{cli, launch};
 
     #[test]
     fn smoke_launch_config_parses_cli_and_env_overrides() {
@@ -468,7 +468,7 @@ mod tests {
             "`--smoke-test` bound as the `--data-dir` value must not enable smoke mode"
         );
         assert_eq!(positional.data_dir, Some(PathBuf::from("--smoke-test")));
-        assert!(!daemon::has_flag(
+        assert!(!cli::has_flag(
             &[
                 "clipboardx".to_owned(),
                 "--data-dir".to_owned(),

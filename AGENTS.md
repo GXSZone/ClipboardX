@@ -9,7 +9,7 @@
 | 范围 | 对应文档 |
 | :--- | :--- |
 | `crates/platform/**`、跨端剪贴板/隐私/热键/窗口/托盘/拖拽与三端排障 | [docs/subsystems/platform-isolation.md](docs/subsystems/platform-isolation.md) |
-| `cbx-storage`、`cbx-engine`、`cbx-sync`、`cbx-ipc`、`cbx-runtime`、`cbx-daemon`、`cbx-updater`、`cbx-ocr` | [docs/subsystems/data-and-runtime.md](docs/subsystems/data-and-runtime.md) |
+| `cbx-storage`、`cbx-engine`、`cbx-sync`、`cbx-ipc`、`cbx-host`、`cbx-updater`、`cbx-ocr` | [docs/subsystems/data-and-runtime.md](docs/subsystems/data-and-runtime.md) |
 | 提交验收、多 Agent 协作、发版与外部社区 PR 审查 | [docs/subsystems/engineering-workflow.md](docs/subsystems/engineering-workflow.md) |
 
 ---
@@ -48,8 +48,7 @@ crates/
 ├── cbx-ui-history/               # [forbid(unsafe)] 历史面板、预览缓存与批量操作
 ├── cbx-ui-settings/              # [forbid(unsafe)] 九页设置中心与能力感测表单
 ├── cbx-ui-shell/                 # [forbid(unsafe)] ShellController、EffectExecutor、胶囊/托盘/预览/贴纸、startup 入口编排与 smoke 验证
-├── cbx-runtime/                  # [forbid(unsafe)] 单进程宿主运行时（AppRuntime、受管线程、storage_worker、logging、diagnose、cli_ops）
-├── cbx-daemon/                   # [forbid(unsafe)] CLI 模式识别与启动/单实例/重启辅助（零 GPUI/UI）
+├── cbx-host/                     # [forbid(unsafe)] 唯一宿主（AppRuntime、受管线程、storage_worker、logging、diagnose、cli_ops、CLI 解析与启动/单实例/重启）
 └── cbx-app/                      # [forbid(unsafe)] 极薄组合根：src 仅 main.rs（三端唯一二进制 `clipboardx`），零业务实现、零 rusqlite、零 target_os
 ```
 
@@ -64,12 +63,11 @@ crates/
 - `cbx-updater`：仅依赖 `cbx-domain` + `cbx-platform-shared`。
 - `cbx-sync`：仅依赖 `cbx-domain`、`cbx-config`、`cbx-storage`。
 - `cbx-engine`：仅依赖 `cbx-domain`、`cbx-config`、`cbx-content`、`cbx-storage`（及可选 `cbx-sync`）。
-- `cbx-ui-core`：依赖 `cbx-config`、`cbx-content`、`cbx-domain`、`cbx-ipc`、`cbx-platform-shared`、`cbx-runtime`（平台桥，P5 移除）、`cbx-shell-fsm`、`cbx-ui-primitives`；持有 UI 侧图片缓存 `ImageRegistry`。
+- `cbx-ui-core`：依赖 `cbx-config`、`cbx-content`、`cbx-domain`、`cbx-ipc`、`cbx-platform-shared`、`cbx-host`（平台桥，P5 移除）、`cbx-shell-fsm`、`cbx-ui-primitives`；持有 UI 侧图片缓存 `ImageRegistry`。
 - `cbx-ui-vault`、`cbx-ui-settings`：仅依赖 `cbx-client`、`cbx-config`、`cbx-content`、`cbx-domain`、`cbx-ipc`、`cbx-shell-fsm`、`cbx-ui-core`、`cbx-ui-primitives`（视图白名单）；`cbx-ui-history` 另可依赖 `cbx-ui-vault` 与 `cbx-platform-shared`（路径与图片探测）。视图经 `cbx_client::Host` 访问宿主，严禁依赖 runtime/engine/storage/sync/ocr/updater/daemon/OS 平台 crate。
-- `cbx-ui-shell`：依赖 `cbx-client`、`cbx-config`、`cbx-content`、`cbx-ipc`、`cbx-daemon`、`cbx-engine`、`cbx-domain`、`cbx-platform`、`cbx-platform-shared`、`cbx-runtime`、`cbx-shell-fsm`、`cbx-storage`、`cbx-sync`、`cbx-ui-core`、`cbx-ui-history`、`cbx-ui-primitives`、`cbx-ui-settings`、`cbx-ui-vault`、`cbx-updater`。
-- `cbx-runtime`：依赖 `cbx-domain`、`cbx-config`、`cbx-content`、`cbx-platform`、`cbx-platform-shared`、`cbx-storage`、`cbx-ocr`、`cbx-updater`、`cbx-sync`、`cbx-engine`、`cbx-shell-fsm`、`cbx-ipc`、`cbx-ui-primitives`；严禁依赖 `gpui-kit`、`image` 或 `mimalloc`。
-- `cbx-daemon`：仅依赖 `cbx-domain`、`cbx-config`、`cbx-platform`、`cbx-updater`、`cbx-runtime`；严禁依赖 `gpui-kit` 或任何 UI crate。
-- `cbx-app`：仅依赖 `cbx-platform` 与 `cbx-ui-shell`，只构建一个 `clipboardx` 二进制；严禁直接依赖 `gpui-kit`、其他 UI crate、`cbx-runtime`、`cbx-daemon`、`rusqlite` 或任何 OS 实现包。
+- `cbx-ui-shell`：依赖 `cbx-client`、`cbx-config`、`cbx-content`、`cbx-ipc`、`cbx-domain`、`cbx-platform`、`cbx-platform-shared`、`cbx-host`、`cbx-shell-fsm`、`cbx-ui-core`、`cbx-ui-history`、`cbx-ui-primitives`、`cbx-ui-settings`、`cbx-ui-vault`。
+- `cbx-host`：依赖 `cbx-domain`、`cbx-config`、`cbx-content`、`cbx-platform`、`cbx-platform-shared`、`cbx-storage`、`cbx-ocr`、`cbx-updater`、`cbx-sync`、`cbx-engine`、`cbx-shell-fsm`、`cbx-ipc`；严禁依赖 `gpui-kit`、任何 UI crate、`image` 或 `mimalloc`。除 `cbx-host` 与数据/服务层自身的边外，任何 crate 都不得依赖 `cbx-engine`、`cbx-storage`、`cbx-sync`、`cbx-ocr`、`cbx-updater`。
+- `cbx-app`：仅依赖 `cbx-platform` 与 `cbx-ui-shell`，只构建一个 `clipboardx` 二进制；严禁直接依赖 `gpui-kit`、其他 UI crate、`cbx-host`、`rusqlite` 或任何 OS 实现包。
 
 **单点排障铁律**：Windows / macOS / Linux 任一平台故障只在对应 `cbx-platform-{win,macos,linux}` 唯一的故障域模块内修复，绝不波及同包兄弟故障域、核心业务与其他两端（详表见 [docs/subsystems/platform-isolation.md](docs/subsystems/platform-isolation.md)）。
 

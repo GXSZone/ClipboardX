@@ -1,6 +1,6 @@
 # 存储、同步、运行时与自更新契约 (`docs/subsystems/data-and-runtime.md`)
 
-> 适用范围：`cbx-storage`、`cbx-engine`、`cbx-sync`、`cbx-ipc`、`cbx-runtime`、`cbx-daemon`、`cbx-updater`、`cbx-ocr`。
+> 适用范围：`cbx-storage`、`cbx-engine`、`cbx-sync`、`cbx-ipc`、`cbx-host`、`cbx-updater`、`cbx-ocr`。
 > 修改任一外部落盘格式、线协议或并发边界时，须同步更新对应 `compat_*` 金样夹具与本文档。
 
 ---
@@ -28,13 +28,13 @@
 
 ## 3. 声明式 CLI、单进程宿主与配置落盘
 
-- **声明式 CLI 与薄入口**：[paths.rs](../../crates/cbx-config/src/paths.rs) 由 [ALL_CLI_OPTION_SPECS](../../crates/cbx-config/src/cli_spec.rs) 唯一驱动；数据目录取最后一个非空覆盖值，CLI 解析与启动辅助位于 [daemon/mod.rs](../../crates/cbx-daemon/src/daemon/mod.rs) 与 [launch.rs](../../crates/cbx-daemon/src/daemon/launch.rs)，GPUI 启动位于 [startup.rs](../../crates/cbx-ui-shell/src/startup.rs)；三端只构建一个 `clipboardx` 二进制，`cbx-app/src` 仅保留 `main.rs`，无头一次性任务位于 [cli_ops.rs](../../crates/cbx-runtime/src/cli_ops.rs)，原生冒烟流程位于 [smoke.rs](../../crates/cbx-ui-shell/src/smoke.rs)。
-- **单进程宿主**：三端都只运行一个进程，没有守护进程、UI 子进程或管道协议；[cbx-ipc](../../crates/cbx-ipc/src/host/mod.rs) 只定义进程内端口 trait，剪贴板写入、自动粘贴与保险箱代填统一经 [clipboard_dispatch.rs](../../crates/cbx-runtime/src/runtime/clipboard_dispatch.rs) 在串行粘贴执行器上完成，保险箱 DEK 不离开宿主。
+- **声明式 CLI 与薄入口**：[paths.rs](../../crates/cbx-config/src/paths.rs) 由 [ALL_CLI_OPTION_SPECS](../../crates/cbx-config/src/cli_spec.rs) 唯一驱动；数据目录取最后一个非空覆盖值，CLI 解析与启动辅助位于 [daemon/mod.rs](../../crates/cbx-host/src/cli.rs) 与 [launch.rs](../../crates/cbx-host/src/launch.rs)，GPUI 启动位于 [startup.rs](../../crates/cbx-ui-shell/src/startup.rs)；三端只构建一个 `clipboardx` 二进制，`cbx-app/src` 仅保留 `main.rs`，无头一次性任务位于 [cli_ops.rs](../../crates/cbx-host/src/cli_ops.rs)，原生冒烟流程位于 [smoke.rs](../../crates/cbx-ui-shell/src/smoke.rs)。
+- **单进程宿主**：三端都只运行一个进程，没有守护进程、UI 子进程或管道协议；[cbx-ipc](../../crates/cbx-ipc/src/host/mod.rs) 只定义进程内端口 trait，剪贴板写入、自动粘贴与保险箱代填统一经 [clipboard_dispatch.rs](../../crates/cbx-host/src/runtime/clipboard_dispatch.rs) 在串行粘贴执行器上完成，保险箱 DEK 不离开宿主。
 - **受管线程、自愈与配置一致性**：
-  - [worker_supervisor.rs](../../crates/cbx-runtime/src/runtime/worker_supervisor.rs) 提供 `spawn_named_worker`、`spawn_tracked_task` 与 `SelfHealingActor`，生产代码禁止丢弃线程创建错误；
-  - 单进程周期更新检查并入 [maintenance_worker.rs](../../crates/cbx-runtime/src/runtime/maintenance_worker.rs) 统一调度器，经外壳心跳静置自愈；机密剪贴板写入前须过 `ensure_running()` 门禁（Fail-Closed）；
-  - 热键重注册失败时回退到原注册；[sync_worker.rs](../../crates/cbx-runtime/src/runtime/sync_worker.rs) 并发同步阻塞等待不自旋；
-  - [ConfigPersister](../../crates/cbx-runtime/src/runtime/config_persister.rs) 仅在配置落盘与自启同步均成功后清除待办；配置变更由 [config_methods.rs](../../crates/cbx-runtime/src/runtime/config_methods.rs) 排程落盘并通知维护 worker；启用开机自启时，每次启动都会把自启项改写为当前可执行文件。
+  - [worker_supervisor.rs](../../crates/cbx-host/src/runtime/worker_supervisor.rs) 提供 `spawn_named_worker`、`spawn_tracked_task` 与 `SelfHealingActor`，生产代码禁止丢弃线程创建错误；
+  - 单进程周期更新检查并入 [maintenance_worker.rs](../../crates/cbx-host/src/runtime/maintenance_worker.rs) 统一调度器，经外壳心跳静置自愈；机密剪贴板写入前须过 `ensure_running()` 门禁（Fail-Closed）；
+  - 热键重注册失败时回退到原注册；[sync_worker.rs](../../crates/cbx-host/src/runtime/sync_worker.rs) 并发同步阻塞等待不自旋；
+  - [ConfigPersister](../../crates/cbx-host/src/runtime/config_persister.rs) 仅在配置落盘与自启同步均成功后清除待办；配置变更由 [config_methods.rs](../../crates/cbx-host/src/runtime/config_methods.rs) 排程落盘并通知维护 worker；启用开机自启时，每次启动都会把自启项改写为当前可执行文件。
   - [config.rs](../../crates/cbx-config/src/config.rs) 的 `load_existing_readonly_for_os` 缺失返回 `Ok(None)`、损坏返回 `ErrorCode::Config` 且不改写文件（Fail-Closed）；`load_or_default` 损坏先备份 `.bak` 再重置；`window-state.toml` 与 `config.toml` 独立隔离。
 
 ---
@@ -44,7 +44,7 @@
 - **自更新与 Clean-Room 重启**：
   - [github.rs](../../crates/cbx-updater/src/github.rs) 拒绝缺顶层 `manifest_signature_hex` 的 schema v1 manifest；
   - [tarball.rs](../../crates/cbx-updater/src/tarball.rs) 从 Linux `.tar.gz` 只提取正在运行的 `clipboardx`（校验和、路径穿越、链接与解压炸弹防护，其余条目跳过），再经原子替换与 `.old` 备份更新，备份在启动确认后清理；
-  - [installer.rs](../../crates/cbx-updater/src/installer.rs) 快照优先 `hard_link`、回退复制时 `remove_source = false` 绝不删活二进制；原地替换统一返回 `UpdateApplyOutcome::SwappedPendingExitRelaunch`，依次释放 `startup_guard`、`log_guard`、`instance_guard` 后经 [launch.rs](../../crates/cbx-daemon/src/daemon/launch.rs) 剥离 `.cbx-prev` 并 Clean-Room 重启。
+  - [installer.rs](../../crates/cbx-updater/src/installer.rs) 快照优先 `hard_link`、回退复制时 `remove_source = false` 绝不删活二进制；原地替换统一返回 `UpdateApplyOutcome::SwappedPendingExitRelaunch`，依次释放 `startup_guard`、`log_guard`、`instance_guard` 后经 [launch.rs](../../crates/cbx-host/src/launch.rs) 剥离 `.cbx-prev` 并 Clean-Room 重启。
 - **OCR 插件与归档闸门**：
   - [validate_plugin_id](../../crates/cbx-ocr/src/catalog.rs) 仅允许单个 `Component::Normal` 且不含路径分隔符或保留设备名；
   - [normalized_archive_relative_components](../../crates/cbx-ocr/src/archive_gate.rs) 是 ZIP/7z/tar 唯一路径入口，拒绝绝对路径、`..`、控制字符、保留名及大小写归一化重复条目；7z/tar 解压走有界超时与 stdout 上限；OCR worker 以独立进程组运行，失败时终止整个进程组。

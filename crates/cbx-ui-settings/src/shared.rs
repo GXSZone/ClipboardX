@@ -645,7 +645,7 @@ mod tests {
 
     #[test]
     fn property_and_counterexample_external_manual_never_advertises_restart_install() {
-        let _locale_lock = cbx_runtime::test_support::acquire_headless_ui_test_lock();
+        let _locale_lock = cbx_ui_core::test_support::acquire_headless_ui_test_lock();
         let all_strategies = [
             SelfUpdateStrategy::AtomicBinarySwap,
             SelfUpdateStrategy::MacOsAppBundleTransaction,

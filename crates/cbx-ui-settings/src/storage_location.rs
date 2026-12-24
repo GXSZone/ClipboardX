@@ -455,7 +455,7 @@ mod tests {
 
     #[test]
     fn confirmation_dialogs_cover_migrate_attach_and_restore_modes() {
-        let _locale_lock = cbx_runtime::test_support::acquire_headless_ui_test_lock();
+        let _locale_lock = cbx_ui_core::test_support::acquire_headless_ui_test_lock();
         cbx_config::i18n::set_locale("zh-CN");
 
         let migrate_plan = PlannedStorageSwitch {
@@ -496,7 +496,7 @@ mod tests {
 
     #[test]
     fn validation_error_messages_translate_all_error_variants() {
-        let _locale_lock = cbx_runtime::test_support::acquire_headless_ui_test_lock();
+        let _locale_lock = cbx_ui_core::test_support::acquire_headless_ui_test_lock();
         cbx_config::i18n::set_locale("en-US");
         for err in [
             StorageSwitchValidationError::ExternallyLocked,
@@ -528,8 +528,9 @@ mod tests {
         use cbx_domain::SettingsTab;
         use gpui_kit::{AppContext, VisualTestContext, px, size};
 
-        use cbx_runtime::runtime::AppRuntime;
-        use cbx_runtime::test_support::{IsolatedTestDir, acquire_headless_ui_test_lock};
+        use cbx_host::runtime::AppRuntime;
+        use cbx_host::test_support::IsolatedTestDir;
+        use cbx_ui_core::test_support::acquire_headless_ui_test_lock;
 
         let _lock = acquire_headless_ui_test_lock();
         cx.update(gpui_kit::init);

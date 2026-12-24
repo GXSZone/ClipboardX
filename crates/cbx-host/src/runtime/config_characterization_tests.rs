@@ -23,7 +23,7 @@ impl TempDirGuard {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let path = std::env::temp_dir().join(format!(
-            "cbx_runtime_char_{label}_{}_{}",
+            "cbx_host_char_{label}_{}_{}",
             std::process::id(),
             nanos
         ));

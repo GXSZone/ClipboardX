@@ -1,5 +1,13 @@
 //! Shared headless GPUI interaction helpers used by UI crate tests.
 
+/// Serializes headless GPUI tests (shared locale, OS clipboard and `WindowInputArbiter`) and
+/// resets transient input guards before each test begins.
+pub fn acquire_headless_ui_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    let guard = cbx_host::test_support::acquire_headless_ui_test_lock();
+    cbx_ui_primitives::reset_window_input_arbiter();
+    guard
+}
+
 use gpui_kit::{Modifiers, MouseButton, VisualTestContext};
 
 /// Clicks the center of the rendered element identified by `selector`.

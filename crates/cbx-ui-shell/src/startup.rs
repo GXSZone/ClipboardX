@@ -9,19 +9,19 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use cbx_config::AppPaths;
-use cbx_daemon::daemon;
-use cbx_daemon::daemon::launch;
 use cbx_domain::{SettingsTab, WindowBlurBehavior};
-use cbx_runtime::logging;
+use cbx_host::cli;
+use cbx_host::launch;
+use cbx_host::launch::{begin_startup_session, handle_updater_cli_args};
+use cbx_host::logging;
 use cbx_shell_fsm::{
     ExternalContextHoverTracker, HoverAimTracker, IdleReclaimTier, MouseHoldTriggerFsm,
     PanelFocusMode, ShellMachine, TrayRetryState,
 };
 use cbx_ui_primitives::init_gpui_kit_with_fonts;
-use cbx_updater::{begin_startup_session, handle_updater_cli_args};
 use gpui_kit::App;
 
-use cbx_runtime::runtime::AppRuntime;
+use cbx_host::runtime::AppRuntime;
 use cbx_ui_core::platform_bridge::{effective_blur_behavior, global_platform_bundle};
 
 use super::{ShellAction, ShellController};
@@ -37,6 +37,7 @@ impl ShellController {
         initial_settings_tab: Option<SettingsTab>,
         cx: &mut App,
     ) {
+        install_window_selection_copy_handler(&runtime);
         let (action_tx, action_rx) = mpsc::channel();
         let (tray_menu_tx, tray_menu_rx) = mpsc::channel();
         let (pin_close_tx, pin_close_rx) = mpsc::channel();
@@ -202,6 +203,20 @@ impl ShellController {
     }
 }
 
+/// Routes window-root text selection copies through the host clipboard write path.
+fn install_window_selection_copy_handler(runtime: &Rc<AppRuntime>) {
+    let weak_runtime = Rc::downgrade(runtime);
+    cbx_ui_primitives::set_selection_copy_handler(Some(Rc::new(move |text: String| {
+        if let Some(runtime) = weak_runtime.upgrade()
+            && let Err(err) = runtime
+                .paste()
+                .write_clipboard_with_copy_cue(&cbx_domain::ClipboardPayload::Text { plain: text })
+        {
+            tracing::warn!(error = %err, "window root selection copy failed");
+        }
+    })));
+}
+
 pub(crate) fn should_preinit_logging_for_cli(args: &[String]) -> bool {
     cbx_config::paths::cli_options(args).any(|(arg, _)| {
         !matches!(
@@ -213,8 +228,8 @@ pub(crate) fn should_preinit_logging_for_cli(args: &[String]) -> bool {
                 | "--toggle"
                 | "--diagnose"
                 | "--smoke-test"
-                | daemon::INSTALL_GNOME_EXTENSION_CLI_FLAG
-                | daemon::OPEN_SETTINGS_CLI_FLAG
+                | cli::INSTALL_GNOME_EXTENSION_CLI_FLAG
+                | cli::OPEN_SETTINGS_CLI_FLAG
         ) && !arg.starts_with("--data-dir=")
             && !arg.starts_with("--open-settings=")
     })
@@ -256,9 +271,9 @@ pub fn run_ui_binary(bin_name: &str) -> ExitCode {
         Ok(slot) => slot,
         Err(code) => return code,
     };
-    let toggle_requested = daemon::has_flag(&cli_args, "--toggle");
-    let start_minimized = daemon::is_start_minimized_requested(&cli_args, toggle_requested);
-    let initial_settings_tab = daemon::parse_open_settings_arg(&cli_args);
+    let toggle_requested = cli::has_flag(&cli_args, "--toggle");
+    let start_minimized = cli::is_start_minimized_requested(&cli_args, toggle_requested);
+    let initial_settings_tab = cli::parse_open_settings_arg(&cli_args);
 
     let instance_guard = match launch::acquire_or_wake(platform, toggle_requested, paste_slot) {
         launch::SingleInstanceAttempt::Acquired(guard) => guard,
@@ -364,13 +379,13 @@ pub fn run_ui_binary(bin_name: &str) -> ExitCode {
 
 /// Dispatches early CLI modes (one-shot updater/sync, companion bridge, smoke tests).
 fn dispatch_early_cli_modes(cli_args: &[String]) -> Option<ExitCode> {
-    if daemon::has_flag(cli_args, daemon::CHECK_UPDATE_ONCE_CLI_FLAG) {
-        return Some(cbx_runtime::cli_ops::run_check_update_once());
+    if cli::has_flag(cli_args, cli::CHECK_UPDATE_ONCE_CLI_FLAG) {
+        return Some(cbx_host::cli_ops::run_check_update_once());
     }
-    if daemon::has_flag(cli_args, daemon::SYNC_WEBDAV_ONCE_CLI_FLAG) {
-        return Some(cbx_runtime::cli_ops::run_sync_webdav_once(cli_args));
+    if cli::has_flag(cli_args, cli::SYNC_WEBDAV_ONCE_CLI_FLAG) {
+        return Some(cbx_host::cli_ops::run_sync_webdav_once(cli_args));
     }
-    if daemon::has_flag(cli_args, daemon::INSTALL_GNOME_EXTENSION_CLI_FLAG) {
+    if cli::has_flag(cli_args, cli::INSTALL_GNOME_EXTENSION_CLI_FLAG) {
         return Some(launch::run_install_companion_bridge_cli());
     }
 
@@ -400,13 +415,13 @@ mod tests {
                 "--data-dir=wrong",
             ] {
                 let args = ["cbx", prefix, value].map(String::from);
-                assert!(!cbx_daemon::daemon::has_flag(&args, value), "{args:?}");
+                assert!(!cbx_host::cli::has_flag(&args, value), "{args:?}");
                 assert!(
                     !crate::smoke::parse_smoke_launch_config(&args, None, None).enabled,
                     "{args:?}"
                 );
                 assert!(
-                    !cbx_daemon::daemon::launch::is_update_handoff_launch(&args),
+                    !cbx_host::launch::is_update_handoff_launch(&args),
                     "{args:?}"
                 );
                 let expected = if prefix == "--data-dir" {
@@ -415,7 +430,7 @@ mod tests {
                     &[]
                 };
                 assert_eq!(
-                    cbx_daemon::daemon::launch::build_relaunch_args(&args),
+                    cbx_host::launch::build_relaunch_args(&args),
                     expected,
                     "{args:?}"
                 );
@@ -426,20 +441,20 @@ mod tests {
     #[test]
     fn cli_wakeup_signal_and_helper_logging_heuristics_work() {
         assert_eq!(
-            cbx_daemon::daemon::launch::wakeup_signal_kind(false, None),
+            cbx_host::launch::wakeup_signal_kind(false, None),
             SingleInstanceWakeup::Wake
         );
         assert_eq!(
-            cbx_daemon::daemon::launch::wakeup_signal_kind(true, None),
+            cbx_host::launch::wakeup_signal_kind(true, None),
             SingleInstanceWakeup::Toggle
         );
         for slot in 1u8..=9 {
             assert_eq!(
-                cbx_daemon::daemon::launch::wakeup_signal_kind(false, Some(slot)),
+                cbx_host::launch::wakeup_signal_kind(false, Some(slot)),
                 SingleInstanceWakeup::PasteSlot(slot)
             );
             assert_eq!(
-                cbx_daemon::daemon::launch::wakeup_signal_kind(true, Some(slot)),
+                cbx_host::launch::wakeup_signal_kind(true, Some(slot)),
                 SingleInstanceWakeup::PasteSlot(slot)
             );
         }
@@ -456,11 +471,11 @@ mod tests {
             "clipboardx".to_owned(),
             "--diagnose".to_owned(),
         ]));
-        assert!(cbx_daemon::daemon::has_flag(
+        assert!(cbx_host::cli::has_flag(
             &["clipboardx".to_owned(), "--diagnose".to_owned(),],
             "--diagnose"
         ));
-        assert!(!cbx_daemon::daemon::has_flag(
+        assert!(!cbx_host::cli::has_flag(
             &["clipboardx".to_owned(), "--toggle".to_owned(),],
             "--diagnose"
         ));
@@ -476,7 +491,7 @@ mod tests {
         let err = "keyring access denied by user";
 
         let (zh_title, zh_msg, zh_btn) =
-            cbx_daemon::daemon::launch::format_bootstrap_failure_dialog("zh-CN", err, logs_dir);
+            cbx_host::launch::format_bootstrap_failure_dialog("zh-CN", err, logs_dir);
         assert_ne!(zh_title, "app.startup_failed_title");
         assert!(zh_msg.contains(err), "zh message missing error: {zh_msg}");
         assert!(
@@ -486,7 +501,7 @@ mod tests {
         assert_eq!(zh_btn, "打开日志目录");
 
         let (en_title, en_msg, en_btn) =
-            cbx_daemon::daemon::launch::format_bootstrap_failure_dialog("en-US", err, logs_dir);
+            cbx_host::launch::format_bootstrap_failure_dialog("en-US", err, logs_dir);
         assert_ne!(en_title, "app.startup_failed_title");
         assert!(en_msg.contains(err), "en message missing error: {en_msg}");
         assert!(
@@ -498,14 +513,14 @@ mod tests {
 
     #[test]
     fn update_handoff_and_saved_locale_detection_work() {
-        assert!(!cbx_daemon::daemon::launch::is_update_handoff_launch(&[
+        assert!(!cbx_host::launch::is_update_handoff_launch(&[
             "clipboardx".to_owned()
         ]));
-        assert!(!cbx_daemon::daemon::launch::is_update_handoff_launch(&[
+        assert!(!cbx_host::launch::is_update_handoff_launch(&[
             "clipboardx".to_owned(),
             "--minimized".to_owned(),
         ]));
-        assert!(cbx_daemon::daemon::launch::is_update_handoff_launch(&[
+        assert!(cbx_host::launch::is_update_handoff_launch(&[
             "clipboardx".to_owned(),
             "--start-macos-update".to_owned(),
             "/Applications/Previous.app".to_owned(),
@@ -516,17 +531,11 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&temp_path);
-        assert_eq!(
-            cbx_daemon::daemon::launch::detect_saved_locale(&temp_path),
-            "zh-CN"
-        );
+        assert_eq!(cbx_host::launch::detect_saved_locale(&temp_path), "zh-CN");
 
         let write_ok = std::fs::write(&temp_path, "locale = \"en-US\" # preferred\n[retention]\n");
         assert!(write_ok.is_ok());
-        assert_eq!(
-            cbx_daemon::daemon::launch::detect_saved_locale(&temp_path),
-            "en-US"
-        );
+        assert_eq!(cbx_host::launch::detect_saved_locale(&temp_path), "en-US");
         let _ = std::fs::remove_file(&temp_path);
     }
 }

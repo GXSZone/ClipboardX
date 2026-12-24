@@ -14,10 +14,9 @@ use gpui_kit::{
 };
 
 use crate::AppWorkspaceView;
-use cbx_runtime::runtime::AppRuntime;
-use cbx_runtime::test_support::{
-    IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime, ingest_text,
-};
+use cbx_host::runtime::AppRuntime;
+use cbx_host::test_support::{IsolatedTestDir, build_test_runtime, ingest_text};
+use cbx_ui_core::test_support::acquire_headless_ui_test_lock;
 use cbx_ui_core::test_support::{click_debug_selector, redraw_headless};
 use cbx_ui_history::ContextMenuAction;
 use cbx_ui_history::overlays::{BuiltContextMenu, ContextMenuItem, ContextMenuSection};

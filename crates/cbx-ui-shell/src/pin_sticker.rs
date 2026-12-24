@@ -19,7 +19,7 @@ use gpui_kit::{
 };
 
 use cbx_config::t;
-use cbx_runtime::runtime::AppRuntime;
+use cbx_host::runtime::AppRuntime;
 use cbx_ui_core::focus_driver::focus_raw_handle;
 use cbx_ui_core::image_registry::{
     CachedGpuImage, FULL_GPU_MAX_EDGE, png_dimensions, release_gpu_image,

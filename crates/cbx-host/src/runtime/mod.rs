@@ -424,7 +424,6 @@ impl AppRuntime {
             dispatch,
             last_hotkey_issue,
         });
-        services::install_window_selection_copy_handler(&runtime);
         Ok(runtime)
     }
     /// Returns a wait-free [`SnapshotReadHandle`] for high-refresh UI views.

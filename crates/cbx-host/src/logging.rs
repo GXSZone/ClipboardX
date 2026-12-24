@@ -874,7 +874,7 @@ pub const fn default_log_filter_directive() -> &'static str {
     concat!(
         "warn,",
         "clipboardx=info,",
-        "cbx_app=info,cbx_runtime=info,cbx_domain=info,cbx_engine=info,cbx_storage=info,",
+        "cbx_app=info,cbx_host=info,cbx_domain=info,cbx_engine=info,cbx_storage=info,",
         "cbx_ocr=info,cbx_updater=info,cbx_sync=info,cbx_shell_fsm=info,cbx_ui_primitives=info,",
         "cbx_platform=info,cbx_platform_shared=info,",
         "cbx_platform_win=info,cbx_platform_macos=info,cbx_platform_linux=info,",

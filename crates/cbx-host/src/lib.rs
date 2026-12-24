@@ -2,9 +2,11 @@
 //! Single-process host runtime: storage, capture, hotkeys, tray, paste, sync, OCR, updates, and
 //! the CLI one-shot operations.
 
+pub mod cli;
 pub mod cli_ops;
 pub mod diagnose;
 pub mod host;
+pub mod launch;
 pub mod logging;
 pub mod perf_trace;
 pub mod platform_bundle;

@@ -30,7 +30,7 @@ use crate::capsule::{
 };
 use crate::effect_executor::{BlindDragTracker, sync_native_shadow_region_scaled};
 use crate::layout_transition::{PageTransition, ShellMorphAnim, ThemeTransition};
-use cbx_runtime::runtime::AppRuntime;
+use cbx_host::runtime::AppRuntime;
 use cbx_ui_core::image_registry::CachedGpuImage;
 use cbx_ui_core::platform_bridge::{global_platform_bundle, window_shadow_margin};
 use cbx_ui_history::HistoryPanel;

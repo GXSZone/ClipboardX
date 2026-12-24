@@ -32,8 +32,7 @@ members = [
     "crates/cbx-ui-history",
     "crates/cbx-ui-settings",
     "crates/cbx-ui-shell",
-    "crates/cbx-runtime",
-    "crates/cbx-daemon",
+    "crates/cbx-host",
     "crates/cbx-app",
 ]
 
@@ -82,8 +81,7 @@ cbx-ui-vault = { path = "crates/cbx-ui-vault" }
 cbx-ui-history = { path = "crates/cbx-ui-history" }
 cbx-ui-settings = { path = "crates/cbx-ui-settings" }
 cbx-ui-shell = { path = "crates/cbx-ui-shell" }
-cbx-runtime = { path = "crates/cbx-runtime" }
-cbx-daemon = { path = "crates/cbx-daemon" }
+cbx-host = { path = "crates/cbx-host" }
 
 # Concurrency & Lock-Free Snapshots
 arc-swap = "1.7"

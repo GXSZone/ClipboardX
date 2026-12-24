@@ -11,9 +11,10 @@ use cbx_config::{AppPaths, paths::cli_options};
 use cbx_domain::SingleInstanceWakeup;
 use cbx_platform::{PlatformBundle, SystemBackend, send_single_instance_wakeup};
 use cbx_updater::{UpdateRecoveryNotice, UpdateStartupGuard};
+pub use cbx_updater::{begin_startup_session, handle_updater_cli_args};
 
-use crate::daemon;
-use cbx_runtime::diagnose;
+use crate::cli;
+use crate::diagnose;
 
 pub fn detect_saved_locale(config_path: &Path) -> &'static str {
     let Ok(raw) = std::fs::read_to_string(config_path) else {
@@ -88,28 +89,26 @@ pub fn present_bootstrap_failure_dialog(
 }
 
 pub fn is_update_handoff_launch(args: &[String]) -> bool {
-    daemon::has_flag(args, "--start-macos-update")
+    cli::has_flag(args, "--start-macos-update")
 }
 
 /// Handle immediate requests without acquiring the single-instance lock or initializing a GUI.
 pub fn startup_args(default_bin_name: &str) -> Option<Vec<String>> {
-    cbx_runtime::host::shared::record_initial_launch_executable();
+    crate::host::shared::record_initial_launch_executable();
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--native-ocr-worker")) {
         run_native_ocr_worker_and_exit();
     }
 
     let args: Vec<String> = std::env::args().collect();
-    let text = if let Some(early) = daemon::detect_early_cli_action(&args) {
-        let bin_name = daemon::cli_binary_display_name(&args, default_bin_name);
+    let text = if let Some(early) = cli::detect_early_cli_action(&args) {
+        let bin_name = cli::cli_binary_display_name(&args, default_bin_name);
         match early {
-            daemon::EarlyCliAction::Help => {
-                daemon::format_cli_help(&bin_name, env!("CARGO_PKG_VERSION"))
-            }
-            daemon::EarlyCliAction::Version => {
-                daemon::format_cli_version(&bin_name, env!("CARGO_PKG_VERSION"))
+            cli::EarlyCliAction::Help => cli::format_cli_help(&bin_name, env!("CARGO_PKG_VERSION")),
+            cli::EarlyCliAction::Version => {
+                cli::format_cli_version(&bin_name, env!("CARGO_PKG_VERSION"))
             }
         }
-    } else if daemon::has_flag(&args, "--diagnose") {
+    } else if cli::has_flag(&args, "--diagnose") {
         let paths = AppPaths::resolve_default().ok();
         let report = diagnose::collect_diagnostic_report(&PlatformBundle::detect(), paths.as_ref());
         diagnose::format_diagnostic_markdown(&report)
@@ -244,10 +243,10 @@ fn present_update_recovery_notice(notice: &UpdateRecoveryNotice, system: &dyn Sy
 }
 
 pub fn parse_cli_paste_slot_or_report(args: &[String]) -> Result<Option<u8>, ExitCode> {
-    match daemon::parse_paste_slot_arg(args) {
-        daemon::PasteSlotCliArg::NotProvided => Ok(None),
-        daemon::PasteSlotCliArg::Slot(slot) => Ok(Some(slot)),
-        daemon::PasteSlotCliArg::Invalid => {
+    match cli::parse_paste_slot_arg(args) {
+        cli::PasteSlotCliArg::NotProvided => Ok(None),
+        cli::PasteSlotCliArg::Slot(slot) => Ok(Some(slot)),
+        cli::PasteSlotCliArg::Invalid => {
             let _ = writeln!(
                 std::io::stderr(),
                 "ClipboardX: invalid --paste-slot value (expected an integer between 1 and 9)"
@@ -326,20 +325,17 @@ pub fn build_relaunch_args(args: &[String]) -> Vec<String> {
 
 fn resolve_relaunch_executable(explicit_target: Option<PathBuf>) -> Option<PathBuf> {
     if let Some(explicit) = explicit_target.filter(|p| !p.as_os_str().is_empty()) {
-        return Some(cbx_runtime::host::shared::strip_cbx_prev_backup_suffix(
-            explicit,
-        ));
+        return Some(crate::host::shared::strip_cbx_prev_backup_suffix(explicit));
     }
     if let Some(appimage) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
-        let candidate =
-            cbx_runtime::host::shared::strip_cbx_prev_backup_suffix(PathBuf::from(appimage));
+        let candidate = crate::host::shared::strip_cbx_prev_backup_suffix(PathBuf::from(appimage));
         if candidate.is_file() {
             return Some(candidate);
         }
     }
-    cbx_runtime::host::shared::initial_launch_executable()
+    crate::host::shared::initial_launch_executable()
         .or_else(|| std::env::current_exe().ok())
-        .map(cbx_runtime::host::shared::strip_cbx_prev_backup_suffix)
+        .map(crate::host::shared::strip_cbx_prev_backup_suffix)
 }
 
 /// Startup-session, rolling-log, and single-instance locks MUST be dropped before this call so the
@@ -351,7 +347,7 @@ pub fn relaunch_if_requested(
     cli_args: &[String],
     system: &dyn SystemBackend,
 ) -> Result<bool, String> {
-    let Some(explicit_target) = cbx_runtime::host::shared::take_relaunch_request_on_exit() else {
+    let Some(explicit_target) = crate::host::shared::take_relaunch_request_on_exit() else {
         return Ok(false);
     };
     let Some(exe) = resolve_relaunch_executable(explicit_target) else {
@@ -418,12 +414,12 @@ mod relaunch_tests {
 
     #[test]
     fn counterexample_relaunch_missing_executable_returns_error() {
-        let _guard = cbx_runtime::host::shared::relaunch_test_guard();
-        let _ = cbx_runtime::host::shared::take_relaunch_request_on_exit();
+        let _guard = crate::host::shared::relaunch_test_guard();
+        let _ = crate::host::shared::take_relaunch_request_on_exit();
         let missing =
             std::env::temp_dir().join(format!("cbx_missing_relaunch_bin_{}", std::process::id()));
         let _ = std::fs::remove_file(&missing);
-        cbx_runtime::host::shared::request_relaunch_on_exit(Some(missing));
+        crate::host::shared::request_relaunch_on_exit(Some(missing));
         let platform = PlatformBundle::detect();
         let res = relaunch_if_requested(&["clipboardx".to_owned()], platform.system.as_ref());
         assert!(

@@ -8,9 +8,8 @@ use cbx_domain::{CapturedClipboardEvent, ClipboardPayload};
 use gpui_kit::{AppContext, Modifiers, Styled, TestAppContext, VisualTestContext, px, size};
 
 use crate::AppWorkspaceView;
-use cbx_runtime::test_support::{
-    IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime, ingest_text,
-};
+use cbx_host::test_support::{IsolatedTestDir, build_test_runtime, ingest_text};
+use cbx_ui_core::test_support::acquire_headless_ui_test_lock;
 use cbx_ui_core::test_support::{click_debug_selector, redraw_headless};
 
 fn verify_empty_filter_clears_selection(
@@ -241,7 +240,7 @@ fn headless_refresh_rows_preserves_image_zoom_pan_and_reloads_metadata_updates(
 
 fn verify_hover_url_preview_wraps(
     cx: &mut TestAppContext,
-    runtime: &Rc<cbx_runtime::runtime::AppRuntime>,
+    runtime: &Rc<cbx_host::runtime::AppRuntime>,
     outlook_item: &cbx_domain::ClipItem,
 ) {
     // 5. Slim-mode hover preview URL card must also wrap unbroken long URLs within its width.

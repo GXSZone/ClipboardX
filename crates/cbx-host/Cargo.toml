@@ -1,5 +1,5 @@
 [package]
-name = "cbx-runtime"
+name = "cbx-host"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -26,7 +26,6 @@ cbx-sync.workspace = true
 cbx-engine = { workspace = true, features = ["sync"] }
 cbx-shell-fsm.workspace = true
 cbx-ipc.workspace = true
-cbx-ui-primitives.workspace = true
 arc-swap.workspace = true
 crossbeam-channel.workspace = true
 tracing.workspace = true
@@ -34,3 +33,5 @@ tracing-subscriber.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
+[dev-dependencies]
+proptest.workspace = true

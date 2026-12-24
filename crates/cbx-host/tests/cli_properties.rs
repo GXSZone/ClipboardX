@@ -1,10 +1,10 @@
 //! Property, boundary, and counterexample coverage for the CLI parsing helpers.
-use cbx_daemon::daemon::{
+use cbx_domain::SettingsTab;
+use cbx_host::cli::{
     EarlyCliAction, OPEN_SETTINGS_CLI_FLAG, PASTE_SLOT_CLI_FLAG, PasteSlotCliArg,
     detect_early_cli_action, is_start_minimized_requested, parse_open_settings_arg,
     parse_paste_slot_arg, parse_settings_tab_arg, settings_tab_cli_token,
 };
-use cbx_domain::SettingsTab;
 use proptest::prelude::*;
 
 #[test]

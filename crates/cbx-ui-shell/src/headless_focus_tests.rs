@@ -11,9 +11,8 @@ use cbx_shell_fsm::SearchFocusTrigger;
 use gpui_kit::{AppContext, Modifiers, Styled, TestAppContext, VisualTestContext, point, px, size};
 
 use crate::AppWorkspaceView;
-use cbx_runtime::test_support::{
-    IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime, ingest_text,
-};
+use cbx_host::test_support::{IsolatedTestDir, build_test_runtime, ingest_text};
+use cbx_ui_core::test_support::acquire_headless_ui_test_lock;
 use cbx_ui_core::test_support::{click_debug_selector, redraw_headless};
 
 #[cfg_attr(

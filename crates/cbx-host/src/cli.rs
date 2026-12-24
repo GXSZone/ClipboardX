@@ -1,8 +1,6 @@
 //! Command-line parsing for the desktop binary: early help/version, launch flags, and the
 //! `--paste-slot` / `--open-settings` values.
 
-pub mod launch;
-
 use std::path::Path;
 
 use cbx_config::paths::cli_options;

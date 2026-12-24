@@ -37,8 +37,7 @@ fn workspace_converges_to_declared_crate_set_with_zero_legacy_crates() {
         "crates/cbx-ui-history",
         "crates/cbx-ui-settings",
         "crates/cbx-ui-shell",
-        "crates/cbx-runtime",
-        "crates/cbx-daemon",
+        "crates/cbx-host",
         "crates/cbx-app",
     ]);
     let actual: BTreeSet<&str> = members.iter().map(String::as_str).collect();
@@ -87,7 +86,7 @@ fn workspace_converges_to_declared_crate_set_with_zero_legacy_crates() {
 }
 
 /// Production dependencies a view crate may have: contracts, the host client and shared UI
-/// layers, never runtime, engine, storage, sync, OCR, updater, daemon or OS platform crates.
+/// layers, never the host, engine, storage, sync, OCR, updater or OS platform crates.
 /// `cbx-ui-history` additionally uses the vault view and `cbx-platform-shared` path/image probes.
 const VIEW_CRATE_ALLOWED_DEPS: [&str; 8] = [
     "cbx-client",
@@ -198,7 +197,7 @@ fn strict_crate_dag_and_zero_cross_os_platform_dependencies() {
                     "cbx-domain",
                     "cbx-ipc",
                     "cbx-platform-shared",
-                    "cbx-runtime",
+                    "cbx-host",
                     "cbx-shell-fsm",
                     "cbx-ui-primitives",
                 ]),
@@ -216,23 +215,18 @@ fn strict_crate_dag_and_zero_cross_os_platform_dependencies() {
                     "cbx-config",
                     "cbx-content",
                     "cbx-ipc",
-                    "cbx-daemon",
-                    "cbx-engine",
                     "cbx-domain",
                     "cbx-platform",
                     "cbx-platform-shared",
-                    "cbx-runtime",
+                    "cbx-host",
                     "cbx-shell-fsm",
-                    "cbx-storage",
-                    "cbx-sync",
                     "cbx-ui-core",
                     "cbx-ui-history",
                     "cbx-ui-primitives",
                     "cbx-ui-settings",
                     "cbx-ui-vault",
-                    "cbx-updater",
                 ]),
-                "cbx-runtime" => BTreeSet::from([
+                "cbx-host" => BTreeSet::from([
                     "cbx-config",
                     "cbx-content",
                     "cbx-domain",
@@ -245,14 +239,6 @@ fn strict_crate_dag_and_zero_cross_os_platform_dependencies() {
                     "cbx-engine",
                     "cbx-shell-fsm",
                     "cbx-ipc",
-                    "cbx-ui-primitives",
-                ]),
-                "cbx-daemon" => BTreeSet::from([
-                    "cbx-config",
-                    "cbx-domain",
-                    "cbx-platform",
-                    "cbx-updater",
-                    "cbx-runtime",
                 ]),
                 "cbx-app" => BTreeSet::from(["cbx-platform", "cbx-ui-shell"]),
                 other => panic!("unexpected workspace crate `{other}`"),
@@ -539,7 +525,7 @@ fn cbx_app_enforces_single_focus_driver_single_storage_boundary_and_binary_name(
                     idx + 1
                 );
             }
-            if rel != "crates/cbx-runtime/src/host/storage_worker.rs" {
+            if rel != "crates/cbx-host/src/host/storage_worker.rs" {
                 for store_ctor in [
                     "HistoryStore::open",
                     "VaultStore::new",
@@ -599,8 +585,7 @@ fn single_binary_composition_root_stays_thin() {
         "cbx-ocr",
         "cbx-sync",
         "cbx-engine",
-        "cbx-runtime",
-        "cbx-daemon",
+        "cbx-host",
         "cbx-domain",
         "cbx-config",
         "cbx-content",
@@ -622,14 +607,21 @@ fn single_binary_composition_root_stays_thin() {
 #[test]
 fn host_runtime_never_links_gpu_toolkit_or_custom_allocator() {
     let root = workspace_root();
-    let runtime_manifest = parse_crate_manifest(&root.join("crates/cbx-runtime"));
-    for forbidden in ["gpui-kit", "gpui", "image", "mimalloc", "raw-window-handle"] {
+    let runtime_manifest = parse_crate_manifest(&root.join("crates/cbx-host"));
+    for forbidden in [
+        "gpui-kit",
+        "gpui",
+        "image",
+        "mimalloc",
+        "raw-window-handle",
+        "cbx-ui-primitives",
+    ] {
         assert!(
             !runtime_manifest.all_deps.contains(forbidden),
-            "cbx-runtime must never depend on {forbidden}"
+            "cbx-host must never depend on {forbidden}"
         );
     }
-    let runtime_src = root.join("crates/cbx-runtime/src");
+    let runtime_src = root.join("crates/cbx-host/src");
     let mut files = vec![
         runtime_src.join("diagnose.rs"),
         runtime_src.join("logging.rs"),
@@ -691,13 +683,13 @@ fn cbx_app_stays_a_single_entry_file_with_moved_flows_in_sublayers() {
         );
     }
 
-    let cli_ops_path = root.join("crates/cbx-runtime/src/cli_ops.rs");
+    let cli_ops_path = root.join("crates/cbx-host/src/cli_ops.rs");
     let cli_ops_prod =
         strip_production_code(&fs::read_to_string(&cli_ops_path).unwrap_or_default());
     assert!(
         cli_ops_prod.contains("pub fn run_check_update_once(")
             && cli_ops_prod.contains("pub fn run_sync_webdav_once("),
-        "headless CLI flows must live in `crates/cbx-runtime/src/cli_ops.rs`"
+        "headless CLI flows must live in `crates/cbx-host/src/cli_ops.rs`"
     );
     let startup_prod = strip_production_code(
         &fs::read_to_string(root.join("crates/cbx-ui-shell/src/startup.rs")).unwrap_or_default(),
@@ -720,4 +712,32 @@ fn cbx_app_stays_a_single_entry_file_with_moved_flows_in_sublayers() {
             && smoke_prod.contains("pub fn smoke_window_options("),
         "native smoke-test flow must live in `cbx-ui-shell::smoke`"
     );
+}
+
+/// Only the host links the data and service layers; the UI reaches them through `cbx-client`
+/// ports. The layers themselves keep their own documented edges (engine -> storage/sync,
+/// sync -> storage).
+#[test]
+fn only_the_host_depends_on_engine_storage_sync_ocr_and_updater() {
+    const HOST_ONLY: [&str; 5] = [
+        "cbx-engine",
+        "cbx-storage",
+        "cbx-sync",
+        "cbx-ocr",
+        "cbx-updater",
+    ];
+    let root = workspace_root();
+    for member in parse_workspace_members(&root) {
+        let manifest = parse_crate_manifest(&root.join(&member));
+        let name = manifest.name.as_str();
+        if name == "cbx-host" || HOST_ONLY.contains(&name) {
+            continue;
+        }
+        for dep in HOST_ONLY {
+            assert!(
+                !manifest.all_deps.contains(dep),
+                "crate `{name}` must not depend on host-only crate `{dep}`; go through cbx-host"
+            );
+        }
+    }
 }

@@ -88,7 +88,7 @@ fn disk_budget_log_cap_migration_exclusions_and_sqlite_wal_limit_enforced() {
     let root = workspace_root();
 
     let logging_src =
-        fs::read_to_string(root.join("crates/cbx-runtime/src/logging.rs")).unwrap_or_default();
+        fs::read_to_string(root.join("crates/cbx-host/src/logging.rs")).unwrap_or_default();
     assert!(
         logging_src.contains("struct DiskBoundedRollingLog")
             && logging_src.contains("MAX_TOTAL_LOG_BYTES")
@@ -123,9 +123,9 @@ fn disk_budget_log_cap_migration_exclusions_and_sqlite_wal_limit_enforced() {
     }
 
     let runtime_mod =
-        fs::read_to_string(root.join("crates/cbx-runtime/src/runtime/mod.rs")).unwrap_or_default();
+        fs::read_to_string(root.join("crates/cbx-host/src/runtime/mod.rs")).unwrap_or_default();
     let bg_workers =
-        fs::read_to_string(root.join("crates/cbx-runtime/src/host/background_workers.rs"))
+        fs::read_to_string(root.join("crates/cbx-host/src/host/background_workers.rs"))
             .unwrap_or_default();
     assert!(
         runtime_mod.contains("prune_stale_updates_dir")
@@ -145,8 +145,7 @@ fn production_app_forbids_cas_thumb_bytes_as_sync_barrier() {
     collect_rs_files(&root.join("crates/cbx-ui-history/src"), &mut files);
     collect_rs_files(&root.join("crates/cbx-ui-settings/src"), &mut files);
     collect_rs_files(&root.join("crates/cbx-ui-shell/src"), &mut files);
-    collect_rs_files(&root.join("crates/cbx-runtime/src"), &mut files);
-    collect_rs_files(&root.join("crates/cbx-daemon/src"), &mut files);
+    collect_rs_files(&root.join("crates/cbx-host/src"), &mut files);
 
     for file in files {
         let rel = file
@@ -248,7 +247,7 @@ fn destructive_audit_invariants_lock_archive_gates_relaunch_and_compositor_caps(
 
     // 5. --check-update-once fail-closed read-only config & Clean-Room post-lock-release relaunch.
     let cli_ops =
-        fs::read_to_string(root.join("crates/cbx-runtime/src/cli_ops.rs")).unwrap_or_default();
+        fs::read_to_string(root.join("crates/cbx-host/src/cli_ops.rs")).unwrap_or_default();
     let cli_ops_prod = strip_production_code(&cli_ops);
     let check_once_body =
         extract_balanced_fn_body(&cli_ops_prod, "fn run_check_update_once(").unwrap_or_default();
@@ -258,7 +257,7 @@ fn destructive_audit_invariants_lock_archive_gates_relaunch_and_compositor_caps(
         "run_check_update_once must fail closed via load_existing_readonly_for_os without unwrap_or_default"
     );
     let launch_src =
-        fs::read_to_string(root.join("crates/cbx-daemon/src/daemon/launch.rs")).unwrap_or_default();
+        fs::read_to_string(root.join("crates/cbx-host/src/launch.rs")).unwrap_or_default();
     let launch_prod = strip_production_code(&launch_src);
     let relaunch_body =
         extract_balanced_fn_body(&launch_prod, "pub fn relaunch_if_requested(").unwrap_or_default();

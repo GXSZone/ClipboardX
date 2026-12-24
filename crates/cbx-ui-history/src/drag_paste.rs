@@ -659,17 +659,17 @@ mod tests {
     #[test]
     fn resolve_paste_plain_mode_truth_table() {
         // Default off: Enter -> rich, Shift+Enter -> plain.
-        assert!(!cbx_runtime::runtime::AppRuntime::resolve_paste_plain_mode(
+        assert!(!cbx_host::runtime::AppRuntime::resolve_paste_plain_mode(
             false, false
         ));
-        assert!(cbx_runtime::runtime::AppRuntime::resolve_paste_plain_mode(
+        assert!(cbx_host::runtime::AppRuntime::resolve_paste_plain_mode(
             false, true
         ));
         // Default on: Enter -> plain, Shift+Enter -> rich (inverted).
-        assert!(cbx_runtime::runtime::AppRuntime::resolve_paste_plain_mode(
+        assert!(cbx_host::runtime::AppRuntime::resolve_paste_plain_mode(
             true, false
         ));
-        assert!(!cbx_runtime::runtime::AppRuntime::resolve_paste_plain_mode(
+        assert!(!cbx_host::runtime::AppRuntime::resolve_paste_plain_mode(
             true, true
         ));
     }

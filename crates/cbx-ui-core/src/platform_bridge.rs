@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-pub use cbx_runtime::platform_bundle::{
+pub use cbx_host::platform_bundle::{
     PlatformBundle, capture_protection_supported, configure_background_child_command,
     effective_blur_behavior, global_platform_bundle, hover_popup_canvas_size,
     hover_popup_shadow_margin, is_panel_initially_focused, live_capabilities,

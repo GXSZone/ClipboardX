@@ -41,7 +41,7 @@
 | macOS 原生拖出窗口选择与校验 | `crates/platform/cbx-platform-macos/src/drag.rs` |
 | macOS `NonactivatingPanel` 被动 keyWindow、焦点排空栅栏与辅助浮窗透明阴影 | `crates/platform/cbx-platform-macos/src/focus.rs` |
 | macOS 合成输入、辅助功能提示与 `CGEvent` 过滤 | `crates/platform/cbx-platform-macos/src/input.rs` |
-| macOS 托盘、零 GPU `NSApplication` 守护泵、原生小胶囊与双进程热分离 | `crates/platform/cbx-platform-macos/src/desktop.rs` + `crates/platform/cbx-platform-macos/src/ffi/{daemon_host,capsule}.rs` |
+| macOS 托盘与状态栏菜单 | `crates/platform/cbx-platform-macos/src/desktop.rs` |
 | macOS Vision OCR、Keychain 签名探针、`.app` 原子交换与 `malloc_zone_pressure_relief` 内存回收 | `crates/platform/cbx-platform-macos/src/system.rs` + `crates/platform/cbx-platform-macos/src/ffi/memory.rs` |
 | Linux 托盘（纯 Rust KSNI D-Bus）、自启与单实例唤醒 | `crates/platform/cbx-platform-linux/src/common/desktop.rs` |
 | Linux X11 像素采样与纯 Wayland 诚实能力门控 | `crates/platform/cbx-platform-linux/src/common/display.rs` + `crates/platform/cbx-platform-linux/src/ffi/x11_pixel_sampler.rs` |
@@ -64,7 +64,7 @@
   - **Windows**：机密写入先写隐私标记再写主载荷；watcher `stop` 幂等清零 HWND；键盘钩子看门狗仅在 `WM_INPUT` 原始键盘事件晚于最后一次钩子回调（含 250ms 容差）且冷却期已过时重装；`SendInput` 部分注入时按已注入前缀补齐恢复事件。
   - **macOS**：校验与构造全部完成后再 `prepareForNewContents`；UTI 匹配忽略 ASCII 大小写；主队列交接使用可取消 token 注册表避免超时泄漏 `Arc`；[display.rs](../../crates/platform/cbx-platform-macos/src/display.rs) 在旧截图 API 返回 `nil` 时回退有界 `screencapture`。
   - **Linux**：Portal 信号 MatchRule 限定 `sender = org.freedesktop.portal.Desktop`；X11 Claim 校验 `SetSelectionOwner` 与 owner，`SelectionNotify` 校验 `property == prop_atom` 与 requestor；跨格式读取遇 owner 或 `TIMESTAMP` 变化判定撕裂并返回 `Busy`。
-- **伴生桥与自动填充校验**：GNOME 伴生桥不提供窗口 token，`foreground_window_capture` 保持 `false`；支持合成输入但无 token 时，[resolve_auto_paste_route](../../crates/cbx-runtime/src/runtime/paste_executor.rs) 走 `TokenlessDirect` 直接向当前焦点注入。自动填充在修饰键释放等待后以零等待 `verify_foreground_active` 复核前景窗口且非提权窗口，焦点变化即中止；`ClipboardRestoreGuard` 清空失败须有限重试并告警（不含明文）。
+- **伴生桥与自动填充校验**：GNOME 伴生桥不提供窗口 token，`foreground_window_capture` 保持 `false`；支持合成输入但无 token 时，[resolve_auto_paste_route](../../crates/cbx-host/src/runtime/paste_executor.rs) 走 `TokenlessDirect` 直接向当前焦点注入。自动填充在修饰键释放等待后以零等待 `verify_foreground_active` 复核前景窗口且非提权窗口，焦点变化即中止；`ClipboardRestoreGuard` 清空失败须有限重试并告警（不含明文）。
 - **单实例锁与拖拽临时目录**：`FileSingleInstanceLock::try_acquire_at` 仅在 `WouldBlock` 返回 `Ok(None)`，权限/只读等 I/O 失败返回 `Err`，启动遇 `LockFailed` 直接报错而不误唤醒；拖拽临时 PNG 目录按用户隔离，校验非符号链接、属主与 `0700` 权限，文件以 `0600` + `create_new` 写入，失败即删除。
 
 ---

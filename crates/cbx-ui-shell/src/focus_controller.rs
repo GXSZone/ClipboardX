@@ -223,7 +223,7 @@ impl ShellController {
                 });
             });
         }
-        cbx_runtime::perf_trace::mark("dismiss_panel");
+        cbx_host::perf_trace::mark("dismiss_panel");
         if effective_blur_behavior(&self.runtime.config().snapshot_config())
             == WindowBlurBehavior::DockRightCapsule
         {

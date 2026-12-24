@@ -16,10 +16,9 @@ use cbx_shell_fsm::{
 use gpui_kit::{AppContext, Modifiers, Styled, TestAppContext, VisualTestContext, px, size};
 
 use crate::AppWorkspaceView;
-use cbx_runtime::test_support::{
-    IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime, ingest_text,
-};
+use cbx_host::test_support::{IsolatedTestDir, build_test_runtime, ingest_text};
 use cbx_ui_core::platform_bridge::extract_native_window_handle;
+use cbx_ui_core::test_support::acquire_headless_ui_test_lock;
 use cbx_ui_core::test_support::{click_debug_selector, redraw_headless};
 
 fn verify_native_replay_focuses_without_raw_insert(

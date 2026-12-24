@@ -586,7 +586,7 @@ fn print_ui_host_coupling_baseline() {
 /// struct opening and its closing brace).
 fn app_runtime_field_count(root: &std::path::Path) -> usize {
     let raw =
-        fs::read_to_string(root.join("crates/cbx-runtime/src/runtime/mod.rs")).unwrap_or_default();
+        fs::read_to_string(root.join("crates/cbx-host/src/runtime/mod.rs")).unwrap_or_default();
     let mut in_struct = false;
     let mut depth = 0i32;
     let mut fields = 0usize;

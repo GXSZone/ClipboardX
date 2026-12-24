@@ -11,16 +11,17 @@ use cbx_domain::{CapturedClipboardEvent, ClipboardPayload};
 
 use crate::runtime::AppRuntime;
 
+/// Source-app label of LAN Quick Drop captures, for UI fixtures.
+pub use cbx_engine::LAN_QUICK_DROP_SOURCE_APP;
+
 static HEADLESS_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 static HEADLESS_UI_SERIAL_LOCK: Mutex<()> = Mutex::new(());
 
-/// Serializes headless GPUI tests that share process-wide `WindowInputArbiter`, global locale,
-/// and OS clipboard state, resetting transient input guards before each test begins.
+/// Serializes headless tests that share the global locale and OS clipboard state.
 pub fn acquire_headless_ui_test_lock() -> MutexGuard<'static, ()> {
     let guard = HEADLESS_UI_SERIAL_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    cbx_ui_primitives::reset_window_input_arbiter();
     cbx_config::i18n::set_locale("zh-CN");
     guard
 }

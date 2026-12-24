@@ -46,7 +46,7 @@
 
 ## Core Features
 
-- **Native Rust + GPUI Low Memory Footprint**: Pure native GPUI rendering (Direct3D GPU on Windows, default zero-GPU 2D dirty-rect software rasterizer on macOS `IOSurface` and Linux `shm`, plus zero-GPU resident thin daemon `clipboardx-daemon` on macOS/Linux) with single-digit MiB standby footprint (~2.2 MB Private Working Set on Windows, ~7.2 MB daemon-only on macOS) and low active peaks.
+- **Native Rust + GPUI Low Memory Footprint**: One process on every platform with pure native GPUI rendering (Direct3D GPU on Windows, a zero-GPU 2D dirty-rect software rasterizer on macOS `IOSurface` and Linux `shm`); when hidden it frees renderer and image caches instead of pushing live pages to disk.
 - **Floating Panel ↔ Liquid Frosted Capsule & 5 Popup Positions**: Automatically glides into a `38×58` edge-docked glass capsule on blur, pulses softly on every new copy, pops back on hover, and supports edge-snapping drag; summons on the active cursor monitor across multi-display setups with **Auto Edge**, **Follow Cursor**, **Follow Input Caret**, **Screen Center**, or **Remember Last Position**, and presses `Ctrl + \` for `180ms` dual (`768×440`) ↔ compact (`336×440`) morphing.
 - **Desktop Stickers (Pin to Screen)**: Pin any screenshot, text/code snippet, file list, or color swatch onto your desktop in independent borderless always-on-top floating windows (`Ctrl + T`, right-click menu, or preview button); supports drag-anywhere, wheel zoom (`50%–250%`), `Ctrl + Wheel` opacity (`30%–100%`), one-click copy/OCR, and configurable double-click close & default opacity.
 - **Global Proportional UI Scale & Custom Palette**: Customize global UI scaling (`90%–150%` in 5% steps) so window geometry, fonts, row heights, and spacing scale together cleanly on HiDPI displays; pick any custom `#HEX` **Panel Surface** and **Accent Color** (plus curated low-saturation presets) with automatic WCAG contrast protection and 4-level borderless tonal derivation.
@@ -134,17 +134,16 @@ ClipboardX uses a **25-crate layered architecture** with a strict DAG. Twenty-tw
 | `cbx-sync` | On-demand zero-resident-port LAN QR instant drop and client-side `Argon2id + XChaCha20-Poly1305` E2EE WebDAV incremental `sync_oplog` synchronization |
 | `cbx-engine` | SoA `HotIndex`, 5-dimensional hybrid search (FTS5, Pinyin, fuzzy, regex, tags), `.cbx` archives, and single-writer `CoreEngineActor` |
 | `cbx-shell-fsm` | Pure functional window-shell state machine, focus arbitration, hover-triangle geometry, and sequential paste queue (zero UI dependency) |
-| `cbx-ipc` | Typed host ports and boundary data types (`host`), plus the dual-process IPC v2 message schema, bounded byte-frame reader (32 MiB), version handshake, and golden wire fixtures |
+| `cbx-ipc` | Typed in-process host ports and boundary data types (`host`) |
 | `cbx-client` | UI-side `Host` handle: every view reaches the host through typed capability ports from `cbx-ipc::host` |
 | `cbx-ui-primitives` | Lean `gpui-kit` visual primitives, cached tonal palettes, local SVG icons, spring motion tokens, and proportional `UiScale` |
-| `cbx-runtime` | Non-UI runtime services, config persistence, background workers, host/worker orchestration, and feature-gated (`gui`) `AppRuntime`/GPU image cache/CLI operations |
-| `cbx-daemon` | Zero-GPU daemon host loop, IPC dispatch, config reload, capsule host, worker supervision, and atomic-update Clean-Room relaunch |
+| `cbx-host` | The single host: `AppRuntime`, config persistence, supervised background workers, CLI parsing and one-shot operations, single-instance launch, and Clean-Room relaunch |
 | `cbx-ui-core` | Shared UI ports/types, focus driver, GPUI platform bridge, formatting helpers, and deterministic test helpers |
 | `cbx-ui-vault` | Password-isolated account vault UI (unlock panel, list pane, detail editor) |
 | `cbx-ui-history` | Clipboard history panel, list/preview renderers, batch manager, undo, tag/group overlays, and preview loaders |
 | `cbx-ui-settings` | Settings center tabs and cards (appearance, hotkeys, privacy, OCR, storage, sync, release notes, vault settings) |
 | `cbx-ui-shell` | GPUI window shell coordinator, capsule morphing, hover preview, context popup, tray menu, smoke test, and startup/CLI dispatch |
-| `cbx-app` | Thin two-binary composition root: `clipboardx` UI entry + zero-GPU `clipboardx-daemon` entry (zero `rusqlite`, zero `target_os`) |
+| `cbx-app` | Thin composition root building the single `clipboardx` binary (zero `rusqlite`, zero `target_os`) |
 
 ---
 

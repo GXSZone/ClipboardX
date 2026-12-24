@@ -24,7 +24,7 @@ use gpui_kit::{
 
 use crate::effect_executor::{bump_effect_gen, schedule_hover_popup_restore_main_focus};
 use crate::{ShellAction, ShellController};
-use cbx_runtime::runtime::AppRuntime;
+use cbx_host::runtime::AppRuntime;
 use cbx_ui_core::focus_driver::focus_raw_handle;
 use cbx_ui_core::platform_bridge::{
     apply_borderless_window_chrome, bind_gpui_popup_window_role, global_platform_bundle,

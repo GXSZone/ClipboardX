@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use cbx_domain::{AppConfig, ScreenPixelGrid, ScreenRect};
 
-use cbx_runtime::runtime::AppRuntime;
+use cbx_host::runtime::AppRuntime;
 
 /// Capabilities required by the screen color loupe popup: configuration theme, pointer button
 /// edges, cursor/monitor geometry and physical pixel sampling.

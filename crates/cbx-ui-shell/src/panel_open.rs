@@ -90,7 +90,7 @@ impl ShellController {
         cursor_summon_override: Option<(i32, i32)>,
         cx: &mut App,
     ) {
-        cbx_runtime::perf_trace::mark("ensure_window");
+        cbx_host::perf_trace::mark("ensure_window");
         let open_settings_immediately = settings_target.is_some();
         self.runtime.capture().remember_foreground_window();
         self.transition_machine(ShellInput::PanelShown);

@@ -5,7 +5,6 @@ use cbx_ipc::host::{
     LoadedSyncCredentials, ModalDialogGuard, StorageBreakdown, WebDavSyncUiSnapshot,
 };
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -998,18 +997,6 @@ impl AppRuntime {
         self.notify_ui(UiEvent::ConfigUpdated);
         Ok(())
     }
-}
-
-pub(super) fn install_window_selection_copy_handler(runtime: &Rc<AppRuntime>) {
-    let weak_runtime = Rc::downgrade(runtime);
-    cbx_ui_primitives::set_selection_copy_handler(Some(Rc::new(move |text: String| {
-        if let Some(runtime) = weak_runtime.upgrade()
-            && let Err(err) =
-                runtime.write_clipboard_with_copy_cue(&ClipboardPayload::Text { plain: text })
-        {
-            tracing::warn!(error = %err, "window root selection copy failed");
-        }
-    })));
 }
 
 #[cfg(test)]

@@ -46,7 +46,7 @@
 
 ## 核心特性
 
-- **纯原生的 Rust + GPUI 低内存占用**：Windows 采用原生 GPU 渲染，macOS（`IOSurface`）与 Linux（`shm`）默认采用零 GPU 纯 2D 脏区局部重绘引擎 + 零 GPU 薄守护进程 `clipboardx-daemon`，待机稳定在个位数 MB 级（Windows 约 **2.2 MB**，macOS 退回薄守护约 **7.2 MB**），活跃交互保持极低内存峰值。
+- **纯原生的 Rust + GPUI 低内存占用**：三端都只运行一个进程；Windows 采用原生 GPU 渲染，macOS（`IOSurface`）与 Linux（`shm`）默认采用零 GPU 纯 2D 脏区局部重绘引擎；隐藏后释放渲染与图片缓存，不把仍在使用的内存换出到磁盘。
 - **悬浮窗 ↔ 贴边光感玻璃胶囊 & 五种唤起位置**：失焦自动收拢为屏幕边缘 `38×58` 冰雾白磨砂胶囊，复制新内容时蓝绿流光脉冲提示，悬停即弹回、支持盲拖吸边；多屏下支持鼠标所在屏优先唤起，提供 **自动贴边 / 跟随鼠标 / 跟随输入光标 / 屏幕居中 / 记住上次位置** 五种策略，`Ctrl + \` 可在双栏与简洁单栏间 `180ms` 弹性切换。
 - **桌面贴纸 / 贴到屏幕（Pin to Screen）**：可将任意截图、文本/代码便签、文件列表或色卡贴到屏幕最顶层独立悬浮（支持多张贴纸同时置顶）；支持左键盲拖、滚轮缩放（`50% ~ 250%`）、`Ctrl + 滚轮` 调透明度（`30% ~ 100%`）、一键复制 / OCR、双击或 `Esc` 快速关闭，并可在设置中自定义贴纸默认透明度与收起行为。
 - **全局等比缩放与自定义配色**：支持 `90% ~ 150%`（5% 步进）全局等比界面缩放，窗口宽高、字体、行高与留白同步放大，彻底告别高分屏拥挤；支持任意 `#HEX` 自定义 **面板底色** 与 **主题强调色**（内置多款护眼暖纸 / 低饱和色点），自动派生 4 级零描边色阶并通过 WCAG 对比度保护文字可读性。
@@ -134,17 +134,16 @@ ClipboardX 采用 **25-Crate 分层架构**与严格 DAG 依赖：22 个上层�
 | `cbx-sync` | 按需零常驻端口局域网扫码秒传 + 客户端 `Argon2id + XChaCha20-Poly1305` 端到端加密 WebDAV 增量 `sync_oplog` 同步 |
 | `cbx-engine` | SoA `HotIndex` 热索引、五维混合检索（FTS5/拼音/模糊/正则/标签）、`.cbx` 归档与单写者 `CoreEngineActor` |
 | `cbx-shell-fsm` | 纯函数窗口外壳状态机、焦点仲裁、安全悬停三角走廊与顺序粘贴队列（零 UI 依赖） |
-| `cbx-ipc` | 纯安全双进程 IPC v2 消息模式、32 MiB 有界字节帧读取、版本握手与金样线帧夹具 |
+| `cbx-ipc` | 进程内宿主端口与跨边界数据类型（`host`） |
 | `cbx-client` | UI 侧 `Host` 句柄：视图经 `cbx-ipc::host` 的类型化能力端口访问宿主 |
 | `cbx-ui-primitives` | 瘦身 `gpui-kit` 视觉原语、色阶缓存、精选本地 SVG、弹簧动效参数与全局等比 `UiScale` |
-| `cbx-runtime` | 无 UI 运行时服务、配置持久化、后台受管 worker、主机/客户端编排，以及 `gui` feature 门控的 `AppRuntime`/GPU 图像缓存/CLI 操作 |
-| `cbx-daemon` | 零 GPU 守护宿主循环、IPC 分发、配置热重载、胶囊宿主、worker 监管与原子更新 Clean-Room 重启 |
+| `cbx-host` | 唯一宿主：`AppRuntime`、配置持久化、受管后台 worker、CLI 解析与一次性任务、单实例启动与 Clean-Room 重启 |
 | `cbx-ui-core` | 共享 UI 端口/类型、焦点驱动、GPUI 平台桥接、格式化辅助与确定性测试辅助 |
 | `cbx-ui-vault` | 密码隔离账户保险箱 UI（解锁面板、列表与详情编辑器） |
 | `cbx-ui-history` | 剪贴板历史面板、列表/预览渲染、批量管理、撤销、标签/分组浮层与预览加载器 |
 | `cbx-ui-settings` | 设置中心标签页与卡片（外观、快捷键、隐私、OCR、存储、同步、更新说明与保险箱设置） |
 | `cbx-ui-shell` | GPUI 窗口外壳协调器、胶囊形变、悬停预览、右键弹窗、托盘菜单、冒烟测试及启动/CLI 分发 |
-| `cbx-app` | 极薄双二进制组合根：`clipboardx` UI 入口 + 零 GPU `clipboardx-daemon` 入口（零 `rusqlite`、零 `target_os`） |
+| `cbx-app` | 极薄组合根，只构建一个 `clipboardx` 二进制（零 `rusqlite`、零 `target_os`） |
 
 ---
 

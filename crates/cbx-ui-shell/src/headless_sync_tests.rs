@@ -18,13 +18,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cbx_domain::LanDropConfig;
 use cbx_domain::{CapturedClipboardEvent, ClipboardPayload, Locale, PasteActionMode, SettingsTab};
-use cbx_engine::LAN_QUICK_DROP_SOURCE_APP;
+use cbx_host::test_support::LAN_QUICK_DROP_SOURCE_APP;
 use gpui_kit::{
     AppContext, Modifiers, MouseButton, Styled, TestAppContext, VisualTestContext, px, size,
 };
 
 use crate::AppWorkspaceView;
-use cbx_runtime::runtime::AppRuntime;
+use cbx_host::runtime::AppRuntime;
 
 static SYNC_TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -380,7 +380,7 @@ fn verify_lan_drop_ttl_and_panel_hide(
 fn headless_lan_drop_modal_lifecycle_http_ingest_and_immediate_port_release(
     cx: &mut TestAppContext,
 ) {
-    let _serial_guard = cbx_runtime::test_support::acquire_headless_ui_test_lock();
+    let _serial_guard = cbx_ui_core::test_support::acquire_headless_ui_test_lock();
     let dir = IsolatedSyncTestDir::new("lan_drop_ui");
     let Some(runtime) = build_isolated_runtime(&dir) else {
         return;
@@ -933,7 +933,7 @@ fn verify_e2ee_device_b_pull_and_settings_summary(
 fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plaintext(
     cx: &mut TestAppContext,
 ) {
-    let _serial_guard = cbx_runtime::test_support::acquire_headless_ui_test_lock();
+    let _serial_guard = cbx_ui_core::test_support::acquire_headless_ui_test_lock();
     let Some(dav) = LoopbackWebDavStub::spawn() else {
         return;
     };
@@ -1045,7 +1045,7 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
 fn headless_main_panel_webdav_sync_entry_respects_visibility_dual_and_slim_modes(
     cx: &mut TestAppContext,
 ) {
-    let _serial_guard = cbx_runtime::test_support::acquire_headless_ui_test_lock();
+    let _serial_guard = cbx_ui_core::test_support::acquire_headless_ui_test_lock();
     let Some(dav) = LoopbackWebDavStub::spawn() else {
         return;
     };

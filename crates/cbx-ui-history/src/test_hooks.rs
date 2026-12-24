@@ -159,8 +159,9 @@ mod regression_tests {
 
     use super::*;
     use crate::{ActiveOverlay, preview_text_fingerprint};
-    use cbx_runtime::runtime::AppRuntime;
-    use cbx_runtime::test_support::{IsolatedTestDir, acquire_headless_ui_test_lock, ingest_text};
+    use cbx_host::runtime::AppRuntime;
+    use cbx_host::test_support::{IsolatedTestDir, ingest_text};
+    use cbx_ui_core::test_support::acquire_headless_ui_test_lock;
 
     #[test]
     fn preview_text_fingerprint_is_content_addressed_not_pointer_addressed() {

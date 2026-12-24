@@ -512,7 +512,7 @@ fn property_default_log_filter_parses_cleanly_and_preserves_app_diagnostics() {
     for app_target in [
         "clipboardx",
         "cbx_app",
-        "cbx_runtime",
+        "cbx_host",
         "cbx_domain",
         "cbx_engine",
         "cbx_storage",
