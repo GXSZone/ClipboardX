@@ -1,0 +1,24 @@
+# Local WebDAV servers for sync protocol tests (Apache mod_dav, nginx dav + dav_ext, rclone).
+#
+#   docker compose -f tools/webdav-sandbox/compose.yml up -d --build
+#
+# All servers use basic auth `cbx` / `cbx-sandbox` and listen on localhost only:
+#   Apache  http://127.0.0.1:18081/dav/
+#   nginx   http://127.0.0.1:18082/dav/
+#   rclone  http://127.0.0.1:18083/
+# Credentials are fixed test values for throwaway containers, never real secrets.
+services:
+  apache:
+    build:
+      context: .
+      dockerfile: apache.Dockerfile
+    ports: ["127.0.0.1:18081:80"]
+  nginx:
+    build:
+      context: .
+      dockerfile: nginx.Dockerfile
+    ports: ["127.0.0.1:18082:80"]
+  rclone:
+    image: rclone/rclone:1.69
+    command: ["serve", "webdav", "/data", "--addr", ":80", "--user", "cbx", "--pass", "cbx-sandbox"]
+    ports: ["127.0.0.1:18083:80"]
