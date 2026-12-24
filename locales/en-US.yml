@@ -785,6 +785,7 @@ settings:
     companion_bridge_toast_installed: "Installed extension to %{dir}; enable it in GNOME Extensions and click Recheck"
     companion_bridge_toast_rechecked: "Refreshed desktop companion bridge status"
 capabilities:
+  open_accessibility_settings: " · Click to open System Settings →"
   degrade:
     requires_compositor_support: "Requires desktop window compositor support for full protection"
     requires_portal_permission: "Managed via XDG Desktop Portal; confirm permission in the desktop prompt when used or changed"

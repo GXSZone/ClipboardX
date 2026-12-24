@@ -785,6 +785,7 @@ settings:
     companion_bridge_toast_installed: "已安装并更新扩展至 %{dir}，请在 GNOME 扩展管理器中启用后点击重新检测"
     companion_bridge_toast_rechecked: "已刷新桌面伴生桥接状态"
 capabilities:
+  open_accessibility_settings: " · 点击打开系统设置 →"
   degrade:
     requires_compositor_support: "需桌面窗口合成器支持方可完整生效"
     requires_portal_permission: "当前通过 XDG Desktop Portal 会话托管；首次绑定或修改时需在系统弹窗中授权确认"

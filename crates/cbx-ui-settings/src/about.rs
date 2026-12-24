@@ -6,8 +6,9 @@
 use std::sync::Arc;
 
 use cbx_model::{
-    AppConfig, CapabilityDegradeReason, CapabilityState, DesktopCompanionBridgeStatus, LayoutSpec,
-    Locale, PlatformCapabilities, SelfUpdateStrategy, UpdateChannel, UpdateReleaseInfo,
+    AppConfig, CapabilityBlockReason, CapabilityDegradeReason, CapabilityState,
+    DesktopCompanionBridgeStatus, LayoutSpec, Locale, PlatformCapabilities, SelfUpdateStrategy,
+    UpdateChannel, UpdateReleaseInfo,
 };
 use cbx_platform::SystemBackend;
 use cbx_ui_primitives::{
@@ -94,14 +95,43 @@ impl SettingsView {
                 |el, card| el.child(card),
             )
             .child(self.render_diagnostics_logs_card(s, bold, palette, cx))
-            .when_some(env_warning, |el, warn| {
-                el.child(status_banner(
-                    warn,
+            .when_some(env_warning, |el, hint| {
+                let message = if hint.opens_accessibility_settings {
+                    format!(
+                        "{}{}",
+                        hint.message,
+                        cbx_runtime::t!("capabilities.open_accessibility_settings")
+                    )
+                } else {
+                    hint.message
+                };
+                let banner = status_banner(
+                    message,
                     palette.accent_amber_soft,
                     palette.accent_amber_ink,
                     s,
                     false,
-                ))
+                );
+                let banner = if hint.opens_accessibility_settings {
+                    let system = Arc::clone(&self.runtime.platform.system);
+                    banner
+                        .id("capability-accessibility-hint")
+                        .debug_selector(|| "capability-accessibility-hint".to_owned())
+                        .cursor_pointer()
+                        .hover(|st| st.opacity(0.86))
+                        .on_mouse_down(MouseButton::Left, |_, _, _| {
+                            reset_blind_drag_click_guard();
+                        })
+                        .on_click(move |_, _, _| {
+                            if !was_blind_drag_consumed() {
+                                let _ = system.open_accessibility_settings();
+                            }
+                        })
+                        .into_any_element()
+                } else {
+                    banner.into_any_element()
+                };
+                el.child(banner)
             })
             .into_any_element()
     }
@@ -691,29 +721,67 @@ impl SettingsView {
     }
 }
 
+/// Environment capability warning rendered as an inline banner on the About page.
+struct EnvironmentCapabilityHint {
+    message: String,
+    opens_accessibility_settings: bool,
+}
+
+fn hint_opens_accessibility_settings(state: CapabilityState) -> bool {
+    matches!(
+        state,
+        CapabilityState::Degraded {
+            reason: CapabilityDegradeReason::RequiresAccessibilityPermission
+        } | CapabilityState::Unsupported {
+            reason: CapabilityBlockReason::MissingAccessibilityPermission
+        }
+    )
+}
+
+fn environment_hint(message: String, state: CapabilityState) -> EnvironmentCapabilityHint {
+    EnvironmentCapabilityHint {
+        message,
+        opens_accessibility_settings: hint_opens_accessibility_settings(state),
+    }
+}
+
 fn resolve_environment_capability_hint(
     caps: &PlatformCapabilities,
     update_strategy: SelfUpdateStrategy,
-) -> Option<String> {
+) -> Option<EnvironmentCapabilityHint> {
     let watch_state = caps.clipboard_watch_state();
     let paste_state = caps.auto_paste_state();
     match watch_state {
-        CapabilityState::Unsupported { reason } => {
-            Some(cbx_runtime::i18n::translate(reason.locale_key()).into_owned())
-        }
+        CapabilityState::Unsupported { reason } => Some(environment_hint(
+            cbx_runtime::i18n::translate(reason.locale_key()).into_owned(),
+            watch_state,
+        )),
         CapabilityState::Degraded { reason }
             if reason == CapabilityDegradeReason::RequiresClipboardAccessPermission =>
         {
-            Some(cbx_runtime::i18n::translate(reason.locale_key()).into_owned())
+            Some(environment_hint(
+                cbx_runtime::i18n::translate(reason.locale_key()).into_owned(),
+                watch_state,
+            ))
         }
         CapabilityState::Supported | CapabilityState::Degraded { .. } => {
             if let Some(reason_key) = paste_state.reason_locale_key() {
-                Some(cbx_runtime::i18n::translate(reason_key).into_owned())
+                Some(environment_hint(
+                    cbx_runtime::i18n::translate(reason_key).into_owned(),
+                    paste_state,
+                ))
             } else if let Some(reason_key) = watch_state.reason_locale_key() {
-                Some(cbx_runtime::i18n::translate(reason_key).into_owned())
+                Some(environment_hint(
+                    cbx_runtime::i18n::translate(reason_key).into_owned(),
+                    watch_state,
+                ))
             } else {
-                (!update_strategy.supports_in_app_update())
-                    .then(|| cbx_runtime::t!("settings.about.readonly_install_hint").into_owned())
+                (!update_strategy.supports_in_app_update()).then(|| {
+                    environment_hint(
+                        cbx_runtime::t!("settings.about.readonly_install_hint").into_owned(),
+                        watch_state,
+                    )
+                })
             }
         }
     }

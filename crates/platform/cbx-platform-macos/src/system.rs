@@ -32,6 +32,10 @@ use crate::ffi::{appkit, ax_cg, memory, vision_sec};
 /// Darwin `<dlfcn.h>` `RTLD_DEFAULT` sentinel address (`(void *)-2`), distinct from Linux `NULL`.
 pub const DARWIN_RTLD_DEFAULT_ADDR: isize = -2;
 
+/// `System Settings` deep link opening Privacy & Security → Accessibility directly.
+pub const MACOS_ACCESSIBILITY_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+
 /// Scope selecting which macOS memory reclamation pass to plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MacosMemoryTrimScope {
@@ -584,6 +588,24 @@ impl SystemBackend for MacosSystemBackend {
             let _ = safe_url;
             Err(PlatformError::unsupported(
                 "macOS open_external_url requires macOS".to_owned(),
+            ))
+        }
+    }
+
+    fn open_accessibility_settings(&self) -> Result<(), PlatformError> {
+        #[cfg(target_os = "macos")]
+        {
+            let mut cmd = Command::new("/usr/bin/open");
+            cmd.arg(MACOS_ACCESSIBILITY_SETTINGS_URL);
+            spawn_detached_shell_command(&mut cmd).map_err(|err| {
+                PlatformError::unsupported(format!("open accessibility settings failed: {err}"))
+            })?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(PlatformError::unsupported(
+                "macOS accessibility settings require macOS".to_owned(),
             ))
         }
     }
