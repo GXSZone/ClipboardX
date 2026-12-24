@@ -605,3 +605,80 @@ fn counterexample_single_instance_lock_surfaces_io_error_instead_of_reporting_bu
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn explicit_data_dir_uses_last_non_empty_argument_then_env() {
+    let args = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let no_env = |_: &str| None;
+    let env = |key: &str| (key == "CLIPBOARDX_DATA_DIR").then(|| "/env/dir".to_owned());
+
+    assert_eq!(explicit_data_dir_from(&args(&[]), no_env), None);
+    assert_eq!(
+        explicit_data_dir_from(&args(&["--background"]), env).as_deref(),
+        Some("/env/dir")
+    );
+    assert_eq!(
+        explicit_data_dir_from(&args(&["--data-dir", "/a", "--data-dir=/b"]), env).as_deref(),
+        Some("/b")
+    );
+    assert_eq!(
+        explicit_data_dir_from(&args(&["--data-dir=/a", "--data-dir", "  "]), no_env).as_deref(),
+        Some("/a")
+    );
+    assert_eq!(explicit_data_dir_from(&args(&["--data-dir"]), no_env), None);
+    let blank_env = |_: &str| Some("   ".to_owned());
+    assert_eq!(explicit_data_dir_from(&args(&[]), blank_env), None);
+}
+
+#[test]
+fn data_dir_hash_folds_case_and_separators_only_on_windows() {
+    let win = |d| data_dir_instance_hash(OsKind::Windows, d);
+    assert_eq!(
+        win(r"D:\Portable\ClipboardX"),
+        win("d:/portable/clipboardx")
+    );
+    assert_ne!(
+        win(r"D:\Portable\ClipboardX"),
+        win(r"E:\Portable\ClipboardX")
+    );
+    for os in [OsKind::Linux, OsKind::MacOs] {
+        assert_ne!(
+            data_dir_instance_hash(os, "/home/a/Data"),
+            data_dir_instance_hash(os, "/home/a/data")
+        );
+    }
+}
+
+#[test]
+fn counterexample_explicit_data_dir_instances_never_share_the_default_lock_file() -> io::Result<()>
+{
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let base = std::env::temp_dir().join(format!("cbx-lock-dirs-{}-{nanos}", std::process::id()));
+    let default_path = base.join(SINGLE_INSTANCE_LOCK_FILE_NAME);
+    let a = lock_path_for_data_dir(
+        &default_path,
+        data_dir_instance_hash(OsKind::Linux, "/data/a"),
+    );
+    let b = lock_path_for_data_dir(
+        &default_path,
+        data_dir_instance_hash(OsKind::Linux, "/data/b"),
+    );
+    assert_eq!(a.parent(), default_path.parent());
+    assert_ne!(a, default_path);
+    assert_ne!(a, b);
+
+    let default_lock = FileSingleInstanceLock::try_acquire_at(&default_path)?;
+    assert!(default_lock.is_some());
+    let a_lock = FileSingleInstanceLock::try_acquire_at(&a)?;
+    assert!(
+        a_lock.is_some(),
+        "explicit data-dir instance must not collide with the default one"
+    );
+    assert!(FileSingleInstanceLock::try_acquire_at(&a)?.is_none());
+    drop((default_lock, a_lock));
+    let _ = fs::remove_dir_all(&base);
+    Ok(())
+}

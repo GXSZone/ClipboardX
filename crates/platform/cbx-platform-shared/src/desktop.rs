@@ -619,6 +619,71 @@ where
     }
 }
 
+/// Returns the explicitly requested data directory: the last non-empty `--data-dir <PATH>` or
+/// `--data-dir=<PATH>` argument, otherwise a non-empty `CLIPBOARDX_DATA_DIR`. Mirrors the rule the
+/// engine uses to resolve the active data directory, so every single-instance primitive keys on
+/// the same directory the instance actually opens.
+pub fn explicit_data_dir_from<F>(args: &[String], get_env: F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut found = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let value = if arg == "--data-dir" {
+            iter.next().map(String::as_str)
+        } else {
+            arg.strip_prefix("--data-dir=")
+        };
+        if let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) {
+            found = Some(value.to_owned());
+        }
+    }
+    found.or_else(|| {
+        get_env("CLIPBOARDX_DATA_DIR")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    })
+}
+
+/// Returns the explicitly requested data directory of the current process, canonicalized when it
+/// exists so different spellings of one directory share a single instance.
+pub fn current_explicit_data_dir() -> Option<String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    explicit_data_dir_from(&args, |key| std::env::var(key).ok()).map(|raw| {
+        fs::canonicalize(&raw)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or(raw)
+    })
+}
+
+/// FNV-1a hash identifying an explicit data directory. Windows paths compare case-insensitively
+/// with `/` and `\` treated alike; Unix paths compare byte-for-byte.
+pub fn data_dir_instance_hash(os: OsKind, dir: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in dir.trim().bytes() {
+        let norm = match os {
+            OsKind::Windows if b == b'/' => b'\\',
+            OsKind::Windows => b.to_ascii_lowercase(),
+            OsKind::MacOs | OsKind::Linux => b,
+        };
+        hash ^= u64::from(norm);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// Derives the lock file used by an instance with an explicit data directory from the default
+/// lock path, keeping the same parent directory (`clipboardx-instance.lock` becomes
+/// `clipboardx-instance-<hash>.lock`).
+pub fn lock_path_for_data_dir(default_path: &Path, dir_hash: u64) -> PathBuf {
+    let stem = default_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("clipboardx-instance");
+    default_path.with_file_name(format!("{stem}-{dir_hash:016x}.lock"))
+}
+
 /// Failure to claim the per-user single-instance lock. Distinguishes a genuine lock held by
 /// another running instance from an I/O failure that must be surfaced instead of treated as
 /// "already running".
@@ -662,12 +727,18 @@ impl FileSingleInstanceLock {
         base_dir.join(format!("clipboardx-instance-{suffix}.lock"))
     }
 
+    /// Lock path for the current process: the per-user default, or a data-directory-specific
+    /// sibling when `--data-dir` / `CLIPBOARDX_DATA_DIR` selects an explicit directory.
     pub fn default_lock_path_for_os(os: OsKind) -> PathBuf {
-        resolve_single_instance_lock_path_with_env(
+        let default_path = resolve_single_instance_lock_path_with_env(
             os,
             |key| std::env::var(key).ok(),
             &std::env::temp_dir(),
-        )
+        );
+        match current_explicit_data_dir() {
+            Some(dir) => lock_path_for_data_dir(&default_path, data_dir_instance_hash(os, &dir)),
+            None => default_path,
+        }
     }
 
     /// Attempts to acquire the single-instance lock file without blocking.

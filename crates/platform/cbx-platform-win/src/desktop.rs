@@ -4,7 +4,7 @@
 //! plus a dedicated hidden top-level lifecycle host thread handling `TaskbarCreated` tray
 //! self-healing and lock-free `WM_ENDSESSION` shutdown flushes.
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 use cbx_model::OsKind;
 use cbx_model::{NativeTrayLabels, PlatformError};
 use cbx_platform_shared::{
@@ -55,16 +55,7 @@ fn build_single_instance_mutex_name_with_dir(
         tag.push_str("default");
     }
     if let Some(dir) = custom_data_dir.map(str::trim).filter(|s| !s.is_empty()) {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in dir.bytes() {
-            let norm = if b == b'/' {
-                b'\\'
-            } else {
-                b.to_ascii_lowercase()
-            };
-            hash ^= u64::from(norm);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
+        let hash = cbx_platform_shared::data_dir_instance_hash(OsKind::Windows, dir);
         format!("Local\\ClipboardX_SingleInstance_{tag}_{hash:016x}")
     } else {
         format!("Local\\ClipboardX_SingleInstance_{tag}")
@@ -262,31 +253,8 @@ mod win_impl {
         format_binary_sid(&buf[offset..used])
     }
 
-    fn resolve_custom_data_dir_for_mutex() -> Option<String> {
-        let mut iter = std::env::args().skip(1);
-        while let Some(arg) = iter.next() {
-            if arg == "--data-dir" {
-                if let Some(val) = iter.next().filter(|s| !s.trim().is_empty()) {
-                    return Some(val);
-                }
-            } else if let Some(val) = arg.strip_prefix("--data-dir=")
-                && !val.trim().is_empty()
-            {
-                return Some(val.to_owned());
-            }
-        }
-        std::env::var("CLIPBOARDX_DATA_DIR")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-    }
-
     fn current_user_mutex_name() -> String {
-        let custom_dir = resolve_custom_data_dir_for_mutex();
-        let normalized_dir = custom_dir.as_deref().map(|raw| {
-            std::fs::canonicalize(raw)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| raw.to_owned())
-        });
+        let normalized_dir = cbx_platform_shared::current_explicit_data_dir();
         let identity = query_current_user_sid_string()
             .unwrap_or_else(|| std::env::var("USERNAME").unwrap_or_else(|_| "user".to_owned()));
         build_single_instance_mutex_name_with_dir(&identity, normalized_dir.as_deref())
