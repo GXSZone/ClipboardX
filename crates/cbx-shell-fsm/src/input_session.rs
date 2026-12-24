@@ -1,0 +1,621 @@
+//! Single owner of keyboard input for the floating panel: summon, passive capture, activation,
+//! IME composition, first-key replay, hide, and the paste hand-off back to the external target.
+//!
+//! Every summon starts a new session with a fresh monotonic id. Effects carry the id of the session
+//! that produced them and the executor runs an effect only while [`InputSession::admits`] still
+//! accepts that id; platform results stamped with an older id are ignored. The session keeps no clock and
+//! no modifier state: it reacts to confirmed platform facts and never retries on a timer.
+
+use cbx_domain::{ForegroundWindowToken, PassivePanelKeyEvent};
+
+/// Monotonic summon session id (`0` = no summon yet).
+pub type SessionId = u64;
+
+/// Maximum number of captured keystrokes held for replay while activation is pending.
+pub const REPLAY_QUEUE_CAP: usize = 64;
+
+/// Platform facts the session needs to choose between passive capture and activation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionPolicy {
+    /// The platform can capture keys for a visible, non-activated panel.
+    pub passive_overlay: bool,
+    /// The platform can replay a captured printable key into the activated panel so the native
+    /// IME composes it; otherwise the character is inserted literally.
+    pub native_key_replay: bool,
+}
+
+/// How a summon wants to take input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummonKind {
+    /// Keep the external app focused and capture navigation keys (falls back to activation when
+    /// the platform has no passive capture).
+    Passive,
+    /// Activate the panel right away (settings, explicit text entry).
+    Active,
+}
+
+/// Paste flavor; sensitive pastes never fall back to an unconfirmed target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteKind {
+    Regular,
+    Sensitive,
+}
+
+/// Why a session ended outside the normal hide path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelReason {
+    SessionLocked,
+    SystemSleep,
+    WindowLost,
+}
+
+/// A captured keystroke with the receipt order assigned by the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyStroke {
+    pub seq: u64,
+    pub key: PassivePanelKeyEvent,
+}
+
+/// Observable input phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputPhase {
+    /// No panel input: hidden, parked capsule, or never summoned.
+    Dormant,
+    /// Show requested; waiting for the platform to confirm the window is visible.
+    Summoning {
+        session: SessionId,
+        kind: SummonKind,
+    },
+    /// Visible without activation; the passive hook routes keys to the panel.
+    Passive { session: SessionId },
+    /// Activation requested; captured keys wait in the replay queue.
+    Activating { session: SessionId },
+    /// The panel holds OS keyboard focus.
+    Editing { session: SessionId },
+    /// An IME composition is open inside the panel.
+    Composing { session: SessionId },
+    /// Visible but the external app keeps all input (pinned panel, lost focus).
+    Bystander { session: SessionId },
+    /// Focus is going back to the external target ahead of a paste.
+    Restoring {
+        session: SessionId,
+        kind: PasteKind,
+        keep_visible: bool,
+    },
+}
+
+/// Inputs fed to [`InputSession::step`]. Results carry the session id of the effect they answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputEvent {
+    /// Hotkey, tray, CLI toggle or relocation: start a new summon. `anchor` is the external
+    /// window that was in front when the summon was triggered.
+    Summon {
+        kind: SummonKind,
+        anchor: Option<ForegroundWindowToken>,
+    },
+    /// The window became visible.
+    Shown { session: SessionId },
+    /// The window could not be shown.
+    ShowFailed { session: SessionId },
+    /// Explicit dismiss, blur dismiss or toggle-off.
+    Hide,
+    /// The panel window gained or lost OS keyboard focus.
+    OwnFocus { session: SessionId, gained: bool },
+    /// A key captured by the passive hook.
+    PassiveKey {
+        session: SessionId,
+        key: PassivePanelKeyEvent,
+    },
+    /// Something inside the panel needs real keyboard focus (click into a field, settings).
+    Promote,
+    /// The OS refused to activate the panel.
+    ActivationFailed { session: SessionId },
+    /// IME composition opened inside the panel.
+    ImeStarted,
+    /// IME composition committed or cancelled.
+    ImeEnded,
+    /// Leave the panel visible but hand all input to the external app.
+    Yield,
+    /// Paste the selected entry into the external target.
+    Paste { kind: PasteKind, keep_visible: bool },
+    /// Result of restoring the external target; `confirmed` means the target is in front.
+    ForegroundRestored { session: SessionId, confirmed: bool },
+    /// The session must end now.
+    Cancel(CancelReason),
+}
+
+/// Side effects for the executor, in the order they must run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputEffect {
+    Show {
+        session: SessionId,
+        activate: bool,
+    },
+    ArmPassiveCapture {
+        session: SessionId,
+    },
+    /// Stop intercepting keys; the platform drops anything still queued.
+    DisarmPassiveCapture,
+    /// Whether a click on the panel activates it.
+    ClickActivation {
+        activates: bool,
+    },
+    /// Deliver a navigation action, or insert a search character literally.
+    RouteToPanel {
+        session: SessionId,
+        stroke: KeyStroke,
+    },
+    /// Move panel focus to the search box before the first character is replayed.
+    FocusSearch {
+        session: SessionId,
+    },
+    RequestActivation {
+        session: SessionId,
+    },
+    /// Replay captured keys after activation, in order.
+    ReplayKeys {
+        session: SessionId,
+        strokes: Vec<KeyStroke>,
+    },
+    /// Give OS focus back to `target` (or just relinquish it when unknown).
+    ReleaseFocus {
+        session: SessionId,
+        target: Option<ForegroundWindowToken>,
+    },
+    Hide {
+        session: SessionId,
+    },
+    /// Inject the paste; the platform computes the key chord from its own modifier snapshot.
+    RequestPaste {
+        session: SessionId,
+        target: ForegroundWindowToken,
+        kind: PasteKind,
+    },
+    AbortPaste {
+        session: SessionId,
+        kind: PasteKind,
+    },
+}
+
+/// Pure input-ownership state machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputSession {
+    policy: SessionPolicy,
+    phase: InputPhase,
+    session: SessionId,
+    anchor: Option<ForegroundWindowToken>,
+    capture_armed: bool,
+    next_seq: u64,
+    /// Keys captured before the window was confirmed visible.
+    pre_show: Vec<KeyStroke>,
+    /// Keys captured while activation is pending.
+    replay: Vec<KeyStroke>,
+}
+
+impl InputSession {
+    pub const fn new(policy: SessionPolicy) -> Self {
+        Self {
+            policy,
+            phase: InputPhase::Dormant,
+            session: 0,
+            anchor: None,
+            capture_armed: false,
+            next_seq: 0,
+            pre_show: Vec::new(),
+            replay: Vec::new(),
+        }
+    }
+
+    pub const fn phase(&self) -> InputPhase {
+        self.phase
+    }
+
+    pub const fn current_session(&self) -> SessionId {
+        self.session
+    }
+
+    /// External window that was in front when the current session was summoned.
+    pub const fn anchor(&self) -> Option<ForegroundWindowToken> {
+        self.anchor
+    }
+
+    pub const fn is_capture_armed(&self) -> bool {
+        self.capture_armed
+    }
+
+    /// Whether an effect minted under `session` may still run.
+    pub const fn admits(&self, session: SessionId) -> bool {
+        session != 0 && session == self.session
+    }
+
+    /// Whether the panel is (or is about to be) on screen.
+    pub const fn is_visible(&self) -> bool {
+        match self.phase {
+            InputPhase::Dormant => false,
+            InputPhase::Restoring { keep_visible, .. } => keep_visible,
+            _ => true,
+        }
+    }
+
+    /// Whether ClipboardX currently takes keyboard input, through the hook or OS focus.
+    pub const fn panel_owns_input(&self) -> bool {
+        match self.phase {
+            InputPhase::Summoning { .. }
+            | InputPhase::Passive { .. }
+            | InputPhase::Activating { .. }
+            | InputPhase::Editing { .. }
+            | InputPhase::Composing { .. } => true,
+            InputPhase::Dormant | InputPhase::Bystander { .. } | InputPhase::Restoring { .. } => {
+                false
+            }
+        }
+    }
+
+    /// Whether the panel holds (or has requested) OS keyboard focus.
+    const fn holds_os_focus(&self) -> bool {
+        matches!(
+            self.phase,
+            InputPhase::Activating { .. }
+                | InputPhase::Editing { .. }
+                | InputPhase::Composing { .. }
+        ) || matches!(
+            self.phase,
+            InputPhase::Summoning {
+                kind: SummonKind::Active,
+                ..
+            }
+        )
+    }
+
+    /// Advances the session and returns the effects to run, in order.
+    pub fn step(&mut self, event: InputEvent) -> Vec<InputEffect> {
+        let mut fx = Vec::new();
+        match event {
+            InputEvent::Summon { kind, anchor } => self.on_summon(kind, anchor, &mut fx),
+            InputEvent::Shown { session } if self.admits(session) => self.on_shown(&mut fx),
+            InputEvent::ShowFailed { session } if self.admits(session) => {
+                if matches!(self.phase, InputPhase::Summoning { .. }) {
+                    self.end_session(false, &mut fx);
+                }
+            }
+            InputEvent::Hide => {
+                if self.is_visible() {
+                    self.end_session(true, &mut fx);
+                }
+            }
+            InputEvent::OwnFocus { session, gained } if self.admits(session) => {
+                self.on_own_focus(gained, &mut fx);
+            }
+            InputEvent::PassiveKey { session, key } if self.admits(session) => {
+                let stroke = self.mint_stroke(key);
+                self.on_key(stroke, &mut fx);
+            }
+            InputEvent::Promote => {
+                if matches!(
+                    self.phase,
+                    InputPhase::Passive { .. } | InputPhase::Bystander { .. }
+                ) {
+                    self.begin_activation(&mut fx);
+                }
+            }
+            InputEvent::ActivationFailed { session } if self.admits(session) => {
+                if matches!(self.phase, InputPhase::Activating { .. }) {
+                    self.replay.clear();
+                    if self.policy.passive_overlay {
+                        self.enter_passive(&mut fx);
+                    } else {
+                        self.enter_bystander(&mut fx);
+                    }
+                }
+            }
+            InputEvent::ImeStarted => {
+                if let InputPhase::Editing { session } = self.phase {
+                    self.phase = InputPhase::Composing { session };
+                }
+            }
+            InputEvent::ImeEnded => {
+                if let InputPhase::Composing { session } = self.phase {
+                    self.phase = InputPhase::Editing { session };
+                }
+            }
+            InputEvent::Yield => {
+                if self.is_visible() && !matches!(self.phase, InputPhase::Restoring { .. }) {
+                    self.enter_bystander(&mut fx);
+                }
+            }
+            InputEvent::Paste { kind, keep_visible } => self.on_paste(kind, keep_visible, &mut fx),
+            InputEvent::ForegroundRestored { session, confirmed } if self.admits(session) => {
+                self.on_foreground_restored(confirmed, &mut fx);
+            }
+            InputEvent::Cancel(_) => {
+                if let InputPhase::Restoring { kind, .. } = self.phase {
+                    fx.push(InputEffect::AbortPaste {
+                        session: self.session,
+                        kind,
+                    });
+                }
+                self.end_session(true, &mut fx);
+                self.phase = InputPhase::Dormant;
+            }
+            InputEvent::Shown { .. }
+            | InputEvent::ShowFailed { .. }
+            | InputEvent::OwnFocus { .. }
+            | InputEvent::PassiveKey { .. }
+            | InputEvent::ActivationFailed { .. }
+            | InputEvent::ForegroundRestored { .. } => {}
+        }
+        fx
+    }
+
+    fn mint_stroke(&mut self, key: PassivePanelKeyEvent) -> KeyStroke {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        KeyStroke {
+            seq: self.next_seq,
+            key,
+        }
+    }
+
+    fn disarm(&mut self, fx: &mut Vec<InputEffect>) {
+        if self.capture_armed {
+            self.capture_armed = false;
+            fx.push(InputEffect::DisarmPassiveCapture);
+        }
+    }
+
+    fn on_summon(
+        &mut self,
+        kind: SummonKind,
+        anchor: Option<ForegroundWindowToken>,
+        fx: &mut Vec<InputEffect>,
+    ) {
+        if matches!(self.phase, InputPhase::Composing { .. }) {
+            return;
+        }
+        if let InputPhase::Restoring { kind: paste, .. } = self.phase {
+            fx.push(InputEffect::AbortPaste {
+                session: self.session,
+                kind: paste,
+            });
+        }
+        self.disarm(fx);
+        self.pre_show.clear();
+        self.replay.clear();
+        self.session = self.session.wrapping_add(1).max(1);
+        self.anchor = anchor;
+        let passive = kind == SummonKind::Passive && self.policy.passive_overlay;
+        let kind = if passive {
+            SummonKind::Passive
+        } else {
+            SummonKind::Active
+        };
+        if passive {
+            self.capture_armed = true;
+            fx.push(InputEffect::ArmPassiveCapture {
+                session: self.session,
+            });
+        }
+        fx.push(InputEffect::ClickActivation {
+            activates: !passive,
+        });
+        fx.push(InputEffect::Show {
+            session: self.session,
+            activate: !passive,
+        });
+        self.phase = InputPhase::Summoning {
+            session: self.session,
+            kind,
+        };
+    }
+
+    fn on_shown(&mut self, fx: &mut Vec<InputEffect>) {
+        let InputPhase::Summoning { session, kind } = self.phase else {
+            return;
+        };
+        match kind {
+            SummonKind::Active => self.phase = InputPhase::Activating { session },
+            SummonKind::Passive => {
+                self.phase = InputPhase::Passive { session };
+                let buffered = std::mem::take(&mut self.pre_show);
+                for stroke in buffered {
+                    self.on_key(stroke, fx);
+                }
+            }
+        }
+    }
+
+    fn on_own_focus(&mut self, gained: bool, fx: &mut Vec<InputEffect>) {
+        let session = self.session;
+        match (self.phase, gained) {
+            (InputPhase::Activating { .. }, true) => {
+                self.phase = InputPhase::Editing { session };
+                if !self.replay.is_empty() {
+                    fx.push(InputEffect::ReplayKeys {
+                        session,
+                        strokes: std::mem::take(&mut self.replay),
+                    });
+                }
+            }
+            (InputPhase::Summoning { .. } | InputPhase::Passive { .. }, true) => {
+                self.disarm(fx);
+                self.pre_show.clear();
+                fx.push(InputEffect::ClickActivation { activates: true });
+                self.phase = InputPhase::Editing { session };
+            }
+            (InputPhase::Bystander { .. }, true) => self.phase = InputPhase::Editing { session },
+            (InputPhase::Editing { .. } | InputPhase::Composing { .. }, false) => {
+                self.phase = InputPhase::Bystander { session };
+            }
+            _ => {}
+        }
+    }
+
+    fn on_key(&mut self, stroke: KeyStroke, fx: &mut Vec<InputEffect>) {
+        let session = self.session;
+        match self.phase {
+            InputPhase::Summoning {
+                kind: SummonKind::Passive,
+                ..
+            } => {
+                if self.pre_show.len() < REPLAY_QUEUE_CAP {
+                    self.pre_show.push(stroke);
+                }
+            }
+            InputPhase::Passive { .. } => match stroke.key {
+                PassivePanelKeyEvent::Action(action) => {
+                    fx.push(InputEffect::RouteToPanel { session, stroke });
+                    if action.promotes_to_active_input() {
+                        self.begin_activation(fx);
+                    }
+                }
+                PassivePanelKeyEvent::TypeToSearch(_) => {
+                    if self.policy.native_key_replay {
+                        fx.push(InputEffect::FocusSearch { session });
+                        self.replay.push(stroke);
+                    } else {
+                        fx.push(InputEffect::RouteToPanel { session, stroke });
+                    }
+                    self.begin_activation(fx);
+                }
+            },
+            InputPhase::Activating { .. } => {
+                let replays_natively = matches!(stroke.key, PassivePanelKeyEvent::TypeToSearch(_))
+                    && self.policy.native_key_replay;
+                if self.replay.is_empty() && !replays_natively {
+                    fx.push(InputEffect::RouteToPanel { session, stroke });
+                } else if self.replay.len() < REPLAY_QUEUE_CAP {
+                    self.replay.push(stroke);
+                }
+            }
+            // Capture is off here; anything still draining belongs to nobody and is dropped.
+            InputPhase::Dormant
+            | InputPhase::Summoning {
+                kind: SummonKind::Active,
+                ..
+            }
+            | InputPhase::Editing { .. }
+            | InputPhase::Composing { .. }
+            | InputPhase::Bystander { .. }
+            | InputPhase::Restoring { .. } => {}
+        }
+    }
+
+    fn begin_activation(&mut self, fx: &mut Vec<InputEffect>) {
+        let session = self.session;
+        self.disarm(fx);
+        fx.push(InputEffect::ClickActivation { activates: true });
+        fx.push(InputEffect::RequestActivation { session });
+        self.phase = InputPhase::Activating { session };
+    }
+
+    fn enter_passive(&mut self, fx: &mut Vec<InputEffect>) {
+        let session = self.session;
+        self.capture_armed = true;
+        fx.push(InputEffect::ArmPassiveCapture { session });
+        fx.push(InputEffect::ClickActivation { activates: false });
+        self.phase = InputPhase::Passive { session };
+    }
+
+    fn enter_bystander(&mut self, fx: &mut Vec<InputEffect>) {
+        self.disarm(fx);
+        self.pre_show.clear();
+        self.replay.clear();
+        fx.push(InputEffect::ClickActivation { activates: true });
+        self.phase = InputPhase::Bystander {
+            session: self.session,
+        };
+    }
+
+    /// Ends the session: capture off and focus returned before the window hides.
+    fn end_session(&mut self, hide_window: bool, fx: &mut Vec<InputEffect>) {
+        let session = self.session;
+        let had_focus = self.holds_os_focus();
+        let was_visible = self.is_visible();
+        self.disarm(fx);
+        self.pre_show.clear();
+        self.replay.clear();
+        if had_focus {
+            fx.push(InputEffect::ReleaseFocus {
+                session,
+                target: self.anchor,
+            });
+        }
+        if hide_window && was_visible {
+            fx.push(InputEffect::Hide { session });
+        }
+        // A hide during the paste hand-off only removes the window; the paste still completes.
+        self.phase = match self.phase {
+            InputPhase::Restoring { kind, .. } if hide_window => InputPhase::Restoring {
+                session,
+                kind,
+                keep_visible: false,
+            },
+            _ => InputPhase::Dormant,
+        };
+    }
+
+    fn on_paste(&mut self, kind: PasteKind, keep_visible: bool, fx: &mut Vec<InputEffect>) {
+        let session = self.session;
+        match self.phase {
+            InputPhase::Passive { .. }
+            | InputPhase::Activating { .. }
+            | InputPhase::Editing { .. }
+            | InputPhase::Bystander { .. } => {}
+            InputPhase::Dormant
+            | InputPhase::Summoning { .. }
+            | InputPhase::Composing { .. }
+            | InputPhase::Restoring { .. } => return,
+        }
+        if kind == PasteKind::Sensitive && self.anchor.is_none() {
+            fx.push(InputEffect::AbortPaste { session, kind });
+            return;
+        }
+        self.disarm(fx);
+        self.replay.clear();
+        fx.push(InputEffect::ReleaseFocus {
+            session,
+            target: self.anchor,
+        });
+        if !keep_visible {
+            fx.push(InputEffect::Hide { session });
+        }
+        self.phase = InputPhase::Restoring {
+            session,
+            kind,
+            keep_visible,
+        };
+    }
+
+    fn on_foreground_restored(&mut self, confirmed: bool, fx: &mut Vec<InputEffect>) {
+        let InputPhase::Restoring {
+            session,
+            kind,
+            keep_visible,
+        } = self.phase
+        else {
+            return;
+        };
+        let target = if confirmed || kind == PasteKind::Regular {
+            self.anchor
+        } else {
+            None
+        };
+        match target {
+            Some(target) => fx.push(InputEffect::RequestPaste {
+                session,
+                target,
+                kind,
+            }),
+            None => fx.push(InputEffect::AbortPaste { session, kind }),
+        }
+        if keep_visible {
+            fx.push(InputEffect::ClickActivation { activates: true });
+            self.phase = InputPhase::Bystander { session };
+        } else {
+            self.phase = InputPhase::Dormant;
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "input_session_tests.rs"]
+mod tests;

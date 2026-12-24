@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
 
 //! Pure-functional window shell state machine, deterministic focus stack, capability-driven
-//! shell policies, multi-monitor magnetic capsule geometry, and hover triangle aim corridor.
+//! shell policies, input-session ownership, multi-monitor magnetic capsule geometry, and hover
+//! triangle aim corridor.
 
 pub mod dock_geometry;
 pub mod focus_stack;
 pub mod fsm;
 pub mod hover_corridor;
+pub mod input_session;
 pub mod menu_policy;
 pub mod mouse_hold;
 pub mod paste_queue;
@@ -43,6 +45,10 @@ pub use hover_corridor::{
     HoverPopupLayoutInput, ScreenPoint, TRAY_RETRY_BACKOFF_SECS, TrayRetryState,
     compute_hover_card_screen_rect, estimate_hover_popup_on_left,
     evaluate_fullscreen_capsule_action, next_hover_bridge_action, point_in_triangle,
+};
+pub use input_session::{
+    CancelReason, InputEffect, InputEvent, InputPhase, InputSession, KeyStroke, PasteKind,
+    REPLAY_QUEUE_CAP, SessionId, SessionPolicy, SummonKind,
 };
 pub use mouse_hold::{MOUSE_HOLD_MAX_DRIFT_LOGICAL_PX, MouseHoldOutcome, MouseHoldTriggerFsm};
 pub use paste_queue::{PasteQueueSnapshot, QueueAdvanceOutcome, SequentialPasteQueue};

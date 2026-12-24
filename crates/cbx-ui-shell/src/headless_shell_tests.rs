@@ -40,7 +40,7 @@ fn main_window_state(
     })
 }
 
-/// F1: after a minimized start parks the capsule, the very first CLI toggle must expand it into
+/// After a minimized start parks the capsule, the very first CLI toggle must expand it into
 /// the full panel. The window opens at panel size and the capsule bounds land one task later; a
 /// frame rendered in between used to "heal" the capsule back to `FullPanel`, so the first toggle
 /// dismissed a panel nobody could see. The native footprint only exists on a real desktop, so the
