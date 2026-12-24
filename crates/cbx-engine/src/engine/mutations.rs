@@ -1,9 +1,7 @@
 //! Clip ingestion, CRUD, taxonomy (groups and tags), retention eviction, OTP expiry, and archive
 //! import/export mutations for [`CoreEngine`], synchronized via [`MutationEffects`].
 
-use cbx_domain::{
-    CbxExportStats, CbxImportStats, DeletedClipSnapshot, DittoImportStats, UndoCaptureBudget,
-};
+use cbx_domain::{CbxExportStats, CbxImportStats, DeletedClipSnapshot, UndoCaptureBudget};
 use std::path::Path;
 
 use cbx_domain::{
@@ -13,7 +11,6 @@ use cbx_domain::{
 
 use crate::archive::CbxArchive;
 use crate::clip_ops::{self, current_unix_ms};
-use crate::ditto::import_ditto_database;
 use crate::ingest_coalesce::is_safe_to_retract_transient;
 
 use super::{CoreEngine, MutationEffects, seed_borrow_tracker_from_hot_index};
@@ -562,23 +559,6 @@ impl CoreEngine {
         // The archive importer commits groups/history/vault entries incrementally, so a mid-way
         // failure can leave earlier rows in SQLite. Always reload hot index and snapshots so
         // committed data stays visible and consistent regardless of the import outcome.
-        let reload_res = self.reload_from_storage();
-        match outcome {
-            Ok(stats) => {
-                reload_res?;
-                Ok(stats)
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    pub fn import_ditto(
-        &mut self,
-        ditto_db_path: &Path,
-    ) -> Result<DittoImportStats, ClipboardXError> {
-        let outcome = import_ditto_database(&self.store, ditto_db_path);
-        // Always reload hot index and UI snapshots even when migration stopped partway so any
-        // already-committed groups or clips remain visible and synchronized with SQLite.
         let reload_res = self.reload_from_storage();
         match outcome {
             Ok(stats) => {

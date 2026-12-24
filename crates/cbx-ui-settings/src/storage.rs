@@ -2,8 +2,6 @@
 //! three-column retention policy selectors, prune/VACUUM/clear actions, local data directory
 //! inspection, Argon2id `.cbx` encrypted archive export/import, and streaming `Ditto.db` migration.
 
-use std::path::PathBuf;
-
 use cbx_domain::{AppConfig, LayoutSpec, Locale, SettingsTab};
 use cbx_ui_primitives::{
     KitIcon, ThemePalette, kit_icon, mono_font_family, reset_blind_drag_click_guard,
@@ -159,52 +157,6 @@ impl SettingsView {
                         Err(err) => view.set_storage_feedback(err.to_string(), true, false, cx),
                     },
                 );
-            },
-        );
-    }
-
-    pub(super) fn run_ditto_import(&mut self, path: PathBuf, cx: &mut Context<'_, Self>) {
-        if self.storage.ditto_importing {
-            return;
-        }
-        self.storage.ditto_importing = true;
-        self.storage.status = Some((t!("settings.storage.ditto_importing").into_owned(), false));
-        cx.notify();
-
-        let rt_engine = self.host.history();
-        self.run_settings_background_job(
-            cx,
-            move || rt_engine.import_ditto(&path),
-            |view, result, cx| {
-                view.storage.ditto_importing = false;
-                // Always refresh metrics and history UI even on mid-stream errors because earlier
-                // groups or records may already have been committed into SQLite.
-                view.refresh_tab_metrics(SettingsTab::StorageBackup);
-                view.host.shell().notify_ui(UiEvent::HistoryUpdated);
-                match result {
-                    Ok(stats) => {
-                        let msg = if stats.skipped_unsupported > 0 {
-                            t!(
-                                "settings.storage.ditto_import_ok_unsupported",
-                                imported = stats.imported_items,
-                                groups = stats.groups_created,
-                                skipped = stats.skipped_duplicates,
-                                unsupported = stats.skipped_unsupported
-                            )
-                            .into_owned()
-                        } else {
-                            t!(
-                                "settings.storage.ditto_import_ok",
-                                imported = stats.imported_items,
-                                groups = stats.groups_created,
-                                skipped = stats.skipped_duplicates
-                            )
-                            .into_owned()
-                        };
-                        view.set_storage_feedback(msg, false, false, cx);
-                    }
-                    Err(err) => view.set_storage_feedback(err.to_string(), true, false, cx),
-                }
             },
         );
     }

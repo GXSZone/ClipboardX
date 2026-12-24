@@ -1,118 +1,219 @@
-//! Streaming read-only Ditto SQLite database importer into encrypted [`HistoryStore`].
+//! Incremental read-only Ditto SQLite importer into the encrypted [`HistoryStore`].
+//!
+//! The source database is read on the caller's thread; each bounded batch is applied on the
+//! single-writer engine thread as its own command, so history reads and clipboard captures queued
+//! during a multi-gigabyte import wait for at most one batch.
 
-use cbx_domain::DittoImportStats;
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_domain::{ClipboardPayload, ClipboardXError, GroupId};
+use cbx_domain::{
+    ClipboardPayload, ClipboardXError, DittoImportRun, DittoImportStats, DittoImportStep, GroupId,
+};
 use cbx_storage::{
-    DittoStreamItem, HistoryStore, ImportClipOptions, NewClipRecord, stream_ditto_database,
+    DittoClip, DittoGroup, DittoReader, HistoryStore, ImportClipOptions, NewClipRecord,
 };
 
+use crate::actor::CoreEngineActor;
 use crate::record_builder::{ClipBuildRequest, build_clip_record};
 use cbx_content::isolation_bulkhead::run_isolated_parser;
 use cbx_content::text_hygiene::sanitize_preview_text;
 
-/// Imports groups, history entries, images, favorites, and aliases from a `Ditto.db` file
-/// into ClipboardX's encrypted [`HistoryStore`] idempotently by SHA-256 content hash, streaming
-/// payloads per clip so large `Ditto.db` files never exhaust memory.
+/// Most source rows applied per engine command.
+pub const DITTO_IMPORT_BATCH_ROWS: usize = 64;
+
+/// Raw payload bytes after which a batch is cut short, bounding image-heavy batches.
+pub const DITTO_IMPORT_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// Group reconciliation and running totals carried from one batch to the next.
+#[derive(Debug, Default)]
+pub struct DittoImportState {
+    now_ms: i64,
+    name_to_group: HashMap<String, GroupId>,
+    ditto_group_map: HashMap<i64, GroupId>,
+    stats: DittoImportStats,
+}
+
+impl DittoImportState {
+    fn starting_now() -> Self {
+        Self {
+            now_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0),
+            ..Self::default()
+        }
+    }
+}
+
+/// Reconciles Ditto groups with existing ClipboardX groups by case-insensitive name.
+pub fn apply_ditto_groups(
+    history: &HistoryStore,
+    state: &mut DittoImportState,
+    groups: Vec<DittoGroup>,
+) -> Result<(), ClipboardXError> {
+    state.name_to_group = history
+        .taxonomy()
+        .list_groups()?
+        .into_iter()
+        .map(|g| (g.name.to_lowercase(), g.id))
+        .collect();
+    for g in groups {
+        let key = g.name.to_lowercase();
+        let gid = if let Some(&existing_id) = state.name_to_group.get(&key) {
+            existing_id
+        } else {
+            let ts = if g.created_at_ms > 0 {
+                g.created_at_ms
+            } else {
+                state.now_ms
+            };
+            let new_id = history.taxonomy().create_group(&g.name, ts)?;
+            state.name_to_group.insert(key, new_id);
+            state.stats.groups_created += 1;
+            new_id
+        };
+        state.ditto_group_map.insert(g.id, gid);
+    }
+    Ok(())
+}
+
+/// Inserts one batch of decoded Ditto clips, deduplicating by content hash.
+pub fn apply_ditto_clips(
+    history: &HistoryStore,
+    state: &mut DittoImportState,
+    clips: Vec<DittoClip>,
+) -> Result<(), ClipboardXError> {
+    for clip in clips {
+        let updated_ms = if clip.updated_at_ms > 0 {
+            clip.updated_at_ms
+        } else {
+            state.now_ms
+        };
+        let created_ms = if clip.created_at_ms > 0 {
+            clip.created_at_ms
+        } else {
+            updated_ms
+        };
+        let mapped_group = clip
+            .parent_group_id
+            .and_then(|old_gid| state.ditto_group_map.get(&old_gid).copied());
+
+        let Some(mut record) = build_ditto_clip_record(history, clip.payload, updated_ms)? else {
+            state.stats.skipped_unsupported += 1;
+            continue;
+        };
+        record.preview_text = sanitize_preview_text(&record.preview_text);
+
+        let inserted = history.clips().import_item_with_options(
+            &record,
+            &ImportClipOptions {
+                is_favorite: clip.is_favorite,
+                pin_order: None,
+                group_id: mapped_group,
+                alias: &clip.alias,
+                ocr_text: "",
+                derived_text: None,
+                tags: &[],
+                created_at_ms: created_ms,
+            },
+        )?;
+        if inserted {
+            state.stats.imported_items += 1;
+        } else {
+            state.stats.skipped_duplicates += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Imports a whole `Ditto.db` into `history` on the calling thread, idempotently by content hash.
 pub fn import_ditto_database(
     history: &HistoryStore,
     ditto_db_path: &Path,
 ) -> Result<DittoImportStats, ClipboardXError> {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
+    let mut reader = DittoReader::open(ditto_db_path)?;
+    let mut state = DittoImportState::starting_now();
+    apply_ditto_groups(history, &mut state, reader.take_groups())?;
+    loop {
+        let batch = reader.next_batch(DITTO_IMPORT_BATCH_ROWS, DITTO_IMPORT_BATCH_BYTES)?;
+        if batch.rows() == 0 {
+            return Ok(state.stats);
+        }
+        state.stats.skipped_unsupported += batch.skipped_unsupported;
+        apply_ditto_clips(history, &mut state, batch.clips)?;
+    }
+}
 
-    // 1. Pre-load existing ClipboardX groups for case-insensitive name reconciliation.
-    let existing_groups = history.taxonomy().list_groups()?;
-    let mut name_to_group: HashMap<String, GroupId> = existing_groups
-        .into_iter()
-        .map(|g| (g.name.to_lowercase(), g.id))
-        .collect();
-    let mut ditto_group_map: HashMap<i64, GroupId> = HashMap::new();
-    let mut groups_created = 0usize;
+/// Incremental Ditto import bound to the engine actor; see [`DittoImportRun`].
+pub struct DittoImportJob {
+    actor: CoreEngineActor,
+    reader: DittoReader,
+    state: Option<DittoImportState>,
+    groups_applied: bool,
+}
 
-    // 2. Stream groups first, then each clip payload one at a time directly into `HistoryStore`.
-    let mut imported_items = 0usize;
-    let mut skipped_duplicates = 0usize;
-    let mut skipped_unsupported = 0usize;
+impl DittoImportJob {
+    pub(crate) fn open(actor: CoreEngineActor, path: &Path) -> Result<Self, ClipboardXError> {
+        Ok(Self {
+            actor,
+            reader: DittoReader::open(path)?,
+            state: Some(DittoImportState::starting_now()),
+            groups_applied: false,
+        })
+    }
 
-    let stream_skipped =
-        stream_ditto_database(ditto_db_path, |item| -> Result<(), ClipboardXError> {
-            match item {
-                DittoStreamItem::Group(g) => {
-                    let key = g.name.to_lowercase();
-                    let gid = if let Some(&existing_id) = name_to_group.get(&key) {
-                        existing_id
-                    } else {
-                        let ts = if g.created_at_ms > 0 {
-                            g.created_at_ms
-                        } else {
-                            now_ms
-                        };
-                        let new_id = history.taxonomy().create_group(&g.name, ts)?;
-                        name_to_group.insert(key, new_id);
-                        groups_created += 1;
-                        new_id
-                    };
-                    ditto_group_map.insert(g.id, gid);
-                }
-                DittoStreamItem::Clip(clip) => {
-                    let updated_ms = if clip.updated_at_ms > 0 {
-                        clip.updated_at_ms
-                    } else {
-                        now_ms
-                    };
-                    let created_ms = if clip.created_at_ms > 0 {
-                        clip.created_at_ms
-                    } else {
-                        updated_ms
-                    };
-                    let mapped_group = clip
-                        .parent_group_id
-                        .and_then(|old_gid| ditto_group_map.get(&old_gid).copied());
-
-                    let Some(mut record) =
-                        build_ditto_clip_record(history, clip.payload, updated_ms)?
-                    else {
-                        skipped_unsupported += 1;
-                        return Ok(());
-                    };
-                    record.preview_text = sanitize_preview_text(&record.preview_text);
-
-                    let inserted = history.clips().import_item_with_options(
-                        &record,
-                        &ImportClipOptions {
-                            is_favorite: clip.is_favorite,
-                            pin_order: None,
-                            group_id: mapped_group,
-                            alias: &clip.alias,
-                            ocr_text: "",
-                            derived_text: None,
-                            tags: &[],
-                            created_at_ms: created_ms,
-                        },
-                    )?;
-                    if inserted {
-                        imported_items += 1;
-                    } else {
-                        skipped_duplicates += 1;
-                    }
-                }
+    fn advance(&mut self) -> Result<DittoImportStep, ClipboardXError> {
+        let Some(mut state) = self.state.take() else {
+            return Err(ClipboardXError::Storage(
+                cbx_domain::StorageError::database("Ditto import already finished".to_owned()),
+            ));
+        };
+        if self.groups_applied {
+            let batch = self
+                .reader
+                .next_batch(DITTO_IMPORT_BATCH_ROWS, DITTO_IMPORT_BATCH_BYTES)?;
+            if batch.rows() == 0 {
+                return Ok(DittoImportStep::Finished(state.stats));
             }
-            Ok(())
-        })?;
-    skipped_unsupported += stream_skipped;
+            state.stats.skipped_unsupported += batch.skipped_unsupported;
+            let clips = batch.clips;
+            state = self.actor.exec(move |e| {
+                apply_ditto_clips(&e.store, &mut state, clips)?;
+                Ok(state)
+            })?;
+        } else {
+            let groups = self.reader.take_groups();
+            state = self.actor.exec(move |e| {
+                apply_ditto_groups(&e.store, &mut state, groups)?;
+                Ok(state)
+            })?;
+            self.groups_applied = true;
+        }
+        self.state = Some(state);
+        let total = self.reader.total_clips();
+        Ok(DittoImportStep::Progress {
+            processed: total - self.reader.remaining_clips(),
+            total,
+        })
+    }
+}
 
-    Ok(DittoImportStats {
-        imported_items,
-        skipped_duplicates,
-        groups_created,
-        skipped_unsupported,
-    })
+impl DittoImportRun for DittoImportJob {
+    fn step(&mut self) -> Result<DittoImportStep, ClipboardXError> {
+        let outcome = self.advance();
+        if matches!(outcome, Ok(DittoImportStep::Progress { .. })) {
+            return outcome;
+        }
+        // Finished or stopped partway: publish whatever was committed so the hot index and UI
+        // snapshots match SQLite.
+        let reload = self.actor.exec(|e| e.reload_from_storage());
+        match outcome {
+            Ok(step) => reload.map(|()| step),
+            Err(err) => Err(err),
+        }
+    }
 }
 
 /// Decodes a raw Win32 `CF_DIB` byte stream into `(png_bytes, width, height)` inside the

@@ -1,6 +1,6 @@
 //! Streaming read-only migrator for `Ditto.db` SQLite databases (`Main` + `Data` tables).
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -86,154 +86,230 @@ pub enum DittoStreamItem {
     Clip(DittoClip),
 }
 
-/// Opens a Ditto SQLite database strictly in read-only mode (never mutating the source file)
-/// and streams groups first, then each clipboard item by querying `Data` per `lParentID` on
-/// demand so multi-gigabyte `Ditto.db` files never load the full `Data` table into memory.
-/// Returns the number of skipped unsupported rows.
+/// Clips decoded by one [`DittoReader::next_batch`] call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DittoClipBatch {
+    pub clips: Vec<DittoClip>,
+    /// `Main` rows consumed by this batch that carried no supported payload.
+    pub skipped_unsupported: usize,
+}
+
+impl DittoClipBatch {
+    /// Number of `Main` rows this batch consumed.
+    pub fn rows(&self) -> usize {
+        self.clips.len() + self.skipped_unsupported
+    }
+}
+
+/// Incremental read-only reader over a `Ditto.db` file: groups are available up front and clips
+/// are decoded in bounded batches, so a caller can interleave other work between batches and
+/// report progress on multi-gigabyte databases.
+pub struct DittoReader {
+    conn: Connection,
+    groups: Vec<DittoGroup>,
+    pending: VecDeque<RawDittoMainRow>,
+    total_clips: usize,
+}
+
+impl DittoReader {
+    /// Opens `path` strictly read-only (never mutating the source file) and reads the lightweight
+    /// `Main` metadata rows without touching any `Data` blobs.
+    pub fn open(path: &Path) -> Result<Self, StorageError> {
+        if !path.is_file() {
+            return Err(StorageError::not_found(format!(
+                "Ditto database file not found: {}",
+                path.display()
+            )));
+        }
+
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|err| StorageError::database(format!("open Ditto database failed: {err}")))?;
+        if let Err(err) = conn.busy_timeout(Duration::from_secs(3)) {
+            tracing::warn!(error = %err, "ditto import connection busy_timeout not applied");
+        }
+
+        let main_cols = table_columns(&conn, "Main")?;
+        let data_cols = table_columns(&conn, "Data")?;
+        if !main_cols.contains("lid") || !data_cols.contains("lparentid") {
+            return Err(StorageError::database(
+                "selected file is not a valid Ditto SQLite database (missing Main/Data tables)"
+                    .to_owned(),
+            ));
+        }
+
+        let sel_text = col_or_default(&main_cols, "mText", "''");
+        let sel_date = col_or_default(&main_cols, "lDate", "0");
+        let sel_last_paste = col_or_default(&main_cols, "lastPasteDate", "0");
+        let sel_parent = col_or_default(&main_cols, "lParentID", "-1");
+        let sel_is_group = col_or_default(&main_cols, "bIsGroup", "0");
+        let sel_dont_del = col_or_default(&main_cols, "lDontAutoDelete", "0");
+        let sel_quick_paste = col_or_default(&main_cols, "QuickPasteText", "''");
+        let sel_sticky_pos = col_or_default(&main_cols, "stickyPosition", "0");
+        let sel_sticky_order = col_or_default(&main_cols, "stickyClipOrder", "0.0");
+        let sel_sticky_group_order = col_or_default(&main_cols, "stickyClipGroupOrder", "0.0");
+
+        let main_sql = format!(
+            "SELECT lID, {sel_text}, {sel_date}, {sel_last_paste}, {sel_parent},
+                    {sel_is_group}, {sel_dont_del}, {sel_quick_paste},
+                    {sel_sticky_pos}, {sel_sticky_order}, {sel_sticky_group_order}
+             FROM Main
+             ORDER BY lID ASC"
+        );
+
+        let mut groups = Vec::new();
+        let mut pending = VecDeque::new();
+        {
+            let mut stmt = conn
+                .prepare(&main_sql)
+                .map_err(|err| StorageError::database(format!("query Ditto Main failed: {err}")))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(RawDittoMainRow {
+                        id: row_i64(row, 0, 0),
+                        text: row_string(row, 1),
+                        date_raw: row_i64(row, 2, 0),
+                        last_paste_raw: row_i64(row, 3, 0),
+                        parent_id: row_i64(row, 4, -1),
+                        is_group: row_i64(row, 5, 0) != 0,
+                        dont_auto_delete: row_i64(row, 6, 0),
+                        quick_paste: row_string(row, 7),
+                        sticky_pos: row_f64(row, 8, 0.0),
+                        sticky_order: row_f64(row, 9, 0.0),
+                        sticky_group_order: row_f64(row, 10, 0.0),
+                    })
+                })
+                .map_err(|err| {
+                    StorageError::database(format!("read Ditto Main rows failed: {err}"))
+                })?;
+
+            for row in rows {
+                let r = row.map_err(|err| StorageError::database(err.to_string()))?;
+                if r.is_group {
+                    let name = r.text.trim();
+                    if !name.is_empty() {
+                        groups.push(DittoGroup {
+                            id: r.id,
+                            name: name.to_owned(),
+                            created_at_ms: normalize_ditto_timestamp_ms(r.date_raw),
+                        });
+                    }
+                } else {
+                    pending.push_back(r);
+                }
+            }
+        }
+        let total_clips = pending.len();
+        Ok(Self {
+            conn,
+            groups,
+            pending,
+            total_clips,
+        })
+    }
+
+    /// Hands out the group rows once; later calls return an empty list.
+    pub fn take_groups(&mut self) -> Vec<DittoGroup> {
+        std::mem::take(&mut self.groups)
+    }
+
+    /// Number of clip rows in the source database.
+    pub const fn total_clips(&self) -> usize {
+        self.total_clips
+    }
+
+    /// Number of clip rows not yet returned by [`Self::next_batch`].
+    pub fn remaining_clips(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Decodes the next clips, stopping after `max_rows` rows or once the raw payload read so far
+    /// reaches `max_payload_bytes` (always at least one row). An empty batch means the reader is
+    /// exhausted.
+    pub fn next_batch(
+        &mut self,
+        max_rows: usize,
+        max_payload_bytes: usize,
+    ) -> Result<DittoClipBatch, StorageError> {
+        let Self { conn, pending, .. } = self;
+        let mut data_stmt = conn
+            .prepare_cached("SELECT strClipBoardFormat, ooData FROM Data WHERE lParentID = ?1")
+            .map_err(|err| StorageError::database(format!("query Ditto Data failed: {err}")))?;
+        let mut batch = DittoClipBatch::default();
+        let mut payload_bytes = 0usize;
+        while batch.rows() < max_rows.max(1) && payload_bytes < max_payload_bytes.max(1) {
+            let Some(r) = pending.pop_front() else {
+                break;
+            };
+            let mut formats: Vec<(String, Vec<u8>)> = Vec::new();
+            {
+                let rows = data_stmt
+                    .query_map(params![r.id], |row| {
+                        Ok((row_string(row, 0), row_blob(row, 1)))
+                    })
+                    .map_err(|err| {
+                        StorageError::database(format!("read Ditto Data rows failed: {err}"))
+                    })?;
+                for row in rows {
+                    let (fmt_name, bytes) =
+                        row.map_err(|err| StorageError::database(err.to_string()))?;
+                    if !bytes.is_empty() {
+                        payload_bytes = payload_bytes.saturating_add(bytes.len());
+                        formats.push((fmt_name, bytes));
+                    }
+                }
+            }
+
+            let Some(payload) = decode_ditto_payload(&formats, &r.text) else {
+                batch.skipped_unsupported += 1;
+                continue;
+            };
+            drop(formats);
+
+            let created_at_ms = normalize_ditto_timestamp_ms(r.date_raw);
+            let pasted_at_ms = normalize_ditto_timestamp_ms(r.last_paste_raw);
+            let is_favorite = r.sticky_pos > 0.0
+                || r.sticky_order > 0.0
+                || r.sticky_group_order > 0.0
+                || r.dont_auto_delete > 0;
+            batch.clips.push(DittoClip {
+                id: r.id,
+                parent_group_id: (r.parent_id > 0).then_some(r.parent_id),
+                alias: r.quick_paste.trim().to_owned(),
+                is_favorite,
+                created_at_ms,
+                updated_at_ms: created_at_ms.max(pasted_at_ms),
+                payload,
+            });
+        }
+        Ok(batch)
+    }
+}
+
+/// Streams a Ditto database through a [`DittoReader`]: every group first, then each clip in
+/// source order. Returns the number of skipped unsupported rows.
 pub fn stream_ditto_database<F, E>(path: &Path, mut on_item: F) -> Result<usize, E>
 where
     F: FnMut(DittoStreamItem) -> Result<(), E>,
     E: From<StorageError>,
 {
-    if !path.is_file() {
-        return Err(StorageError::not_found(format!(
-            "Ditto database file not found: {}",
-            path.display()
-        ))
-        .into());
+    let mut reader = DittoReader::open(path)?;
+    for group in reader.take_groups() {
+        on_item(DittoStreamItem::Group(group))?;
     }
-
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|err| StorageError::database(format!("open Ditto database failed: {err}")))?;
-    if let Err(err) = conn.busy_timeout(Duration::from_secs(3)) {
-        tracing::warn!(error = %err, "ditto import connection busy_timeout not applied");
-    }
-
-    let main_cols = table_columns(&conn, "Main")?;
-    let data_cols = table_columns(&conn, "Data")?;
-    if !main_cols.contains("lid") || !data_cols.contains("lparentid") {
-        return Err(StorageError::database(
-            "selected file is not a valid Ditto SQLite database (missing Main/Data tables)"
-                .to_owned(),
-        )
-        .into());
-    }
-
-    let sel_text = col_or_default(&main_cols, "mText", "''");
-    let sel_date = col_or_default(&main_cols, "lDate", "0");
-    let sel_last_paste = col_or_default(&main_cols, "lastPasteDate", "0");
-    let sel_parent = col_or_default(&main_cols, "lParentID", "-1");
-    let sel_is_group = col_or_default(&main_cols, "bIsGroup", "0");
-    let sel_dont_del = col_or_default(&main_cols, "lDontAutoDelete", "0");
-    let sel_quick_paste = col_or_default(&main_cols, "QuickPasteText", "''");
-    let sel_sticky_pos = col_or_default(&main_cols, "stickyPosition", "0");
-    let sel_sticky_order = col_or_default(&main_cols, "stickyClipOrder", "0.0");
-    let sel_sticky_group_order = col_or_default(&main_cols, "stickyClipGroupOrder", "0.0");
-
-    // 1. Read lightweight `Main` metadata rows first without touching any `Data` blobs.
-    let main_sql = format!(
-        "SELECT lID, {sel_text}, {sel_date}, {sel_last_paste}, {sel_parent},
-                {sel_is_group}, {sel_dont_del}, {sel_quick_paste},
-                {sel_sticky_pos}, {sel_sticky_order}, {sel_sticky_group_order}
-         FROM Main
-         ORDER BY lID ASC"
-    );
-
-    let mut clip_rows = Vec::new();
-    {
-        let mut stmt = conn
-            .prepare(&main_sql)
-            .map_err(|err| StorageError::database(format!("query Ditto Main failed: {err}")))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(RawDittoMainRow {
-                    id: row_i64(row, 0, 0),
-                    text: row_string(row, 1),
-                    date_raw: row_i64(row, 2, 0),
-                    last_paste_raw: row_i64(row, 3, 0),
-                    parent_id: row_i64(row, 4, -1),
-                    is_group: row_i64(row, 5, 0) != 0,
-                    dont_auto_delete: row_i64(row, 6, 0),
-                    quick_paste: row_string(row, 7),
-                    sticky_pos: row_f64(row, 8, 0.0),
-                    sticky_order: row_f64(row, 9, 0.0),
-                    sticky_group_order: row_f64(row, 10, 0.0),
-                })
-            })
-            .map_err(|err| StorageError::database(format!("read Ditto Main rows failed: {err}")))?;
-
-        for row in rows {
-            let r = row.map_err(|err| StorageError::database(err.to_string()))?;
-            if r.is_group {
-                let name = r.text.trim();
-                if !name.is_empty() {
-                    let created_at_ms = normalize_ditto_timestamp_ms(r.date_raw);
-                    on_item(DittoStreamItem::Group(DittoGroup {
-                        id: r.id,
-                        name: name.to_owned(),
-                        created_at_ms,
-                    }))?;
-                }
-            } else {
-                clip_rows.push(r);
-            }
-        }
-    }
-
-    // 2. Stream `Data` payloads per `lID` one clip at a time to keep peak memory bounded.
-    let mut data_stmt = conn
-        .prepare("SELECT strClipBoardFormat, ooData FROM Data WHERE lParentID = ?1")
-        .map_err(|err| StorageError::database(format!("query Ditto Data failed: {err}")))?;
-
     let mut skipped_unsupported = 0usize;
-    for r in clip_rows {
-        let mut formats: Vec<(String, Vec<u8>)> = Vec::new();
-        {
-            let rows = data_stmt
-                .query_map(params![r.id], |row| {
-                    Ok((row_string(row, 0), row_blob(row, 1)))
-                })
-                .map_err(|err| {
-                    StorageError::database(format!("read Ditto Data rows failed: {err}"))
-                })?;
-            for row in rows {
-                let (fmt_name, bytes) =
-                    row.map_err(|err| StorageError::database(err.to_string()))?;
-                if !bytes.is_empty() {
-                    formats.push((fmt_name, bytes));
-                }
-            }
+    loop {
+        let batch = reader.next_batch(1, usize::MAX)?;
+        if batch.rows() == 0 {
+            break;
         }
-
-        let Some(payload) = decode_ditto_payload(&formats, &r.text) else {
-            skipped_unsupported += 1;
-            continue;
-        };
-        drop(formats);
-
-        let created_at_ms = normalize_ditto_timestamp_ms(r.date_raw);
-        let pasted_at_ms = normalize_ditto_timestamp_ms(r.last_paste_raw);
-        let updated_at_ms = created_at_ms.max(pasted_at_ms);
-        let is_favorite = r.sticky_pos > 0.0
-            || r.sticky_order > 0.0
-            || r.sticky_group_order > 0.0
-            || r.dont_auto_delete > 0;
-        let parent_group_id = (r.parent_id > 0).then_some(r.parent_id);
-
-        on_item(DittoStreamItem::Clip(DittoClip {
-            id: r.id,
-            parent_group_id,
-            alias: r.quick_paste.trim().to_owned(),
-            is_favorite,
-            created_at_ms,
-            updated_at_ms,
-            payload,
-        }))?;
+        skipped_unsupported += batch.skipped_unsupported;
+        for clip in batch.clips {
+            on_item(DittoStreamItem::Clip(clip))?;
+        }
     }
-
     Ok(skipped_unsupported)
 }
 

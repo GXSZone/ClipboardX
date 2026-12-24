@@ -8,9 +8,9 @@ use std::sync::Arc;
 use cbx_domain::{
     BatchDeleteOutcome, BatchRestoreOutcome, CapturedClipboardEvent, CbxExportStats,
     CbxImportStats, ClipItem, ClipItemId, ClipboardPayload, ClipboardXError, DeletedClipSnapshot,
-    DiskReclaimOutcome, DittoImportStats, FilterTab, GroupId, PinMoveDirection,
-    PortablePreferences, RenderSnapshot, UndoCaptureBudget, VaultEntryDraft, VaultEntryId,
-    VaultFailureKind, VaultPassphraseChangePlan, VaultSecretDetail, ViewFilterState,
+    DiskReclaimOutcome, DittoImportRun, FilterTab, GroupId, PinMoveDirection, PortablePreferences,
+    RenderSnapshot, UndoCaptureBudget, VaultEntryDraft, VaultEntryId, VaultFailureKind,
+    VaultPassphraseChangePlan, VaultSecretDetail, ViewFilterState,
 };
 
 /// Blocking access to the single history writer plus its lock-free render snapshot.
@@ -185,8 +185,8 @@ pub trait HistoryService: Send + Sync {
         path: &Path,
         passphrase: Option<&[u8]>,
     ) -> Result<(CbxImportStats, Option<PortablePreferences>), ClipboardXError>;
-    /// Imports a Ditto database.
-    fn import_ditto(&self, path: &Path) -> Result<DittoImportStats, ClipboardXError>;
+    /// Opens a Ditto database for an incremental import driven step by step by the caller.
+    fn begin_ditto_import(&self, path: &Path) -> Result<Box<dyn DittoImportRun>, ClipboardXError>;
 
     /// Applies the retention policy; returns how many items it removed.
     fn prune_retention(&self) -> Result<usize, ClipboardXError>;

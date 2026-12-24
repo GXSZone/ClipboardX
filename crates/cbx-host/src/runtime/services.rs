@@ -14,9 +14,7 @@ use cbx_config::{
     AppPaths, DataDirSource, MigrationNoticeKind, PlannedStorageSwitch,
     stage_pending_storage_switch, take_last_migration_notice,
 };
-use cbx_domain::{
-    CbxExportStats, CbxImportStats, DittoImportStats, VaultFailureKind, VaultPassphraseChangePlan,
-};
+use cbx_domain::{CbxExportStats, CbxImportStats, VaultFailureKind, VaultPassphraseChangePlan};
 use cbx_domain::{
     ClipboardPayload, ClipboardWriteBatch, ClipboardXError, PlatformCapabilities, PlatformError,
     PortablePreferences, SelfUpdateStrategy, StorageError, UpdateReleaseInfo, VaultUnlockPolicy,
@@ -411,12 +409,6 @@ impl AppRuntime {
     ) -> Result<CbxImportStats, ClipboardXError> {
         let (stats, restored_cfg_opt) = self.engine.import_cbx(path, passphrase)?;
         self.apply_imported_cbx_preferences(stats.source_os, restored_cfg_opt);
-        Ok(stats)
-    }
-
-    pub fn import_ditto(&self, path: &Path) -> Result<DittoImportStats, ClipboardXError> {
-        let stats = self.engine.import_ditto(path)?;
-        self.notify_ui(UiEvent::HistoryUpdated);
         Ok(stats)
     }
 

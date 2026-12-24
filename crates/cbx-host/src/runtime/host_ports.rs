@@ -10,7 +10,7 @@ use cbx_domain::{
     AppConfig, AppPasteRule, AutofillAction, BatchDeleteOutcome, BatchRestoreOutcome,
     CapturedClipboardEvent, CbxExportStats, CbxImportStats, ClipItem, ClipItemId, ClipboardPayload,
     ClipboardXError, CompanionBridgeInstallReport, DeletedClipSnapshot, DiskReclaimOutcome,
-    DittoImportStats, FilterTab, ForegroundWindowToken, GroupId, HotkeyCaptureSubscription,
+    DittoImportRun, FilterTab, ForegroundWindowToken, GroupId, HotkeyCaptureSubscription,
     InstalledOcrPlugin, LanDropConfig, LanSharedClip, NativeDragBadgeVisual, NativeDragData,
     NativeDragOutcome, OsKind, PinMoveDirection, PlatformCapabilities, PlatformError,
     PortablePreferences, QuickPasteHotkeyPrefix, QuickPasteTargetOverride, RenderSnapshot,
@@ -420,8 +420,8 @@ impl HistoryService for EngineHistory {
     ) -> Result<(CbxImportStats, Option<PortablePreferences>), ClipboardXError> {
         self.engine.import_cbx(path, passphrase)
     }
-    fn import_ditto(&self, path: &Path) -> Result<DittoImportStats, ClipboardXError> {
-        self.engine.import_ditto(path)
+    fn begin_ditto_import(&self, path: &Path) -> Result<Box<dyn DittoImportRun>, ClipboardXError> {
+        Ok(Box::new(self.engine.begin_ditto_import(path)?))
     }
     fn prune_retention(&self) -> Result<usize, ClipboardXError> {
         self.engine.prune_retention()

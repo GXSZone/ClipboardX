@@ -43,8 +43,8 @@ pub use aead_envelope::{
 pub use compress::{compress_lz77, decompress_lz77, is_likely_precompressed};
 pub use crypto::{BlobStore, sha256_hex};
 pub use ditto::{
-    DittoClip, DittoDatabaseExport, DittoGroup, DittoStreamItem, convert_dib_to_png,
-    detect_default_ditto_db_path, export_ditto_database, read_ditto_database,
+    DittoClip, DittoClipBatch, DittoDatabaseExport, DittoGroup, DittoReader, DittoStreamItem,
+    convert_dib_to_png, detect_default_ditto_db_path, export_ditto_database, read_ditto_database,
     stream_ditto_database,
 };
 pub use history_eviction_pool::{

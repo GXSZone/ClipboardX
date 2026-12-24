@@ -42,7 +42,7 @@ pub use clip_ops::{
 };
 pub use coalescer::{ClipboardCoalescer, CoalesceDecision};
 pub use cold_query::{query_summaries, query_summaries_with_search_context};
-pub use ditto::{convert_dib_to_png_isolated, import_ditto_database};
+pub use ditto::{DittoImportJob, convert_dib_to_png_isolated, import_ditto_database};
 pub use engine::{
     CoreEngine, EngineWakeup, should_prune_retention_on_config_change,
     should_purge_otp_on_config_change,

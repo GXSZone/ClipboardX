@@ -148,6 +148,23 @@ pub struct DittoImportStats {
     pub groups_created: usize,
     pub skipped_unsupported: usize,
 }
+
+/// Outcome of one [`DittoImportRun::step`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DittoImportStep {
+    /// `processed` of `total` source clips are done.
+    Progress {
+        processed: usize,
+        total: usize,
+    },
+    Finished(DittoImportStats),
+}
+
+/// Incremental Ditto import: each step does a bounded amount of work so the history writer
+/// stays available to other requests between steps.
+pub trait DittoImportRun: Send {
+    fn step(&mut self) -> Result<DittoImportStep, crate::ClipboardXError>;
+}
 /// Structured classification for vault unlock, initialization, and passphrase-rotation failures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VaultFailureKind {

@@ -642,6 +642,7 @@ settings:
     ditto_title: "从 Ditto 数据库迁移 (Ditto.db)"
     ditto_choose_prompt: "选择要迁移的 Ditto 数据库文件 (Ditto.db)"
     ditto_importing: "正在从 Ditto.db 迁移数据，请稍候..."
+    ditto_import_progress: "正在从 Ditto.db 迁移：%{processed} / %{total} 条"
     ditto_import_ok: "Ditto 迁移完成：导入 %{imported} 条 · %{groups} 个分组（跳过重复 %{skipped} 条）"
     ditto_import_ok_unsupported: "Ditto 迁移完成：导入 %{imported} 条 · %{groups} 个分组（跳过重复 %{skipped} 条 · 不支持格式 %{unsupported} 条）"
     eviction_pool_title: "待清理缓冲池（防误删 72h 暂存）"

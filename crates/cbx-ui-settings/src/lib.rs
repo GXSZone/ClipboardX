@@ -6,6 +6,7 @@
 mod about;
 mod app_rules;
 mod appearance;
+mod ditto_import;
 mod general;
 mod hotkeys;
 mod ocr;

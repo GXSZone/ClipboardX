@@ -3,7 +3,7 @@
 
 use cbx_domain::{
     BatchDeleteOutcome, BatchRestoreOutcome, CbxExportStats, CbxImportStats, DeletedClipSnapshot,
-    DittoImportStats, RenderSnapshot, UndoCaptureBudget, ViewFilterState,
+    RenderSnapshot, UndoCaptureBudget, ViewFilterState,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -646,9 +646,13 @@ impl CoreEngineActor {
         self.exec(move |e| e.import_cbx(&target, pass.as_deref().map(Vec::as_slice)))
     }
 
-    pub fn import_ditto(&self, path: &Path) -> Result<DittoImportStats, ClipboardXError> {
-        let target = path.to_path_buf();
-        self.exec(move |e| e.import_ditto(&target))
+    /// Opens `path` for an incremental import; each step applies one bounded batch on the
+    /// engine thread so other commands interleave with the import.
+    pub fn begin_ditto_import(
+        &self,
+        path: &Path,
+    ) -> Result<crate::ditto::DittoImportJob, ClipboardXError> {
+        crate::ditto::DittoImportJob::open(self.clone(), path)
     }
 
     /// Signals the background actor thread to flush WAL checkpoints and terminate cleanly.

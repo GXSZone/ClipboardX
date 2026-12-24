@@ -642,6 +642,7 @@ settings:
     ditto_title: "Migrate from Ditto (Ditto.db)"
     ditto_choose_prompt: "Select Ditto SQLite database file (Ditto.db)"
     ditto_importing: "Migrating items from Ditto.db..."
+    ditto_import_progress: "Migrating from Ditto.db: %{processed} / %{total} items"
     ditto_import_ok: "Ditto migrated: %{imported} items · %{groups} groups (skipped %{skipped})"
     ditto_import_ok_unsupported: "Ditto migrated: %{imported} items · %{groups} groups (skipped %{skipped} duplicates, %{unsupported} unsupported)"
     eviction_pool_title: "Pending Eviction Buffer (72h Grace Pool)"
