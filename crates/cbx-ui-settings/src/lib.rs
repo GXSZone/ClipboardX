@@ -304,7 +304,7 @@ impl SettingsView {
         let cached_update_strategy = runtime.updates().self_update_strategy();
         let running_apps = runtime.platform.window_focus.list_running_desktop_apps();
 
-        let cached_last_sync_status = runtime.load_last_webdav_sync_status();
+        let cached_last_sync_status = runtime.sync().load_last_webdav_sync_status();
         Self {
             runtime,
             on_close,
@@ -392,7 +392,7 @@ impl SettingsView {
 
     /// Lightweight refresh of the persisted latest WebDAV sync summary (zero disk tree scan).
     pub fn refresh_last_sync_status(&mut self) {
-        self.sync.cached_last_status = self.runtime.load_last_webdav_sync_status();
+        self.sync.cached_last_status = self.runtime.sync().load_last_webdav_sync_status();
     }
 
     /// Displays a transient floating notification pill anchored at the bottom of the Settings
@@ -483,7 +483,7 @@ impl SettingsView {
                     self.runtime.history().render_snapshot().total_clip_count;
                 self.storage.cached_usage = self.runtime.storage_breakdown();
                 self.storage.cached_ditto_path = detect_default_ditto_db_path();
-                self.sync.cached_last_status = self.runtime.load_last_webdav_sync_status();
+                self.sync.cached_last_status = self.runtime.sync().load_last_webdav_sync_status();
             }
             SettingsTab::OcrPlugins => {
                 self.cached_ocr_plugins = self.runtime.ocr().list_ocr_plugins();

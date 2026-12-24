@@ -438,7 +438,7 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) -> ToolboxBottomRows {
         // 4b. E2EE WebDAV Sync Now (only rendered when WebDAV sync is enabled & configured)
-        let sync_ui = self.runtime.webdav_sync_ui_snapshot();
+        let sync_ui = self.runtime.sync().webdav_sync_ui_snapshot();
         let sync_now = if !state.is_accounts && sync_ui.enabled_and_configured {
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -483,7 +483,7 @@ impl HistoryPanel {
                 palette,
                 cx.listener(|this, _, _, cx| {
                     this.toolbox_popover_open = false;
-                    let _ = this.runtime.trigger_manual_webdav_sync(true);
+                    let _ = this.runtime.sync().trigger_manual_webdav_sync(true);
                     cx.notify();
                 }),
             ))

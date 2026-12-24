@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cbx_domain::NewFormatRecord;
+use cbx_domain::SyncDirection;
 use cbx_domain::{BlobStorePort, CANONICAL_MIME_TEXT_PLAIN, ClipKind, FilterTab, SmartSubtype};
 use cbx_storage::{BlobStore, HistoryStore, NewClipRecord, sha256_hex};
 use cbx_sync::{
     E2eeSyncCoordinator, InMemorySyncTransport, LocalSyncSnapshot, PulledPeerBatch, SyncCommitPlan,
-    SyncDirection, SyncError, SyncNetworkPhaseResult, SyncRuntimeCache, compute_sync_scope_hash,
+    SyncError, SyncNetworkPhaseResult, SyncRuntimeCache, compute_sync_scope_hash,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;

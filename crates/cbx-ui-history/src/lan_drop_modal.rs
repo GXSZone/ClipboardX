@@ -1,7 +1,7 @@
 //! On-demand, zero-standby-port LAN QR pairing and mobile quick-drop modal overlay
 //! for [`HistoryPanel`].
 //!
-//! Never instantiates [`LanDropServer`] during startup or idle standby. A temporary TCP
+//! Never instantiates LAN drop server during startup or idle standby. A temporary TCP
 //! listener and 128-bit random token are created strictly when the user opens the modal,
 //! and are torn down synchronously upon closing, pressing `Escape`, rotating the token,
 //! switching tabs, hiding the panel, or reaching the session TTL.
@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use cbx_domain::{ClipItem, ClipKind, ClipboardPayload};
-use cbx_engine::{LanDropConfig, LanDropServer, LanReceivedItem, LanSharedClip};
+use cbx_domain::{LanDropConfig, LanSharedClip};
+use cbx_ipc::host::LanDropSession;
 use cbx_ui_primitives::{
     AppIcon, KitIcon, ThemePalette, app_icon, inter_font_family, is_blind_dragging, kit_icon,
     mono_font_family, reset_blind_drag_click_guard, settings_close_button, spx,
@@ -24,7 +25,6 @@ use gpui_kit::{
 };
 
 use cbx_runtime::image_registry::png_dimensions;
-use cbx_runtime::runtime::UiEvent;
 use cbx_ui_core::platform_bridge::ui_weight_bold;
 
 use super::shared_ui::{centered_modal_overlay, floating_modal_card};
@@ -50,10 +50,10 @@ struct LanDropUrlView {
 }
 
 /// Active state for an open LAN QR quick-drop modal session.
-/// Dropping this struct deterministically stops the underlying [`LanDropServer`] listener
+/// Dropping this struct deterministically stops the underlying LAN drop server listener
 /// and cancels the periodic countdown task.
 pub(crate) struct LanDropModalState {
-    server: LanDropServer,
+    server: Box<dyn LanDropSession>,
     qr_image: Arc<Image>,
     config_template: LanDropConfig,
     received_count: Arc<AtomicUsize>,
@@ -106,7 +106,7 @@ impl HistoryPanel {
         self.lan_drop.is_some()
     }
 
-    /// Synchronously stops any active [`LanDropServer`] and clears modal state so the TCP port
+    /// Synchronously stops any active LAN drop server and clears modal state so the TCP port
     /// is guaranteed closed before returning.
     pub(super) fn stop_lan_drop_server(&mut self) -> bool {
         if let Some(mut state) = self.lan_drop.take() {
@@ -130,12 +130,12 @@ impl HistoryPanel {
         }
     }
 
-    /// Starts an on-demand [`LanDropServer`] with default configuration and opens the QR modal.
+    /// Starts an on-demand LAN drop server with default configuration and opens the QR modal.
     pub(super) fn open_lan_drop_modal(&mut self, cx: &mut Context<'_, Self>) {
         self.open_lan_drop_modal_with_config(LanDropConfig::default(), cx);
     }
 
-    /// Starts an on-demand [`LanDropServer`] with `config`, synchronizes the currently selected
+    /// Starts an on-demand LAN drop server with `config`, synchronizes the currently selected
     /// desktop clip for mobile extraction, and launches the bounded-TTL countdown watcher.
     pub(super) fn open_lan_drop_modal_with_config(
         &mut self,
@@ -151,29 +151,12 @@ impl HistoryPanel {
 
         let received_count = Arc::new(AtomicUsize::new(0));
         let received_for_cb = Arc::clone(&received_count);
-        let engine = self.runtime.engine.clone();
-        let sink = self.runtime.event_sink();
-
-        let server = match LanDropServer::start(config.clone(), move |item| {
-            let is_image = matches!(&item, LanReceivedItem::Image { .. });
-            match engine.ingest_lan_drop_item(item) {
-                Ok(_) => {
-                    received_for_cb.fetch_add(1, Ordering::AcqRel);
-                    let toast_msg = if is_image {
-                        cbx_config::t!("lan_drop.received_image_toast").into_owned()
-                    } else {
-                        cbx_config::t!("lan_drop.received_text_toast").into_owned()
-                    };
-                    sink.push_toast(toast_msg);
-                    sink.notify_ui(UiEvent::HistoryUpdated);
-                    Ok(())
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "rejected or failed LAN quick-drop item");
-                    Err(err)
-                }
-            }
-        }) {
+        let server = match self.runtime.sync().start_lan_drop(
+            config.clone(),
+            Arc::new(move || {
+                received_for_cb.fetch_add(1, Ordering::AcqRel);
+            }),
+        ) {
             Ok(srv) => srv,
             Err(err) => {
                 self.show_toast(
@@ -295,7 +278,7 @@ impl HistoryPanel {
         true
     }
 
-    /// Synchronizes the currently selected clip into the active [`LanDropServer`] shared slot
+    /// Synchronizes the currently selected clip into the active LAN drop server shared slot
     /// so paired phones can view or download the desktop selection with one tap.
     pub(super) fn sync_lan_drop_shared_clip(&mut self) {
         if self.lan_drop.is_none() {

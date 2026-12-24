@@ -30,23 +30,22 @@ pub use e2ee::{
 };
 pub use engine::{
     E2eeSyncCoordinator, LocalSyncSnapshot, PulledPeerBatch, StagedPushBatch, SyncCommitPlan,
-    SyncDirection, SyncNetworkPhaseResult, SyncRunReport,
+    SyncNetworkPhaseResult,
 };
 pub use error::SyncError;
 pub use lan_drop::{
-    DEFAULT_LAN_DROP_TTL_SECS, LanDropConfig, LanDropIngestError, LanDropReceiveCallback,
-    LanDropServer, LanReceivedItem, LanSharedClip, MAX_LAN_DROP_BODY_BYTES, constant_time_token_eq,
-    detect_lan_ipv4,
+    LanDropIngestError, LanDropReceiveCallback, LanDropServer, LanReceivedItem,
+    MAX_LAN_DROP_BODY_BYTES, constant_time_token_eq, detect_lan_ipv4,
 };
 pub use qr::{
     DEFAULT_QR_QUIET_ZONE, QrEcLevel, QrMatrix, encode_bch_format_bits, encode_bch_version_bits,
     encode_qr_code, encode_qr_code_with_level,
 };
 pub use status::{
-    PersistSyncStatusOutcome, WEBDAV_SYNC_STATUS_FILENAME, WebDavSyncStatusRecord,
-    WebDavSyncTrigger, extract_rate_limit_secs, load_webdav_sync_status,
-    persist_webdav_sync_outcome, sanitize_sync_error_summary, save_webdav_sync_status,
-    webdav_sync_status_path,
+    PersistSyncStatusOutcome, WEBDAV_SYNC_STATUS_FILENAME, extract_rate_limit_secs,
+    load_webdav_sync_status, persist_webdav_sync_attempt, persist_webdav_sync_outcome,
+    sanitize_sync_error_summary, save_webdav_sync_status, sync_record_from_failure,
+    sync_record_from_failure_with_rate_limit, sync_record_from_success, webdav_sync_status_path,
 };
 pub use webdav::{
     ConditionalGetResult, InMemorySyncTransport, RemoteFileMeta, SyncTransport, WebDavTransport,

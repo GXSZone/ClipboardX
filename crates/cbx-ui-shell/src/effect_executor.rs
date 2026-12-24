@@ -395,7 +395,7 @@ pub(super) fn can_exit_ephemeral_ui_worker(shell: &ShellController, cx: &App) ->
             has_active_modal_dialog: shell.runtime.has_active_modal_dialog(),
             has_active_download,
             has_in_flight_ocr: shell.runtime.ocr().has_in_flight_ocr(),
-            has_in_flight_sync: shell.runtime.has_in_flight_sync(),
+            has_in_flight_sync: shell.runtime.sync().has_in_flight_sync(),
             has_native_drag: cbx_platform::is_native_drag_active(),
             has_ready_update: shell.runtime.updates().has_ready_update(),
             has_active_paste_queue,

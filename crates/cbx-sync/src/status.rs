@@ -5,12 +5,10 @@
 //! or clipboard content) so both single-process and dual-process (daemon + UI worker) modes
 //! can surface accurate background sync health in Settings.
 
+use cbx_domain::{SyncRunReport, WebDavSyncStatusRecord, WebDavSyncTrigger};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-
-use crate::engine::SyncRunReport;
 use crate::error::SyncError;
 
 /// Filename persisted inside `data_dir` holding the latest sanitized WebDAV sync summary.
@@ -18,84 +16,57 @@ pub const WEBDAV_SYNC_STATUS_FILENAME: &str = "webdav_sync_status.json";
 
 const MAX_SANITIZED_ERROR_CHARS: usize = 240;
 
-/// Origin that initiated a recorded E2EE WebDAV synchronization attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WebDavSyncTrigger {
-    #[default]
-    Manual,
-    AutoPeriodic,
-    AutoMutation,
-    PanelSummon,
+/// Builds a successful sync record preserving the reported counters.
+pub fn sync_record_from_success(
+    now_ms: i64,
+    trigger: WebDavSyncTrigger,
+    report: SyncRunReport,
+) -> WebDavSyncStatusRecord {
+    WebDavSyncStatusRecord {
+        last_attempt_at_ms: now_ms,
+        last_success_at_ms: Some(now_ms),
+        pushed_events: report.pushed_events,
+        pulled_events: report.pulled_events,
+        pushed_blobs: report.pushed_blobs,
+        pulled_blobs: report.pulled_blobs,
+        last_error: None,
+        rate_limited_until_ms: None,
+        trigger,
+    }
 }
 
-/// Sanitized snapshot of the most recent E2EE WebDAV synchronization run.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct WebDavSyncStatusRecord {
-    pub last_attempt_at_ms: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_success_at_ms: Option<i64>,
-    pub pushed_events: usize,
-    pub pulled_events: usize,
-    pub pushed_blobs: usize,
-    pub pulled_blobs: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rate_limited_until_ms: Option<i64>,
-    #[serde(default)]
-    pub trigger: WebDavSyncTrigger,
+/// Builds a failed sync record while retaining the previous `last_success_at_ms` timestamp.
+pub fn sync_record_from_failure(
+    previous: Option<&WebDavSyncStatusRecord>,
+    now_ms: i64,
+    trigger: WebDavSyncTrigger,
+    raw_error: &str,
+) -> WebDavSyncStatusRecord {
+    sync_record_from_failure_with_rate_limit(previous, now_ms, trigger, raw_error, None)
 }
 
-impl WebDavSyncStatusRecord {
-    /// Builds a successful sync record preserving the reported counters.
-    pub fn from_success(now_ms: i64, trigger: WebDavSyncTrigger, report: SyncRunReport) -> Self {
-        Self {
-            last_attempt_at_ms: now_ms,
-            last_success_at_ms: Some(now_ms),
-            pushed_events: report.pushed_events,
-            pulled_events: report.pulled_events,
-            pushed_blobs: report.pushed_blobs,
-            pulled_blobs: report.pulled_blobs,
-            last_error: None,
-            rate_limited_until_ms: None,
-            trigger,
-        }
-    }
-
-    /// Builds a failed sync record while retaining the previous `last_success_at_ms` timestamp.
-    pub fn from_failure(
-        previous: Option<&Self>,
-        now_ms: i64,
-        trigger: WebDavSyncTrigger,
-        raw_error: &str,
-    ) -> Self {
-        Self::from_failure_with_rate_limit(previous, now_ms, trigger, raw_error, None)
-    }
-
-    /// Builds a failed sync record with an optional server-requested `Retry-After` cooldown deadline.
-    pub fn from_failure_with_rate_limit(
-        previous: Option<&Self>,
-        now_ms: i64,
-        trigger: WebDavSyncTrigger,
-        raw_error: &str,
-        retry_after_secs: Option<u64>,
-    ) -> Self {
-        let rate_limited_until_ms = retry_after_secs.map(|secs| {
-            let delta = i64::try_from(secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
-            now_ms.saturating_add(delta)
-        });
-        Self {
-            last_attempt_at_ms: now_ms,
-            last_success_at_ms: previous.and_then(|p| p.last_success_at_ms),
-            pushed_events: 0,
-            pulled_events: 0,
-            pushed_blobs: 0,
-            pulled_blobs: 0,
-            last_error: Some(sanitize_sync_error_summary(raw_error)),
-            rate_limited_until_ms,
-            trigger,
-        }
+/// Builds a failed sync record with an optional server-requested `Retry-After` cooldown deadline.
+pub fn sync_record_from_failure_with_rate_limit(
+    previous: Option<&WebDavSyncStatusRecord>,
+    now_ms: i64,
+    trigger: WebDavSyncTrigger,
+    raw_error: &str,
+    retry_after_secs: Option<u64>,
+) -> WebDavSyncStatusRecord {
+    let rate_limited_until_ms = retry_after_secs.map(|secs| {
+        let delta = i64::try_from(secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+        now_ms.saturating_add(delta)
+    });
+    WebDavSyncStatusRecord {
+        last_attempt_at_ms: now_ms,
+        last_success_at_ms: previous.and_then(|p| p.last_success_at_ms),
+        pushed_events: 0,
+        pulled_events: 0,
+        pushed_blobs: 0,
+        pulled_blobs: 0,
+        last_error: Some(sanitize_sync_error_summary(raw_error)),
+        rate_limited_until_ms,
+        trigger,
     }
 }
 
@@ -188,14 +159,39 @@ pub fn persist_webdav_sync_outcome(
     trigger: WebDavSyncTrigger,
     result: Result<SyncRunReport, &SyncError>,
 ) -> PersistSyncStatusOutcome {
-    let is_failure = result.is_err();
-    let (record, rate_limit_secs) = match result {
-        Ok(report) => (
-            WebDavSyncStatusRecord::from_success(now_ms, trigger, report),
+    let failure = result
+        .as_ref()
+        .err()
+        .map(|err| (err.to_string(), extract_rate_limit_secs(err)));
+    persist_webdav_sync_attempt(
+        data_dir,
+        previous,
+        now_ms,
+        trigger,
+        result.ok(),
+        failure
+            .as_ref()
+            .map(|(message, rl)| (message.as_str(), *rl)),
+    )
+}
+
+/// Same as [`persist_webdav_sync_outcome`] for a run whose failure was already reduced to its
+/// message and optional `Retry-After` seconds, e.g. after crossing to the UI thread.
+pub fn persist_webdav_sync_attempt(
+    data_dir: &Path,
+    previous: Option<&WebDavSyncStatusRecord>,
+    now_ms: i64,
+    trigger: WebDavSyncTrigger,
+    report: Option<SyncRunReport>,
+    failure: Option<(&str, Option<u64>)>,
+) -> PersistSyncStatusOutcome {
+    let is_failure = failure.is_some();
+    let (record, rate_limit_secs) = match failure {
+        None => (
+            sync_record_from_success(now_ms, trigger, report.unwrap_or_default()),
             None,
         ),
-        Err(err) => {
-            let rl = extract_rate_limit_secs(err);
+        Some((message, rl)) => {
             let loaded_prev = if previous.is_none() {
                 load_webdav_sync_status(data_dir)
             } else {
@@ -203,13 +199,7 @@ pub fn persist_webdav_sync_outcome(
             };
             let prev_ref = previous.or(loaded_prev.as_ref());
             (
-                WebDavSyncStatusRecord::from_failure_with_rate_limit(
-                    prev_ref,
-                    now_ms,
-                    trigger,
-                    &err.to_string(),
-                    rl,
-                ),
+                sync_record_from_failure_with_rate_limit(prev_ref, now_ms, trigger, message, rl),
                 rl,
             )
         }
@@ -269,7 +259,7 @@ mod tests {
             std::process::id(),
             rand::random::<u64>()
         ));
-        let ok = WebDavSyncStatusRecord::from_success(
+        let ok = sync_record_from_success(
             1_700_000_000_000,
             WebDavSyncTrigger::Manual,
             SyncRunReport {
@@ -283,7 +273,7 @@ mod tests {
         let loaded = load_webdav_sync_status(&dir).unwrap();
         assert_eq!(loaded, ok);
 
-        let fail = WebDavSyncStatusRecord::from_failure(
+        let fail = sync_record_from_failure(
             Some(&loaded),
             1_700_000_060_000,
             WebDavSyncTrigger::AutoPeriodic,

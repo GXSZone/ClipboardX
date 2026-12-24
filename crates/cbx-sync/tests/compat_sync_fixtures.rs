@@ -9,13 +9,14 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_domain::BlobStorePort;
+use cbx_domain::{SyncRunReport, WebDavSyncStatusRecord, WebDavSyncTrigger};
 use cbx_storage::{BlobStore, CachedDerivedSyncKey, HistoryStore};
 use cbx_sync::{
     CachedNodeBatchDescriptor, CachedNodeFingerprint, E2eeMasterKey, E2eeSyncCoordinator,
-    InMemorySyncTransport, PersistedSyncCache, SyncError, SyncRunReport, SyncRuntimeCache,
-    SyncTransport, WebDavSyncStatusRecord, WebDavSyncTrigger, compute_sync_scope_hash,
-    load_persisted_sync_cache, load_webdav_sync_status, persist_webdav_sync_outcome,
-    save_persisted_sync_cache, save_webdav_sync_status, seal_e2ee_payload,
+    InMemorySyncTransport, PersistedSyncCache, SyncError, SyncRuntimeCache, SyncTransport,
+    compute_sync_scope_hash, load_persisted_sync_cache, load_webdav_sync_status,
+    persist_webdav_sync_outcome, save_persisted_sync_cache, save_webdav_sync_status,
+    seal_e2ee_payload,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{RngSeed, TestCaseError};
@@ -382,7 +383,7 @@ fn status_failure_merge_preserves_fixture_last_success_and_records_rate_limit() 
     assert_eq!(persisted, outcome.record);
 
     // Success record then overwrites error/rate-limit state atomically.
-    let success = WebDavSyncStatusRecord::from_success(
+    let success = cbx_sync::sync_record_from_success(
         now_ms + 40_000,
         WebDavSyncTrigger::Manual,
         SyncRunReport {

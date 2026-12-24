@@ -6,12 +6,19 @@
 pub mod capture;
 pub mod config;
 pub mod history;
+pub mod modal;
 pub mod ocr;
 pub mod paste;
+pub mod sync;
 pub mod update;
 pub use capture::CapturePort;
 pub use config::ConfigPort;
 pub use history::HistoryService;
+pub use modal::ModalDialogGuard;
 pub use ocr::{OcrDownloadStatus, OcrPluginInstaller, OcrPort};
 pub use paste::PastePort;
+pub use sync::{
+    LanDropSession, LoadedSyncCredentials, SyncPort, SyncRunFailure, SyncService,
+    WebDavSyncRequest, WebDavSyncUiSnapshot,
+};
 pub use update::{UpdatePort, UpdateStatus};

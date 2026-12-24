@@ -93,34 +93,34 @@ pub fn run_sync_webdav_once(cli_args: &[String]) -> ExitCode {
     }
 }
 
-fn parse_sync_trigger(cli_args: &[String]) -> cbx_sync::WebDavSyncTrigger {
+fn parse_sync_trigger(cli_args: &[String]) -> cbx_domain::WebDavSyncTrigger {
     cli_args
         .iter()
         .find_map(|arg| arg.strip_prefix("--sync-trigger="))
         .map(|raw| match raw.trim() {
-            "mutation" => cbx_sync::WebDavSyncTrigger::AutoMutation,
-            "summon" => cbx_sync::WebDavSyncTrigger::PanelSummon,
-            _ => cbx_sync::WebDavSyncTrigger::AutoPeriodic,
+            "mutation" => cbx_domain::WebDavSyncTrigger::AutoMutation,
+            "summon" => cbx_domain::WebDavSyncTrigger::PanelSummon,
+            _ => cbx_domain::WebDavSyncTrigger::AutoPeriodic,
         })
-        .unwrap_or(cbx_sync::WebDavSyncTrigger::AutoPeriodic)
+        .unwrap_or(cbx_domain::WebDavSyncTrigger::AutoPeriodic)
 }
 
-fn parse_sync_direction(cli_args: &[String]) -> cbx_sync::SyncDirection {
+fn parse_sync_direction(cli_args: &[String]) -> cbx_domain::SyncDirection {
     cli_args
         .iter()
         .find_map(|arg| arg.strip_prefix("--sync-direction="))
         .map(|raw| match raw.trim() {
-            "push" => cbx_sync::SyncDirection::PushOnly,
-            "pull" => cbx_sync::SyncDirection::PullOnly,
-            _ => cbx_sync::SyncDirection::Bidirectional,
+            "push" => cbx_domain::SyncDirection::PushOnly,
+            "pull" => cbx_domain::SyncDirection::PullOnly,
+            _ => cbx_domain::SyncDirection::Bidirectional,
         })
-        .unwrap_or(cbx_sync::SyncDirection::Bidirectional)
+        .unwrap_or(cbx_domain::SyncDirection::Bidirectional)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{parse_sync_direction, parse_sync_trigger};
-    use cbx_sync::{SyncDirection, WebDavSyncTrigger};
+    use cbx_domain::{SyncDirection, WebDavSyncTrigger};
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_owned()).collect()

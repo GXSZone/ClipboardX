@@ -7,7 +7,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_domain::SelfUpdateStrategy;
-use cbx_sync::{WebDavSyncStatusRecord, WebDavSyncTrigger};
+use cbx_domain::{WebDavSyncStatusRecord, WebDavSyncTrigger};
 
 /// Formats relative elapsed timestamps concisely for list rows and metadata.
 pub fn format_relative_time(timestamp_ms: i64) -> String {

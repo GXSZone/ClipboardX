@@ -37,7 +37,7 @@ pub(super) struct PeriodicWebDavSyncDeps {
     pub(super) data_dir: PathBuf,
     pub(super) sync_credentials: SyncCredentialsStore,
     pub(super) sync_in_flight_depth: Arc<AtomicUsize>,
-    pub(super) last_sync_status: Arc<Mutex<Option<cbx_sync::WebDavSyncStatusRecord>>>,
+    pub(super) last_sync_status: Arc<Mutex<Option<cbx_domain::WebDavSyncStatusRecord>>>,
     pub(super) ui_tx: Sender<UiEvent>,
     pub(super) ui_wakeup: UiWakeupSlot,
 }
@@ -140,7 +140,7 @@ fn report_initial_auto_sync_spawn_error(deps: &PeriodicWebDavSyncDeps, err: &std
             &deps.last_sync_status,
             &deps.ui_tx,
             &deps.ui_wakeup,
-            cbx_sync::WebDavSyncTrigger::AutoPeriodic,
+            cbx_domain::WebDavSyncTrigger::AutoPeriodic,
             &format!("failed to start auto-sync worker: {err}"),
         );
     }
@@ -167,10 +167,10 @@ fn report_signal_auto_sync_spawn_error(
         };
     if should_surface {
         let trigger = match signal {
-            AutoSyncSignal::SummonPull => cbx_sync::WebDavSyncTrigger::PanelSummon,
-            AutoSyncSignal::LocalMutation => cbx_sync::WebDavSyncTrigger::AutoMutation,
+            AutoSyncSignal::SummonPull => cbx_domain::WebDavSyncTrigger::PanelSummon,
+            AutoSyncSignal::LocalMutation => cbx_domain::WebDavSyncTrigger::AutoMutation,
             AutoSyncSignal::ConfigChanged | AutoSyncSignal::ManualSyncCompleted { .. } => {
-                cbx_sync::WebDavSyncTrigger::AutoPeriodic
+                cbx_domain::WebDavSyncTrigger::AutoPeriodic
             }
         };
         record_auto_sync_worker_unavailable(
@@ -196,10 +196,10 @@ fn current_unix_ms() -> i64 {
 /// is enabled, preventing the UI from displaying a stale prior success state.
 pub(super) fn record_auto_sync_worker_unavailable(
     data_dir: &std::path::Path,
-    last_sync_status: &Arc<Mutex<Option<cbx_sync::WebDavSyncStatusRecord>>>,
+    last_sync_status: &Arc<Mutex<Option<cbx_domain::WebDavSyncStatusRecord>>>,
     ui_tx: &Sender<UiEvent>,
     ui_wakeup: &UiWakeupSlot,
-    trigger: cbx_sync::WebDavSyncTrigger,
+    trigger: cbx_domain::WebDavSyncTrigger,
     reason: &str,
 ) {
     let err = cbx_sync::SyncError::Transport(reason.to_owned());
@@ -424,7 +424,7 @@ fn load_auto_sync_credentials(
     cached_creds: &mut Option<cbx_storage::StoredSyncCredentialsWithCache>,
     creds_loaded: &mut bool,
     data_dir: &Path,
-    last_sync_status: &Arc<Mutex<Option<cbx_sync::WebDavSyncStatusRecord>>>,
+    last_sync_status: &Arc<Mutex<Option<cbx_domain::WebDavSyncStatusRecord>>>,
     ui_tx: &Sender<UiEvent>,
     ui_wakeup: &UiWakeupSlot,
     cadence: cbx_domain::WebDavSyncCadence,
@@ -515,7 +515,7 @@ fn execute_auto_sync_attempt(
     data_dir: &Path,
     sync_credentials: &SyncCredentialsStore,
     sync_in_flight_depth: &Arc<AtomicUsize>,
-    last_sync_status: &Arc<Mutex<Option<cbx_sync::WebDavSyncStatusRecord>>>,
+    last_sync_status: &Arc<Mutex<Option<cbx_domain::WebDavSyncStatusRecord>>>,
     ui_tx: &Sender<UiEvent>,
     ui_wakeup: &UiWakeupSlot,
     scheduler: &mut cbx_domain::AutoWebDavSyncScheduler,
@@ -531,9 +531,11 @@ fn execute_auto_sync_attempt(
     let (trigger_kind, dir_token) = scheduler.mark_started_plan();
     let sync_trigger = map_auto_sync_trigger(trigger_kind);
     let direction = match dir_token {
-        cbx_domain::AutoSyncDirectionToken::PushOnly => cbx_sync::SyncDirection::PushOnly,
-        cbx_domain::AutoSyncDirectionToken::PullOnly => cbx_sync::SyncDirection::PullOnly,
-        cbx_domain::AutoSyncDirectionToken::Bidirectional => cbx_sync::SyncDirection::Bidirectional,
+        cbx_domain::AutoSyncDirectionToken::PushOnly => cbx_domain::SyncDirection::PushOnly,
+        cbx_domain::AutoSyncDirectionToken::PullOnly => cbx_domain::SyncDirection::PullOnly,
+        cbx_domain::AutoSyncDirectionToken::Bidirectional => {
+            cbx_domain::SyncDirection::Bidirectional
+        }
     };
     let remote_dir = if cfg.local.webdav_remote_dir.trim().is_empty() {
         "ClipboardX-Sync".to_owned()
@@ -623,20 +625,20 @@ fn execute_auto_sync_attempt(
 
 const fn map_auto_sync_trigger(
     kind: cbx_domain::AutoSyncTriggerKind,
-) -> cbx_sync::WebDavSyncTrigger {
+) -> cbx_domain::WebDavSyncTrigger {
     match kind {
-        cbx_domain::AutoSyncTriggerKind::Periodic => cbx_sync::WebDavSyncTrigger::AutoPeriodic,
-        cbx_domain::AutoSyncTriggerKind::Mutation => cbx_sync::WebDavSyncTrigger::AutoMutation,
-        cbx_domain::AutoSyncTriggerKind::PanelSummon => cbx_sync::WebDavSyncTrigger::PanelSummon,
+        cbx_domain::AutoSyncTriggerKind::Periodic => cbx_domain::WebDavSyncTrigger::AutoPeriodic,
+        cbx_domain::AutoSyncTriggerKind::Mutation => cbx_domain::WebDavSyncTrigger::AutoMutation,
+        cbx_domain::AutoSyncTriggerKind::PanelSummon => cbx_domain::WebDavSyncTrigger::PanelSummon,
     }
 }
 
 fn record_auto_sync_failure(
     data_dir: &std::path::Path,
-    last_sync_status: &Arc<Mutex<Option<cbx_sync::WebDavSyncStatusRecord>>>,
+    last_sync_status: &Arc<Mutex<Option<cbx_domain::WebDavSyncStatusRecord>>>,
     ui_tx: &Sender<UiEvent>,
     ui_wakeup: &UiWakeupSlot,
-    trigger: cbx_sync::WebDavSyncTrigger,
+    trigger: cbx_domain::WebDavSyncTrigger,
     err: &cbx_sync::SyncError,
 ) {
     let prev = last_sync_status.lock().ok().and_then(|g| g.clone());

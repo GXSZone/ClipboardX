@@ -2,9 +2,10 @@
 //!
 //! Persists non-secret endpoint/username/directory settings in `AppConfig` while isolating the
 //! WebDAV application password and Argon2id E2EE master passphrase strictly inside
-//! [`cbx_runtime::runtime::SyncCredentialsStore`]. All network probes and incremental push/pull runs
+//! host sync credential store. All network probes and incremental push/pull runs
 //! execute asynchronously on `cx.background_executor()` off the GPUI UI thread.
 
+use cbx_ipc::host::{SyncService, WebDavSyncRequest};
 use std::rc::Rc;
 
 use cbx_domain::{AppConfig, LayoutSpec, SettingsTab, StorageError, WebDavSyncCadence};
@@ -136,51 +137,56 @@ fn is_valid_e2ee_passphrase(passphrase: &str) -> bool {
 }
 
 fn sync_credentials_already_saved(
-    creds_store: &cbx_runtime::runtime::SyncCredentialsStore,
+    creds_store: &dyn SyncService,
     webdav_password: &str,
     e2ee_passphrase: &[u8],
 ) -> bool {
-    creds_store.load().ok().flatten().is_some_and(|(pw, e2ee)| {
-        pw.as_str() == webdav_password && e2ee.as_slice() == e2ee_passphrase
-    })
+    creds_store
+        .load_credentials()
+        .ok()
+        .flatten()
+        .is_some_and(|(pw, e2ee)| {
+            pw.as_str() == webdav_password && e2ee.as_slice() == e2ee_passphrase
+        })
 }
 
-fn matches_saved_legacy_e2ee_passphrase(
-    creds_store: &cbx_runtime::runtime::SyncCredentialsStore,
-    passphrase: &str,
-) -> bool {
-    creds_store.load().ok().flatten().is_some_and(|(_, saved)| {
-        saved.len() >= cbx_storage::MIN_LEGACY_AEAD_PASSPHRASE_BYTES
-            && saved.as_slice() == passphrase.as_bytes()
-    })
+fn matches_saved_legacy_e2ee_passphrase(creds_store: &dyn SyncService, passphrase: &str) -> bool {
+    creds_store
+        .load_credentials()
+        .ok()
+        .flatten()
+        .is_some_and(|(_, saved)| {
+            saved.len() >= cbx_storage::MIN_LEGACY_AEAD_PASSPHRASE_BYTES
+                && saved.as_slice() == passphrase.as_bytes()
+        })
 }
 
 fn persist_sync_credentials_if_changed(
-    creds_store: &cbx_runtime::runtime::SyncCredentialsStore,
+    creds_store: &dyn SyncService,
     webdav_password: &str,
     e2ee_passphrase: &[u8],
 ) -> Result<bool, StorageError> {
     if sync_credentials_already_saved(creds_store, webdav_password, e2ee_passphrase) {
         return Ok(false);
     }
-    creds_store.save(webdav_password, e2ee_passphrase)?;
+    creds_store.save_credentials(webdav_password, e2ee_passphrase)?;
     Ok(true)
 }
 
 fn persist_webdav_credentials_after_connection_test(
-    creds_store: &cbx_runtime::runtime::SyncCredentialsStore,
+    creds_store: &dyn SyncService,
     webdav_password: &str,
     form_e2ee_passphrase: &str,
 ) -> Result<bool, StorageError> {
     let e2ee_passphrase = if form_e2ee_passphrase.is_empty() {
-        match creds_store.load()? {
+        match creds_store.load_credentials()? {
             Some((_, existing)) if !existing.is_empty() => existing,
             _ => return Ok(false),
         }
     } else if is_valid_e2ee_passphrase(form_e2ee_passphrase) {
         Zeroizing::new(form_e2ee_passphrase.as_bytes().to_vec())
     } else {
-        match creds_store.load()? {
+        match creds_store.load_credentials()? {
             Some((_, existing))
                 if existing.len() >= cbx_storage::MIN_LEGACY_AEAD_PASSPHRASE_BYTES
                     && existing.as_slice() == form_e2ee_passphrase.as_bytes() =>
@@ -190,12 +196,12 @@ fn persist_webdav_credentials_after_connection_test(
             _ => return Ok(false),
         }
     };
-    if creds_store.load()?.is_some_and(|(pw, e2ee)| {
+    if creds_store.load_credentials()?.is_some_and(|(pw, e2ee)| {
         pw.as_str() == webdav_password && e2ee.as_slice() == e2ee_passphrase.as_slice()
     }) {
         return Ok(false);
     }
-    creds_store.save(webdav_password, &e2ee_passphrase)?;
+    creds_store.save_credentials(webdav_password, &e2ee_passphrase)?;
     Ok(true)
 }
 
@@ -242,7 +248,7 @@ impl SettingsView {
         if self.sync.credentials_loaded {
             return;
         }
-        let loaded = self.runtime.load_sync_credentials().ok().flatten();
+        let loaded = self.runtime.sync().load_sync_credentials().ok().flatten();
         if let Some((pw, e2ee_bytes)) = loaded {
             let webdav_pw = Zeroizing::new(pw.as_str().to_owned());
             let e2ee_pw = std::str::from_utf8(&e2ee_bytes)
@@ -304,10 +310,10 @@ impl SettingsView {
             cfg.local.webdav_username = vals.username.clone();
             cfg.local.webdav_remote_dir = vals.remote_dir.clone();
         });
-        self.runtime.notify_sync_config_changed();
+        self.runtime.sync().notify_sync_config_changed();
         self.sync.in_progress = true;
         self.sync.busy_action = Some(action);
-        self.sync.activity_guard = Some(self.runtime.enter_sync_operation());
+        self.sync.activity_guard = Some(self.runtime.sync().enter_sync_operation());
         self.sync.status = None;
         cx.notify();
     }
@@ -334,10 +340,10 @@ impl SettingsView {
             return;
         }
         let vals = self.read_sync_form_values(cx);
-        let creds_store = self.runtime.sync_credentials_store();
+        let creds_store = self.runtime.sync().sync_service();
         if !vals.e2ee_passphrase.is_empty()
             && !is_valid_e2ee_passphrase(&vals.e2ee_passphrase)
-            && !matches_saved_legacy_e2ee_passphrase(&creds_store, &vals.e2ee_passphrase)
+            && !matches_saved_legacy_e2ee_passphrase(&*creds_store, &vals.e2ee_passphrase)
         {
             self.sync.status = Some((
                 cbx_config::t!("sync.missing_e2ee_pass_err").into_owned(),
@@ -356,15 +362,15 @@ impl SettingsView {
                 .background_executor()
                 .spawn(async move {
                     if webdav_pw.is_empty() && e2ee_pw.is_empty() {
-                        creds_store.clear()
+                        creds_store.clear_credentials()
                     } else {
-                        creds_store.save(&webdav_pw, &e2ee_pw)
+                        creds_store.save_credentials(&webdav_pw, &e2ee_pw)
                     }
                 })
                 .await;
             let _ = this.update(cx, |view, cx| match result {
                 Ok(()) => {
-                    view.runtime.invalidate_webdav_sync_caches();
+                    view.runtime.sync().invalidate_webdav_sync_caches();
                     view.finish_sync_action(
                         cbx_config::t!("sync.creds_saved_ok").into_owned(),
                         false,
@@ -393,15 +399,14 @@ impl SettingsView {
         }
 
         self.begin_sync_action(SyncBusyAction::TestingConnection, &vals, cx);
-        let engine = self.runtime.engine.clone();
-        let creds_store = self.runtime.sync_credentials_store();
+        let creds_store = self.runtime.sync().sync_service();
         let webdav_password_for_save = vals.webdav_password.clone();
         let e2ee_passphrase_for_save = vals.e2ee_passphrase.clone();
         cx.spawn(async move |this, cx| {
             let (result, save_result) = cx
                 .background_executor()
                 .spawn(async move {
-                    let result = engine.test_webdav_connection(
+                    let result = creds_store.test_webdav_connection(
                         vals.endpoint_url,
                         vals.username,
                         vals.webdav_password,
@@ -409,7 +414,7 @@ impl SettingsView {
                     );
                     let save_result = if result.is_ok() {
                         persist_webdav_credentials_after_connection_test(
-                            &creds_store,
+                            &*creds_store,
                             &webdav_password_for_save,
                             &e2ee_passphrase_for_save,
                         )
@@ -422,7 +427,7 @@ impl SettingsView {
             let _ = this.update(cx, |view, cx| match (result, save_result) {
                 (Err(err), _) => view.finish_sync_action(err.to_string(), true, true, cx),
                 (Ok(()), Ok(true)) => {
-                    view.runtime.invalidate_webdav_sync_caches();
+                    view.runtime.sync().invalidate_webdav_sync_caches();
                     view.finish_sync_action(
                         cbx_config::t!("sync.test_ok_saved").into_owned(),
                         false,
@@ -461,9 +466,9 @@ impl SettingsView {
             cx.notify();
             return;
         }
-        let creds_store = self.runtime.sync_credentials_store();
+        let creds_store = self.runtime.sync().sync_service();
         if !is_valid_e2ee_passphrase(&vals.e2ee_passphrase)
-            && !matches_saved_legacy_e2ee_passphrase(&creds_store, &vals.e2ee_passphrase)
+            && !matches_saved_legacy_e2ee_passphrase(&*creds_store, &vals.e2ee_passphrase)
         {
             self.sync.status = Some((
                 cbx_config::t!("sync.missing_e2ee_pass_err").into_owned(),
@@ -474,8 +479,6 @@ impl SettingsView {
         }
 
         self.begin_sync_action(SyncBusyAction::SyncingBidirectional, &vals, cx);
-        let engine = self.runtime.engine.clone();
-        let data_dir = self.runtime.data_dir().to_path_buf();
         let e2ee_bytes = Zeroizing::new(vals.e2ee_passphrase.as_bytes().to_vec());
         let save_password = vals.webdav_password.clone();
         let save_e2ee = e2ee_bytes.clone();
@@ -483,49 +486,35 @@ impl SettingsView {
             let (result, save_result) = cx
                 .background_executor()
                 .spawn(async move {
-                    let seeded_derived_key = creds_store
-                        .load_with_cache()
-                        .ok()
-                        .flatten()
-                        .and_then(|(_, _, k)| k);
-                    let res = engine.sync_webdav_with_options(cbx_engine::WebDavSyncOptions {
+                    let res = creds_store.run_manual_webdav_sync(WebDavSyncRequest {
                         endpoint_url: vals.endpoint_url,
                         username: vals.username,
                         password: vals.webdav_password,
                         remote_dir: vals.remote_dir,
                         e2ee_passphrase: e2ee_bytes,
-                        direction: cbx_sync::SyncDirection::Bidirectional,
-                        data_dir: &data_dir,
-                        seeded_derived_key,
                     });
                     let save_result = if res.is_ok() {
                         persist_sync_credentials_if_changed(
-                            &creds_store,
+                            &*creds_store,
                             &save_password,
                             save_e2ee.as_slice(),
                         )
                     } else {
                         Ok(false)
                     };
-                    if let Ok(ref exec) = res
-                        && let Some(ref new_key) = exec.updated_derived_key
-                    {
-                        let _ = creds_store.update_cached_derived_key(Some(new_key));
-                    }
                     (res, save_result)
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 let record = view
                     .runtime
-                    .record_manual_webdav_sync_outcome(result.as_ref().map(|exec| exec.report));
+                    .record_manual_webdav_sync_outcome(result.as_ref().copied());
                 view.sync.cached_last_status = Some(record);
                 match (result, save_result) {
-                    (Ok(exec), save_result) => {
-                        let report = exec.report;
+                    (Ok(report), save_result) => {
                         let credentials_saved = matches!(save_result, Ok(true));
                         if credentials_saved {
-                            view.runtime.notify_sync_config_changed();
+                            view.runtime.sync().notify_sync_config_changed();
                         }
                         view.refresh_tab_metrics(SettingsTab::StorageBackup);
                         view.runtime.notify_ui(UiEvent::HistoryUpdated);
@@ -605,7 +594,7 @@ impl SettingsView {
                 rt_summon.config().update_config(|c| {
                     c.local.webdav_pull_on_summon = !c.local.webdav_pull_on_summon;
                 });
-                rt_summon.notify_sync_config_changed();
+                rt_summon.sync().notify_sync_config_changed();
                 cx.notify();
             }),
         );
@@ -724,7 +713,7 @@ impl SettingsView {
                 let handler: SegmentClickHandler = Rc::new(cx.listener(move |_, _, _, cx| {
                     rt.config()
                         .update_config(|c| c.local.webdav_sync_cadence = preset);
-                    rt.notify_sync_config_changed();
+                    rt.sync().notify_sync_config_changed();
                     cx.notify();
                 }));
                 (label, cfg.local.webdav_sync_cadence == preset, handler)
@@ -808,7 +797,7 @@ impl SettingsView {
                             rt_toggle.config().update_config(|c| {
                                 c.local.webdav_sync_enabled = !c.local.webdav_sync_enabled;
                             });
-                            rt_toggle.notify_sync_config_changed();
+                            rt_toggle.sync().notify_sync_config_changed();
                             cx.notify();
                         }
                     }))

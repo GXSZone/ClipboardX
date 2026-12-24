@@ -23,11 +23,11 @@ use cbx_domain::{
     CANONICAL_MIME_TEXT_PLAIN, CANONICAL_MIME_TEXT_RTF, ClipKind, ClipboardPayload, FilterTab,
     OsKind, SmartSubtype,
 };
+use cbx_domain::{SyncDirection, SyncRunReport};
 use cbx_storage::{BlobStore, HistoryStore, NewClipRecord, sha256_hex};
 use cbx_sync::{
-    E2EE_ENVELOPE_MAGIC, E2eeMasterKey, E2eeSyncCoordinator, InMemorySyncTransport, SyncDirection,
-    SyncError, SyncRunReport, SyncRuntimeCache, SyncTransport, WebDavTransport,
-    compute_sync_scope_hash,
+    E2EE_ENVELOPE_MAGIC, E2eeMasterKey, E2eeSyncCoordinator, InMemorySyncTransport, SyncError,
+    SyncRuntimeCache, SyncTransport, WebDavTransport, compute_sync_scope_hash,
 };
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use serde_json::json;

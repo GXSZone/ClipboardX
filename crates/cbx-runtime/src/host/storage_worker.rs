@@ -142,9 +142,9 @@ pub fn run_webdav_sync_once_headless(
     paths: &AppPaths,
     config: &AppConfig,
     caps: &PlatformCapabilities,
-    trigger: cbx_sync::WebDavSyncTrigger,
-    direction: cbx_sync::SyncDirection,
-) -> Result<Option<cbx_sync::SyncRunReport>, cbx_sync::SyncError> {
+    trigger: cbx_domain::WebDavSyncTrigger,
+    direction: cbx_domain::SyncDirection,
+) -> Result<Option<cbx_domain::SyncRunReport>, cbx_sync::SyncError> {
     let endpoint = config.local.webdav_endpoint_url.trim();
     if !config.local.webdav_sync_enabled || endpoint.is_empty() {
         return Ok(None);

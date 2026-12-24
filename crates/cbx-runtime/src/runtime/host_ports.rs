@@ -1,22 +1,29 @@
 //! Adapter exposing [`AppRuntime`] through the typed host ports in [`cbx_ipc::host`], so UI
 //! crates call capabilities through narrow traits instead of runtime internals.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use super::AppRuntime;
 use cbx_domain::{
     AppConfig, AppPasteRule, AutofillAction, BatchDeleteOutcome, BatchRestoreOutcome,
     CapturedClipboardEvent, CbxExportStats, CbxImportStats, ClipItem, ClipItemId, ClipboardPayload,
     ClipboardXError, DeletedClipSnapshot, DiskReclaimOutcome, DittoImportStats, FilterTab,
-    ForegroundWindowToken, GroupId, InstalledOcrPlugin, PinMoveDirection, PlatformError,
-    PortablePreferences, QuickPasteTargetOverride, RenderSnapshot, SelfUpdateStrategy,
-    UndoCaptureBudget, UpdateReleaseInfo, VaultEntryDraft, VaultEntryId, VaultFailureKind,
-    VaultPassphraseChangePlan, VaultSecretDetail, ViewFilterState,
+    ForegroundWindowToken, GroupId, InstalledOcrPlugin, LanDropConfig, LanSharedClip,
+    PinMoveDirection, PlatformError, PortablePreferences, QuickPasteTargetOverride, RenderSnapshot,
+    SelfUpdateStrategy, StorageError, SyncDirection, SyncRunReport, UndoCaptureBudget,
+    UpdateReleaseInfo, VaultEntryDraft, VaultEntryId, VaultFailureKind, VaultPassphraseChangePlan,
+    VaultSecretDetail, ViewFilterState, WebDavSyncStatusRecord,
 };
-use cbx_engine::{CoreEngineActor, SnapshotReadHandle};
+use cbx_engine::{CoreEngineActor, SnapshotReadHandle, WebDavSyncOptions};
+use cbx_sync::{LanDropServer, LanReceivedItem};
+use zeroize::Zeroizing;
+
+use super::{SyncCredentialsStore, UiEvent};
 use cbx_ipc::host::{
-    CapturePort, ConfigPort, HistoryService, OcrDownloadStatus, OcrPluginInstaller, OcrPort,
-    PastePort, UpdatePort, UpdateStatus,
+    CapturePort, ConfigPort, HistoryService, LanDropSession, LoadedSyncCredentials,
+    ModalDialogGuard, OcrDownloadStatus, OcrPluginInstaller, OcrPort, PastePort, SyncPort,
+    SyncRunFailure, SyncService, UpdatePort, UpdateStatus, WebDavSyncRequest, WebDavSyncUiSnapshot,
 };
 use cbx_ocr::OcrPluginManager;
 use cbx_shell_fsm::{PasteQueueSnapshot, QueueAdvanceOutcome};
@@ -48,6 +55,11 @@ impl AppRuntime {
 
     /// Paste and paste-queue port.
     pub fn paste(&self) -> &dyn PastePort {
+        self
+    }
+
+    /// Sync and LAN quick-drop port.
+    pub fn sync(&self) -> &dyn SyncPort {
         self
     }
 
@@ -542,5 +554,174 @@ impl PastePort for AppRuntime {
     }
     fn notify_clip_deleted_for_queue(&self, id: ClipItemId) {
         AppRuntime::notify_clip_deleted_for_queue(self, id);
+    }
+}
+
+/// Background-safe sync runner backed by the engine actor and the OS secret store.
+struct RuntimeSyncService {
+    engine: CoreEngineActor,
+    credentials: SyncCredentialsStore,
+    data_dir: PathBuf,
+}
+
+impl SyncService for RuntimeSyncService {
+    fn load_credentials(&self) -> Result<Option<LoadedSyncCredentials>, StorageError> {
+        self.credentials.load()
+    }
+    fn save_credentials(
+        &self,
+        webdav_password: &str,
+        e2ee_passphrase: &[u8],
+    ) -> Result<(), StorageError> {
+        self.credentials.save(webdav_password, e2ee_passphrase)
+    }
+    fn clear_credentials(&self) -> Result<(), StorageError> {
+        self.credentials.clear()
+    }
+    fn test_webdav_connection(
+        &self,
+        endpoint_url: String,
+        username: String,
+        password: Zeroizing<String>,
+        remote_dir: String,
+    ) -> Result<(), ClipboardXError> {
+        self.engine
+            .test_webdav_connection(endpoint_url, username, password, remote_dir)
+    }
+    fn run_manual_webdav_sync(
+        &self,
+        request: WebDavSyncRequest,
+    ) -> Result<SyncRunReport, SyncRunFailure> {
+        let seeded_derived_key = self
+            .credentials
+            .load_with_cache()
+            .ok()
+            .flatten()
+            .and_then(|(_, _, key)| key);
+        let exec = self
+            .engine
+            .sync_webdav_with_options(WebDavSyncOptions {
+                endpoint_url: request.endpoint_url,
+                username: request.username,
+                password: request.password,
+                remote_dir: request.remote_dir,
+                e2ee_passphrase: request.e2ee_passphrase,
+                direction: SyncDirection::Bidirectional,
+                data_dir: &self.data_dir,
+                seeded_derived_key,
+            })
+            .map_err(|err| SyncRunFailure {
+                message: err.to_string(),
+                rate_limit_secs: cbx_sync::extract_rate_limit_secs(&err),
+            })?;
+        if let Some(ref new_key) = exec.updated_derived_key
+            && let Err(err) = self.credentials.update_cached_derived_key(Some(new_key))
+        {
+            tracing::warn!(error = %err, "failed to cache derived WebDAV sync key");
+        }
+        Ok(exec.report)
+    }
+}
+
+/// LAN quick-drop session backed by the on-demand server.
+struct RuntimeLanDropSession(LanDropServer);
+
+impl LanDropSession for RuntimeLanDropSession {
+    fn stop(&mut self) {
+        self.0.stop();
+    }
+    fn is_running(&self) -> bool {
+        self.0.is_running()
+    }
+    fn expires_at(&self) -> Instant {
+        self.0.expires_at()
+    }
+    fn set_shared_clip(&self, clip: Option<LanSharedClip>) {
+        self.0.set_shared_clip(clip);
+    }
+    fn qr_png_bytes(&self) -> &[u8] {
+        self.0.qr_png_bytes()
+    }
+    fn pairing_url(&self) -> &str {
+        self.0.pairing_url()
+    }
+    fn port(&self) -> u16 {
+        self.0.port()
+    }
+    fn token(&self) -> &str {
+        self.0.token()
+    }
+}
+
+impl SyncPort for AppRuntime {
+    fn webdav_sync_ui_snapshot(&self) -> WebDavSyncUiSnapshot {
+        AppRuntime::webdav_sync_ui_snapshot(self)
+    }
+    fn load_last_webdav_sync_status(&self) -> Option<WebDavSyncStatusRecord> {
+        AppRuntime::load_last_webdav_sync_status(self)
+    }
+    fn load_sync_credentials(&self) -> Result<Option<LoadedSyncCredentials>, StorageError> {
+        AppRuntime::load_sync_credentials(self)
+    }
+    fn trigger_manual_webdav_sync(&self, emit_toast: bool) -> bool {
+        AppRuntime::trigger_manual_webdav_sync(self, emit_toast)
+    }
+    fn notify_sync_config_changed(&self) {
+        AppRuntime::notify_sync_config_changed(self);
+    }
+    fn invalidate_webdav_sync_caches(&self) {
+        AppRuntime::invalidate_webdav_sync_caches(self);
+    }
+    fn notify_panel_summoned_for_sync(&self) {
+        AppRuntime::notify_panel_summoned_for_sync(self);
+    }
+    fn has_in_flight_sync(&self) -> bool {
+        AppRuntime::has_in_flight_sync(self)
+    }
+    fn enter_sync_operation(&self) -> ModalDialogGuard {
+        AppRuntime::enter_sync_operation(self)
+    }
+    fn sync_service(&self) -> Arc<dyn SyncService> {
+        Arc::new(RuntimeSyncService {
+            engine: self.engine.clone(),
+            credentials: AppRuntime::sync_credentials_store(self),
+            data_dir: AppRuntime::data_dir(self).to_path_buf(),
+        })
+    }
+    fn record_manual_webdav_sync_outcome(
+        &self,
+        result: Result<SyncRunReport, &SyncRunFailure>,
+    ) -> WebDavSyncStatusRecord {
+        AppRuntime::record_manual_webdav_sync_outcome(self, result)
+    }
+    fn start_lan_drop(
+        &self,
+        config: LanDropConfig,
+        on_received: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Box<dyn LanDropSession>, String> {
+        let engine = self.engine.clone();
+        let sink = self.event_sink();
+        let server = LanDropServer::start(config, move |item| {
+            let is_image = matches!(&item, LanReceivedItem::Image { .. });
+            match engine.ingest_lan_drop_item(item) {
+                Ok(_) => {
+                    let toast = if is_image {
+                        cbx_config::t!("lan_drop.received_image_toast")
+                    } else {
+                        cbx_config::t!("lan_drop.received_text_toast")
+                    };
+                    sink.push_toast(toast.into_owned());
+                    sink.notify_ui(UiEvent::HistoryUpdated);
+                    on_received();
+                    Ok(())
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "rejected or failed LAN quick-drop item");
+                    Err(err)
+                }
+            }
+        })
+        .map_err(|err| err.to_string())?;
+        Ok(Box::new(RuntimeLanDropSession(server)))
     }
 }

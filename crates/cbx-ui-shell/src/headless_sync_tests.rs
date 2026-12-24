@@ -16,8 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use cbx_domain::LanDropConfig;
 use cbx_domain::{CapturedClipboardEvent, ClipboardPayload, Locale, PasteActionMode, SettingsTab};
-use cbx_engine::{LAN_QUICK_DROP_SOURCE_APP, LanDropConfig};
+use cbx_engine::LAN_QUICK_DROP_SOURCE_APP;
 use gpui_kit::{
     AppContext, Modifiers, MouseButton, Styled, TestAppContext, VisualTestContext, px, size,
 };
@@ -678,7 +679,7 @@ fn verify_e2ee_credentials_save_test_and_push(
     assert!(!sealed_lossy.contains(webdav_app_pw));
     assert!(!sealed_lossy.contains(e2ee_master_pw));
 
-    let loaded_back = runtime_a.load_sync_credentials().ok().flatten();
+    let loaded_back = runtime_a.sync().load_sync_credentials().ok().flatten();
     assert!(loaded_back.is_some());
     if let Some((loaded_dav_pw, loaded_e2ee_pw)) = loaded_back {
         assert_eq!(loaded_dav_pw.as_str(), webdav_app_pw);
@@ -712,7 +713,7 @@ fn verify_e2ee_credentials_save_test_and_push(
         test_status.as_ref().is_some_and(|(_, is_err)| !*is_err),
         "expected WebDAV connection test to succeed, got {test_status:?}"
     );
-    let loaded_after_test = runtime_a.load_sync_credentials().ok().flatten();
+    let loaded_after_test = runtime_a.sync().load_sync_credentials().ok().flatten();
     assert!(
         loaded_after_test
             .as_ref()
@@ -748,7 +749,7 @@ fn verify_e2ee_credentials_save_test_and_push(
         sync_a_status.as_ref().is_some_and(|(_, is_err)| !*is_err),
         "expected E2EE WebDAV push sync on Device A to succeed, got {sync_a_status:?}"
     );
-    let loaded_after_sync = runtime_a.load_sync_credentials().ok().flatten();
+    let loaded_after_sync = runtime_a.sync().load_sync_credentials().ok().flatten();
     assert!(
         loaded_after_sync
             .as_ref()
@@ -847,7 +848,7 @@ fn verify_e2ee_device_b_pull_and_settings_summary(
     assert_eq!(snap_b.all_tags[0].name, "synced");
 
     // 6. Verify persisted last-sync summary and cadence / pull-on-summon controls render and update cleanly.
-    let persisted_b = runtime_b.load_last_webdav_sync_status();
+    let persisted_b = runtime_b.sync().load_last_webdav_sync_status();
     assert!(
         persisted_b
             .as_ref()
@@ -1127,8 +1128,9 @@ fn headless_main_panel_webdav_sync_entry_respects_visibility_dual_and_slim_modes
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while std::time::Instant::now() < deadline {
         redraw(&mut vcx);
-        if !runtime.has_in_flight_sync()
+        if !runtime.sync().has_in_flight_sync()
             && runtime
+                .sync()
                 .load_last_webdav_sync_status()
                 .is_some_and(|r| r.last_success_at_ms.is_some())
         {
@@ -1136,7 +1138,7 @@ fn headless_main_panel_webdav_sync_entry_respects_visibility_dual_and_slim_modes
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    let status_after = runtime.load_last_webdav_sync_status();
+    let status_after = runtime.sync().load_last_webdav_sync_status();
     assert!(
         status_after
             .as_ref()

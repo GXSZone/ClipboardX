@@ -4,6 +4,7 @@
 //! dual-channel peer node discovery (encrypted `manifest.cxs` + WebDAV `PROPFIND` over `nodes/`),
 //! CAS blob deduplication & encryption (`blobs/<sha256>.cxb`), and causal HLC oplog batch push/pull.
 
+use cbx_domain::{SyncDirection, SyncRunReport};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -42,29 +43,6 @@ const MAX_SNAPSHOT_PUSH_BATCHES: usize = 512;
 pub(super) const MAX_UNCOMPACTED_NODE_BATCHES: usize = 32;
 pub(super) const COMPACT_OLDEST_BATCH_COUNT: usize = 16;
 pub(super) const MAX_COMPACTED_BATCH_EVENTS: usize = 4_000;
-
-/// Direction of a single synchronization run so write-debounced uploads can execute lightweight
-/// `PushOnly` transfers without issuing `PROPFIND`/peer pulls, while summon/periodic checks run
-/// 1-RTT `PullOnly` probes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SyncDirection {
-    /// Push local changes (if any) and pull remote peer updates.
-    #[default]
-    Bidirectional,
-    /// Push local incremental batches only; skip `PROPFIND` and all peer downloads.
-    PushOnly,
-    /// Pull remote peer updates only via 1-RTT `PROPFIND` fingerprint diffing.
-    PullOnly,
-}
-
-/// Summary metrics emitted by a single [`E2eeSyncCoordinator`] synchronization cycle.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SyncRunReport {
-    pub pushed_events: usize,
-    pub pulled_events: usize,
-    pub pushed_blobs: usize,
-    pub pulled_blobs: usize,
-}
 
 /// Incremental local `sync_oplog` batch snapshotted in Stage 1 for off-actor encryption & upload.
 #[derive(Debug, Clone)]

@@ -20,6 +20,7 @@ mod ui_event_routes;
 mod update_worker;
 mod worker_supervisor;
 
+use cbx_ipc::host::ModalDialogGuard;
 use cbx_ipc::host::OcrDownloadStatus;
 use std::collections::HashSet;
 use std::path::Path;
@@ -62,7 +63,7 @@ use self::config_persister::{
 use self::host_client::{DirectHostClient, HostClient, PipeRpcHostClient};
 use self::maintenance_worker::{MaintenanceDeps, MaintenanceSignal, MaintenanceWorkerHandle};
 use self::paste_executor::PasteExecutor;
-pub use self::services::{LoadedSyncCredentials, RuntimeEventSink};
+pub use self::services::RuntimeEventSink;
 use self::sync_worker::{AutoSyncWorkerHandle, PeriodicWebDavSyncDeps};
 pub use self::ui_event_routes::{UiEventRoute, classify_ui_event};
 pub use self::update_worker::{load_fresh_pending_update, save_or_clear_pending_update};
@@ -193,33 +194,6 @@ impl StorageBreakdown {
 
 pub type PendingToastSlot = Arc<Mutex<Option<(String, Instant)>>>;
 
-/// RAII scope guard incremented while an OS native modal file dialog is open so focus-blur
-/// auto-hide or capsule collapse never dismisses the floating panel mid-dialog.
-pub struct ModalDialogGuard {
-    depth: Arc<AtomicUsize>,
-}
-
-impl ModalDialogGuard {
-    fn acquire(depth: Arc<AtomicUsize>) -> Self {
-        depth.fetch_add(1, Ordering::AcqRel);
-        Self { depth }
-    }
-}
-
-impl Drop for ModalDialogGuard {
-    fn drop(&mut self) {
-        let mut cur = self.depth.load(Ordering::Acquire);
-        while let Err(next) = self.depth.compare_exchange_weak(
-            cur,
-            cur.saturating_sub(1),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            cur = next;
-        }
-    }
-}
-
 /// Shared application runtime coordinating [`CoreEngineActor`], wait-free [`RenderSnapshot`]
 /// reads, cross-platform [`PlatformBundle`] services, and UI-thread GPU image caches.
 pub struct AppRuntime {
@@ -240,7 +214,7 @@ pub struct AppRuntime {
     modal_dialog_depth: Arc<AtomicUsize>,
     pub(super) external_editor_depth: Arc<AtomicUsize>,
     pub(super) sync_in_flight_depth: Arc<AtomicUsize>,
-    pub(super) last_webdav_sync_status: Arc<Mutex<Option<cbx_sync::WebDavSyncStatusRecord>>>,
+    pub(super) last_webdav_sync_status: Arc<Mutex<Option<cbx_domain::WebDavSyncStatusRecord>>>,
     auto_sync_worker: Option<AutoSyncWorkerHandle>,
     maintenance_worker: Option<MaintenanceWorkerHandle>,
     pub platform: Arc<PlatformBundle>,
@@ -1195,7 +1169,7 @@ struct BootstrapWorkersCtx<'a> {
     update_status: &'a Arc<Mutex<UpdateState>>,
     writes_since_prune: Arc<AtomicUsize>,
     sync_in_flight_depth: &'a Arc<AtomicUsize>,
-    last_webdav_sync_status: &'a Arc<Mutex<Option<cbx_sync::WebDavSyncStatusRecord>>>,
+    last_webdav_sync_status: &'a Arc<Mutex<Option<cbx_domain::WebDavSyncStatusRecord>>>,
     ui_tx: &'a mpsc::Sender<UiEvent>,
     ui_wakeup: &'a UiWakeupSlot,
     start_background_workers: bool,

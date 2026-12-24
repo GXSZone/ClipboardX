@@ -17,7 +17,7 @@ use crate::topbar_tooltips::{
     TopbarIconButton, TopbarTooltipContext, TopbarTooltipSpec, attach_topbar_tooltip,
     resolve_topbar_tooltip_spec,
 };
-use cbx_runtime::runtime::services::WebDavSyncUiSnapshot;
+use cbx_ipc::host::WebDavSyncUiSnapshot;
 use cbx_ui_core::focus_driver::focus_text_input;
 
 use super::HistoryPanel;
@@ -566,7 +566,7 @@ impl HistoryPanel {
             })
             .on_click(cx.listener(|this, _, _, cx| {
                 if !was_blind_drag_consumed() {
-                    let _ = this.runtime.trigger_manual_webdav_sync(true);
+                    let _ = this.runtime.sync().trigger_manual_webdav_sync(true);
                     cx.notify();
                 }
             }))

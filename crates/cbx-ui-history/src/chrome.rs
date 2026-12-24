@@ -80,7 +80,7 @@ impl HistoryPanel {
 
         let search_box = self.render_topbar_search_box(ctx, cx);
 
-        let sync_ui = self.runtime.webdav_sync_ui_snapshot();
+        let sync_ui = self.runtime.sync().webdav_sync_ui_snapshot();
         let sync_has_error = sync_ui.enabled_and_configured
             && sync_ui
                 .last_status

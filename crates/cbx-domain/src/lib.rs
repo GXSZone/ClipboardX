@@ -17,6 +17,7 @@ pub mod error;
 pub mod events;
 pub mod html_text;
 pub mod interaction;
+pub mod lan_drop;
 pub mod ocr_plugin;
 pub mod operations;
 pub mod quick_paste;
@@ -26,6 +27,7 @@ pub mod settings;
 pub mod shortcuts;
 pub mod sync_primitives;
 pub mod sync_schedule;
+pub mod sync_status;
 pub mod theme;
 pub mod tooling;
 pub mod totp;
@@ -79,6 +81,7 @@ pub use interaction::{
     BlindDragOrigin, HotkeyKeyDecision, WindowInputArbiter, WindowInputPhase,
     blind_drag_threshold_sq_phys, extract_hotkey_main_key_lower, is_modifier_key_token,
 };
+pub use lan_drop::{DEFAULT_LAN_DROP_TTL_SECS, LanDropConfig, LanSharedClip};
 pub use ocr_plugin::{InstalledOcrPlugin, OcrPluginManifest, OcrPluginProtocol};
 pub use operations::{
     BatchDeleteOutcome, BatchRestoreOutcome, CbxExportStats, CbxImportStats,
@@ -113,6 +116,7 @@ pub use sync_primitives::{
     ClipLifecycleState, HlcClock, HlcTimestamp, SyncOpKind, UuidV7, local_hlc_node_id,
 };
 pub use sync_schedule::{AutoSyncDirectionToken, AutoSyncTriggerKind, AutoWebDavSyncScheduler};
+pub use sync_status::{SyncDirection, SyncRunReport, WebDavSyncStatusRecord, WebDavSyncTrigger};
 pub use theme::{
     CATPPUCCIN_LATTE_TOKENS, CATPPUCCIN_MOCHA_TOKENS, DsRadius, DsType, LayoutSpec,
     MINIMAL_LIGHT_TOKENS, ONE_DARK_TOKENS, RgbColor, ThemeId, ThemeMode, ThemeSignature,

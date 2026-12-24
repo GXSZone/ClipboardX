@@ -3,12 +3,13 @@
 
 use std::path::PathBuf;
 
+use cbx_domain::WebDavSyncStatusRecord;
 use cbx_platform::HotkeyCaptureSubscription;
-use cbx_sync::WebDavSyncStatusRecord;
 use gpui_kit::component::input::InputState;
 use gpui_kit::{App, Entity, Window};
 
-use cbx_runtime::runtime::{HotkeySlot, ModalDialogGuard, StorageBreakdown};
+use cbx_ipc::host::ModalDialogGuard;
+use cbx_runtime::runtime::{HotkeySlot, StorageBreakdown};
 
 use super::sync_card::SyncBusyAction;
 

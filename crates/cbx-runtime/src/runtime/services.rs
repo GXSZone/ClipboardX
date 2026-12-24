@@ -1,6 +1,7 @@
 //! Runtime facade methods for `.cbx` archives, Ditto migration, OCR plugin management,
 //! and background/manual self-update orchestration.
 
+use cbx_ipc::host::{LoadedSyncCredentials, ModalDialogGuard, WebDavSyncUiSnapshot};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -21,7 +22,6 @@ use cbx_domain::{
 };
 use cbx_engine::{CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP, merge_imported_preferences_for_os};
 use cbx_updater::{UpdateApplyOutcome, detect_self_update_strategy};
-use zeroize::Zeroizing;
 
 use crate::host::storage_worker::SyncCredentialsStore;
 
@@ -30,9 +30,6 @@ use super::{
     AppRuntime, PendingToastSlot, StorageBreakdown, UiEvent, UiWakeupSlot, UpdateState, dir_size,
     file_len, trigger_ui_wakeup,
 };
-
-/// Decrypted `(webdav_password, e2ee_master_passphrase)` pair loaded from the active secret store.
-pub type LoadedSyncCredentials = (Zeroizing<String>, Zeroizing<Vec<u8>>);
 
 /// Runs a vault passphrase rotation, attachment, or initialization against `engine`.
 pub fn execute_vault_passphrase_change(
@@ -88,15 +85,6 @@ impl SyncCredentialsStore {
     pub fn clear(&self) -> Result<(), StorageError> {
         self.0.clear_sync_credentials()
     }
-}
-
-/// Read-only snapshot of live E2EE WebDAV synchronization state for the main panel chrome,
-/// slim toolbox popover, and Settings Sync card.
-#[derive(Debug, Clone)]
-pub struct WebDavSyncUiSnapshot {
-    pub enabled_and_configured: bool,
-    pub is_syncing: bool,
-    pub last_status: Option<cbx_sync::WebDavSyncStatusRecord>,
 }
 
 /// `Send + Sync` event sink allowing background HTTP or sync workers to enqueue Toast banners
@@ -546,8 +534,8 @@ impl AppRuntime {
     }
 
     /// Acquires a RAII guard indicating a WebDAV/LAN sync transfer is in progress.
-    pub fn enter_sync_operation(&self) -> super::ModalDialogGuard {
-        super::ModalDialogGuard::acquire(Arc::clone(&self.sync_in_flight_depth))
+    pub fn enter_sync_operation(&self) -> ModalDialogGuard {
+        ModalDialogGuard::acquire(Arc::clone(&self.sync_in_flight_depth))
     }
 
     /// Returns `true` while any WebDAV/LAN sync operation is running in this process.
@@ -575,7 +563,7 @@ impl AppRuntime {
 
     /// Loads the latest persisted cross-process WebDAV sync status summary from `data_dir` and
     /// refreshes the in-memory UI snapshot cache.
-    pub fn load_last_webdav_sync_status(&self) -> Option<cbx_sync::WebDavSyncStatusRecord> {
+    pub fn load_last_webdav_sync_status(&self) -> Option<cbx_domain::WebDavSyncStatusRecord> {
         let loaded = cbx_sync::load_webdav_sync_status(&self.paths.data_dir);
         if let Ok(mut slot) = self.last_webdav_sync_status.lock() {
             *slot = loaded.clone();
@@ -604,8 +592,8 @@ impl AppRuntime {
 
     pub fn record_manual_webdav_sync_outcome(
         &self,
-        result: Result<cbx_sync::SyncRunReport, &cbx_sync::SyncError>,
-    ) -> cbx_sync::WebDavSyncStatusRecord {
+        result: Result<cbx_domain::SyncRunReport, &cbx_ipc::host::SyncRunFailure>,
+    ) -> cbx_domain::WebDavSyncStatusRecord {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -616,12 +604,16 @@ impl AppRuntime {
             .lock()
             .ok()
             .and_then(|g| g.clone());
-        let outcome = cbx_sync::persist_webdav_sync_outcome(
+        let outcome = cbx_sync::persist_webdav_sync_attempt(
             &self.paths.data_dir,
             prev.as_ref(),
             now_ms,
-            cbx_sync::WebDavSyncTrigger::Manual,
-            result,
+            cbx_domain::WebDavSyncTrigger::Manual,
+            result.as_ref().ok().copied(),
+            result
+                .as_ref()
+                .err()
+                .map(|failure| (failure.message.as_str(), failure.rate_limit_secs)),
         );
         if let Some(ref persist_err) = outcome.persist_error {
             tracing::warn!(error = %persist_err, "failed to persist manual WebDAV sync status");
@@ -694,7 +686,7 @@ impl AppRuntime {
                             &data_dir,
                             prev.as_ref(),
                             now_ms,
-                            cbx_sync::WebDavSyncTrigger::Manual,
+                            cbx_domain::WebDavSyncTrigger::Manual,
                             Err(&err),
                         );
                         if let Some(ref persist_err) = outcome.persist_error {
@@ -718,7 +710,7 @@ impl AppRuntime {
                     password,
                     remote_dir,
                     e2ee_passphrase,
-                    direction: cbx_sync::SyncDirection::Bidirectional,
+                    direction: cbx_domain::SyncDirection::Bidirectional,
                     data_dir: &data_dir,
                     seeded_derived_key: seeded_key,
                 });
@@ -734,7 +726,7 @@ impl AppRuntime {
                                 &data_dir,
                                 None,
                                 now_ms,
-                                cbx_sync::WebDavSyncTrigger::Manual,
+                                cbx_domain::WebDavSyncTrigger::Manual,
                                 Ok(report),
                             );
                             if let Some(ref persist_err) = outcome.persist_error {
@@ -774,7 +766,7 @@ impl AppRuntime {
                             &data_dir,
                             prev.as_ref(),
                             now_ms,
-                            cbx_sync::WebDavSyncTrigger::Manual,
+                            cbx_domain::WebDavSyncTrigger::Manual,
                             Err(&err),
                         );
                         if let Some(ref persist_err) = outcome.persist_error {
@@ -815,7 +807,7 @@ impl AppRuntime {
                 &data_dir_on_err,
                 prev.as_ref(),
                 now_ms,
-                cbx_sync::WebDavSyncTrigger::Manual,
+                cbx_domain::WebDavSyncTrigger::Manual,
                 Err(&sync_err),
             );
             if let Ok(mut slot) = last_status_on_err.lock() {

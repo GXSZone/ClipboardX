@@ -2,7 +2,7 @@
 //! formatting helpers extracted into `cbx_ui_core::formatting`.
 
 use cbx_domain::SelfUpdateStrategy;
-use cbx_sync::{WebDavSyncStatusRecord, WebDavSyncTrigger};
+use cbx_domain::{WebDavSyncStatusRecord, WebDavSyncTrigger};
 use cbx_ui_core::formatting::{
     format_last_sync_summary, format_last_sync_summary_at, format_relative_sync_age,
     format_relative_time, format_relative_time_at, update_banner_cta_label,

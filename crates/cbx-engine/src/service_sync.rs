@@ -6,11 +6,12 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cbx_domain::{CapturedClipboardEvent, ClipItemId, ClipboardPayload, ClipboardXError};
+use cbx_domain::{SyncDirection, SyncRunReport};
 use cbx_storage::{CachedDerivedSyncKey, sha256_hex};
 use cbx_sync::{
-    E2eeSyncCoordinator, LanDropIngestError, LanReceivedItem, SyncDirection, SyncError,
-    SyncNetworkPhaseResult, SyncRunReport, SyncRuntimeCache, SyncTransport, WebDavSyncProcessLock,
-    WebDavTransport, compute_sync_scope_hash, load_persisted_sync_cache, save_persisted_sync_cache,
+    E2eeSyncCoordinator, LanDropIngestError, LanReceivedItem, SyncError, SyncNetworkPhaseResult,
+    SyncRuntimeCache, SyncTransport, WebDavSyncProcessLock, WebDavTransport,
+    compute_sync_scope_hash, load_persisted_sync_cache, save_persisted_sync_cache,
 };
 use zeroize::Zeroizing;
 
@@ -958,7 +959,8 @@ mod tests {
     #[test]
     fn counterexample_lan_drop_oversized_text_returns_413_and_does_not_persist()
     -> Result<(), Box<dyn std::error::Error>> {
-        use cbx_sync::{LanDropConfig, LanDropServer};
+        use cbx_domain::LanDropConfig;
+        use cbx_sync::LanDropServer;
 
         let dir = TempDirGuard::new("lan-drop-cap")?;
         let wakeup = Arc::new(AtomicU64::new(0));
