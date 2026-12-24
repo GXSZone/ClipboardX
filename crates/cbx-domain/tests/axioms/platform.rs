@@ -1,5 +1,4 @@
-//! Platform isolation, zero lateral sibling capability imports, unsafe quarantine (including
-//! `daemon_main.rs`), zero `target_os` / `cfg(unix|windows)` in business crates, zero implicit
+//! Platform isolation, zero lateral sibling capability imports, unsafe quarantine, zero `target_os` / `cfg(unix|windows)` in business crates, zero implicit
 //! platform branching (`.is_wayland()` / `.is_x11()` / `OsKind::` match) in `cbx-app` and
 //! `cbx-shell-fsm`, SAFETY comments, and three-OS packaging/sandbox verification gates.
 
@@ -259,7 +258,7 @@ fn unsafe_code_strictly_quarantined_to_three_os_platform_crates() {
             continue;
         }
         let crate_dir = root.join(&member);
-        for entry_rel in ["src/lib.rs", "src/main.rs", "src/daemon_main.rs"] {
+        for entry_rel in ["src/lib.rs", "src/main.rs"] {
             let entry = crate_dir.join(entry_rel);
             if entry.exists() {
                 let content = fs::read_to_string(&entry).unwrap_or_default();
@@ -297,8 +296,7 @@ fn non_platform_crates_contain_zero_target_os_conditionals() {
     }
 
     for file in files {
-        let is_app_bin_entry = file.ends_with(Path::new("cbx-app").join("src").join("main.rs"))
-            || file.ends_with(Path::new("cbx-app").join("src").join("daemon_main.rs"));
+        let is_app_bin_entry = file.ends_with(Path::new("cbx-app").join("src").join("main.rs"));
         let raw = fs::read_to_string(&file).unwrap_or_default();
         let stripped = strip_rust_comments_and_strings(&raw);
         let mut whole_file = String::new();
@@ -537,13 +535,8 @@ fn linux_session_sandbox_provides_wl_seat_and_isolates_wayland_client_env() {
         "Wayland smoke sandbox must strip `DISPLAY` from the ClipboardX process so GPUI connects strictly over Wayland"
     );
     assert!(
-        script.contains("--daemon-smoke-test")
-            && script.contains("clipboardx-daemon")
-            && script.contains("CLIPBOARDX_DAEMON_SMOKE_IDLE pid=")
-            && script.contains(
-                "libvulkan|libEGL|libGL\\.so|libLLVM|libfontconfig|libfreetype|libwayland|libxkbcommon"
-            ),
-        "Linux session sandbox must verify zero-GPU clipboardx-daemon RSS and zero GPU/display/font library mappings"
+        !script.contains("clipboardx-daemon") && !script.contains("CLIPBOARDX_SINGLE_PROCESS"),
+        "Linux session sandbox must exercise the single `clipboardx` binary only"
     );
 }
 

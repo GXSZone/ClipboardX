@@ -68,8 +68,7 @@ pub use policy::{
 };
 pub use reclaim::{
     DEEP_IDLE_POST_TEARDOWN_TRIM_DELAY_MS, DeepIdleWindowTeardownInput,
-    EphemeralWorkerStandbyExitInput, STANDBY_BACKGROUND_TRIM_COOLDOWN_SECS,
-    should_exit_ephemeral_ui_worker_on_standby, should_reset_idle_reclaim_on_history_change,
+    STANDBY_BACKGROUND_TRIM_COOLDOWN_SECS, should_reset_idle_reclaim_on_history_change,
     should_reset_idle_reclaim_on_wakeup, should_run_standby_background_trim,
     should_teardown_hidden_main_window_on_deep_idle,
 };

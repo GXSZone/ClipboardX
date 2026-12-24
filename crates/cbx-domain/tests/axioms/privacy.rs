@@ -166,34 +166,22 @@ fn production_app_forbids_cas_thumb_bytes_as_sync_barrier() {
 }
 
 #[test]
-fn destructive_audit_invariants_lock_ipc_framing_archive_gates_relaunch_and_compositor_caps() {
+fn destructive_audit_invariants_lock_archive_gates_relaunch_and_compositor_caps() {
     let root = workspace_root();
 
-    // 1. Dual-process daemon stdio IPC must NEVER call raw BufRead::read_line(&mut String).
-    let mut daemon_files = Vec::new();
-    collect_rs_files(&root.join("crates/cbx-daemon/src"), &mut daemon_files);
-    collect_rs_files(
-        &root.join("crates/cbx-runtime/src/daemon"),
-        &mut daemon_files,
-    );
-    daemon_files.push(root.join("crates/cbx-app/src/daemon_main.rs"));
-    assert!(!daemon_files.is_empty());
-    for file in daemon_files {
-        let code = strip_rust_comments_and_strings(&fs::read_to_string(&file).unwrap_or_default());
-        assert!(
-            !code.contains(".read_line("),
-            "daemon IPC source {:?} must use byte-safe read_next_ipc_frame instead of .read_line(",
-            file
-        );
-    }
-
-    // 2. Retired premature-relaunch and blind-7z extraction symbols must stay 100% zero-hit.
+    // 1. Retired premature-relaunch, blind-7z extraction, and dual-process symbols stay zero-hit.
     let mut all_crate_files = Vec::new();
     collect_rs_files(&root.join("crates"), &mut all_crate_files);
     let retired_symbols = [
         "spawn_relaunch_process",
         "AppliedManualRestartRequired",
         "extract_7z_via_system_tool",
+        "WorkerIpcClient",
+        "PipeRpcHostClient",
+        "run_thin_daemon",
+        "bootstrap_ui_worker",
+        "UI_WORKER_CLI_FLAG",
+        "is_ephemeral_ui_worker",
     ];
     for file in &all_crate_files {
         if file.ends_with("tests/axioms/privacy.rs") {

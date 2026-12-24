@@ -19,8 +19,6 @@ pub trait ShellPort {
     fn shutdown_gracefully(&self);
     /// Probed platform capabilities.
     fn capabilities(&self) -> PlatformCapabilities;
-    /// Loads the rest of the history into the hot index once the user scrolls past it.
-    fn expand_hot_index_if_needed(&self);
     /// Opens item `id` in the external editor and watches for saves.
     fn open_in_external_editor(&self, id: ClipItemId);
     /// Whether an external editor session is open.

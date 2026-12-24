@@ -14,9 +14,5 @@ workspace = true
 cbx-config.workspace = true
 cbx-domain.workspace = true
 cbx-shell-fsm.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 zeroize.workspace = true
 
-[dev-dependencies]
-proptest.workspace = true

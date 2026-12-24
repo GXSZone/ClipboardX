@@ -125,6 +125,22 @@ impl AppRuntime {
         } else {
             self.destroy_tray();
         }
+
+        // Rewrite the launch-at-startup entry so it always names the running executable, also
+        // after the install moved or an older layout registered a different binary.
+        if cfg.local.launch_at_startup {
+            let desktop = Arc::clone(&self.platform.desktop);
+            if let Err(err) = super::worker_supervisor::spawn_named_worker(
+                "clipboardx-autostart-refresh",
+                Box::new(move || {
+                    if let Err(err) = desktop.sync_launch_at_startup(true) {
+                        tracing::warn!(error = %err, "launch-at-startup entry refresh failed");
+                    }
+                }),
+            ) {
+                tracing::warn!(error = %err, "failed to spawn launch-at-startup refresh");
+            }
+        }
     }
 
     /// Starts an interactive global hotkey capture session for Settings when supported by the OS.

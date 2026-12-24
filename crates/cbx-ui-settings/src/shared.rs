@@ -550,7 +550,7 @@ impl SettingsView {
     }
 
     /// Runs a blocking storage, OCR, or cryptographic task on the background executor while holding
-    /// a modal guard so ephemeral UI workers never exit before completion, then delivers the result
+    /// a modal guard so idle reclamation never interrupts it, then delivers the result
     /// back to the UI thread.
     pub(super) fn run_settings_background_job<T: Send + 'static>(
         &self,

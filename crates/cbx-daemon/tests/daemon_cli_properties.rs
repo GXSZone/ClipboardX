@@ -1,13 +1,10 @@
-//! Property, boundary, and counterexample coverage for the zero-GPU daemon CLI/state helpers.
-
+//! Property, boundary, and counterexample coverage for the CLI parsing helpers.
 use cbx_daemon::daemon::{
-    DAEMON_SMOKE_CLI_FLAG, EarlyCliAction, ISOLATED_SECRET_CLI_FLAG, OPEN_SETTINGS_CLI_FLAG,
-    PASTE_SLOT_CLI_FLAG, PasteSlotCliArg, SINGLE_PROCESS_ENV_VAR, UI_WORKER_CLI_FLAG,
-    detect_early_cli_action, is_daemon_smoke_requested, is_start_minimized_requested,
-    parse_paste_slot_arg, parse_settings_tab_arg, parse_ui_worker_args, settings_tab_cli_token,
-    should_use_ephemeral_ui_worker,
+    EarlyCliAction, OPEN_SETTINGS_CLI_FLAG, PASTE_SLOT_CLI_FLAG, PasteSlotCliArg,
+    detect_early_cli_action, is_start_minimized_requested, parse_open_settings_arg,
+    parse_paste_slot_arg, parse_settings_tab_arg, settings_tab_cli_token,
 };
-use cbx_domain::{ClipboardWatchMode, PlatformCapabilities, SettingsTab};
+use cbx_domain::SettingsTab;
 use proptest::prelude::*;
 
 #[test]
@@ -110,33 +107,6 @@ fn counterexample_unknown_settings_tab_tokens_are_rejected() {
     }
 }
 
-#[test]
-fn boundary_ephemeral_ui_worker_policy_and_env_override_equivalence_classes() {
-    let mac = PlatformCapabilities::macos_cocoa(true);
-    let linux = PlatformCapabilities::linux_wayland(
-        true,
-        ClipboardWatchMode::WaylandDataControlEventStream,
-    );
-    let windows = PlatformCapabilities::windows_desktop();
-
-    for value in ["1", "true", "TRUE", "yes", "YeS", " true "] {
-        assert!(
-            !should_use_ephemeral_ui_worker(&mac, Some(value)),
-            "override {value:?} must force single-process mode"
-        );
-    }
-    for value in ["", "0", "false", "no", "2", "enabled"] {
-        assert!(
-            should_use_ephemeral_ui_worker(&mac, Some(value)),
-            "override {value:?} must not force single-process mode"
-        );
-    }
-    assert!(should_use_ephemeral_ui_worker(&linux, None));
-    assert!(!should_use_ephemeral_ui_worker(&windows, None));
-    assert!(!should_use_ephemeral_ui_worker(&windows, Some("1")));
-    assert_ne!(SINGLE_PROCESS_ENV_VAR, "");
-}
-
 proptest! {
     #![proptest_config(ProptestConfig { cases: 64, .. ProptestConfig::default() })]
 
@@ -204,26 +174,20 @@ proptest! {
     }
 
     #[test]
-    fn property_ui_worker_and_smoke_flags_in_value_positions_are_inert(
-        flag_idx in 0usize..4,
+    fn property_flags_in_value_positions_are_inert(
+        flag_idx in 0usize..3,
         prefix_idx in 0usize..3,
         extra_flag in any::<bool>(),
     ) {
-        let flag = [
-            UI_WORKER_CLI_FLAG,
-            ISOLATED_SECRET_CLI_FLAG,
-            DAEMON_SMOKE_CLI_FLAG,
-            "--open-settings=vault",
-        ][flag_idx];
+        let flag = ["--help", "--version", "--open-settings=vault"][flag_idx];
         let prefix = ["--data-dir", OPEN_SETTINGS_CLI_FLAG, "--"][prefix_idx];
         let mut args = vec!["clipboardx".to_owned(), prefix.to_owned(), flag.to_owned()];
         if extra_flag {
             args.push("--toggle".to_owned());
         }
-        let parsed = parse_ui_worker_args(&args);
-        prop_assert!(!parsed.is_ui_worker, "{:?}", args);
-        prop_assert!(!parsed.isolated_local_secret, "{:?}", args);
-        prop_assert!(!is_daemon_smoke_requested(&args), "{:?}", args);
+        if prefix != OPEN_SETTINGS_CLI_FLAG {
+            prop_assert_eq!(parse_open_settings_arg(&args), None, "{:?}", args);
+        }
         prop_assert_eq!(
             detect_early_cli_action(&args),
             None,

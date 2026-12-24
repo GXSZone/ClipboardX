@@ -915,12 +915,8 @@ pub fn poll_single_instance_wakeup(data_dir: &Path) -> Option<SingleInstanceWake
     parse_wakeup_payload(&text)
 }
 
-/// Resolves the persistent executable path registered for OS launch-at-startup.
-///
-/// On Linux and macOS dual-binary installations, normalizes UI worker binaries (`clipboardx`,
-/// `ClipboardX-ui`) back to their resident thin daemon entrypoints (`clipboardx-daemon`,
-/// `ClipboardX`) whenever the daemon sibling exists on disk, while honoring `$APPIMAGE` mounts
-/// and rejecting macOS App Translocation paths.
+/// Resolves the persistent executable path registered for OS launch-at-startup: the running
+/// executable, or the outer `$APPIMAGE` file on Linux; macOS App Translocation paths are rejected.
 pub fn resolve_autostart_executable_path(
     os: OsKind,
     current_exe: &Path,
@@ -935,14 +931,6 @@ pub fn resolve_autostart_executable_path(
                     return Ok(candidate);
                 }
             }
-            if let Some(name) = current_exe.file_name().and_then(|n| n.to_str())
-                && !name.ends_with("-daemon")
-            {
-                let daemon_sibling = current_exe.with_file_name(format!("{name}-daemon"));
-                if file_exists(&daemon_sibling) {
-                    return Ok(daemon_sibling);
-                }
-            }
             Ok(current_exe.to_path_buf())
         }
         OsKind::MacOs => {
@@ -951,15 +939,6 @@ pub fn resolve_autostart_executable_path(
                 return Err(PlatformError::unsupported(
                     "ClipboardX is running under macOS App Translocation; please move ClipboardX.app into /Applications before enabling launch at startup".to_owned(),
                 ));
-            }
-            if let Some(name) = current_exe.file_name().and_then(|n| n.to_str())
-                && let Some(daemon_name) = name.strip_suffix("-ui")
-                && !daemon_name.is_empty()
-            {
-                let daemon_sibling = current_exe.with_file_name(daemon_name);
-                if file_exists(&daemon_sibling) {
-                    return Ok(daemon_sibling);
-                }
             }
             Ok(current_exe.to_path_buf())
         }

@@ -33,46 +33,6 @@ const LOG_FILENAME_PREFIX: &str = "clipboardx.log";
 const UI_WORKER_LOG_FILENAME_PREFIX: &str = "clipboardx-ui.log";
 const CRASH_LOG_FILENAME: &str = "clipboardx-crash.log";
 
-/// Process role determining daily log file separation, per-process daily cap, and directory cleanup authority.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LogProcessRole {
-    /// Standalone single-process desktop instance (`clipboardx.log.YYYY-MM-DD`, full 8 MiB/day cap).
-    Primary,
-    /// Resident zero-GPU daemon (`clipboardx.log.YYYY-MM-DD`, 4 MiB/day cap, owns directory pruning).
-    Daemon,
-    /// Ephemeral UI worker (`clipboardx-ui.log.YYYY-MM-DD`, 4 MiB/day cap, never prunes or truncates daemon logs).
-    UiWorker,
-}
-
-impl LogProcessRole {
-    const fn filename_prefix(self) -> &'static str {
-        match self {
-            Self::Primary | Self::Daemon => LOG_FILENAME_PREFIX,
-            Self::UiWorker => UI_WORKER_LOG_FILENAME_PREFIX,
-        }
-    }
-
-    const fn owns_directory_budget(self) -> bool {
-        matches!(self, Self::Primary | Self::Daemon)
-    }
-
-    const fn budget(self) -> LogDiskBudget {
-        match self {
-            Self::Primary => LogDiskBudget {
-                max_bytes_per_day: MAX_LOG_BYTES_PER_DAY,
-                max_total_bytes: MAX_TOTAL_LOG_BYTES,
-                max_retained_days: MAX_RETAINED_DAILY_LOGS,
-                max_crash_log_bytes: MAX_CRASH_LOG_BYTES,
-            },
-            Self::Daemon | Self::UiWorker => LogDiskBudget {
-                max_bytes_per_day: MAX_LOG_BYTES_PER_DAY / 2,
-                max_total_bytes: MAX_TOTAL_LOG_BYTES,
-                max_retained_days: MAX_RETAINED_DAILY_LOGS * 2,
-                max_crash_log_bytes: MAX_CRASH_LOG_BYTES,
-            },
-        }
-    }
-}
 const LOG_TRUNCATED_NOTICE: &[u8] =
     b"\n[ClipboardX] daily log size limit reached; further entries suppressed until next UTC day\n";
 const LOG_OVERSIZED_RESET_NOTICE: &[u8] =
@@ -883,20 +843,16 @@ impl Drop for LogFlushGuard {
 
 /// Builds a daily-rolling, home-path-redacted, deduplicating, disk-budget-bounded log sink under `logs_dir`.
 pub fn build_rolling_log_sink(logs_dir: &Path) -> Option<LogFlushGuard> {
-    build_rolling_log_sink_for_role(logs_dir, LogProcessRole::Primary)
-}
-
-/// Builds a role-scoped daily-rolling log sink so daemon and ephemeral UI workers never contend
-/// on or truncate each other's active log file.
-pub fn build_rolling_log_sink_for_role(
-    logs_dir: &Path,
-    role: LogProcessRole,
-) -> Option<LogFlushGuard> {
     let rolling = DiskBoundedRollingLog::open_with_options(
         logs_dir,
-        role.filename_prefix(),
-        role.owns_directory_budget(),
-        role.budget(),
+        LOG_FILENAME_PREFIX,
+        true,
+        LogDiskBudget {
+            max_bytes_per_day: MAX_LOG_BYTES_PER_DAY,
+            max_total_bytes: MAX_TOTAL_LOG_BYTES,
+            max_retained_days: MAX_RETAINED_DAILY_LOGS,
+            max_crash_log_bytes: MAX_CRASH_LOG_BYTES,
+        },
         current_utc_day_and_tag,
     )?;
     let dedup = DeduplicatingLogWriter::new(rolling);
@@ -917,7 +873,7 @@ pub fn init_logging() -> Option<LogFlushGuard> {
 pub const fn default_log_filter_directive() -> &'static str {
     concat!(
         "warn,",
-        "clipboardx=info,clipboardx_daemon=info,",
+        "clipboardx=info,",
         "cbx_app=info,cbx_runtime=info,cbx_domain=info,cbx_engine=info,cbx_storage=info,",
         "cbx_ocr=info,cbx_updater=info,cbx_sync=info,cbx_shell_fsm=info,cbx_ui_primitives=info,",
         "cbx_platform=info,cbx_platform_shared=info,",
@@ -934,12 +890,7 @@ pub fn build_default_log_filter() -> EnvFilter {
 
 /// Initializes process-wide `tracing` file logging and the sanitized panic hook under `logs_dir`.
 pub fn init_logging_at(logs_dir: &Path) -> Option<LogFlushGuard> {
-    init_logging_at_with_role(logs_dir, LogProcessRole::Primary)
-}
-
-/// Initializes process-wide `tracing` file logging for a specific [`LogProcessRole`].
-pub fn init_logging_at_with_role(logs_dir: &Path, role: LogProcessRole) -> Option<LogFlushGuard> {
-    let guard = build_rolling_log_sink_for_role(logs_dir, role)?;
+    let guard = build_rolling_log_sink(logs_dir)?;
     let writer = SharedMakeWriter(Arc::clone(&guard.0));
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| build_default_log_filter());
 

@@ -1,5 +1,4 @@
-//! Single-consumer serial task worker used by both the zero-GPU thin daemon and GUI host to
-//! serialize focus-sensitive paste and credential autofill operations in strict FIFO order.
+//! Single-consumer serial task worker used by the host to serialize focus-sensitive paste and credential autofill operations in strict FIFO order.
 
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};

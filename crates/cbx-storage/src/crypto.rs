@@ -90,7 +90,7 @@ impl BlobStore {
         let hash = sha256_hex(plaintext_for_hash);
         let path = self.blob_path(&hash)?;
         // Hold the cross-process CAS lifecycle lock across "publish pending marker + write blob"
-        // so a garbage collector in another process (UI worker vs thin daemon) either sees the
+        // so a garbage collector in another process (the app vs a `--sync-webdav-once` run) either sees the
         // marker and skips the hash, or runs before the blob exists. The marker bridges the gap
         // until the caller commits its DB reference and clears it.
         let _lease = self.lock_blob_lifecycle()?;

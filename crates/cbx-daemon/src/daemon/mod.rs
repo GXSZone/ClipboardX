@@ -1,105 +1,34 @@
-//! Dual-process architecture separating a zero-GPU thin background daemon (3-8 MiB RSS)
-//! from an ephemeral GPUI UI worker process spawned on demand and exited upon panel dismissal.
+//! Command-line parsing for the desktop binary: early help/version, launch flags, and the
+//! `--paste-slot` / `--open-settings` values.
 
-pub(crate) mod capsule_host;
-pub(crate) mod config_reload;
-pub mod host;
-mod host_loop;
-mod ipc_dispatch;
 pub mod launch;
-pub(crate) mod worker_process;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use cbx_config::paths::cli_options;
 use cbx_config::render_cli_help;
 pub use cbx_config::{
-    CHECK_UPDATE_ONCE_CLI_FLAG, DAEMON_SMOKE_CLI_FLAG, INSTALL_GNOME_EXTENSION_CLI_FLAG,
-    ISOLATED_SECRET_CLI_FLAG, OPEN_SETTINGS_CLI_FLAG, PASTE_SLOT_CLI_FLAG,
-    SYNC_WEBDAV_ONCE_CLI_FLAG, UI_WORKER_CLI_FLAG,
+    CHECK_UPDATE_ONCE_CLI_FLAG, INSTALL_GNOME_EXTENSION_CLI_FLAG, OPEN_SETTINGS_CLI_FLAG,
+    PASTE_SLOT_CLI_FLAG, SYNC_WEBDAV_ONCE_CLI_FLAG,
 };
-use cbx_domain::{PlatformCapabilities, SettingsTab, parse_quick_paste_slot};
+use cbx_domain::{SettingsTab, parse_quick_paste_slot};
 
-/// Environment override forcing single-process GPUI mode for diagnostics or benchmarking.
-pub const SINGLE_PROCESS_ENV_VAR: &str = "CLIPBOARDX_SINGLE_PROCESS";
-
-/// Parsed launch parameters for an ephemeral `--ui-worker` child process.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UiWorkerLaunchArgs {
-    pub is_ui_worker: bool,
-    pub isolated_local_secret: bool,
-    pub initial_settings_tab: Option<SettingsTab>,
-}
-
-/// Parses `--ui-worker`, `--isolated-secret`, and optional `--open-settings <tab>` arguments.
-pub fn parse_ui_worker_args(args: &[String]) -> UiWorkerLaunchArgs {
-    let mut is_ui_worker = false;
-    let mut isolated_local_secret = false;
-    let mut initial_settings_tab = None;
+/// Parses the last `--open-settings <tab>` / `--open-settings=<tab>` option; an unknown or
+/// missing tab name opens the first settings tab.
+pub fn parse_open_settings_arg(args: &[String]) -> Option<SettingsTab> {
+    let mut tab = None;
     for (arg, value) in cli_options(args) {
-        if arg == UI_WORKER_CLI_FLAG {
-            is_ui_worker = true;
-        } else if arg == ISOLATED_SECRET_CLI_FLAG {
-            isolated_local_secret = true;
-        } else if arg == OPEN_SETTINGS_CLI_FLAG {
-            initial_settings_tab = value
-                .and_then(parse_settings_tab_arg)
-                .or(Some(SettingsTab::GeneralPaste));
+        if arg == OPEN_SETTINGS_CLI_FLAG {
+            tab = Some(
+                value
+                    .and_then(parse_settings_tab_arg)
+                    .unwrap_or(SettingsTab::GeneralPaste),
+            );
         } else if let Some(val) = arg.strip_prefix("--open-settings=") {
-            initial_settings_tab = parse_settings_tab_arg(val).or(Some(SettingsTab::GeneralPaste));
+            tab = Some(parse_settings_tab_arg(val).unwrap_or(SettingsTab::GeneralPaste));
         }
     }
-    UiWorkerLaunchArgs {
-        is_ui_worker,
-        isolated_local_secret,
-        initial_settings_tab,
-    }
-}
-
-/// Returns `true` when `--daemon-smoke-test` was explicitly requested on the command line.
-pub fn is_daemon_smoke_requested(args: &[String]) -> bool {
-    has_flag(args, DAEMON_SMOKE_CLI_FLAG)
-}
-
-/// Returns `true` when the primary instance should enter the zero-GPU thin daemon host loop
-/// instead of booting GPUI directly inside the resident process.
-pub fn should_use_ephemeral_ui_worker(
-    caps: &PlatformCapabilities,
-    single_process_env: Option<&str>,
-) -> bool {
-    if !caps.prefers_ephemeral_ui_worker() {
-        return false;
-    }
-    let forced_single = single_process_env.is_some_and(|raw| {
-        let trimmed = raw.trim();
-        trimmed == "1"
-            || trimmed.eq_ignore_ascii_case("true")
-            || trimmed.eq_ignore_ascii_case("yes")
-    });
-    !forced_single
-}
-
-/// Resolves the sibling zero-GPU thin daemon executable when invoked from the GPUI binary:
-/// - `<stem>-ui` / `<stem>-ui.exe` -> `<stem>` / `<stem>.exe` (macOS `.app` bundle layout)
-/// - `<stem>` / `<stem>.exe` -> `<stem>-daemon` / `<stem>-daemon.exe` (Linux / target layout)
-///
-/// Returns `None` when running in single-binary distributions or already inside the daemon.
-pub fn resolve_sibling_daemon_binary(current_exe: &Path) -> Option<PathBuf> {
-    let file_name = current_exe.file_name()?.to_str()?;
-    if file_name.contains("-daemon") {
-        return None;
-    }
-    let candidate_name = if let Some(prefix) = file_name.strip_suffix("-ui") {
-        prefix.to_owned()
-    } else if let Some(prefix) = file_name.strip_suffix("-ui.exe") {
-        format!("{prefix}.exe")
-    } else if let Some(stem) = file_name.strip_suffix(".exe") {
-        format!("{stem}-daemon.exe")
-    } else {
-        format!("{file_name}-daemon")
-    };
-    let candidate = current_exe.with_file_name(candidate_name);
-    candidate.is_file().then_some(candidate)
+    tab
 }
 
 /// Serializes a [`SettingsTab`] into a stable lowercase CLI token.
@@ -203,122 +132,35 @@ pub fn format_cli_version(bin_name: &str, version: &str) -> String {
     format!("{bin_name} {version}")
 }
 
-/// Formats the user-facing `--help` reference shared by `clipboardx` and `clipboardx-daemon`.
+/// Formats the user-facing `--help` reference.
 pub fn format_cli_help(bin_name: &str, version: &str) -> String {
     render_cli_help(bin_name, version)
 }
 
 #[cfg(test)]
 mod tests {
-    use cbx_domain::ClipboardWatchMode;
-    use cbx_runtime::daemon::shared::resolve_sibling_ui_binary;
-
     use super::*;
 
     #[test]
-    fn ephemeral_ui_worker_policy_enables_on_linux_and_macos_and_honors_single_process_override() {
-        assert!(!should_use_ephemeral_ui_worker(
-            &PlatformCapabilities::windows_desktop(),
-            None
-        ));
-        assert!(should_use_ephemeral_ui_worker(
-            &PlatformCapabilities::macos_cocoa(true),
-            None
-        ));
-        assert!(!should_use_ephemeral_ui_worker(
-            &PlatformCapabilities::macos_cocoa(true),
-            Some("1")
-        ));
-        let linux_wl = PlatformCapabilities::linux_wayland(
-            true,
-            ClipboardWatchMode::WaylandDataControlEventStream,
-        );
-        assert!(should_use_ephemeral_ui_worker(&linux_wl, None));
-        assert!(should_use_ephemeral_ui_worker(
-            &PlatformCapabilities::linux_x11(),
-            Some("0")
-        ));
-        assert!(!should_use_ephemeral_ui_worker(&linux_wl, Some("1")));
-        assert!(!should_use_ephemeral_ui_worker(&linux_wl, Some("true")));
-    }
-
-    #[test]
-    fn property_worker_and_smoke_flags_only_apply_in_option_position() {
-        for flag in [
-            UI_WORKER_CLI_FLAG,
-            ISOLATED_SECRET_CLI_FLAG,
-            DAEMON_SMOKE_CLI_FLAG,
-            "--open-settings=vault",
-        ] {
-            for prefix in ["--data-dir", OPEN_SETTINGS_CLI_FLAG, "--"] {
-                let args = ["cbx", prefix, flag].map(String::from);
-                let parsed = parse_ui_worker_args(&args);
-                assert!(
-                    !parsed.is_ui_worker && !parsed.isolated_local_secret,
-                    "{args:?}"
-                );
-                assert!(!is_daemon_smoke_requested(&args), "{args:?}");
-                assert_eq!(
-                    parsed.initial_settings_tab,
-                    (prefix == OPEN_SETTINGS_CLI_FLAG).then_some(SettingsTab::GeneralPaste),
-                    "{args:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn ui_worker_cli_args_and_settings_tab_tokens_roundtrip() {
-        let parsed = parse_ui_worker_args(&[
-            "clipboardx".to_owned(),
-            UI_WORKER_CLI_FLAG.to_owned(),
-            ISOLATED_SECRET_CLI_FLAG.to_owned(),
-            OPEN_SETTINGS_CLI_FLAG.to_owned(),
-            "vault".to_owned(),
-        ]);
-        assert!(parsed.is_ui_worker);
-        assert!(parsed.isolated_local_secret);
-        assert_eq!(parsed.initial_settings_tab, Some(SettingsTab::AccountVault));
-
+    fn open_settings_arg_parses_tab_tokens_and_only_in_option_position() {
         for &tab in SettingsTab::ALL {
-            assert_eq!(
-                parse_settings_tab_arg(settings_tab_cli_token(tab)),
-                Some(tab)
-            );
+            let token = settings_tab_cli_token(tab);
+            assert_eq!(parse_settings_tab_arg(token), Some(tab));
+            let separate = ["cbx", OPEN_SETTINGS_CLI_FLAG, token].map(String::from);
+            assert_eq!(parse_open_settings_arg(&separate), Some(tab));
+            let inline = ["cbx".to_owned(), format!("--open-settings={token}")];
+            assert_eq!(parse_open_settings_arg(&inline), Some(tab));
         }
-    }
-
-    #[test]
-    fn sibling_daemon_and_ui_binary_resolution_handles_unix_macos_bundle_and_windows_names() {
-        let dir = std::env::temp_dir().join(format!("cbx_sibling_bin_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::create_dir_all(&dir);
-        let ui = dir.join("clipboardx");
-        let daemon = dir.join("clipboardx-daemon");
-        let _ = std::fs::write(&ui, b"");
-        let _ = std::fs::write(&daemon, b"");
-
-        assert_eq!(resolve_sibling_ui_binary(&daemon), ui);
-        assert_eq!(resolve_sibling_daemon_binary(&ui), Some(daemon.clone()));
-        assert_eq!(resolve_sibling_daemon_binary(&daemon), None);
-
-        // macOS `.app/Contents/MacOS/` dual-binary bundle layout: `ClipboardX` (daemon) + `ClipboardX-ui`.
-        let mac_dir = dir.join("MacOS");
-        let _ = std::fs::create_dir_all(&mac_dir);
-        let mac_daemon = mac_dir.join("ClipboardX");
-        let mac_ui = mac_dir.join("ClipboardX-ui");
-        let _ = std::fs::write(&mac_daemon, b"");
-        let _ = std::fs::write(&mac_ui, b"");
-
-        assert_eq!(resolve_sibling_ui_binary(&mac_daemon), mac_ui);
-        assert_eq!(resolve_sibling_ui_binary(&mac_ui), mac_ui);
+        let unknown = ["cbx", OPEN_SETTINGS_CLI_FLAG, "nope"].map(String::from);
         assert_eq!(
-            resolve_sibling_daemon_binary(&mac_ui),
-            Some(mac_daemon.clone())
+            parse_open_settings_arg(&unknown),
+            Some(SettingsTab::GeneralPaste)
         );
-        assert_eq!(resolve_sibling_daemon_binary(&mac_daemon), None);
-
-        let _ = std::fs::remove_dir_all(&dir);
+        for prefix in ["--data-dir", "--"] {
+            let args = ["cbx", prefix, "--open-settings=vault"].map(String::from);
+            assert_eq!(parse_open_settings_arg(&args), None, "{args:?}");
+        }
+        assert_eq!(parse_open_settings_arg(&["cbx".to_owned()]), None);
     }
 
     #[test]
@@ -328,7 +170,7 @@ mod tests {
             assert_eq!(detect_early_cli_action(&args), Some(EarlyCliAction::Help));
         }
         for flag in ["--version", "-V"] {
-            let args = vec!["clipboardx-daemon".to_owned(), flag.to_owned()];
+            let args = vec!["clipboardx".to_owned(), flag.to_owned()];
             assert_eq!(
                 detect_early_cli_action(&args),
                 Some(EarlyCliAction::Version)
@@ -353,7 +195,7 @@ mod tests {
             None
         );
 
-        let help = format_cli_help("clipboardx-daemon", "0.8.8");
+        let help = format_cli_help("clipboardx", "0.8.8");
         for expected in [
             "--help",
             "--version",
@@ -363,7 +205,7 @@ mod tests {
             "--toggle",
             "--diagnose",
             "--data-dir <PATH>",
-            "clipboardx-daemon --minimized",
+            "clipboardx --minimized",
         ] {
             assert!(
                 help.contains(expected),
@@ -395,7 +237,7 @@ mod tests {
         ];
 
         for _ in 0..256 {
-            let mut args = vec!["/usr/bin/clipboardx-daemon".to_owned()];
+            let mut args = vec!["/usr/bin/clipboardx".to_owned()];
             let mut expected_early: Option<EarlyCliAction> = None;
             let mut saw_silent = false;
             let mut saw_terminator = false;
@@ -457,10 +299,7 @@ mod tests {
                 !is_start_minimized_requested(&args, true),
                 "`--toggle` must always override minimized startup for args={args:?}"
             );
-            assert_eq!(
-                cli_binary_display_name(&args, "clipboardx"),
-                "clipboardx-daemon"
-            );
+            assert_eq!(cli_binary_display_name(&args, "clipboardx"), "clipboardx");
         }
     }
 

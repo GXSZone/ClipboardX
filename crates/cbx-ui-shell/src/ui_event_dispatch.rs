@@ -5,7 +5,6 @@
 
 use gpui_kit::App;
 
-use super::effect_executor::handle_worker_ui_events;
 use super::{ShellController, is_panel_visible_on_target_monitor};
 use cbx_ipc::host::UiEvent;
 use cbx_runtime::runtime::{UiEventRoute, classify_ui_event};
@@ -28,7 +27,7 @@ pub(super) fn dispatch_ui_events(
     cx: &mut App,
 ) -> UiEventDispatchOutcome {
     let mut outcome = UiEventDispatchOutcome::default();
-    let mut worker_state_changed = false;
+
     let mut cli_toggle_panel = false;
     let mut cli_activate_existing = false;
     for ev in updates {
@@ -38,9 +37,7 @@ pub(super) fn dispatch_ui_events(
                 outcome.shutdown_requested = true;
                 return outcome;
             }
-            UiEventRoute::Worker => {
-                worker_state_changed |= handle_worker_ui_events(shell, &[*ev], cx);
-            }
+
             UiEventRoute::CliQuickPasteSlot(slot) => shell.trigger_quick_paste_slot(slot, cx),
             UiEventRoute::CliTogglePanel => cli_toggle_panel = true,
             UiEventRoute::CliActivateExistingInstance => cli_activate_existing = true,
@@ -50,7 +47,7 @@ pub(super) fn dispatch_ui_events(
             UiEventRoute::RefreshToast => outcome.toast_changed = true,
         }
     }
-    outcome.history_changed |= worker_state_changed;
+
     if cli_toggle_panel {
         if is_panel_visible_on_target_monitor(shell, follow_cursor_monitor, cx) {
             shell.dismiss_panel_explicitly(360, cx);

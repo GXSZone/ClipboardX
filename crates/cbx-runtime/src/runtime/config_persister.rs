@@ -10,7 +10,7 @@ use arc_swap::ArcSwap;
 use cbx_config::ConfigStore;
 use cbx_domain::{AppConfig, PlatformError};
 
-pub use crate::daemon::shared::should_skip_captured_payload;
+pub use crate::host::shared::should_skip_captured_payload;
 
 use super::{PendingToastSlot, UiEvent, UiWakeupSlot, trigger_ui_wakeup};
 

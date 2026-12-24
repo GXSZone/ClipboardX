@@ -37,7 +37,6 @@
      cargo fmt --all -- --check
      cargo check --workspace --all-targets
      cargo clippy --workspace --all-targets -- -D warnings
-     cargo clippy -p cbx-app --bin clipboardx-daemon --no-default-features -- -D warnings
      cargo test --workspace --all-targets
      ```
    - 改动涉及 `cbx-platform-macos`、`cbx-platform-linux`、`cbx-updater` 或 `cfg(unix)` 时，在 Windows 宿主机须使用 `cargo clippy --target {aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-gnu} -- -D warnings` 做交叉静态校验。

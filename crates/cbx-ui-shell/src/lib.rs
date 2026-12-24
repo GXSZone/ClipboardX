@@ -73,8 +73,7 @@ use gpui_kit::{AnyWindowHandle, App, Entity};
 
 use crate::capsule::CAPSULE_IDLE_WIDTH;
 use crate::effect_executor::{
-    MainWindowPlacement, MainWindowShowAction, bump_effect_gen, can_exit_ephemeral_ui_worker,
-    handoff_and_exit_ephemeral_ui_worker, is_panel_visible_on_target_monitor,
+    MainWindowPlacement, MainWindowShowAction, bump_effect_gen, is_panel_visible_on_target_monitor,
     schedule_main_window_hide, schedule_main_window_placement,
 };
 use crate::hover_preview::HoverPreviewPopupView;
@@ -495,10 +494,8 @@ impl ShellController {
 
         let now = Instant::now();
         let cfg = self.runtime.config().snapshot_config();
-        if !self.runtime.is_ephemeral_ui_worker() {
-            self.sync_tray_visibility_and_retry(cfg.portable.show_tray_icon, now, cx);
-            let _ = self.runtime.poll_background_supervisors();
-        }
+        self.sync_tray_visibility_and_retry(cfg.portable.show_tray_icon, now, cx);
+        let _ = self.runtime.poll_background_supervisors();
         self.sync_fullscreen_capsule_visibility(&cfg, now, cx);
         self.poll_mouse_hold_trigger(&cfg, now, cx);
 
@@ -524,10 +521,6 @@ impl ShellController {
         }
 
         self.advance_idle_reclaim_state(now, cx);
-
-        if can_exit_ephemeral_ui_worker(self, cx) {
-            handoff_and_exit_ephemeral_ui_worker(self, cx);
-        }
     }
 
     /// Polls tray/context/hover/focus window lifecycles unless quiet standby skips polling.
@@ -719,13 +712,11 @@ impl ShellController {
                     .set_main_window_capture_protection(
                         latest_cfg.portable.hide_from_screen_capture,
                     );
-                if !self.runtime.is_ephemeral_ui_worker() {
-                    self.sync_tray_visibility_and_retry(
-                        latest_cfg.portable.show_tray_icon,
-                        Instant::now(),
-                        cx,
-                    );
-                }
+                self.sync_tray_visibility_and_retry(
+                    latest_cfg.portable.show_tray_icon,
+                    Instant::now(),
+                    cx,
+                );
                 self.sync_pin_stickers_theme(cx);
             }
             if let Some((handle, view)) = &self.active_window {

@@ -11,10 +11,6 @@ pub trait CapturePort {
     fn ignore_next_copy(&self);
     /// Whether the next clipboard change will be skipped.
     fn is_ignore_next_copy_armed(&self) -> bool;
-    /// Applies a pause change that originated elsewhere without echoing it back.
-    fn sync_remote_paused_state(&self, paused: bool);
-    /// Applies an ignore-next-copy change that originated elsewhere without echoing it back.
-    fn sync_remote_ignore_next_copy(&self, armed: bool);
     /// Records the current foreground window as the paste target.
     fn remember_foreground_window(&self);
     /// Paste target recorded by [`CapturePort::remember_foreground_window`].

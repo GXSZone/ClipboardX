@@ -492,12 +492,6 @@ impl CapturePort for AppRuntime {
     fn is_ignore_next_copy_armed(&self) -> bool {
         AppRuntime::is_ignore_next_copy_armed(self)
     }
-    fn sync_remote_paused_state(&self, paused: bool) {
-        AppRuntime::sync_remote_paused_state(self, paused);
-    }
-    fn sync_remote_ignore_next_copy(&self, armed: bool) {
-        AppRuntime::sync_remote_ignore_next_copy(self, armed);
-    }
     fn remember_foreground_window(&self) {
         AppRuntime::remember_foreground_window(self);
     }
@@ -577,9 +571,6 @@ impl PastePort for AppRuntime {
     }
     fn clear_sequential_paste_queue(&self) {
         AppRuntime::clear_sequential_paste_queue(self);
-    }
-    fn enqueue_captured_clip_for_queue(&self, id: ClipItemId) -> bool {
-        AppRuntime::enqueue_captured_clip_for_queue(self, id)
     }
     fn enqueue_sequential_paste(&self, ordered_ids: Vec<ClipItemId>) -> usize {
         AppRuntime::enqueue_sequential_paste(self, ordered_ids)
@@ -878,9 +869,6 @@ impl ShellPort for AppRuntime {
     }
     fn capabilities(&self) -> PlatformCapabilities {
         AppRuntime::capabilities(self)
-    }
-    fn expand_hot_index_if_needed(&self) {
-        AppRuntime::expand_hot_index_if_needed(self);
     }
     fn open_in_external_editor(&self, id: ClipItemId) {
         AppRuntime::open_in_external_editor(self, id);

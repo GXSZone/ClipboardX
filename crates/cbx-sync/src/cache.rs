@@ -1,6 +1,6 @@
 //! Lightweight cross-process WebDAV sync metadata cache (`webdav_sync_cache.json`) and
 //! RAII cross-process lock (`webdav_sync.lock`) eliminating redundant `MKCOL`, `GET`, and
-//! `Argon2id` work across steady-state single-process and dual-process sync runs.
+//! `Argon2id` work across steady-state in-app and `--sync-webdav-once` runs.
 //!
 //! Never persists plaintext clipboard contents, WebDAV passwords, or E2EE passphrases.
 

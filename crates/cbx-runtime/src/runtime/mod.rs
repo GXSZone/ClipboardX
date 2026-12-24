@@ -2,11 +2,11 @@
 //! wait-free [`RenderSnapshot`] read handle, OS capability bundle, global hotkeys, system tray,
 //! OCR plugins, background self-updater, and dual-layer GPU image LRU caches.
 
+mod clipboard_dispatch;
 mod components;
 mod config_methods;
 pub mod config_persister;
 pub mod external_editor;
-pub mod host_client;
 mod host_ports;
 mod maintenance_worker;
 mod ocr_download_worker;
@@ -39,9 +39,7 @@ use cbx_domain::{
     AppConfig, ClipItemId, ClipboardXError, ForegroundWindowToken, HotkeyEventKind,
     PlatformCapabilities, QuickPasteHotkeyPrefix, SingleInstanceWakeup, UpdateReleaseInfo,
 };
-use cbx_engine::{
-    CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP, EngineCommand, EngineWakeup, SnapshotReadHandle,
-};
+use cbx_engine::{CoreEngineActor, EngineCommand, EngineWakeup, SnapshotReadHandle};
 use cbx_ocr::{ChildCommandConfigurator, OcrPluginManager, OcrRuntimeRegistry};
 use cbx_platform::{
     CaptureGate, ClipboardWatchSubscription, GlobalHotkeySlots, HotkeySubscription,
@@ -52,21 +50,22 @@ use cbx_platform_shared::{ShutdownFlushHook, ShutdownHookGuard};
 use cbx_shell_fsm::SequentialPasteQueue;
 use cbx_updater::{StagedUpdate, prune_stale_updates_dir};
 
-pub use crate::daemon::shared::{dir_size, ensure_runtime_dirs};
-pub use crate::daemon::shared::{request_relaunch_on_exit, take_relaunch_request_on_exit};
-use crate::daemon::worker_bridge::{WorkerIpcClient, WorkerPushEvent};
+pub use crate::host::shared::{dir_size, ensure_runtime_dirs};
+pub use crate::host::shared::{request_relaunch_on_exit, take_relaunch_request_on_exit};
 
+use self::clipboard_dispatch::ClipboardDispatch;
 use self::components::{RuntimePaths, RuntimeUiBridge};
 use self::config_persister::{
     ConfigPersister, PENDING_TOAST_TTL, push_toast_to_slot, take_fresh_toast_from_slot,
 };
-use self::host_client::{DirectHostClient, HostClient, PipeRpcHostClient};
+
 use self::maintenance_worker::{MaintenanceDeps, MaintenanceSignal, MaintenanceWorkerHandle};
 use self::paste_executor::PasteExecutor;
 pub use self::services::RuntimeEventSink;
 use self::sync_worker::{AutoSyncWorkerHandle, PeriodicWebDavSyncDeps};
 pub use self::ui_event_routes::{UiEventRoute, classify_ui_event};
-pub use self::update_worker::{load_fresh_pending_update, save_or_clear_pending_update};
+use self::update_worker::load_fresh_pending_update;
+pub use self::update_worker::save_or_clear_pending_update;
 pub use crate::host::background_workers::prune_transient_disk_caches;
 use crate::host::background_workers::{
     ClipboardWatcherDeps, LazyOcrWorker, OcrWorkerDeps, WorkerOwnedHotkeySubscription,
@@ -74,7 +73,7 @@ use crate::host::background_workers::{
 };
 use crate::host::confidential_scrubber::ConfidentialClipboardScrubber;
 pub use crate::host::storage_worker::SyncCredentialsStore;
-use crate::host::storage_worker::spawn_isolated_engine_actor_with_cap;
+use crate::host::storage_worker::spawn_engine_actor;
 
 type UiWakeupCallback = Arc<dyn Fn() + Send + Sync>;
 pub type UiWakeupSlot = Arc<Mutex<Option<UiWakeupCallback>>>;
@@ -183,17 +182,13 @@ pub struct AppRuntime {
     _shutdown_hook_guard: ShutdownHookGuard,
     pub ui: RuntimeUiBridge,
     pub(super) paste_queue: Arc<Mutex<SequentialPasteQueue>>,
-    pub host: Arc<dyn HostClient>,
-    pub(super) worker_ready_sent: AtomicBool,
-    pub(super) hot_index_expanded: AtomicBool,
+    pub(super) dispatch: ClipboardDispatch,
 }
 
 struct RuntimeBootstrapOptions {
     isolated_local_secret: bool,
     start_background_workers: bool,
     sync_os_autostart: bool,
-    initial_hot_soft_cap: usize,
-    ephemeral_ui_worker: bool,
 }
 
 impl AppRuntime {
@@ -219,32 +214,8 @@ impl AppRuntime {
                 isolated_local_secret: false,
                 start_background_workers: true,
                 sync_os_autostart: true,
-                initial_hot_soft_cap: DEFAULT_HOT_INDEX_SOFT_CAP,
-                ephemeral_ui_worker: false,
             },
             before_opening_data,
-        )
-    }
-
-    /// Initializes a fast-boot ephemeral `--ui-worker` runtime connected to the parent thin daemon
-    /// over anonymous stdio pipes, hydrating only the first 200 items before first paint.
-    pub fn bootstrap_ui_worker(
-        paths: AppPaths,
-        isolated_local_secret: bool,
-    ) -> Result<Rc<Self>, ClipboardXError> {
-        let platform =
-            crate::platform_bundle::resolve_runtime_platform_bundle(isolated_local_secret);
-        Self::bootstrap_with_platform(
-            paths,
-            platform,
-            RuntimeBootstrapOptions {
-                isolated_local_secret,
-                start_background_workers: false,
-                sync_os_autostart: false,
-                initial_hot_soft_cap: 200,
-                ephemeral_ui_worker: true,
-            },
-            || Ok(()),
         )
     }
 
@@ -260,8 +231,6 @@ impl AppRuntime {
                 isolated_local_secret: true,
                 start_background_workers: false,
                 sync_os_autostart: false,
-                initial_hot_soft_cap: DEFAULT_HOT_INDEX_SOFT_CAP,
-                ephemeral_ui_worker: false,
             },
             || Ok(()),
         )
@@ -286,8 +255,6 @@ impl AppRuntime {
                 isolated_local_secret: true,
                 start_background_workers: false,
                 sync_os_autostart: false,
-                initial_hot_soft_cap: DEFAULT_HOT_INDEX_SOFT_CAP,
-                ephemeral_ui_worker: false,
             },
             || Ok(()),
         )
@@ -303,8 +270,6 @@ impl AppRuntime {
             isolated_local_secret,
             start_background_workers,
             sync_os_autostart,
-            initial_hot_soft_cap,
-            ephemeral_ui_worker,
         } = opts;
         ensure_runtime_dirs(&paths)?;
 
@@ -333,31 +298,16 @@ impl AppRuntime {
         let engine_wakeup =
             build_engine_wakeup(&ui_tx, &ui_wakeup, &auto_sync_worker, &maintenance_worker);
 
-        let (engine, sync_credentials) = spawn_isolated_engine_actor_with_cap(
+        let (engine, sync_credentials) = spawn_engine_actor(
             &paths,
             config.clone(),
             &caps,
             isolated_local_secret,
-            Some(initial_hot_soft_cap),
             Some(engine_wakeup),
             before_opening_data,
         )?;
         let last_hotkey_issue: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let worker_ipc = attach_worker_ipc_if_ephemeral(
-            ephemeral_ui_worker,
-            &engine,
-            &ui_tx,
-            &ui_wakeup,
-            &last_hotkey_issue,
-        );
         let snapshot = engine.snapshot_handle();
-        if ephemeral_ui_worker {
-            // Reclaim SQLite hydration page cache immediately after the initial 200-row snapshot
-            // is published so the UI worker does not keep duplicate DB pages resident alongside
-            // the thin daemon.
-            let _ = engine.shrink_memory();
-            platform.system.trim_allocator_caches();
-        }
 
         let gate = CaptureGate::from_config(&config);
         let paused = Arc::new(AtomicBool::new(false));
@@ -368,7 +318,6 @@ impl AppRuntime {
                 config,
                 sync_os_autostart,
                 &engine,
-                ephemeral_ui_worker,
             );
 
         let ocr_bundle = build_ocr_and_watcher_bundle(&BootstrapOcrCtx {
@@ -384,8 +333,14 @@ impl AppRuntime {
         });
 
         let ocr_download_status = Arc::new(Mutex::new(OcrDownloadStatus::Idle));
-        let initial_update_status =
-            load_initial_update_status(ephemeral_ui_worker, &paths, &shared_config);
+        // A `--check-update-once` run may have recorded a release; surface it until checked again.
+        let cfg_now = shared_config.load();
+        let initial_update_status = load_fresh_pending_update(
+            &paths.data_dir,
+            env!("CARGO_PKG_VERSION"),
+            cfg_now.local.ignored_update_version.as_deref(),
+        )
+        .map_or(UpdateState::Idle, UpdateState::Available);
         let update_status = Arc::new(Mutex::new(initial_update_status));
         let sync_in_flight_depth = Arc::new(AtomicUsize::new(0));
         let last_webdav_sync_status = Arc::new(Mutex::new(cbx_sync::load_webdav_sync_status(
@@ -411,17 +366,16 @@ impl AppRuntime {
             start_background_workers,
         });
 
-        let host: Arc<dyn HostClient> = build_runtime_host(BootstrapHostCtx {
-            worker_ipc,
-            platform: &platform,
-            engine: &engine,
-            paste_executor: &ocr_bundle.paste_executor,
-            confidential_scrubber: &confidential_scrubber,
-            maintenance_worker: &maintenance_worker,
-            pending_toast: &ocr_bundle.pending_toast,
-            ui_tx: &ui_tx,
-            ui_wakeup: &ui_wakeup,
-        });
+        let dispatch = ClipboardDispatch {
+            platform: Arc::clone(&platform),
+            engine: engine.clone(),
+            paste_executor: ocr_bundle.paste_executor.clone(),
+            confidential_scrubber: confidential_scrubber.clone(),
+            maintenance_worker: maintenance_worker.clone(),
+            pending_toast: Arc::clone(&ocr_bundle.pending_toast),
+            ui_tx: ui_tx.clone(),
+            ui_wakeup: Arc::clone(&ui_wakeup),
+        };
 
         let runtime_paths = RuntimePaths::from_app_paths(&paths);
         let runtime = Rc::new(Self {
@@ -467,9 +421,7 @@ impl AppRuntime {
                 pending_auto_paste: Mutex::new(None),
             },
             paste_queue: ocr_bundle.paste_queue,
-            host,
-            worker_ready_sent: AtomicBool::new(false),
-            hot_index_expanded: AtomicBool::new(!ephemeral_ui_worker),
+            dispatch,
             last_hotkey_issue,
         });
         services::install_window_selection_copy_handler(&runtime);
@@ -492,7 +444,7 @@ impl AppRuntime {
         if let Err(err) = self.config_persister.flush_now() {
             tracing::warn!(error = %err, "shutdown_gracefully config flush failed");
         }
-        self.host.flush_before_shutdown(&self.engine);
+        self.engine.checkpoint_wal_truncate();
         if let Ok(mut guard) = self.hotkey_sub.lock() {
             *guard = None;
         }
@@ -551,13 +503,7 @@ impl AppRuntime {
     }
 
     /// Arms a one-shot privacy bypass that skips the next external clipboard copy.
-    /// In dual-process mode, updates local state only after the resident daemon acknowledges it.
     pub fn ignore_next_copy(&self) {
-        if let Err(err) = self.host.arm_ignore_next_copy() {
-            tracing::warn!(error = %err, "failed to arm ignore-next-copy on daemon");
-            self.push_toast(err.to_string());
-            return;
-        }
         self.capture_gate.ignore_next_once();
         self.sync_tray_labels();
     }
@@ -569,12 +515,13 @@ impl AppRuntime {
     pub fn toggle_pause(&self) -> bool {
         let prev = self.paused.load(Ordering::Acquire);
         let next = !prev;
-        if let Err(err) = self.host.set_paused(next) {
-            tracing::warn!(error = %err, "failed to synchronize capture pause state with daemon");
-            self.push_toast(err.to_string());
-            return prev;
+        if next {
+            self.capture_gate.pause_indefinitely();
+        } else {
+            self.platform.resume_capture(&self.capture_gate);
         }
-        self.sync_remote_paused_state(next);
+        self.paused.store(next, Ordering::Release);
+        self.sync_tray_labels();
         next
     }
 
@@ -711,60 +658,33 @@ impl AppRuntime {
         let next_slots = GlobalHotkeySlots::from_config(&next_cfg);
         let prev_slots = GlobalHotkeySlots::from_config(&prev);
 
-        let slot_token = match slot {
-            HotkeySlot::Toggle => "toggle",
-            HotkeySlot::Compact => "compact",
-            HotkeySlot::Pause => "pause",
-            HotkeySlot::QueueAdvance => "queue_advance",
+        let mut guard = self
+            .hotkey_sub
+            .lock()
+            .map_err(|_| "hotkey mutex poisoned".to_owned())?;
+        let required_event = match slot {
+            HotkeySlot::Toggle => HotkeyEventKind::TogglePanelPressed,
+            HotkeySlot::Compact => HotkeyEventKind::ToggleCompactPressed,
+            HotkeySlot::Pause => HotkeyEventKind::TogglePausePressed,
+            HotkeySlot::QueueAdvance => HotkeyEventKind::AdvancePasteQueuePressed,
         };
-        if !self.host.is_remote_daemon() {
-            let mut guard = self
-                .hotkey_sub
-                .lock()
-                .map_err(|_| "hotkey mutex poisoned".to_owned())?;
-            let required_event = match slot {
-                HotkeySlot::Toggle => HotkeyEventKind::TogglePanelPressed,
-                HotkeySlot::Compact => HotkeyEventKind::ToggleCompactPressed,
-                HotkeySlot::Pause => HotkeyEventKind::TogglePausePressed,
-                HotkeySlot::QueueAdvance => HotkeyEventKind::AdvancePasteQueuePressed,
-            };
-            *guard = None;
-            match self.register_hotkeys_with_slot(&next_slots, Some(required_event)) {
-                Ok(sub) => {
-                    *guard = Some(sub);
-                }
-                Err(err) => {
-                    *guard = self.register_hotkeys_with_slot(&prev_slots, None).ok();
-                    return Err(err.to_string());
-                }
+        *guard = None;
+        match self.register_hotkeys_with_slot(&next_slots, Some(required_event)) {
+            Ok(sub) => {
+                *guard = Some(sub);
             }
-            self.update_config(|c| {
-                c.portable.toggle_hotkey = next_cfg.portable.toggle_hotkey;
-                c.portable.compact_hotkey = next_cfg.portable.compact_hotkey;
-                c.portable.pause_hotkey = next_cfg.portable.pause_hotkey;
-                c.portable.queue_paste_hotkey = next_cfg.portable.queue_paste_hotkey;
-            });
-            return Ok(());
+            Err(err) => {
+                *guard = self.register_hotkeys_with_slot(&prev_slots, None).ok();
+                return Err(err.to_string());
+            }
         }
-
-        let _ = self.mutate_config_locked(|c| {
-            c.portable.toggle_hotkey = next_cfg.portable.toggle_hotkey.clone();
-            c.portable.compact_hotkey = next_cfg.portable.compact_hotkey.clone();
-            c.portable.pause_hotkey = next_cfg.portable.pause_hotkey.clone();
-            c.portable.queue_paste_hotkey = next_cfg.portable.queue_paste_hotkey.clone();
+        drop(guard);
+        self.update_config(|c| {
+            c.portable.toggle_hotkey = next_cfg.portable.toggle_hotkey;
+            c.portable.compact_hotkey = next_cfg.portable.compact_hotkey;
+            c.portable.pause_hotkey = next_cfg.portable.pause_hotkey;
+            c.portable.queue_paste_hotkey = next_cfg.portable.queue_paste_hotkey;
         });
-        if let Err(err) = self.save_config_and_sync_daemon_checked(None, Some(slot_token)) {
-            let _ = self.mutate_config_locked(|c| {
-                c.portable.toggle_hotkey = prev.portable.toggle_hotkey.clone();
-                c.portable.compact_hotkey = prev.portable.compact_hotkey.clone();
-                c.portable.pause_hotkey = prev.portable.pause_hotkey.clone();
-                c.portable.queue_paste_hotkey = prev.portable.queue_paste_hotkey.clone();
-            });
-            self.notify_ui(UiEvent::ConfigUpdated);
-            return Err(err.to_string());
-        }
-        let _ = self.engine.update_config((*self.snapshot_config()).clone());
-        self.notify_ui(UiEvent::ConfigUpdated);
         Ok(())
     }
 
@@ -783,25 +703,34 @@ impl AppRuntime {
         let next_slots = GlobalHotkeySlots::from_config(&next_cfg);
         let prev_slots = GlobalHotkeySlots::from_config(&prev);
 
-        if !self.host.is_remote_daemon() {
-            let mut guard = self
-                .hotkey_sub
-                .lock()
-                .map_err(|_| "hotkey mutex poisoned".to_owned())?;
-            *guard = None;
-            match self.register_hotkeys_with_slot(&next_slots, None) {
-                Ok(sub) => *guard = Some(sub),
-                Err(err) => {
-                    *guard = self.register_hotkeys_with_slot(&prev_slots, None).ok();
-                    return Err(err.to_string());
-                }
-            }
-        }
-
+        self.reregister_hotkeys(&next_slots, &prev_slots)?;
         self.update_config(|c| {
             c.portable.quick_paste_hotkey_prefix = next_prefix;
         });
         Ok(())
+    }
+
+    /// Replaces the OS hotkey registration with `next`, restoring `prev` if registration fails.
+    fn reregister_hotkeys(
+        &self,
+        next: &GlobalHotkeySlots,
+        prev: &GlobalHotkeySlots,
+    ) -> Result<(), String> {
+        let mut guard = self
+            .hotkey_sub
+            .lock()
+            .map_err(|_| "hotkey mutex poisoned".to_owned())?;
+        *guard = None;
+        match self.register_hotkeys_with_slot(next, None) {
+            Ok(sub) => {
+                *guard = Some(sub);
+                Ok(())
+            }
+            Err(err) => {
+                *guard = self.register_hotkeys_with_slot(prev, None).ok();
+                Err(err.to_string())
+            }
+        }
     }
 
     /// Resets all global hotkeys back to platform defaults and re-registers them.
@@ -810,20 +739,7 @@ impl AppRuntime {
         let prev = self.snapshot_config();
         let default_slots = GlobalHotkeySlots::from_config(&defaults);
         let prev_slots = GlobalHotkeySlots::from_config(&prev);
-        if !self.host.is_remote_daemon() {
-            let mut guard = self
-                .hotkey_sub
-                .lock()
-                .map_err(|_| "hotkey mutex poisoned".to_owned())?;
-            *guard = None;
-            match self.register_hotkeys_with_slot(&default_slots, None) {
-                Ok(sub) => *guard = Some(sub),
-                Err(err) => {
-                    *guard = self.register_hotkeys_with_slot(&prev_slots, None).ok();
-                    return Err(err.to_string());
-                }
-            }
-        }
+        self.reregister_hotkeys(&default_slots, &prev_slots)?;
         self.update_config(|c| {
             c.portable.toggle_hotkey = defaults.portable.toggle_hotkey;
             c.portable.compact_hotkey = defaults.portable.compact_hotkey;
@@ -891,66 +807,6 @@ fn build_engine_wakeup(
     })
 }
 
-/// Connects to the daemon IPC pipe and installs vault hooks when running as an ephemeral UI worker.
-fn attach_worker_ipc_if_ephemeral(
-    ephemeral_ui_worker: bool,
-    engine: &CoreEngineActor,
-    ui_tx: &mpsc::Sender<UiEvent>,
-    ui_wakeup: &UiWakeupSlot,
-    last_hotkey_issue: &Arc<Mutex<Option<String>>>,
-) -> Option<Arc<WorkerIpcClient>> {
-    if !ephemeral_ui_worker {
-        return None;
-    }
-    let ipc_tx = ui_tx.clone();
-    let ipc_wakeup = Arc::clone(ui_wakeup);
-    let ipc_hotkey_issue = Arc::clone(last_hotkey_issue);
-    let client = WorkerIpcClient::connect(Arc::new(move |ev| {
-        let mapped = match ev {
-            WorkerPushEvent::ShowPanel => UiEvent::WorkerShowPanel,
-            WorkerPushEvent::TogglePanel => UiEvent::WorkerTogglePanel,
-            WorkerPushEvent::TogglePanelReleased => UiEvent::WorkerTogglePanelReleased,
-            WorkerPushEvent::ToggleCompact => UiEvent::WorkerToggleCompact,
-            WorkerPushEvent::AdvancePasteQueue => UiEvent::WorkerAdvancePasteQueue,
-            WorkerPushEvent::QueueClipCaptured(id) => {
-                UiEvent::WorkerQueueClipCaptured(ClipItemId(id))
-            }
-            WorkerPushEvent::HotkeyIssue(message) => {
-                if let Ok(mut slot) = ipc_hotkey_issue.lock() {
-                    *slot = message;
-                }
-                UiEvent::WorkerHotkeyIssueUpdated
-            }
-            WorkerPushEvent::OpenSettings(tab) => UiEvent::WorkerOpenSettings(tab),
-            WorkerPushEvent::HistoryUpdated => UiEvent::WorkerHistoryReload,
-            WorkerPushEvent::PausedChanged(p) => UiEvent::WorkerPausedChanged(p),
-            WorkerPushEvent::IgnoreNextCopyChanged(a) => UiEvent::WorkerIgnoreNextCopyChanged(a),
-            WorkerPushEvent::VaultLocked => UiEvent::WorkerVaultLocked,
-            WorkerPushEvent::Shutdown | WorkerPushEvent::ParentDisconnected => {
-                UiEvent::WorkerShutdown
-            }
-        };
-        let _ = ipc_tx.send(mapped);
-        trigger_ui_wakeup(&ipc_wakeup);
-    }));
-    let active_client = Arc::clone(&client);
-    let expired_client = Arc::clone(&client);
-    let _ = engine.set_vault_session_hooks(
-        Arc::new(move || active_client.touch_vault_activity()),
-        Arc::new(move || expired_client.lock_vault_session()),
-    );
-    let unlock_client = Arc::clone(&client);
-    let lock_client = Arc::clone(&client);
-    let _ = engine.set_vault_sync_hooks(Some(cbx_engine::VaultSyncHooks {
-        on_unlocked: Arc::new(move |dek| unlock_client.cache_vault_dek(dek)),
-        on_locked: Arc::new(move || lock_client.lock_vault_session()),
-    }));
-    if let Some((dek, remaining_ttl_ms)) = client.query_vault_dek() {
-        let _ = engine.restore_vault_dek(dek, remaining_ttl_ms);
-    }
-    Some(client)
-}
-
 /// Spawns the config persister, wraps config in an `ArcSwap`, and registers the shutdown flush hook.
 fn spawn_config_persister_with_shutdown(
     platform: &Arc<PlatformBundle>,
@@ -958,7 +814,6 @@ fn spawn_config_persister_with_shutdown(
     config: AppConfig,
     sync_os_autostart: bool,
     engine: &CoreEngineActor,
-    ephemeral_ui_worker: bool,
 ) -> (Arc<ArcSwap<AppConfig>>, ConfigPersister, ShutdownHookGuard) {
     let shared_config = Arc::new(ArcSwap::from_pointee(config));
     let desktop_for_autostart = Arc::clone(&platform.desktop);
@@ -981,9 +836,7 @@ fn spawn_config_persister_with_shutdown(
         if let Err(err) = shutdown_persister.flush_now() {
             tracing::warn!(error = %err, "shutdown config flush failed");
         }
-        if !ephemeral_ui_worker {
-            shutdown_engine.checkpoint_wal_truncate();
-        }
+        shutdown_engine.checkpoint_wal_truncate();
     });
     let shutdown_hook_guard = platform
         .desktop
@@ -1085,25 +938,6 @@ fn build_ocr_and_watcher_bundle(ctx: &BootstrapOcrCtx<'_>) -> BootstrapOcrBundle
     }
 }
 
-/// Loads any fresh staged-update info for ephemeral UI workers, otherwise reports idle status.
-fn load_initial_update_status(
-    ephemeral_ui_worker: bool,
-    paths: &AppPaths,
-    shared_config: &Arc<ArcSwap<AppConfig>>,
-) -> UpdateState {
-    if ephemeral_ui_worker {
-        let cfg_now = shared_config.load();
-        load_fresh_pending_update(
-            &paths.data_dir,
-            env!("CARGO_PKG_VERSION"),
-            cfg_now.local.ignored_update_version.as_deref(),
-        )
-        .map_or(UpdateState::Idle, UpdateState::Available)
-    } else {
-        UpdateState::Idle
-    }
-}
-
 struct BootstrapWorkersCtx<'a> {
     platform: &'a Arc<PlatformBundle>,
     paths: &'a AppPaths,
@@ -1173,41 +1007,4 @@ fn start_bootstrap_workers(ctx: BootstrapWorkersCtx<'_>) -> Option<Box<dyn Send>
         });
     }
     guard
-}
-
-struct BootstrapHostCtx<'a> {
-    worker_ipc: Option<Arc<WorkerIpcClient>>,
-    platform: &'a Arc<PlatformBundle>,
-    engine: &'a CoreEngineActor,
-    paste_executor: &'a PasteExecutor,
-    confidential_scrubber: &'a ConfidentialClipboardScrubber,
-    maintenance_worker: &'a Option<MaintenanceWorkerHandle>,
-    pending_toast: &'a PendingToastSlot,
-    ui_tx: &'a mpsc::Sender<UiEvent>,
-    ui_wakeup: &'a UiWakeupSlot,
-}
-
-/// Selects the IPC-pipe host client for ephemeral UI workers or the direct in-process host client.
-fn build_runtime_host(ctx: BootstrapHostCtx<'_>) -> Arc<dyn HostClient> {
-    match ctx.worker_ipc {
-        Some(ipc) => Arc::new(PipeRpcHostClient {
-            ipc,
-            platform: Arc::clone(ctx.platform),
-            engine: ctx.engine.clone(),
-            paste_executor: ctx.paste_executor.clone(),
-            pending_toast: Arc::clone(ctx.pending_toast),
-            ui_tx: ctx.ui_tx.clone(),
-            ui_wakeup: Arc::clone(ctx.ui_wakeup),
-        }),
-        None => Arc::new(DirectHostClient {
-            platform: Arc::clone(ctx.platform),
-            engine: ctx.engine.clone(),
-            paste_executor: ctx.paste_executor.clone(),
-            confidential_scrubber: ctx.confidential_scrubber.clone(),
-            maintenance_worker: ctx.maintenance_worker.clone(),
-            pending_toast: Arc::clone(ctx.pending_toast),
-            ui_tx: ctx.ui_tx.clone(),
-            ui_wakeup: Arc::clone(ctx.ui_wakeup),
-        }),
-    }
 }

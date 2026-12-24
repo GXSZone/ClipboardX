@@ -16,7 +16,7 @@ use cbx_domain::{
 use cbx_engine::{CoreEngineActor, ImagePasteStaging};
 use cbx_platform::PlatformBundle;
 
-use crate::daemon::paste_worker::PasteExecutor;
+use crate::host::paste_worker::PasteExecutor;
 
 /// Outcome of a zero-GUI out-of-panel quick-paste slot invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,12 +286,11 @@ mod tests {
         let dir = test_temp_dir("order_vault");
         let paths = cbx_config::AppPaths::from_root(dir.clone());
         let cfg = AppConfig::default();
-        let (engine, _creds) = crate::host::storage_worker::spawn_isolated_engine_actor_with_cap(
+        let (engine, _creds) = crate::host::storage_worker::spawn_engine_actor(
             &paths,
             cfg,
             &PlatformCapabilities::windows_desktop(),
             true,
-            None,
             None,
             || Ok(()),
         )?;

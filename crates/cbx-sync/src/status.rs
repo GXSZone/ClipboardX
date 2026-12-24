@@ -2,7 +2,7 @@
 //!
 //! Stores only sanitized summary counters, timestamps, trigger source, and truncated error
 //! reasons inside `<data_dir>/webdav_sync_status.json` (never credentials, URLs with secrets,
-//! or clipboard content) so both single-process and dual-process (daemon + UI worker) modes
+//! or clipboard content) so both the app and `--sync-webdav-once` runs
 //! can surface accurate background sync health in Settings.
 
 use cbx_domain::{SyncRunReport, WebDavSyncStatusRecord, WebDavSyncTrigger};

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds Linux ClipboardX binaries (`clipboardx` and `clipboardx-daemon`) inside
+# Builds the Linux ClipboardX binary (`clipboardx`) inside
 # the pinned Ubuntu 22.04 (GLIBC 2.35) Docker baseline image while reusing the
 # host Rust toolchain and Cargo cache at matching absolute paths.
 
@@ -28,10 +28,10 @@ if [[ "$MODE" == "ci" ]]; then
   # Isolate containerized CI artifacts from host-built `target/ci` so no C
   # static libraries compiled against a newer host glibc can leak into links.
   TARGET_DIR_HOST="${CBX_CONTAINER_TARGET_DIR:-$REPO_ROOT/target/linux-compat}"
-  BUILD_CMDS='cargo build -p cbx-app --bin clipboardx --profile ci && cargo build -p cbx-app --bin clipboardx-daemon --no-default-features --profile ci'
+  BUILD_CMDS='cargo build -p cbx-app --bin clipboardx --profile ci'
 else
   TARGET_DIR_HOST="${CBX_CONTAINER_TARGET_DIR:-$REPO_ROOT/target}"
-  BUILD_CMDS='cargo build --release -p cbx-app --bin clipboardx && cargo build --release -p cbx-app --bin clipboardx-daemon --no-default-features'
+  BUILD_CMDS='cargo build --release -p cbx-app --bin clipboardx'
 fi
 
 mkdir -p "$TARGET_DIR_HOST"

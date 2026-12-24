@@ -1,13 +1,9 @@
 //! Configuration mutation and window-geometry persistence methods of [`AppRuntime`].
-//!
-//! Moved verbatim from `runtime/mod.rs` to keep the composition root focused on bootstrap and
-//! lifecycle orchestration; behavior is unchanged.
 
 use std::sync::Arc;
 
 use cbx_domain::AppConfig;
 
-use super::host_client::ConfigSyncError;
 use super::{AppRuntime, UiEvent};
 
 impl AppRuntime {
@@ -35,9 +31,8 @@ impl AppRuntime {
         (next_arc, outcome)
     }
 
-    /// Mutates persistent settings atomically, persists `config.toml`, and syncs the daemon.
+    /// Mutates persistent settings atomically and schedules a `config.toml` write.
     pub fn update_config(&self, mutator: impl FnOnce(&mut AppConfig)) -> AppConfig {
-        let previous_snapshot = self.snapshot_config();
         let (snapshot_arc, (prev_locale, prev_startup, prev_ocr_plugin)) = self
             .mutate_config_locked(|cfg| {
                 let prev = (
@@ -67,39 +62,19 @@ impl AppRuntime {
 
         let sync_startup = (snapshot.local.launch_at_startup != prev_startup)
             .then_some(snapshot.local.launch_at_startup);
-        match self.save_config_and_sync_daemon_checked(sync_startup, None) {
-            Ok(()) => snapshot,
-            Err(ConfigSyncError::PersistFailed(err)) => {
-                // Nothing reached disk or daemon; reverting memory is exact.
-                tracing::warn!(error = %err, "failed to persist configuration update");
-                self.push_toast(err);
-                self.rollback_config_update(&previous_snapshot, &snapshot);
-                (*previous_snapshot).clone()
-            }
-            Err(ConfigSyncError::AckUncertain(err)) => {
-                // Disk/daemon may already reflect the change; keep memory aligned with disk.
-                tracing::warn!(error = %err, "config persisted but daemon reload ACK uncertain");
-                self.push_toast(err);
-                snapshot
-            }
-        }
+        self.save_config(sync_startup);
+        snapshot
     }
 
-    pub(super) fn save_config_and_sync_daemon_checked(
-        &self,
-        sync_startup: Option<bool>,
-        required_hotkey_slot: Option<&str>,
-    ) -> Result<(), ConfigSyncError> {
+    /// Schedules a `config.toml` write and tells the maintenance worker the config changed.
+    pub(super) fn save_config(&self, sync_startup: Option<bool>) {
         self.config_persister.schedule_save(sync_startup);
-        self.host
-            .sync_config_reloaded(&self.config_persister, required_hotkey_slot)
+        self.dispatch.notify_config_changed();
     }
 
-    pub(super) fn save_window_state_and_sync_daemon(&self) {
+    pub(super) fn save_window_state(&self) {
         self.config_persister.schedule_window_state_save();
-        if let Err(err) = self.host.sync_config_reloaded(&self.config_persister, None) {
-            tracing::warn!(error = %err, "failed to persist or synchronize window state update");
-        }
+        self.dispatch.notify_config_changed();
     }
 
     /// Updates user-defined per-application paste rules and refreshes the quirk engine.
@@ -117,7 +92,7 @@ impl AppRuntime {
         });
         let _ = self.engine.update_config((*next_arc).clone());
         if should_save {
-            self.save_window_state_and_sync_daemon();
+            self.save_window_state();
         }
     }
 
@@ -127,7 +102,7 @@ impl AppRuntime {
             return;
         }
         let _ = self.mutate_config_locked(|cfg| cfg.window.remembered_window_origin = Some(origin));
-        self.save_window_state_and_sync_daemon();
+        self.save_window_state();
     }
 
     /// Silently persists the user's custom logical panel height into `window-state.toml`.
@@ -147,7 +122,7 @@ impl AppRuntime {
             return;
         }
         let _ = self.mutate_config_locked(|cfg| cfg.window.remembered_window_height = normalized);
-        self.save_window_state_and_sync_daemon();
+        self.save_window_state();
     }
 
     /// Silently persists the user's custom logical panel width for slim or dual mode independently.
@@ -180,6 +155,6 @@ impl AppRuntime {
                 cfg.window.remembered_dual_width = normalized;
             }
         });
-        self.save_window_state_and_sync_daemon();
+        self.save_window_state();
     }
 }

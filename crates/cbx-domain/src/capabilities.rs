@@ -429,10 +429,6 @@ pub struct PlatformCapabilities {
     pub remember_window_on_launch: bool,
     pub primary_modifier_is_command: bool,
     pub uses_native_tray_menu: bool,
-    pub prefer_ephemeral_ui_worker: bool,
-    pub daemon_requires_main_thread_event_pump: bool,
-    pub native_standby_capsule: bool,
-    pub ephemeral_ui_worker_warm_standby_secs: u64,
     pub deep_idle_hidden_window_teardown: bool,
     pub secret_store_policy: SecretStorePolicy,
 }
@@ -470,10 +466,6 @@ impl PlatformCapabilities {
             remember_window_on_launch: false,
             primary_modifier_is_command: false,
             uses_native_tray_menu: false,
-            prefer_ephemeral_ui_worker: false,
-            daemon_requires_main_thread_event_pump: false,
-            native_standby_capsule: false,
-            ephemeral_ui_worker_warm_standby_secs: 0,
             deep_idle_hidden_window_teardown: false,
             secret_store_policy: SecretStorePolicy::OsKeyring,
         }
@@ -511,10 +503,6 @@ impl PlatformCapabilities {
             remember_window_on_launch: true,
             primary_modifier_is_command: true,
             uses_native_tray_menu: true,
-            prefer_ephemeral_ui_worker: true,
-            daemon_requires_main_thread_event_pump: true,
-            native_standby_capsule: true,
-            ephemeral_ui_worker_warm_standby_secs: 20,
             deep_idle_hidden_window_teardown: true,
             secret_store_policy: SecretStorePolicy::LocalProtectedFileWithKeyringMigration,
         }
@@ -552,10 +540,6 @@ impl PlatformCapabilities {
             remember_window_on_launch: false,
             primary_modifier_is_command: false,
             uses_native_tray_menu: true,
-            prefer_ephemeral_ui_worker: true,
-            daemon_requires_main_thread_event_pump: false,
-            native_standby_capsule: false,
-            ephemeral_ui_worker_warm_standby_secs: 0,
             deep_idle_hidden_window_teardown: true,
             secret_store_policy: SecretStorePolicy::OsKeyring,
         }
@@ -607,10 +591,6 @@ impl PlatformCapabilities {
             remember_window_on_launch: false,
             primary_modifier_is_command: false,
             uses_native_tray_menu: true,
-            prefer_ephemeral_ui_worker: true,
-            daemon_requires_main_thread_event_pump: false,
-            native_standby_capsule: false,
-            ephemeral_ui_worker_warm_standby_secs: 0,
             deep_idle_hidden_window_teardown: true,
             secret_store_policy: SecretStorePolicy::OsKeyring,
         }
@@ -718,30 +698,6 @@ impl PlatformCapabilities {
 
     pub const fn supports_passive_overlay_key_hook(&self) -> bool {
         self.passive_overlay_key_hook
-    }
-
-    /// Returns whether this platform should run a thin background daemon with zero GPU/UI
-    /// dependencies and spawn an ephemeral GPUI UI worker process on demand.
-    pub const fn prefers_ephemeral_ui_worker(&self) -> bool {
-        self.prefer_ephemeral_ui_worker
-    }
-
-    /// Returns whether the resident thin daemon must pump a lightweight main-thread OS event loop
-    /// to service status-bar menus, global hotkeys, and native standby capsule interactions.
-    pub const fn daemon_requires_main_thread_event_pump(&self) -> bool {
-        self.daemon_requires_main_thread_event_pump
-    }
-
-    /// Returns whether the resident thin daemon renders a native zero-GPU edge capsule while the
-    /// ephemeral GPUI UI worker is exited during deep standby.
-    pub const fn supports_native_standby_capsule(&self) -> bool {
-        self.native_standby_capsule
-    }
-
-    /// Seconds the ephemeral UI worker stays warm in standby after dismissal before handing off
-    /// to the resident zero-GPU daemon and exiting (`0` exits immediately on dismissal).
-    pub const fn ephemeral_ui_worker_warm_standby_secs(&self) -> u64 {
-        self.ephemeral_ui_worker_warm_standby_secs
     }
 
     /// Returns whether 60s deep standby should tear down an already-hidden resident main window

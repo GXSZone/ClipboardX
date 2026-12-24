@@ -1,180 +1,19 @@
-//! Shared process startup and relaunch paths for the desktop binary and the thin daemon.
+//! Process startup and relaunch paths for the desktop binary.
 
-use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cbx_config::{AppPaths, paths::cli_options};
-use cbx_domain::{ClipboardXError, SingleInstanceWakeup};
+use cbx_domain::SingleInstanceWakeup;
 use cbx_platform::{PlatformBundle, SystemBackend, send_single_instance_wakeup};
-use cbx_updater::{
-    UpdateRecoveryNotice, UpdateStartupGuard, begin_startup_session, handle_updater_cli_args,
-};
+use cbx_updater::{UpdateRecoveryNotice, UpdateStartupGuard};
 
 use crate::daemon;
-use cbx_runtime::{diagnose, logging};
-
-/// Fallback executable display name used when the daemon binary is launched with a bare argv[0].
-const DAEMON_BIN_NAME: &str = "clipboardx-daemon";
-
-fn delegate_to_ui_binary(cli_args: &[String]) -> ExitCode {
-    let Ok(exe) = std::env::current_exe() else {
-        return ExitCode::FAILURE;
-    };
-    let ui_bin = cbx_runtime::daemon::shared::resolve_sibling_ui_binary(&exe);
-    if ui_bin == exe {
-        let _ = writeln!(
-            std::io::stderr(),
-            "clipboardx-daemon: sibling `clipboardx` GUI binary not found"
-        );
-        return ExitCode::FAILURE;
-    }
-    match Command::new(ui_bin).args(&cli_args[1..]).status() {
-        Ok(status) => status
-            .code()
-            .and_then(|c| u8::try_from(c).ok())
-            .map(ExitCode::from)
-            .unwrap_or(ExitCode::FAILURE),
-        Err(err) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "clipboardx-daemon failed to launch GUI binary: {err}"
-            );
-            ExitCode::FAILURE
-        }
-    }
-}
-
-/// Runs the zero-GPU `clipboardx-daemon` binary entry point.
-pub fn run_daemon_binary() -> ExitCode {
-    let Some(cli_args) = startup_args(DAEMON_BIN_NAME) else {
-        return ExitCode::SUCCESS;
-    };
-
-    if daemon::has_flag(&cli_args, daemon::INSTALL_GNOME_EXTENSION_CLI_FLAG) {
-        return run_install_companion_bridge_cli();
-    }
-    if daemon::has_flag(&cli_args, "--smoke-test")
-        || daemon::has_flag(&cli_args, daemon::UI_WORKER_CLI_FLAG)
-        || daemon::has_flag(&cli_args, daemon::CHECK_UPDATE_ONCE_CLI_FLAG)
-        || daemon::has_flag(&cli_args, daemon::SYNC_WEBDAV_ONCE_CLI_FLAG)
-    {
-        return delegate_to_ui_binary(&cli_args);
-    }
-
-    let cli_data_dir = cbx_config::extract_cli_data_dir_arg(&cli_args).or_else(|| {
-        std::env::var("CLIPBOARDX_DATA_DIR")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(PathBuf::from)
-    });
-
-    if daemon::is_daemon_smoke_requested(&cli_args) {
-        return run_daemon_smoke_test(cli_data_dir);
-    }
-
-    let platform = PlatformBundle::detect();
-    if !daemon::should_use_ephemeral_ui_worker(
-        &platform.capabilities(),
-        std::env::var(daemon::SINGLE_PROCESS_ENV_VAR)
-            .ok()
-            .as_deref(),
-    ) {
-        return delegate_to_ui_binary(&cli_args);
-    }
-
-    if let Some(exit_code) = handle_updater_cli_args(&cli_args, platform.system.as_ref()) {
-        return exit_code;
-    }
-
-    let paste_slot = match parse_cli_paste_slot_or_report(&cli_args) {
-        Ok(slot) => slot,
-        Err(code) => return code,
-    };
-    let toggle_requested = daemon::has_flag(&cli_args, "--toggle");
-    let start_minimized = daemon::is_start_minimized_requested(&cli_args, toggle_requested);
-
-    let instance_guard = match acquire_or_wake(&platform, toggle_requested, paste_slot) {
-        SingleInstanceAttempt::Acquired(guard) => guard,
-        SingleInstanceAttempt::SignaledExisting => return ExitCode::SUCCESS,
-        SingleInstanceAttempt::LockFailed => return ExitCode::FAILURE,
-        SingleInstanceAttempt::SignalFailed(err) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "ClipboardX failed to deliver command to running instance: {err}"
-            );
-            return ExitCode::FAILURE;
-        }
-    };
-    if paste_slot.is_some() {
-        let _ = writeln!(
-            std::io::stderr(),
-            "ClipboardX is not running; start it first (e.g. `clipboardx --minimized`) before using --paste-slot"
-        );
-        return ExitCode::FAILURE;
-    }
-
-    let paths = match AppPaths::reconcile_startup_migration_and_resolve() {
-        Ok((paths, _notice)) => paths,
-        Err(err) => {
-            let err_text = err.to_string();
-            let _ = writeln!(
-                std::io::stderr(),
-                "ClipboardX daemon failed to resolve data directory: {err_text}"
-            );
-            if !is_update_handoff_launch(&cli_args)
-                && let Ok(fallback) =
-                    AppPaths::resolve_for_os(platform.capabilities().os_kind(), |k| {
-                        std::env::var_os(k)
-                    })
-            {
-                present_bootstrap_failure_dialog(platform.system.as_ref(), &fallback, &err_text);
-            }
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let log_guard =
-        logging::init_logging_at_with_role(&paths.logs_dir, logging::LogProcessRole::Daemon);
-    let mut startup_guard = begin_startup_session(&paths.data_dir);
-    if startup_guard.should_abort_startup() {
-        tracing::error!("invalid ClipboardX update startup request");
-        return ExitCode::FAILURE;
-    }
-
-    let exit_code = match run_daemon(
-        paths.clone(),
-        cli_data_dir.as_deref(),
-        start_minimized,
-        &mut startup_guard,
-        &platform.system,
-    ) {
-        Ok(code) => code,
-        Err(err) => {
-            let err_text = err.to_string();
-            tracing::error!(error = %err, "ClipboardX zero-GPU thin daemon failed");
-            let _ = writeln!(std::io::stderr(), "ClipboardX failed to initialize: {err}");
-            if !is_update_handoff_launch(&cli_args) {
-                present_bootstrap_failure_dialog(platform.system.as_ref(), &paths, &err_text);
-            }
-            ExitCode::FAILURE
-        }
-    };
-
-    drop(startup_guard);
-    drop(log_guard);
-    drop(instance_guard);
-    if let Err(err) = relaunch_if_requested(&cli_args, platform.system.as_ref()) {
-        let _ = writeln!(std::io::stderr(), "ClipboardX relaunch failed: {err}");
-        return ExitCode::FAILURE;
-    }
-
-    exit_code
-}
+use cbx_runtime::diagnose;
 
 pub fn detect_saved_locale(config_path: &Path) -> &'static str {
     let Ok(raw) = std::fs::read_to_string(config_path) else {
@@ -254,7 +93,7 @@ pub fn is_update_handoff_launch(args: &[String]) -> bool {
 
 /// Handle immediate requests without acquiring the single-instance lock or initializing a GUI.
 pub fn startup_args(default_bin_name: &str) -> Option<Vec<String>> {
-    cbx_runtime::daemon::shared::record_initial_launch_executable();
+    cbx_runtime::host::shared::record_initial_launch_executable();
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--native-ocr-worker")) {
         run_native_ocr_worker_and_exit();
     }
@@ -404,33 +243,6 @@ fn present_update_recovery_notice(notice: &UpdateRecoveryNotice, system: &dyn Sy
     }
 }
 
-pub fn run_daemon(
-    paths: AppPaths,
-    cli_data_dir: Option<&Path>,
-    start_minimized: bool,
-    startup_guard: &mut UpdateStartupGuard,
-    system: &Arc<dyn SystemBackend>,
-) -> Result<ExitCode, ClipboardXError> {
-    let recovery_notice = startup_guard.take_recovery_notice();
-    let defer_until_worker_handshake = startup_guard.has_pending_backup_cleanup();
-    let guard = RefCell::new(startup_guard);
-    daemon::host::run_thin_daemon(
-        paths,
-        cli_data_dir,
-        start_minimized,
-        false,
-        defer_until_worker_handshake,
-        || {
-            guard
-                .borrow_mut()
-                .mark_opening_data()
-                .map_err(ClipboardXError::from)
-        },
-        || confirm_startup(&mut guard.borrow_mut(), system, recovery_notice),
-    )
-    .inspect_err(|err| guard.borrow_mut().mark_startup_failed(&err.to_string()))
-}
-
 pub fn parse_cli_paste_slot_or_report(args: &[String]) -> Result<Option<u8>, ExitCode> {
     match daemon::parse_paste_slot_arg(args) {
         daemon::PasteSlotCliArg::NotProvided => Ok(None),
@@ -514,20 +326,20 @@ pub fn build_relaunch_args(args: &[String]) -> Vec<String> {
 
 fn resolve_relaunch_executable(explicit_target: Option<PathBuf>) -> Option<PathBuf> {
     if let Some(explicit) = explicit_target.filter(|p| !p.as_os_str().is_empty()) {
-        return Some(cbx_runtime::daemon::shared::strip_cbx_prev_backup_suffix(
+        return Some(cbx_runtime::host::shared::strip_cbx_prev_backup_suffix(
             explicit,
         ));
     }
     if let Some(appimage) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
         let candidate =
-            cbx_runtime::daemon::shared::strip_cbx_prev_backup_suffix(PathBuf::from(appimage));
+            cbx_runtime::host::shared::strip_cbx_prev_backup_suffix(PathBuf::from(appimage));
         if candidate.is_file() {
             return Some(candidate);
         }
     }
-    cbx_runtime::daemon::shared::initial_launch_executable()
+    cbx_runtime::host::shared::initial_launch_executable()
         .or_else(|| std::env::current_exe().ok())
-        .map(cbx_runtime::daemon::shared::strip_cbx_prev_backup_suffix)
+        .map(cbx_runtime::host::shared::strip_cbx_prev_backup_suffix)
 }
 
 /// Startup-session, rolling-log, and single-instance locks MUST be dropped before this call so the
@@ -539,7 +351,7 @@ pub fn relaunch_if_requested(
     cli_args: &[String],
     system: &dyn SystemBackend,
 ) -> Result<bool, String> {
-    let Some(explicit_target) = cbx_runtime::daemon::shared::take_relaunch_request_on_exit() else {
+    let Some(explicit_target) = cbx_runtime::host::shared::take_relaunch_request_on_exit() else {
         return Ok(false);
     };
     let Some(exe) = resolve_relaunch_executable(explicit_target) else {
@@ -596,31 +408,6 @@ pub fn smoke_watchdog(name: &str, seconds: u64, message: &'static str) -> Arc<At
     completed
 }
 
-pub fn run_daemon_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
-    let (data_dir, _cleanup_guard) = smoke_dir(data_dir_override, "clipboardx_daemon_smoke");
-    let completed = smoke_watchdog(
-        "clipboardx-daemon-smoke-watchdog",
-        30,
-        "CLIPBOARDX_DAEMON_SMOKE_TIMEOUT: thin daemon smoke test did not finish within 30s",
-    );
-    let paths = AppPaths::from_root(data_dir.clone());
-    let _log_guard =
-        logging::init_logging_at_with_role(&paths.logs_dir, logging::LogProcessRole::Daemon);
-    let outcome =
-        daemon::host::run_thin_daemon(paths, Some(&data_dir), true, true, false, || Ok(()), || {});
-    completed.store(true, Ordering::Release);
-    match outcome {
-        Ok(code) => {
-            let _ = writeln!(std::io::stdout(), "CLIPBOARDX_DAEMON_SMOKE_OK");
-            code
-        }
-        Err(err) => {
-            let _ = writeln!(std::io::stderr(), "CLIPBOARDX_DAEMON_SMOKE_ERR: {err}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
 #[cfg(test)]
 mod relaunch_tests {
     use std::path::PathBuf;
@@ -631,17 +418,17 @@ mod relaunch_tests {
 
     #[test]
     fn counterexample_relaunch_missing_executable_returns_error() {
-        let _guard = cbx_runtime::daemon::shared::relaunch_test_guard();
-        let _ = cbx_runtime::daemon::shared::take_relaunch_request_on_exit();
+        let _guard = cbx_runtime::host::shared::relaunch_test_guard();
+        let _ = cbx_runtime::host::shared::take_relaunch_request_on_exit();
         let missing =
             std::env::temp_dir().join(format!("cbx_missing_relaunch_bin_{}", std::process::id()));
         let _ = std::fs::remove_file(&missing);
-        cbx_runtime::daemon::shared::request_relaunch_on_exit(Some(missing));
+        cbx_runtime::host::shared::request_relaunch_on_exit(Some(missing));
         let platform = PlatformBundle::detect();
         let res = relaunch_if_requested(&["clipboardx".to_owned()], platform.system.as_ref());
         assert!(
             res.is_err(),
-            "relaunch must return Err so main/daemon_main exit non-zero when spawn fails"
+            "relaunch must return Err so main exits non-zero when spawn fails"
         );
 
         // Control: no relaunch requested returns Ok(false).

@@ -1,22 +1,13 @@
 #![forbid(unsafe_code)]
+//! Single-process host runtime: storage, capture, hotkeys, tray, paste, sync, OCR, updates, and
+//! the CLI one-shot operations.
 
-//! Non-UI runtime and host infrastructure extracted from `cbx-app`.
-//!
-//! Zero-GPU daemon-facing modules (`daemon`, `diagnose`, `host`, `logging`,
-//! `platform_bundle`) compile without GPUI, UI primitives, or network features so the
-//! thin `clipboardx-daemon` binary keeps a minimal dependency closure. The GPUI-coupled
-//! `runtime` and `image_registry` modules are gated behind the `gui` feature.
-
-pub mod daemon;
+pub mod cli_ops;
 pub mod diagnose;
 pub mod host;
 pub mod logging;
 pub mod perf_trace;
 pub mod platform_bundle;
-
-#[cfg(feature = "gui")]
-pub mod cli_ops;
-#[cfg(feature = "gui")]
 pub mod runtime;
-#[cfg(any(all(test, feature = "gui"), feature = "test-support"))]
+#[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

@@ -162,10 +162,6 @@ impl HistoryPanel {
             let _ = self.host.vault().try_unlock_vault_trusted_session();
         }
 
-        if !query.trim().is_empty() || self.fetch_limit > 200 {
-            self.host.shell().expand_hot_index_if_needed();
-        }
-
         let filter_result = self.host.history().set_filter(ViewFilterState {
             active_tab: tab,
             active_group_id: group,

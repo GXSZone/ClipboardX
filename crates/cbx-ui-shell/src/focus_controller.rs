@@ -137,9 +137,7 @@ impl ShellController {
         } else {
             base
         };
-        if !self.runtime.is_ephemeral_ui_worker()
-            && self.runtime.has_degraded_background_supervisors()
-        {
+        if self.runtime.has_degraded_background_supervisors() {
             interval = interval.min(Duration::from_secs(2));
         }
         interval

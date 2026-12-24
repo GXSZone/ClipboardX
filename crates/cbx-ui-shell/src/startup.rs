@@ -1,7 +1,5 @@
 //! Shell controller bootstrap: starts the adaptive event pump and opens the initial floating
 //! panel (or parks in capsule/tray standby when launched minimized).
-//!
-//! Moved verbatim from `shell/mod.rs`; behavior is unchanged.
 
 use std::cell::{Cell, RefCell};
 use std::io::Write;
@@ -32,13 +30,8 @@ use crate::smoke::{parse_smoke_launch_config, run_smoke_test};
 impl ShellController {
     /// Launches the background adaptive event pump and opens the initial floating panel
     /// (or parks quietly in capsule/tray standby when `--minimized` is requested at OS login).
-    pub fn start(runtime: Rc<AppRuntime>, start_minimized: bool, cx: &mut App) {
-        Self::start_with_initial_settings(runtime, start_minimized, None, cx);
-    }
-
-    /// Launches the shell controller, optionally opening directly into a specific settings tab
-    /// (used by ephemeral `--ui-worker --open-settings <tab>` spawns from the thin daemon).
-    pub fn start_with_initial_settings(
+    /// `initial_settings_tab` (from `--open-settings <tab>`) opens that settings tab directly.
+    pub fn start(
         runtime: Rc<AppRuntime>,
         start_minimized: bool,
         initial_settings_tab: Option<SettingsTab>,
@@ -149,7 +142,7 @@ impl ShellController {
 
         let (ext_wake_tx, ext_wake_rx) = crossbeam_channel::bounded::<()>(1);
         let bg_signal = ext_wake_tx.clone();
-        // Background runtime wakeups (clipboard capture, storage snapshot publish, OCR, worker IPC)
+        // Background runtime wakeups (clipboard capture, storage snapshot publish, OCR, CLI wakeup)
         // must drain queued events promptly without resetting `quiet_idle_since`; only explicit
         // user interactions emit `ShellAction::WakeStandby`.
         runtime_for_wake.set_ui_wakeup(Arc::new(move || {
@@ -221,9 +214,6 @@ pub(crate) fn should_preinit_logging_for_cli(args: &[String]) -> bool {
                 | "--diagnose"
                 | "--smoke-test"
                 | daemon::INSTALL_GNOME_EXTENSION_CLI_FLAG
-                | daemon::UI_WORKER_CLI_FLAG
-                | daemon::DAEMON_SMOKE_CLI_FLAG
-                | daemon::ISOLATED_SECRET_CLI_FLAG
                 | daemon::OPEN_SETTINGS_CLI_FLAG
         ) && !arg.starts_with("--data-dir=")
             && !arg.starts_with("--open-settings=")
@@ -241,44 +231,8 @@ pub(crate) fn build_gpui_application() -> gpui_kit::Application {
     }
 }
 
-fn run_ephemeral_ui_worker(worker_args: daemon::UiWorkerLaunchArgs) -> ExitCode {
-    let paths = match AppPaths::resolve_default() {
-        Ok(p) => p,
-        Err(err) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "ClipboardX UI worker failed to resolve data directory: {err}"
-            );
-            return ExitCode::FAILURE;
-        }
-    };
-    let log_guard =
-        logging::init_logging_at_with_role(&paths.logs_dir, logging::LogProcessRole::UiWorker);
-    let runtime = match AppRuntime::bootstrap_ui_worker(paths, worker_args.isolated_local_secret) {
-        Ok(rt) => rt,
-        Err(err) => {
-            tracing::error!(error = %err, "ClipboardX ephemeral UI worker bootstrap failed");
-            let _ = writeln!(
-                std::io::stderr(),
-                "ClipboardX UI worker failed to initialize: {err}"
-            );
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let initial_settings = worker_args.initial_settings_tab;
-    build_gpui_application().run(move |cx| {
-        init_gpui_kit_with_fonts(cx);
-        runtime.emit_startup_migration_toast_if_any();
-        ShellController::start_with_initial_settings(runtime, false, initial_settings, cx);
-    });
-    drop(log_guard);
-    ExitCode::SUCCESS
-}
-
-/// Composition-root entry for the GPUI desktop binary: dispatches early CLI modes, enforces the
-/// single-instance lock, optionally hands off to the zero-GPU thin daemon, and boots the GPUI
-/// event loop with the resolved runtime.
+/// Composition-root entry for the desktop binary: dispatches early CLI modes, enforces the
+/// single-instance lock, and boots the GPUI event loop with the resolved runtime.
 pub fn run_ui_binary(bin_name: &str) -> ExitCode {
     let Some(cli_args) = launch::startup_args(bin_name) else {
         return ExitCode::SUCCESS;
@@ -304,6 +258,7 @@ pub fn run_ui_binary(bin_name: &str) -> ExitCode {
     };
     let toggle_requested = daemon::has_flag(&cli_args, "--toggle");
     let start_minimized = daemon::is_start_minimized_requested(&cli_args, toggle_requested);
+    let initial_settings_tab = daemon::parse_open_settings_arg(&cli_args);
 
     let instance_guard = match launch::acquire_or_wake(platform, toggle_requested, paste_slot) {
         launch::SingleInstanceAttempt::Acquired(guard) => guard,
@@ -351,64 +306,10 @@ pub fn run_ui_binary(bin_name: &str) -> ExitCode {
 
     let log_guard = helper_log_guard.or_else(|| logging::init_logging_at(&paths.logs_dir));
 
-    let use_thin_daemon = daemon::should_use_ephemeral_ui_worker(
-        &platform.capabilities(),
-        std::env::var(daemon::SINGLE_PROCESS_ENV_VAR)
-            .ok()
-            .as_deref(),
-    );
-    if use_thin_daemon
-        && let Ok(cur_exe) = std::env::current_exe()
-        && let Some(daemon_bin) = daemon::resolve_sibling_daemon_binary(&cur_exe)
-    {
-        drop(log_guard);
-        drop(instance_guard);
-        let mut cmd = std::process::Command::new(daemon_bin);
-        cmd.args(&cli_args[1..]);
-        if cmd.spawn().is_ok() {
-            return ExitCode::SUCCESS;
-        }
-        return ExitCode::FAILURE;
-    }
-
     let mut startup_guard = begin_startup_session(&paths.data_dir);
     if startup_guard.should_abort_startup() {
         tracing::error!("invalid ClipboardX update startup request");
         return ExitCode::FAILURE;
-    }
-
-    if use_thin_daemon {
-        let cli_data_dir = cbx_config::extract_cli_data_dir_arg(&cli_args);
-        let exit_code = match launch::run_daemon(
-            paths.clone(),
-            cli_data_dir.as_deref(),
-            start_minimized,
-            &mut startup_guard,
-            &platform.system,
-        ) {
-            Ok(code) => code,
-            Err(err) => {
-                let err_text = err.to_string();
-                tracing::error!(error = %err, "ClipboardX thin daemon bootstrap failed");
-                let _ = writeln!(std::io::stderr(), "ClipboardX failed to initialize: {err}");
-                if !launch::is_update_handoff_launch(&cli_args) {
-                    launch::present_bootstrap_failure_dialog(
-                        platform.system.as_ref(),
-                        &paths,
-                        &err_text,
-                    );
-                }
-                return ExitCode::FAILURE;
-            }
-        };
-        drop(startup_guard);
-        drop(log_guard);
-        drop(instance_guard);
-        if let Err(err) = launch::relaunch_if_requested(&cli_args, platform.system.as_ref()) {
-            let _ = writeln!(std::io::stderr(), "ClipboardX relaunch failed: {err}");
-            return ExitCode::FAILURE;
-        }
-        return exit_code;
     }
 
     let runtime = match AppRuntime::bootstrap_with_paths(paths.clone(), || {
@@ -445,7 +346,7 @@ pub fn run_ui_binary(bin_name: &str) -> ExitCode {
         init_gpui_kit_with_fonts(cx);
         runtime.init_desktop_integrations();
         runtime.emit_startup_migration_toast_if_any();
-        ShellController::start(runtime, start_minimized, cx);
+        ShellController::start(runtime, start_minimized, initial_settings_tab, cx);
         launch::confirm_startup(&mut startup_guard, &platform.system, recovery_notice);
     });
 
@@ -461,12 +362,8 @@ pub fn run_ui_binary(bin_name: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Dispatches early CLI modes (UI worker, one-shot updater/sync, companion bridge, smoke tests).
+/// Dispatches early CLI modes (one-shot updater/sync, companion bridge, smoke tests).
 fn dispatch_early_cli_modes(cli_args: &[String]) -> Option<ExitCode> {
-    let worker_args = daemon::parse_ui_worker_args(cli_args);
-    if worker_args.is_ui_worker {
-        return Some(run_ephemeral_ui_worker(worker_args));
-    }
     if daemon::has_flag(cli_args, daemon::CHECK_UPDATE_ONCE_CLI_FLAG) {
         return Some(cbx_runtime::cli_ops::run_check_update_once());
     }
@@ -482,9 +379,6 @@ fn dispatch_early_cli_modes(cli_args: &[String]) -> Option<ExitCode> {
         std::env::var("CLIPBOARDX_SMOKE_TEST").ok().as_deref(),
         std::env::var("CLIPBOARDX_DATA_DIR").ok().as_deref(),
     );
-    if daemon::is_daemon_smoke_requested(cli_args) {
-        return Some(launch::run_daemon_smoke_test(smoke_cfg.data_dir));
-    }
     if smoke_cfg.enabled {
         return Some(run_smoke_test(smoke_cfg.data_dir));
     }

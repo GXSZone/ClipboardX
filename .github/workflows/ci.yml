@@ -57,9 +57,6 @@ jobs:
       - name: Clippy zero-warning and all-targets compile gate
         run: cargo clippy --workspace --all-targets --profile ci -- -D warnings
 
-      - name: Clippy zero-GPU thin daemon binary gate (Linux & macOS)
-        if: runner.os == 'Linux' || runner.os == 'macOS'
-        run: cargo clippy -p cbx-app --bin clipboardx-daemon --no-default-features --profile ci -- -D warnings
 
       - name: Full workspace test suite (axioms, invariants, and headless GPUI UI tests)
         run: cargo test --workspace --profile ci
@@ -68,9 +65,6 @@ jobs:
         if: runner.os != 'Linux'
         run: cargo build -p cbx-app --bin clipboardx --profile ci
 
-      - name: Build zero-GPU thin daemon binary for dual-process standby gate (macOS)
-        if: runner.os == 'macOS'
-        run: cargo build -p cbx-app --bin clipboardx-daemon --no-default-features --profile ci
 
       - name: Build Linux smoke binaries in GLIBC 2.35 baseline container
         if: runner.os == 'Linux'
@@ -80,8 +74,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           python3 ./tools/linux-build/verify-glibc-ceiling.py --max 2.35 \
-            ./target/linux-compat/ci/clipboardx \
-            ./target/linux-compat/ci/clipboardx-daemon
+            ./target/linux-compat/ci/clipboardx
 
       - name: Verify Windows PE import table (zero dynamic MSVC CRT DLLs)
         if: runner.os == 'Windows'
@@ -107,12 +100,9 @@ jobs:
         timeout-minutes: 3
         run: |
           SMOKE_DIR="${RUNNER_TEMP}/clipboardx-smoke"
-          DAEMON_SMOKE_DIR="${RUNNER_TEMP}/clipboardx-daemon-smoke"
-          rm -rf "$SMOKE_DIR" "$DAEMON_SMOKE_DIR"
+          rm -rf "$SMOKE_DIR"
           ./target/ci/clipboardx --smoke-test --data-dir "$SMOKE_DIR"
           test -f "$SMOKE_DIR/history.db"
-          ./target/ci/clipboardx-daemon --daemon-smoke-test --data-dir "$DAEMON_SMOKE_DIR"
-          test -f "$DAEMON_SMOKE_DIR/history.db"
 
       - name: Native startup smoke test (Linux X11 + Wayland dual-session sandbox)
         if: runner.os == 'Linux'

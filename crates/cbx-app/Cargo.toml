@@ -7,28 +7,17 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
-[features]
-default = ["gui"]
-gui = [
-    "dep:cbx-ui-shell",
-]
 
 [[bin]]
 name = "clipboardx"
 path = "src/main.rs"
-required-features = ["gui"]
-
-[[bin]]
-name = "clipboardx-daemon"
-path = "src/daemon_main.rs"
 
 [lints]
 workspace = true
 
 [dependencies]
 cbx-platform.workspace = true
-cbx-daemon.workspace = true
-cbx-ui-shell = { workspace = true, optional = true }
+cbx-ui-shell.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 winresource.workspace = true

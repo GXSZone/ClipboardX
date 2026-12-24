@@ -38,15 +38,11 @@ pub const SYNC_WEBDAV_ONCE_CLI_FLAG: &str = "--sync-webdav-once";
 pub const INSTALL_GNOME_EXTENSION_CLI_FLAG: &str = "--install-gnome-extension";
 pub const DATA_DIR_CLI_FLAG: &str = "--data-dir";
 
-pub const UI_WORKER_CLI_FLAG: &str = "--ui-worker";
-pub const ISOLATED_SECRET_CLI_FLAG: &str = "--isolated-secret";
 pub const SMOKE_TEST_CLI_FLAG: &str = "--smoke-test";
-pub const DAEMON_SMOKE_CLI_FLAG: &str = "--daemon-smoke-test";
 pub const START_MACOS_UPDATE_CLI_FLAG: &str = "--start-macos-update";
 pub const INSTALL_MACOS_UPDATE_CLI_FLAG: &str = "--install-macos-update";
 
-/// Exhaustive registry of every public and internal CLI option accepted by `clipboardx` and
-/// `clipboardx-daemon`.
+/// Exhaustive registry of every public and internal CLI option accepted by `clipboardx`.
 pub const ALL_CLI_OPTION_SPECS: &[CliOptionSpec] = &[
     CliOptionSpec {
         primary_flag: HELP_CLI_FLAG,
@@ -147,25 +143,7 @@ pub const ALL_CLI_OPTION_SPECS: &[CliOptionSpec] = &[
         help_summary_en: "Override the active data directory (or set `CLIPBOARDX_DATA_DIR`)",
         help_summary_zh: "指定数据目录（也可以设置环境变量 `CLIPBOARDX_DATA_DIR`）",
     },
-    // Internal worker, smoke-test, and self-updater handoff flags:
-    CliOptionSpec {
-        primary_flag: UI_WORKER_CLI_FLAG,
-        aliases: &[],
-        value_hint: None,
-        arity: CliValueArity::None,
-        public_in_help_and_docs: false,
-        help_summary_en: "Spawned ephemeral GPUI UI worker mode",
-        help_summary_zh: "双进程按需 GPUI 界面子进程模式",
-    },
-    CliOptionSpec {
-        primary_flag: ISOLATED_SECRET_CLI_FLAG,
-        aliases: &[],
-        value_hint: None,
-        arity: CliValueArity::None,
-        public_in_help_and_docs: false,
-        help_summary_en: "Use isolated local secret store for automated smoke tests",
-        help_summary_zh: "在自动化烟雾测试中使用隔离本地密钥存储",
-    },
+    // Internal smoke-test and self-updater handoff flags:
     CliOptionSpec {
         primary_flag: SMOKE_TEST_CLI_FLAG,
         aliases: &[],
@@ -174,15 +152,6 @@ pub const ALL_CLI_OPTION_SPECS: &[CliOptionSpec] = &[
         public_in_help_and_docs: false,
         help_summary_en: "Run automated GUI startup and allocator release smoke test",
         help_summary_zh: "运行自动化 GUI 启动与分配器内存释放烟雾测试",
-    },
-    CliOptionSpec {
-        primary_flag: DAEMON_SMOKE_CLI_FLAG,
-        aliases: &[],
-        value_hint: None,
-        arity: CliValueArity::None,
-        public_in_help_and_docs: false,
-        help_summary_en: "Run automated thin-daemon standby and worker-cycle smoke test",
-        help_summary_zh: "运行薄守护进程待机与子进程循环烟雾测试",
     },
     CliOptionSpec {
         primary_flag: START_MACOS_UPDATE_CLI_FLAG,

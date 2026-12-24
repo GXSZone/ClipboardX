@@ -48,14 +48,13 @@ jobs:
           key: ${{ hashFiles('Cargo.toml') }}
           cache-on-failure: true
 
-      - name: Build clipboardx and thin daemon binaries in GLIBC 2.35 baseline container
+      - name: Build clipboardx in GLIBC 2.35 baseline container
         run: bash ./tools/linux-build/build-in-container.sh ci
 
       - name: Verify Linux GLIBC compatibility ceiling (<= 2.35)
         run: |
           python3 ./tools/linux-build/verify-glibc-ceiling.py --max 2.35 \
-            ./target/linux-compat/ci/clipboardx \
-            ./target/linux-compat/ci/clipboardx-daemon
+            ./target/linux-compat/ci/clipboardx
 
       - name: Verify X11 and Wayland startup smoke sessions
         timeout-minutes: 5

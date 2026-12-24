@@ -10,7 +10,7 @@ use cbx_domain::InstalledOcrPlugin;
 use cbx_engine::CoreEngineActor;
 use cbx_ocr::{OcrPluginManager, OcrRuntimeRegistry};
 
-use super::host_client::HostClient;
+use super::maintenance_worker::{MaintenanceSignal, MaintenanceWorkerHandle};
 use crate::host::background_workers::LazyOcrWorker;
 
 use super::config_persister::ConfigPersister;
@@ -28,7 +28,7 @@ pub(super) struct RapidOcrDownloadDeps {
     pub(super) config_write_lock: Arc<Mutex<()>>,
     pub(super) engine: CoreEngineActor,
     pub(super) config_persister: ConfigPersister,
-    pub(super) host: Arc<dyn HostClient>,
+    pub(super) maintenance_worker: Option<MaintenanceWorkerHandle>,
     pub(super) ui_tx: Sender<UiEvent>,
     pub(super) ui_wakeup: UiWakeupSlot,
 }
@@ -52,7 +52,7 @@ where
         config_write_lock,
         engine,
         config_persister,
-        host,
+        maintenance_worker,
         ui_tx,
         ui_wakeup,
     } = deps;
@@ -79,8 +79,8 @@ where
                     let _ = engine.update_config(updated);
                     ocr_registry.refresh(Some(&plugin_id));
                     config_persister.schedule_save(None);
-                    if let Err(err) = host.sync_config_reloaded(&config_persister, None) {
-                        tracing::warn!(error = %err, "failed to sync OCR plugin config to daemon");
+                    if let Some(ref worker) = maintenance_worker {
+                        let _ = worker.send(MaintenanceSignal::ConfigChanged);
                     }
                     if let Ok(mut s) = status_arc.lock() {
                         *s = OcrDownloadStatus::Idle;
@@ -174,7 +174,7 @@ mod tests {
                 config_write_lock: Arc::clone(&rt.config_write_lock),
                 engine: rt.engine.clone(),
                 config_persister: rt.config_persister.clone(),
-                host: Arc::clone(&rt.host),
+                maintenance_worker: rt.maintenance_worker.clone(),
                 ui_tx,
                 ui_wakeup: Arc::clone(&rt.ui.ui_wakeup),
             },

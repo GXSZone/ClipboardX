@@ -1,5 +1,5 @@
 //! Exact workspace crate set, strict DAG edges, strict DAG edges, lean dependency hygiene,
-//! single focus/storage boundaries across UI crates, and thin-daemon zero-UI/GPU isolation.
+//! single focus/storage boundaries across UI crates, and the thin single-binary composition root.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -251,15 +251,10 @@ fn strict_crate_dag_and_zero_cross_os_platform_dependencies() {
                     "cbx-config",
                     "cbx-domain",
                     "cbx-platform",
-                    "cbx-platform-shared",
-                    "cbx-ocr",
                     "cbx-updater",
-                    "cbx-engine",
-                    "cbx-shell-fsm",
-                    "cbx-ipc",
                     "cbx-runtime",
                 ]),
-                "cbx-app" => BTreeSet::from(["cbx-platform", "cbx-daemon", "cbx-ui-shell"]),
+                "cbx-app" => BTreeSet::from(["cbx-platform", "cbx-ui-shell"]),
                 other => panic!("unexpected workspace crate `{other}`"),
             };
             if name == "cbx-app" {
@@ -575,21 +570,20 @@ fn cbx_app_enforces_single_focus_driver_single_storage_boundary_and_binary_name(
 }
 
 #[test]
-fn thin_daemon_host_forbids_gpu_and_ui_toolkit_imports() {
+fn single_binary_composition_root_stays_thin() {
     let root = workspace_root();
-    let app_cargo = fs::read_to_string(root.join("crates/cbx-app/Cargo.toml")).unwrap_or_default();
-    assert!(
-        app_cargo.contains("name = \"clipboardx-daemon\"")
-            && app_cargo.contains("path = \"src/daemon_main.rs\""),
-        "cbx-app/Cargo.toml must declare the zero-GPU `clipboardx-daemon` binary target"
+    let app_cargo = fs::read_to_string(root.join("crates/cbx-app/Cargo.toml"))
+        .unwrap_or_default()
+        .replace("\r\n", "\n");
+    assert_eq!(
+        app_cargo.matches("[[bin]]").count(),
+        1,
+        "cbx-app must declare exactly one binary target"
     );
     assert!(
-        app_cargo.contains("default = [\"gui\"]")
-            && app_cargo.contains("\"dep:cbx-ui-shell\"")
-            && app_cargo.contains("cbx-ui-shell = { workspace = true, optional = true }")
-            && app_cargo.contains("cbx-platform.workspace = true")
-            && app_cargo.contains("cbx-daemon.workspace = true"),
-        "cbx-app must keep the GUI closure behind the default `gui` feature (optional cbx-ui-shell) with only cbx-platform/cbx-daemon unconditional"
+        app_cargo.contains("[[bin]]\nname = \"clipboardx\"\npath = \"src/main.rs\"")
+            && !app_cargo.contains("[features]"),
+        "cbx-app must build the single clipboardx binary without feature gates"
     );
     let app_manifest = parse_crate_manifest(&root.join("crates/cbx-app"));
     for forbidden in [
@@ -606,6 +600,7 @@ fn thin_daemon_host_forbids_gpu_and_ui_toolkit_imports() {
         "cbx-sync",
         "cbx-engine",
         "cbx-runtime",
+        "cbx-daemon",
         "cbx-domain",
         "cbx-config",
         "cbx-content",
@@ -619,105 +614,27 @@ fn thin_daemon_host_forbids_gpu_and_ui_toolkit_imports() {
     ] {
         assert!(
             !app_manifest.all_deps.contains(forbidden),
-            "cbx-app must stay thin and never depend directly on `{forbidden}`"
-        );
-    }
-    let daemon_cargo =
-        fs::read_to_string(root.join("crates/cbx-daemon/Cargo.toml")).unwrap_or_default();
-    assert!(
-        daemon_cargo.contains("cbx-ocr = { workspace = true, default-features = false }")
-            && daemon_cargo
-                .contains("cbx-updater = { workspace = true, default-features = false }")
-            && daemon_cargo.contains("cbx-engine = { workspace = true, default-features = false }")
-            && daemon_cargo
-                .contains("cbx-runtime = { workspace = true, default-features = false }"),
-        "cbx-daemon must exclude HTTP/TLS/engine-sync/runtime-gui features by default"
-    );
-    let daemon_manifest = parse_crate_manifest(&root.join("crates/cbx-daemon"));
-    for forbidden in [
-        "gpui-kit",
-        "gpui",
-        "cbx-ui-primitives",
-        "cbx-ui-core",
-        "cbx-ui-vault",
-        "cbx-ui-history",
-        "cbx-ui-settings",
-        "cbx-ui-shell",
-        "mimalloc",
-        "cbx-sync",
-        "raw-window-handle",
-        "image",
-        "rusqlite",
-    ] {
-        assert!(
-            !daemon_manifest.all_deps.contains(forbidden),
-            "cbx-daemon must never depend on GPU/UI/sync/heavy dependency `{forbidden}`"
-        );
-    }
-
-    let daemon_dir = root.join("crates/cbx-daemon/src");
-    let runtime_daemon_dir = root.join("crates/cbx-runtime/src/daemon");
-    let runtime_host_dir = root.join("crates/cbx-runtime/src/host");
-    let mut files = Vec::new();
-    collect_rs_files(&daemon_dir, &mut files);
-    collect_rs_files(&runtime_daemon_dir, &mut files);
-    collect_rs_files(&runtime_host_dir, &mut files);
-    files.push(root.join("crates/cbx-app/src/daemon_main.rs"));
-    files.push(root.join("crates/cbx-runtime/src/diagnose.rs"));
-    files.push(root.join("crates/cbx-config/src/i18n.rs"));
-    files.push(root.join("crates/cbx-runtime/src/logging.rs"));
-    files.push(root.join("crates/cbx-runtime/src/platform_bundle.rs"));
-    assert!(
-        !files.is_empty() && daemon_dir.join("daemon").join("launch.rs").is_file(),
-        "expected thin daemon source files under {:?}",
-        daemon_dir
-    );
-    for file in files {
-        let code = strip_rust_comments_and_strings(&fs::read_to_string(&file).unwrap_or_default());
-        assert!(
-            !code.contains("gpui_kit")
-                && !code.contains("cbx_ui_primitives")
-                && !code.contains("mimalloc"),
-            "thin daemon file {:?} must never import gpui_kit, cbx_ui_primitives, or mimalloc",
-            file
+            "cbx-app must stay thin and never depend directly on {forbidden}"
         );
     }
 }
 
 #[test]
-fn cbx_runtime_core_stays_zero_gpu_outside_gui_feature() {
+fn host_runtime_never_links_gpu_toolkit_or_custom_allocator() {
     let root = workspace_root();
-    let runtime_cargo =
-        fs::read_to_string(root.join("crates/cbx-runtime/Cargo.toml")).unwrap_or_default();
-    assert!(
-        runtime_cargo.contains("default = [\"gui\"]")
-            && runtime_cargo.contains("test-support = [\"gui\"]")
-            && runtime_cargo.contains("dep:cbx-sync")
-            && runtime_cargo.contains("dep:cbx-ui-primitives")
-            && runtime_cargo.contains("dep:gpui-kit")
-            && runtime_cargo.contains("dep:image"),
-        "cbx-runtime must keep GPUI/UI/sync/image dependencies behind the optional `gui` feature"
-    );
-    for dependent in [
-        "cbx-sync = { workspace = true, optional = true }",
-        "cbx-ui-primitives = { workspace = true, optional = true }",
-        "gpui-kit = { workspace = true, optional = true }",
-        "image = { workspace = true, optional = true }",
-    ] {
+    let runtime_manifest = parse_crate_manifest(&root.join("crates/cbx-runtime"));
+    for forbidden in ["gpui-kit", "gpui", "image", "mimalloc", "raw-window-handle"] {
         assert!(
-            runtime_cargo.contains(dependent),
-            "cbx-runtime GUI dependency must stay optional: {dependent}"
+            !runtime_manifest.all_deps.contains(forbidden),
+            "cbx-runtime must never depend on {forbidden}"
         );
     }
-
     let runtime_src = root.join("crates/cbx-runtime/src");
     let mut files = vec![
         runtime_src.join("diagnose.rs"),
-        runtime_src.join("i18n.rs"),
         runtime_src.join("logging.rs"),
         runtime_src.join("platform_bundle.rs"),
     ];
-    collect_rs_files(&runtime_src.join("daemon"), &mut files);
     collect_rs_files(&runtime_src.join("host"), &mut files);
     for file in files {
         let code = strip_rust_comments_and_strings(&fs::read_to_string(&file).unwrap_or_default());
@@ -725,14 +642,14 @@ fn cbx_runtime_core_stays_zero_gpu_outside_gui_feature() {
             !code.contains("gpui_kit")
                 && !code.contains("cbx_ui_primitives")
                 && !code.contains("mimalloc"),
-            "cbx-runtime non-GUI file {:?} must never reference gpui_kit, cbx_ui_primitives, or mimalloc",
+            "host file {:?} must never reference gpui_kit, cbx_ui_primitives, or mimalloc",
             file
         );
     }
 }
 
 #[test]
-fn cbx_app_stays_thin_two_binary_composition_root_with_moved_flows_in_sublayers() {
+fn cbx_app_stays_a_single_entry_file_with_moved_flows_in_sublayers() {
     let root = workspace_root();
     let app_src = root.join("crates/cbx-app/src");
     let mut entries: Vec<String> = fs::read_dir(&app_src)
@@ -744,8 +661,8 @@ fn cbx_app_stays_thin_two_binary_composition_root_with_moved_flows_in_sublayers(
     entries.sort();
     assert_eq!(
         entries,
-        vec!["daemon_main.rs".to_owned(), "main.rs".to_owned()],
-        "cbx-app/src must contain only the two thin binary entry files"
+        vec!["main.rs".to_owned()],
+        "cbx-app/src must contain only the thin binary entry file"
     );
 
     let main_raw = fs::read_to_string(app_src.join("main.rs")).unwrap_or_default();
@@ -767,28 +684,12 @@ fn cbx_app_stays_thin_two_binary_composition_root_with_moved_flows_in_sublayers(
         "run_sync_webdav_once(",
         "dispatch_early_cli_modes(",
         "build_gpui_application(",
-        "run_ephemeral_ui_worker(",
     ] {
         assert!(
             !main_prod.contains(moved),
             "cbx-app/src/main.rs must delegate `{moved}` to sublayers instead of re-implementing it"
         );
     }
-
-    let daemon_raw = fs::read_to_string(app_src.join("daemon_main.rs")).unwrap_or_default();
-    assert!(
-        daemon_raw.contains("#![forbid(unsafe_code)]"),
-        "cbx-app/src/daemon_main.rs must declare #![forbid(unsafe_code)]"
-    );
-    let daemon_prod = strip_production_code(&daemon_raw);
-    assert!(
-        daemon_prod.contains("cbx_daemon::daemon::launch::run_daemon_binary()"),
-        "cbx-app/src/daemon_main.rs must only delegate to `run_daemon_binary`"
-    );
-    assert!(
-        !daemon_prod.contains("gpui_kit") && !daemon_prod.contains("cbx_ui_"),
-        "cbx-app/src/daemon_main.rs must never reference GPUI or UI crates"
-    );
 
     let cli_ops_path = root.join("crates/cbx-runtime/src/cli_ops.rs");
     let cli_ops_prod =
@@ -798,22 +699,15 @@ fn cbx_app_stays_thin_two_binary_composition_root_with_moved_flows_in_sublayers(
             && cli_ops_prod.contains("pub fn run_sync_webdav_once("),
         "headless CLI flows must live in `crates/cbx-runtime/src/cli_ops.rs`"
     );
-    let runtime_lib = fs::read_to_string(root.join("crates/cbx-runtime/src/lib.rs"))
-        .unwrap_or_default()
-        .replace("\r\n", "\n");
-    assert!(
-        runtime_lib.contains("#[cfg(feature = \"gui\")]\npub mod cli_ops;"),
-        "`cbx-runtime::cli_ops` must stay gated behind the `gui` feature"
-    );
-
     let startup_prod = strip_production_code(
         &fs::read_to_string(root.join("crates/cbx-ui-shell/src/startup.rs")).unwrap_or_default(),
     );
     assert!(
         startup_prod.contains("pub fn run_ui_binary(")
             && startup_prod.contains("fn dispatch_early_cli_modes(")
-            && startup_prod.contains("fn run_ephemeral_ui_worker("),
-        "GPUI boot, early CLI dispatch, and ephemeral UI worker startup must live in `cbx-ui-shell::startup`"
+            && !startup_prod.contains("ui_worker")
+            && !startup_prod.contains("thin_daemon"),
+        "GPUI boot and early CLI dispatch must live in `cbx-ui-shell::startup` with no worker or daemon hand-off"
     );
 
     let smoke_prod = strip_production_code(

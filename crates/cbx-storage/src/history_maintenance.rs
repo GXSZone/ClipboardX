@@ -148,7 +148,7 @@ impl HistoryStore {
         // Hold the connection lock across reference checks and blob removal so a concurrent
         // upsert on the same HistoryStore cannot re-reference a hash between check and unlink.
         let conn = self.lock_conn()?;
-        // Serialize against blob staging in other processes (UI worker vs thin daemon): writers
+        // Serialize against blob staging in other processes (the app vs a `--sync-webdav-once` run): writers
         // publish a pending marker under this cross-process lease before writing the blob, so a
         // blob that is on disk but not yet referenced by a committed row is never reclaimed.
         let _lifecycle_lease = self.blobs().lock_blob_lifecycle()?;

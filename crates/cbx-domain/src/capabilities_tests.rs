@@ -307,28 +307,6 @@ fn counterexample_deep_idle_hidden_window_teardown_enabled_on_macos_and_linux_on
 }
 
 #[test]
-fn counterexample_macos_enables_dual_process_native_capsule_and_warm_standby_grace() {
-    let mac = PlatformCapabilities::macos_cocoa(true);
-    assert!(mac.prefers_ephemeral_ui_worker());
-    assert!(mac.uses_native_tray_menu);
-    assert!(mac.daemon_requires_main_thread_event_pump());
-    assert!(mac.supports_native_standby_capsule());
-    assert_eq!(mac.ephemeral_ui_worker_warm_standby_secs(), 20);
-
-    let win = PlatformCapabilities::windows_desktop();
-    assert!(!win.prefers_ephemeral_ui_worker());
-    assert!(!win.daemon_requires_main_thread_event_pump());
-    assert!(!win.supports_native_standby_capsule());
-    assert_eq!(win.ephemeral_ui_worker_warm_standby_secs(), 0);
-
-    let linux = PlatformCapabilities::linux_x11();
-    assert!(linux.prefers_ephemeral_ui_worker());
-    assert!(!linux.daemon_requires_main_thread_event_pump());
-    assert!(!linux.supports_native_standby_capsule());
-    assert_eq!(linux.ephemeral_ui_worker_warm_standby_secs(), 0);
-}
-
-#[test]
 fn property_orthogonal_semantic_capability_predicates_match_display_sessions() {
     let win = PlatformCapabilities::windows_desktop();
     let mac = PlatformCapabilities::macos_cocoa(true);

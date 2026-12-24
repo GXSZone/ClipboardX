@@ -13,7 +13,7 @@ use cbx_domain::{
 use cbx_engine::CoreEngineActor;
 use cbx_platform::PlatformBundle;
 
-pub use crate::daemon::paste_worker::PasteExecutor;
+pub use crate::host::paste_worker::PasteExecutor;
 pub use crate::host::quick_paste::{
     AutoPasteDispatch, HeadlessQuickPasteOutcome, attach_dual_channel_staged_image,
     classify_auto_paste_dispatch, execute_headless_quick_paste_slot,
@@ -226,7 +226,7 @@ impl AppRuntime {
             .ok()
             .and_then(|mut guard| guard.take());
         if let Some((token, label)) = pending {
-            self.host.dispatch_auto_paste(token, label);
+            self.dispatch.dispatch_auto_paste(token, label);
         }
     }
 
@@ -365,7 +365,7 @@ impl AppRuntime {
     /// and a 30-second auto-clear scrub if the clipboard content remains unchanged.
     #[must_use = "surface confidential clipboard write failure (including fail-closed scrubber checks)"]
     pub fn write_vault_secret_to_clipboard(&self, secret: &str) -> Result<(), PlatformError> {
-        self.host.write_confidential_text(secret)
+        self.dispatch.write_confidential_text(secret)
     }
 
     /// Writes `payload` to the OS clipboard with internal loop-guard marking and plays
@@ -451,8 +451,13 @@ impl AppRuntime {
         let cfg = self.snapshot_config();
         let restore = cfg.portable.restore_clipboard_after_autofill;
         let token = self.current_foreground_target();
-        self.host
-            .dispatch_vault_autofill(id, token, action, restore, cfg.portable.sound_on_paste);
+        self.dispatch.dispatch_vault_autofill(
+            id,
+            token,
+            action,
+            restore,
+            cfg.portable.sound_on_paste,
+        );
     }
     /// Executes an out-of-panel `1..=9` history slot paste via the shared zero-GUI pipeline.
     pub fn execute_quick_paste_slot(
@@ -464,7 +469,7 @@ impl AppRuntime {
         match execute_headless_quick_paste_slot(
             &self.engine,
             &self.platform,
-            self.host.paste_executor(),
+            self.dispatch.paste_executor(),
             &cfg,
             &self.paths.data_dir.join("paste_staging"),
             slot,

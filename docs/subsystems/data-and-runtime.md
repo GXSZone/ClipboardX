@@ -26,15 +26,15 @@
 
 ---
 
-## 3. 声明式 CLI、双进程 IPC v2 与配置落盘
+## 3. 声明式 CLI、单进程宿主与配置落盘
 
-- **声明式 CLI 与薄入口**：[paths.rs](../../crates/cbx-config/src/paths.rs) 由 [ALL_CLI_OPTION_SPECS](../../crates/cbx-config/src/cli_spec.rs) 唯一驱动；数据目录取最后一个非空覆盖值，主程序（[startup.rs](../../crates/cbx-ui-shell/src/startup.rs)）与守护进程（[daemon/mod.rs](../../crates/cbx-daemon/src/daemon/mod.rs)、[launch.rs](../../crates/cbx-daemon/src/daemon/launch.rs)）共享解析规则；`cbx-app/src` 仅保留 `main.rs` 与 `daemon_main.rs`，无头一次性任务位于 [cli_ops.rs](../../crates/cbx-runtime/src/cli_ops.rs)，原生冒烟流程位于 [smoke.rs](../../crates/cbx-ui-shell/src/smoke.rs)。
-- **IPC v2 线协议与非阻塞写通道**：[ipc.rs](../../crates/cbx-ipc/src/ipc.rs) 统一经 `read_next_ipc_frame` 按原始字节扫描（上限 `32 MiB`，退出前零化缓冲），抗驱动非 UTF-8 噪声；消息拆分为强制回执 `Command`、被动查询 `QueryVaultDek` 与单向 `Notice`（协议版本 `2`）。[ipc_dispatch.rs](../../crates/cbx-daemon/src/daemon/ipc_dispatch.rs) 对 `!is_current` 陈旧 worker 直接返回并在唯一出口回 `Ack`。[worker_bridge.rs](../../crates/cbx-runtime/src/daemon/worker_bridge.rs) 与 [worker_process.rs](../../crates/cbx-daemon/src/daemon/worker_process.rs) 采用有界写队列与独立 writer thread，ACK 或写帧超时统一按 `AckUncertain` 处理。
+- **声明式 CLI 与薄入口**：[paths.rs](../../crates/cbx-config/src/paths.rs) 由 [ALL_CLI_OPTION_SPECS](../../crates/cbx-config/src/cli_spec.rs) 唯一驱动；数据目录取最后一个非空覆盖值，CLI 解析与启动辅助位于 [daemon/mod.rs](../../crates/cbx-daemon/src/daemon/mod.rs) 与 [launch.rs](../../crates/cbx-daemon/src/daemon/launch.rs)，GPUI 启动位于 [startup.rs](../../crates/cbx-ui-shell/src/startup.rs)；三端只构建一个 `clipboardx` 二进制，`cbx-app/src` 仅保留 `main.rs`，无头一次性任务位于 [cli_ops.rs](../../crates/cbx-runtime/src/cli_ops.rs)，原生冒烟流程位于 [smoke.rs](../../crates/cbx-ui-shell/src/smoke.rs)。
+- **单进程宿主**：三端都只运行一个进程，没有守护进程、UI 子进程或管道协议；[cbx-ipc](../../crates/cbx-ipc/src/host/mod.rs) 只定义进程内端口 trait，剪贴板写入、自动粘贴与保险箱代填统一经 [clipboard_dispatch.rs](../../crates/cbx-runtime/src/runtime/clipboard_dispatch.rs) 在串行粘贴执行器上完成，保险箱 DEK 不离开宿主。
 - **受管线程、自愈与配置一致性**：
   - [worker_supervisor.rs](../../crates/cbx-runtime/src/runtime/worker_supervisor.rs) 提供 `spawn_named_worker`、`spawn_tracked_task` 与 `SelfHealingActor`，生产代码禁止丢弃线程创建错误；
   - 单进程周期更新检查并入 [maintenance_worker.rs](../../crates/cbx-runtime/src/runtime/maintenance_worker.rs) 统一调度器，经外壳心跳静置自愈；机密剪贴板写入前须过 `ensure_running()` 门禁（Fail-Closed）；
-  - [config_reload.rs](../../crates/cbx-daemon/src/daemon/config_reload.rs) 热键重载与启动保持同构，不在 daemon 主循环执行阻塞 Wayland portal D-Bus；[sync_worker.rs](../../crates/cbx-runtime/src/runtime/sync_worker.rs) 并发同步阻塞等待不自旋；
-  - [ConfigPersister](../../crates/cbx-runtime/src/runtime/config_persister.rs) 仅在配置落盘与自启同步均成功后清除待办；[HostClient::sync_config_reloaded](../../crates/cbx-runtime/src/runtime/host_client.rs) 区分 `PersistFailed`（[runtime/mod.rs](../../crates/cbx-runtime/src/runtime/mod.rs) 回滚内存）与 `AckUncertain`（保留与磁盘一致的新快照并提示）；
+  - 热键重注册失败时回退到原注册；[sync_worker.rs](../../crates/cbx-runtime/src/runtime/sync_worker.rs) 并发同步阻塞等待不自旋；
+  - [ConfigPersister](../../crates/cbx-runtime/src/runtime/config_persister.rs) 仅在配置落盘与自启同步均成功后清除待办；配置变更由 [config_methods.rs](../../crates/cbx-runtime/src/runtime/config_methods.rs) 排程落盘并通知维护 worker；启用开机自启时，每次启动都会把自启项改写为当前可执行文件。
   - [config.rs](../../crates/cbx-config/src/config.rs) 的 `load_existing_readonly_for_os` 缺失返回 `Ok(None)`、损坏返回 `ErrorCode::Config` 且不改写文件（Fail-Closed）；`load_or_default` 损坏先备份 `.bak` 再重置；`window-state.toml` 与 `config.toml` 独立隔离。
 
 ---

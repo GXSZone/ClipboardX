@@ -402,14 +402,12 @@ fn property_native_capsule_drag_threshold_and_hover_expand_gate_are_deterministi
 }
 
 #[test]
-fn counterexample_autostart_normalizes_dual_binary_targets_on_linux_and_macos() {
-    // Linux non-AppImage: UI binary normalizes to sibling `clipboardx-daemon`.
+fn counterexample_autostart_targets_running_binary_or_outer_appimage() {
+    // A stale sibling from an older install never redirects the autostart entry.
     let linux_ui = Path::new("/usr/bin/clipboardx");
-    let linux_daemon = Path::new("/usr/bin/clipboardx-daemon");
     assert_eq!(
-        resolve_autostart_executable_path(OsKind::Linux, linux_ui, None, |p| { p == linux_daemon })
-            .ok(),
-        Some(linux_daemon.to_path_buf())
+        resolve_autostart_executable_path(OsKind::Linux, linux_ui, None, |_| true).ok(),
+        Some(linux_ui.to_path_buf())
     );
 
     // Linux AppImage takes priority over inner FUSE binaries.
@@ -425,18 +423,10 @@ fn counterexample_autostart_normalizes_dual_binary_targets_on_linux_and_macos() 
         Some(appimage_outer.to_path_buf())
     );
 
-    // macOS dual-binary bundle: `ClipboardX-ui` normalizes to bundle daemon `ClipboardX`.
-    let mac_ui = Path::new("/Applications/ClipboardX.app/Contents/MacOS/ClipboardX-ui");
-    let mac_daemon = Path::new("/Applications/ClipboardX.app/Contents/MacOS/ClipboardX");
+    let mac_exe = Path::new("/Applications/ClipboardX.app/Contents/MacOS/ClipboardX");
     assert_eq!(
-        resolve_autostart_executable_path(OsKind::MacOs, mac_ui, None, |p| p == mac_daemon).ok(),
-        Some(mac_daemon.to_path_buf())
-    );
-
-    // Single-binary fallback keeps current_exe unchanged when daemon sibling is absent.
-    assert_eq!(
-        resolve_autostart_executable_path(OsKind::Linux, linux_ui, None, |_| false).ok(),
-        Some(linux_ui.to_path_buf())
+        resolve_autostart_executable_path(OsKind::MacOs, mac_exe, None, |_| true).ok(),
+        Some(mac_exe.to_path_buf())
     );
 }
 

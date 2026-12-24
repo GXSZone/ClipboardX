@@ -18,11 +18,11 @@ use cbx_platform::{
     PlatformBundle, clear_stale_single_instance_wakeup, poll_single_instance_wakeup,
 };
 
-use crate::daemon::shared::should_poll_wakeup_fallback;
-use crate::daemon::state::{RetentionPruneReason, RetentionPruneTracker};
 use crate::host::UPDATE_CHECK_STARTUP_DELAY;
 use crate::host::background_workers::prune_transient_disk_caches;
 use crate::host::confidential_scrubber::ConfidentialClipboardScrubber;
+use crate::host::retention::{RetentionPruneReason, RetentionPruneTracker};
+use crate::host::shared::should_poll_wakeup_fallback;
 use crate::runtime::update_worker::{
     next_periodic_update_delay, trigger_periodic_update_check_once,
 };

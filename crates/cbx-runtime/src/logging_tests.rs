@@ -482,7 +482,6 @@ fn counterexample_default_log_filter_restricts_third_party_noise_while_keeping_a
     let directive = default_log_filter_directive();
     assert!(directive.starts_with("warn,"));
     assert!(directive.contains("clipboardx=info"));
-    assert!(directive.contains("clipboardx_daemon=info"));
     assert!(directive.contains("zbus::message_stream=error"));
     assert!(directive.contains("zbus::connection=error"));
     assert!(directive.contains("wgpu_core=error"));
@@ -512,7 +511,6 @@ fn property_default_log_filter_parses_cleanly_and_preserves_app_diagnostics() {
     // Application crate and binary targets must stay enabled at `info`.
     for app_target in [
         "clipboardx",
-        "clipboardx_daemon",
         "cbx_app",
         "cbx_runtime",
         "cbx_domain",
@@ -542,62 +540,6 @@ fn property_default_log_filter_parses_cleanly_and_preserves_app_diagnostics() {
 }
 
 #[test]
-fn counterexample_ui_worker_startup_never_truncates_active_daemon_log_and_respects_combined_day_cap()
- {
-    let dir = std::env::temp_dir().join(format!(
-        "cbx_log_dual_proc_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    assert!(fs::create_dir_all(&dir).is_ok());
-
-    let (_, today_tag) = current_utc_day_and_tag();
-    let daemon_path = dir.join(format!("clipboardx.log.{today_tag}"));
-    let ui_path = dir.join(format!("clipboardx-ui.log.{today_tag}"));
-
-    // Daemon writes up to its cap plus a small sentinel line.
-    let daemon_guard = build_rolling_log_sink_for_role(&dir, LogProcessRole::Daemon);
-    assert!(daemon_guard.is_some());
-    if let Some(ref g) = daemon_guard {
-        let mut w = SharedMakeWriter(Arc::clone(&g.0)).make_writer();
-        assert!(w.write_all(b"INFO daemon-sentinel-line\n").is_ok());
-        assert!(w.flush().is_ok());
-    }
-    let daemon_before = fs::read_to_string(&daemon_path).unwrap_or_default();
-    assert!(daemon_before.contains("daemon-sentinel-line"));
-
-    // Ephemeral UI worker launches in the same logs_dir and writes its own file without
-    // touching or truncating the active daemon log.
-    let ui_guard = build_rolling_log_sink_for_role(&dir, LogProcessRole::UiWorker);
-    assert!(ui_guard.is_some());
-    if let Some(ref g) = ui_guard {
-        let mut w = SharedMakeWriter(Arc::clone(&g.0)).make_writer();
-        assert!(w.write_all(b"WARN ui-worker-event\n").is_ok());
-        assert!(w.flush().is_ok());
-    }
-
-    let daemon_after = fs::read_to_string(&daemon_path).unwrap_or_default();
-    let ui_after = fs::read_to_string(&ui_path).unwrap_or_default();
-    assert_eq!(daemon_before, daemon_after);
-    assert!(ui_after.contains("ui-worker-event"));
-
-    // Combined dual-process daily cap must not exceed the single-process 8 MiB ceiling.
-    assert_eq!(
-        LogProcessRole::Daemon.budget().max_bytes_per_day
-            + LogProcessRole::UiWorker.budget().max_bytes_per_day,
-        MAX_LOG_BYTES_PER_DAY
-    );
-
-    drop(ui_guard);
-    drop(daemon_guard);
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn property_concurrent_multi_thread_log_writes_never_interleave_or_leak_home_paths() {
     let dir = std::env::temp_dir().join(format!(
         "cbx_log_mt_atomic_{}_{}",
@@ -608,7 +550,7 @@ fn property_concurrent_multi_thread_log_writes_never_interleave_or_leak_home_pat
             .unwrap_or(0)
     ));
     let _ = fs::remove_dir_all(&dir);
-    let guard = build_rolling_log_sink_for_role(&dir, LogProcessRole::Primary);
+    let guard = build_rolling_log_sink(&dir);
     assert!(guard.is_some());
     let Some(guard) = guard else {
         return;

@@ -22,7 +22,7 @@ use cbx_domain::{
     ClipboardPayload, ClipboardWriteBatch, ClipboardXError, PlatformCapabilities, PlatformError,
     PortablePreferences, SelfUpdateStrategy, StorageError, UpdateReleaseInfo, VaultUnlockPolicy,
 };
-use cbx_engine::{CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP, merge_imported_preferences_for_os};
+use cbx_engine::{CoreEngineActor, merge_imported_preferences_for_os};
 use cbx_updater::{UpdateApplyOutcome, detect_self_update_strategy};
 
 use crate::host::storage_worker::SyncCredentialsStore;
@@ -226,74 +226,25 @@ impl AppRuntime {
         plan: &PlannedStorageSwitch,
     ) -> Result<(), ClipboardXError> {
         stage_pending_storage_switch(&self.paths.bootstrap_dir, plan)?;
-        if let Err(err) = self.host.request_relaunch() {
-            let msg = err.to_string();
-            tracing::warn!(error = %msg, "storage switch relaunch request was not confirmed");
-            self.push_toast(msg.clone());
-            return Err(ClipboardXError::Platform(
-                cbx_domain::PlatformError::clipboard(msg),
-            ));
-        }
+        super::request_relaunch_on_exit(None);
         self.notify_ui(UiEvent::ShutdownAndRelaunch);
         Ok(())
     }
 
-    /// Returns `true` when this process is an ephemeral `--ui-worker` managed by the thin daemon.
-    pub fn is_ephemeral_ui_worker(&self) -> bool {
-        self.host.is_remote_daemon()
-    }
-
-    /// Signals `Ready` to the parent thin daemon once the initial GPUI window has been created.
-    pub fn signal_worker_ready_once(&self) {
-        if self.host.is_remote_daemon() && !self.worker_ready_sent.swap(true, Ordering::AcqRel) {
-            self.host.signal_ready();
-        }
-    }
-
-    /// Expands the UI worker's initial 200-item fast-start hot index to the full soft cap after
-    /// the first frame is visible.
-    pub fn expand_hot_index_if_needed(&self) {
-        if !self.hot_index_expanded.swap(true, Ordering::AcqRel) {
-            let _ = self.engine.expand_hot_index(DEFAULT_HOT_INDEX_SOFT_CAP);
-        }
-    }
-
-    /// Applies a daemon-originated pause state change locally without echoing back over IPC.
-    pub fn sync_remote_paused_state(&self, paused: bool) {
-        if paused {
-            self.capture_gate.pause_indefinitely();
-            self.paused.store(true, Ordering::Release);
-        } else {
-            self.host.resume_local_capture_gate(&self.capture_gate);
-            self.paused.store(false, Ordering::Release);
-        }
-        self.sync_tray_labels();
-    }
-
-    /// Applies a daemon-originated one-shot privacy bypass state locally without echoing over IPC.
-    pub fn sync_remote_ignore_next_copy(&self, armed: bool) {
-        if armed {
-            self.capture_gate.ignore_next_once();
-        }
-        self.sync_tray_labels();
-    }
-
-    /// Writes a multi-format clipboard batch via the parent thin daemon when running as an
-    /// ephemeral UI worker (preserving X11 selection ownership and same-process self-write
-    /// suppression), or directly through `PlatformBundle` in single-process mode.
+    /// Writes a multi-format clipboard batch with self-write loop suppression.
     pub fn write_clipboard_batch_checked(
         &self,
         batch: &ClipboardWriteBatch,
     ) -> Result<(), PlatformError> {
-        self.host.write_clipboard_batch(batch)
+        self.dispatch.write_clipboard_batch(batch)
     }
 
-    /// Writes a single clipboard payload via the active host client.
+    /// Writes a single clipboard payload with self-write loop suppression.
     pub fn write_clipboard_payload_checked(
         &self,
         payload: &ClipboardPayload,
     ) -> Result<(), PlatformError> {
-        self.host.write_clipboard_payload(payload)
+        self.dispatch.write_clipboard_payload(payload)
     }
 
     fn should_cache_trusted_vault_dek(&self) -> bool {
@@ -372,11 +323,6 @@ impl AppRuntime {
     /// Resets the encrypted vault database and notifies registered lock hooks automatically.
     pub fn reset_vault_session(&self) -> Result<(), ClipboardXError> {
         self.engine.reset_vault()
-    }
-
-    /// Asks the parent thin daemon to terminate the entire resident application.
-    pub fn request_daemon_quit(&self) {
-        self.host.request_quit_daemon();
     }
 
     /// Consumes any one-shot startup migration outcome and enqueues a localized UI Toast.
@@ -532,7 +478,7 @@ impl AppRuntime {
                 cfg.window.hover_text_zoom_steps = clamped;
             }
         });
-        self.save_window_state_and_sync_daemon();
+        self.save_window_state();
     }
 
     /// Acquires a RAII guard indicating a WebDAV/LAN sync transfer is in progress.
@@ -975,8 +921,7 @@ impl AppRuntime {
     /// in-place binary/AppImage swaps) or clean exit for a detached installer helper (macOS bundle
     /// transaction or Windows MSI).
     ///
-    /// Returns `Ok(true)` only when the relaunch or update-quit handoff was acknowledged so the
-    /// caller never exits the UI silently when the resident daemon did not confirm the request.
+    /// Returns `Ok(true)` when the caller should exit so the relaunch or installer handoff runs.
     #[must_use = "only exit the UI when update handoff returns Ok(true)"]
     pub fn apply_staged_update_and_handoff(&self) -> Result<bool, ClipboardXError> {
         match self.apply_staged_update()? {
@@ -984,59 +929,12 @@ impl AppRuntime {
                 if let Err(err) = self.config_persister.flush_now() {
                     tracing::warn!(error = %err, "pre-relaunch config flush failed");
                 }
-                match self.host.request_relaunch_with_target(relaunch_target) {
-                    Ok(()) => Ok(true),
-                    Err(err) => {
-                        let msg = match &err {
-                            crate::daemon::worker_bridge::RelaunchRequestError::AckUncertain(
-                                detail,
-                            ) => cbx_config::t!(
-                                "settings.about.update_relaunch_unconfirmed_toast",
-                                error = detail
-                            )
-                            .into_owned(),
-                            crate::daemon::worker_bridge::RelaunchRequestError::NotDelivered(
-                                detail,
-                            )
-                            | crate::daemon::worker_bridge::RelaunchRequestError::Rejected(
-                                detail,
-                            ) => cbx_config::t!(
-                                "settings.about.update_relaunch_failed_toast",
-                                error = detail
-                            )
-                            .into_owned(),
-                        };
-                        tracing::error!(error = %err, "update installed, but daemon relaunch handoff failed");
-                        if let Ok(mut s) = self.update_status.lock() {
-                            *s = UpdateState::Error(msg.clone());
-                        }
-                        self.push_toast(msg.clone());
-                        self.notify_ui(UiEvent::UpdateStateChanged);
-                        Err(ClipboardXError::Updater(cbx_domain::UpdaterError::install(
-                            msg,
-                        )))
-                    }
-                }
+                super::request_relaunch_on_exit(Some(relaunch_target));
+                Ok(true)
             }
             UpdateApplyOutcome::HandoffToHelper => {
                 if let Err(err) = self.config_persister.flush_now() {
                     tracing::warn!(error = %err, "pre-update-handoff config flush failed");
-                }
-                if let Err(err) = self.host.request_quit_for_update() {
-                    let msg = cbx_config::t!(
-                        "settings.about.update_relaunch_failed_toast",
-                        error = err.to_string()
-                    )
-                    .into_owned();
-                    tracing::error!(error = %err, "update helper handoff failed to notify daemon");
-                    if let Ok(mut s) = self.update_status.lock() {
-                        *s = UpdateState::Error(msg.clone());
-                    }
-                    self.push_toast(msg.clone());
-                    self.notify_ui(UiEvent::UpdateStateChanged);
-                    return Err(ClipboardXError::Updater(cbx_domain::UpdaterError::install(
-                        msg,
-                    )));
                 }
                 Ok(true)
             }
@@ -1074,11 +972,8 @@ impl AppRuntime {
         recovered
     }
 
-    /// Toggles OS launch-at-startup atomically across both single-process and dual-process modes.
-    ///
-    /// When the OS registration or resident daemon acknowledgement fails, the persisted and
-    /// in-memory `launch_at_startup` flag is rolled back to its prior value and the error is
-    /// surfaced to the caller so the toggle never diverges from OS startup state.
+    /// Toggles OS launch-at-startup. When the OS registration fails, the config is left unchanged
+    /// and the error is surfaced so the toggle never diverges from OS startup state.
     #[must_use = "surface OS startup registration failure to the settings UI"]
     pub fn set_launch_at_startup(&self, enabled: bool) -> Result<(), String> {
         self.set_launch_at_startup_with_backend(enabled, self.platform.desktop.as_ref())
@@ -1094,58 +989,14 @@ impl AppRuntime {
             return Ok(());
         }
 
-        if !self.host.is_remote_daemon() {
-            desktop
-                .sync_launch_at_startup(enabled)
-                .map_err(|err| err.to_string())?;
-            let (next_arc, ()) =
-                self.mutate_config_locked(|cfg| cfg.local.launch_at_startup = enabled);
-            if let Err(err) = self.save_config_and_sync_daemon_checked(None, None) {
-                let _ = desktop.sync_launch_at_startup(prev);
-                let (reverted, ()) =
-                    self.mutate_config_locked(|cfg| cfg.local.launch_at_startup = prev);
-                let _ = self.engine.update_config((*reverted).clone());
-                self.notify_ui(UiEvent::ConfigUpdated);
-                return Err(err.to_string());
-            }
-            let _ = self.engine.update_config((*next_arc).clone());
-            self.notify_ui(UiEvent::ConfigUpdated);
-            return Ok(());
-        }
-
+        desktop
+            .sync_launch_at_startup(enabled)
+            .map_err(|err| err.to_string())?;
         let (next_arc, ()) = self.mutate_config_locked(|cfg| cfg.local.launch_at_startup = enabled);
-        if let Err(err) = self.save_config_and_sync_daemon_checked(None, None) {
-            let (reverted, ()) =
-                self.mutate_config_locked(|cfg| cfg.local.launch_at_startup = prev);
-            let _ = self.engine.update_config((*reverted).clone());
-            self.notify_ui(UiEvent::ConfigUpdated);
-            return Err(err.to_string());
-        }
+        self.save_config(None);
         let _ = self.engine.update_config((*next_arc).clone());
         self.notify_ui(UiEvent::ConfigUpdated);
         Ok(())
-    }
-
-    /// Restores every in-memory config surface to the pre-mutation snapshot after a failed
-    /// persistence/synchronization so config memory can never lead config.toml.
-    pub(super) fn rollback_config_update(
-        &self,
-        previous: &cbx_domain::AppConfig,
-        snapshot: &cbx_domain::AppConfig,
-    ) {
-        self.config.store(Arc::new(previous.clone()));
-        cbx_config::i18n::set_locale(previous.portable.locale.code());
-        self.sync_tray_labels();
-        self.capture_gate.update_from_config(previous);
-        self.platform
-            .sync_user_app_paste_rules(&self.paths.data_dir, &previous.portable.app_paste_rules);
-        let _ = self.engine.update_config(previous.clone());
-        if snapshot.local.active_ocr_plugin != previous.local.active_ocr_plugin {
-            self.ocr_worker.release_warm_worker();
-            self.ocr_registry
-                .refresh(previous.local.active_ocr_plugin.as_deref());
-        }
-        self.notify_ui(UiEvent::ConfigUpdated);
     }
 }
 

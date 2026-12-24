@@ -26,7 +26,7 @@ use cbx_platform::{
 };
 use cbx_shell_fsm::SequentialPasteQueue;
 
-use crate::daemon::shared::{dir_size, should_skip_captured_payload};
+use crate::host::shared::{dir_size, should_skip_captured_payload};
 
 use super::HistoryUpdatedHook;
 

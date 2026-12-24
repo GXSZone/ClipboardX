@@ -1,4 +1,4 @@
-//! Zero-GUI shared runtime primitives reused verbatim by both `clipboardx-daemon` and `clipboardx`.
+//! Process-wide host primitives: relaunch requests, capture filtering, and data directories.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -40,34 +40,6 @@ pub fn strip_cbx_prev_backup_suffix(candidate: PathBuf) -> PathBuf {
         return candidate.with_file_name(live_name);
     }
     candidate
-}
-
-/// Resolves the sibling GPUI worker executable when invoked from the zero-GPU thin daemon:
-/// - `<stem>-daemon` / `<stem>-daemon.exe` -> `<stem>` / `<stem>.exe` (Linux / target output)
-/// - `<stem>` (e.g. `ClipboardX` inside `ClipboardX.app/Contents/MacOS`) -> `<stem>-ui`
-///
-/// Falls back to `current_exe` for single-binary installations.
-pub fn resolve_sibling_ui_binary(current_exe: &Path) -> PathBuf {
-    let Some(file_name) = current_exe.file_name().and_then(|n| n.to_str()) else {
-        return current_exe.to_path_buf();
-    };
-    let candidate_name = if let Some(prefix) = file_name.strip_suffix("-daemon") {
-        prefix.to_owned()
-    } else if let Some(prefix) = file_name.strip_suffix("-daemon.exe") {
-        format!("{prefix}.exe")
-    } else if file_name.ends_with("-ui") || file_name.ends_with("-ui.exe") {
-        return current_exe.to_path_buf();
-    } else if let Some(stem) = file_name.strip_suffix(".exe") {
-        format!("{stem}-ui.exe")
-    } else {
-        format!("{file_name}-ui")
-    };
-    let candidate = current_exe.with_file_name(candidate_name);
-    if candidate.is_file() {
-        candidate
-    } else {
-        current_exe.to_path_buf()
-    }
 }
 
 /// Arms a clean process relaunch to execute after the main loop exits and startup-session,
@@ -164,7 +136,7 @@ pub fn dir_size(dir: &Path) -> u64 {
 static RELAUNCH_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Serializes unit tests that mutate process-global `PENDING_RELAUNCH_TARGET` so default
-/// multi-threaded `cargo test` runs never race across `daemon::shared` and `cbx-daemon` launch.
+/// multi-threaded `cargo test` runs never race on the pending relaunch slot.
 pub fn relaunch_test_guard() -> std::sync::MutexGuard<'static, ()> {
     RELAUNCH_TEST_LOCK
         .lock()

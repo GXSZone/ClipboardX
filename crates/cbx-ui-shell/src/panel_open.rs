@@ -697,8 +697,5 @@ impl ShellController {
         if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
             sm.mark_shown();
         }
-        if self.runtime.is_ephemeral_ui_worker() {
-            self.runtime.signal_worker_ready_once();
-        }
     }
 }

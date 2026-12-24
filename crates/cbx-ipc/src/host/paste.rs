@@ -55,8 +55,6 @@ pub trait PastePort {
     fn toggle_sequential_queue_recording(&self) -> bool;
     /// Empties the queue.
     fn clear_sequential_paste_queue(&self);
-    /// Appends a freshly captured item while recording; returns whether it was added.
-    fn enqueue_captured_clip_for_queue(&self, id: ClipItemId) -> bool;
     /// Replaces the queue with `ordered_ids`; returns the queue length.
     fn enqueue_sequential_paste(&self, ordered_ids: Vec<ClipItemId>) -> usize;
     /// Removes a deleted item from the queue.

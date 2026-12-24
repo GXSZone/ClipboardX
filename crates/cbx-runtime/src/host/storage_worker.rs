@@ -1,6 +1,6 @@
-//! Single production storage opening boundary for `cbx-app`.
+//! Single production storage opening boundary for the host.
 //!
-//! This module is the **only** file in `cbx-app` permitted to instantiate [`OsSecretStore`],
+//! This module is the **only** host file permitted to instantiate [`OsSecretStore`],
 //! [`BlobStore`], [`HistoryStore`], or [`VaultStore`]. All database handles are transferred
 //! immediately into a single-writer background [`CoreEngineActor`], keeping UI views completely
 //! isolated from SQLite connections and lock contention.
@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use cbx_config::AppPaths;
 use cbx_domain::{AppConfig, ClipboardXError, PlatformCapabilities, SecretStorePolicy};
-use cbx_engine::{CoreEngine, CoreEngineActor, EngineWakeup, VaultService};
+use cbx_engine::{
+    CoreEngine, CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP, EngineWakeup, VaultService,
+};
 use cbx_storage::{BlobStore, HistoryStore, OsSecretStore, VaultStore};
 
 use crate::logging::redact_home_paths;
@@ -73,15 +75,11 @@ impl Drop for StorageInitWatchdog {
 }
 
 /// Opens storage repositories under the sole storage boundary and spawns a [`CoreEngineActor`].
-///
-/// Pass `Some(cap)` for interactive UI hydration (up to `cap` hot-index entries before first paint)
-/// or `None` for zero-RAM thin-daemon headless mode.
-pub fn spawn_isolated_engine_actor_with_cap(
+pub fn spawn_engine_actor(
     paths: &AppPaths,
     config: AppConfig,
     caps: &PlatformCapabilities,
     isolated_local_secret: bool,
-    initial_hot_soft_cap: Option<usize>,
     wakeup: Option<EngineWakeup>,
     before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
 ) -> Result<(CoreEngineActor, SyncCredentialsStore), ClipboardXError> {
@@ -115,29 +113,29 @@ pub fn spawn_isolated_engine_actor_with_cap(
     let vault_store = VaultStore::new(paths.vault_db_path.clone());
     let vault = VaultService::new(vault_store, secret_store);
 
-    let engine = match initial_hot_soft_cap {
-        Some(soft_cap) => {
-            if !isolated_local_secret
-                && caps.secret_store_state().is_supported()
-                && vault.exists()
-                && let Err(err) = vault.try_unlock_trusted(config.local.vault_unlock_policy)
-            {
-                tracing::warn!(error = %err, "trusted vault unlock skipped during bootstrap");
-            }
-            CoreEngine::with_options(history_store, vault, config, soft_cap, wakeup)?
-        }
-        None => CoreEngine::daemon_headless(history_store, vault, config, wakeup)?,
-    };
+    if !isolated_local_secret
+        && caps.secret_store_state().is_supported()
+        && vault.exists()
+        && let Err(err) = vault.try_unlock_trusted(config.local.vault_unlock_policy)
+    {
+        tracing::warn!(error = %err, "trusted vault unlock skipped during bootstrap");
+    }
+    let engine = CoreEngine::with_options(
+        history_store,
+        vault,
+        config,
+        DEFAULT_HOT_INDEX_SOFT_CAP,
+        wakeup,
+    )?;
     let actor = CoreEngineActor::spawn(engine)?;
     Ok((actor, sync_credentials))
 }
 
-/// Executes a single headless automatic E2EE WebDAV synchronization cycle without initializing
-/// GPUI or loading the encrypted credential vault, keeping resident thin daemons TLS-free.
+/// Executes a single headless E2EE WebDAV synchronization cycle (`--sync-webdav-once`) without
+/// initializing GPUI or loading the encrypted credential vault.
 ///
 /// Reuses persisted `<data_dir>/webdav_sync_cache.json` and sealed Argon2id-derived keys from
 /// [`OsSecretStore`] under the exclusive `<data_dir>/webdav_sync.lock` RAII guard.
-#[cfg(feature = "gui")]
 pub fn run_webdav_sync_once_headless(
     paths: &AppPaths,
     config: &AppConfig,

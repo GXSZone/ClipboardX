@@ -180,7 +180,7 @@ impl AppRuntime {
             config_write_lock: Arc::clone(&self.config_write_lock),
             engine: self.engine.clone(),
             config_persister: self.config_persister.clone(),
-            host: Arc::clone(&self.host),
+            maintenance_worker: self.maintenance_worker.clone(),
             ui_tx: self.ui.ui_tx.clone(),
             ui_wakeup: Arc::clone(&self.ui.ui_wakeup),
         });
