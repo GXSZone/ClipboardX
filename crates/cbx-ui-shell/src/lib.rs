@@ -27,6 +27,8 @@ mod headless_preview_loader_tests;
 #[cfg(test)]
 mod headless_settings_integration_tests;
 #[cfg(test)]
+mod headless_shell_tests;
+#[cfg(test)]
 mod headless_switch_tests;
 #[cfg(test)]
 mod headless_sync_tests;
@@ -205,6 +207,7 @@ impl ShellController {
             &self.window_focus_gen,
             placement,
             action,
+            None,
             cx,
         );
     }

@@ -80,6 +80,9 @@ pub struct AppWorkspaceView {
     pub(super) geom_gen: u64,
     pub(super) render_count: u64,
     pub(super) pending_stage_transition: bool,
+    /// Geometry token of a silent capsule restore whose native capsule bounds have not landed
+    /// yet; the window still holds its previous footprint until the placement task runs.
+    pub(super) capsule_placement_in_flight: Option<u64>,
     pub(super) locked_shell_rect: Option<(f32, f32, f32, f32)>,
     pub(super) locked_shell_hide_content: bool,
     pub(super) last_observed_visual_height: f32,
@@ -160,6 +163,7 @@ impl AppWorkspaceView {
             geom_gen: 0,
             render_count: 0,
             pending_stage_transition: false,
+            capsule_placement_in_flight: None,
             locked_shell_rect: None,
             locked_shell_hide_content: false,
             last_observed_visual_height: cfg.effective_window_height(),
@@ -326,10 +330,25 @@ impl AppWorkspaceView {
         self.hover_open_task = None;
         self.capsule_collapse_task = None;
         self.pending_stage_transition = false;
+        self.capsule_placement_in_flight = None;
         self.locked_shell_rect = None;
         self.locked_shell_hide_content = false;
         self.shell_morph = None;
         self.geom_gen
+    }
+
+    /// Marks the silent capsule placement minted under `geom_token` as settled so the oversized
+    /// capsule guard watches the native footprint again.
+    pub(crate) fn finish_capsule_placement(&mut self, geom_token: u64, cx: &mut Context<'_, Self>) {
+        if self.capsule_placement_in_flight == Some(geom_token) {
+            self.capsule_placement_in_flight = None;
+            cx.notify();
+        }
+    }
+
+    /// Geometry token of the in-flight silent capsule placement, if any.
+    pub(crate) const fn capsule_placement_token(&self) -> Option<u64> {
+        self.capsule_placement_in_flight
     }
 
     pub fn is_morphing_or_locked(&self) -> bool {

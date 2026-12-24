@@ -13,7 +13,7 @@ pub(super) use effect_blind_drag::BlindDragTracker;
 #[path = "effect_main_window.rs"]
 mod effect_main_window;
 pub(super) use effect_main_window::{
-    MainWindowPlacement, MainWindowShowAction, passive_panel_show_action,
+    MainWindowPlacement, MainWindowShowAction, PlacementSettled, passive_panel_show_action,
     schedule_main_window_placement, sync_passive_overlay_for_summon,
 };
 #[cfg(test)]
@@ -58,6 +58,8 @@ pub(crate) fn is_main_window_user_resizing() -> bool {
 /// Pure render-time invariant detecting a torn state where `stage == MiniCapsuleIdle` while the
 /// window still holds a full-panel footprint (`> 160px`) outside any active morph or locked-shell
 /// transition, preventing a stretched full-window white oval capsule from ever being drawn.
+/// `pending_stage_transition` also covers a silent capsule restore whose native capsule bounds
+/// are still queued: the window legitimately keeps its old footprint until that placement runs.
 ///
 /// Triggers whenever either the authoritative native OS visual rect exceeds `160px`, or the user
 /// is actively resizing while the GPUI viewport exceeds `160px`, while leaving headless virtual

@@ -175,7 +175,7 @@ impl AppWorkspaceView {
             self.stage,
             self.shell_morph.is_some(),
             self.locked_shell_rect.is_some(),
-            self.pending_stage_transition,
+            self.pending_stage_transition || self.capsule_placement_in_flight.is_some(),
             user_resizing_now,
             (live_visual_w, live_visual_h),
             os_visual_size,

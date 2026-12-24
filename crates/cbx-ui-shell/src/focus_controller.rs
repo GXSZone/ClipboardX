@@ -519,6 +519,7 @@ impl ShellController {
                 keep_topmost,
                 replay_search_char,
             }),
+            None,
             cx,
         );
     }

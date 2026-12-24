@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use cbx_platform_shared::NativeWindowHandle;
-use gpui_kit::App;
+use gpui_kit::{App, AsyncApp};
 
 use crate::capsule::CAPSULE_IDLE_WIDTH;
 use cbx_ui_core::platform_bridge::{PlatformBundle, global_platform_bundle, static_capabilities};
@@ -113,6 +113,10 @@ pub(crate) fn passive_panel_show_action(
     }
 }
 
+/// Callback run on the UI thread once a scheduled placement task finished, whether it applied
+/// or a newer request superseded it.
+pub(crate) type PlacementSettled = Box<dyn FnOnce(&mut App)>;
+
 /// Defers OS main-window visual bounds, foreground activation, or non-activating topmost changes
 /// outside active GPUI `App` borrows using decoupled `bounds_gen` and `focus_gen` tokens so
 /// focus/topmost updates (`placement == None`) can never cancel an in-flight cold-start placement.
@@ -121,36 +125,122 @@ pub(crate) fn schedule_main_window_placement(
     focus_gen_cell: &Rc<Cell<u64>>,
     placement: Option<MainWindowPlacement>,
     action: Option<MainWindowShowAction>,
+    on_settled: Option<PlacementSettled>,
     cx: &mut App,
 ) {
     let bounds_guard = placement.map(|_| bump_effect_gen(bounds_gen_cell));
     let focus_guard = action.map(|_| bump_effect_gen(focus_gen_cell));
     cx.spawn(async move |cx| {
-        let bounds_matches = bounds_guard
-            .as_ref()
-            .is_some_and(|(cell, token)| cell.get() == *token);
-        let focus_matches = focus_guard
-            .as_ref()
-            .is_some_and(|(cell, token)| cell.get() == *token);
-        let (run_placement, run_action) = evaluate_placement_task_steps(
-            bounds_matches,
-            focus_matches,
-            placement.is_some(),
-            action.is_some(),
-        );
-        if !run_placement && !run_action {
-            return;
+        apply_scheduled_placement(bounds_guard, focus_guard, placement, action, cx).await;
+        if let Some(done) = on_settled {
+            cx.update(done);
         }
-        let platform = global_platform_bundle();
-        let mut applied_before_show = false;
-        if run_placement && let Some(spec) = placement {
-            platform
-                .window_frame
-                .set_main_window_min_visual_size(CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_WIDTH);
+    })
+    .detach();
+}
+
+/// Runs one scheduled placement/show request unless a newer request superseded its tokens.
+async fn apply_scheduled_placement(
+    bounds_guard: Option<(Rc<Cell<u64>>, u64)>,
+    focus_guard: Option<(Rc<Cell<u64>>, u64)>,
+    placement: Option<MainWindowPlacement>,
+    action: Option<MainWindowShowAction>,
+    cx: &mut AsyncApp,
+) {
+    let bounds_matches = bounds_guard
+        .as_ref()
+        .is_some_and(|(cell, token)| cell.get() == *token);
+    let focus_matches = focus_guard
+        .as_ref()
+        .is_some_and(|(cell, token)| cell.get() == *token);
+    let (run_placement, run_action) = evaluate_placement_task_steps(
+        bounds_matches,
+        focus_matches,
+        placement.is_some(),
+        action.is_some(),
+    );
+    if !run_placement && !run_action {
+        return;
+    }
+    let platform = global_platform_bundle();
+    let mut applied_before_show = false;
+    if run_placement && let Some(spec) = placement {
+        platform
+            .window_frame
+            .set_main_window_min_visual_size(CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_WIDTH);
+        if let Some((target_scale, visual_radius)) = spec.shadow_scale_and_radius {
+            sync_native_shadow_region_scaled(target_scale, visual_radius);
+        }
+        applied_before_show = platform.window_frame.apply_main_window_visual_bounds(
+            spec.x,
+            spec.y,
+            spec.phys_w,
+            spec.phys_h,
+            Some(spec.keep_topmost),
+        );
+    }
+    if run_action {
+        match action {
+            Some(MainWindowShowAction::Activate {
+                keep_topmost,
+                replay_search_char,
+            }) => {
+                platform
+                    .window_frame
+                    .bring_main_window_to_front(keep_topmost);
+                cbx_host::perf_trace::mark("native_show_activate");
+                if let Some(ch) = replay_search_char {
+                    for _ in 0..4 {
+                        if platform.input.replay_search_char(ch).is_some() {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(8))
+                            .await;
+                    }
+                }
+            }
+            Some(MainWindowShowAction::ShowPassiveKey { keep_topmost }) => {
+                platform
+                    .window_frame
+                    .show_main_window_passive_key(keep_topmost);
+                cbx_host::perf_trace::mark("native_show_passive_key");
+            }
+            Some(MainWindowShowAction::ShowNoActivate {
+                keep_topmost,
+                passive_epoch,
+                main_native_handle,
+            }) => {
+                platform
+                    .window_frame
+                    .show_main_window_no_activate(keep_topmost);
+                cbx_host::perf_trace::mark("native_show_no_activate");
+                if passive_epoch != 0 {
+                    platform
+                        .input
+                        .commit_passive_overlay_visible(passive_epoch, main_native_handle);
+                }
+            }
+            Some(MainWindowShowAction::TopmostOnly(topmost)) => {
+                platform.window_frame.set_main_window_topmost(topmost);
+            }
+            None => {}
+        }
+    }
+    if run_placement
+        && let Some(spec) = placement
+        && bounds_guard
+            .as_ref()
+            .is_some_and(|(cell, token)| cell.get() == *token)
+    {
+        let actual_rect = platform.window_frame.main_window_visual_rect();
+        if !applied_before_show
+            || needs_post_show_bounds_reconciliation(spec.phys_w, spec.phys_h, actual_rect)
+        {
             if let Some((target_scale, visual_radius)) = spec.shadow_scale_and_radius {
                 sync_native_shadow_region_scaled(target_scale, visual_radius);
             }
-            applied_before_show = platform.window_frame.apply_main_window_visual_bounds(
+            let _ = platform.window_frame.apply_main_window_visual_bounds(
                 spec.x,
                 spec.y,
                 spec.phys_w,
@@ -158,81 +248,10 @@ pub(crate) fn schedule_main_window_placement(
                 Some(spec.keep_topmost),
             );
         }
-        if run_action {
-            match action {
-                Some(MainWindowShowAction::Activate {
-                    keep_topmost,
-                    replay_search_char,
-                }) => {
-                    platform
-                        .window_frame
-                        .bring_main_window_to_front(keep_topmost);
-                    cbx_host::perf_trace::mark("native_show_activate");
-                    if let Some(ch) = replay_search_char {
-                        for _ in 0..4 {
-                            if platform.input.replay_search_char(ch).is_some() {
-                                break;
-                            }
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_millis(8))
-                                .await;
-                        }
-                    }
-                }
-                Some(MainWindowShowAction::ShowPassiveKey { keep_topmost }) => {
-                    platform
-                        .window_frame
-                        .show_main_window_passive_key(keep_topmost);
-                    cbx_host::perf_trace::mark("native_show_passive_key");
-                }
-                Some(MainWindowShowAction::ShowNoActivate {
-                    keep_topmost,
-                    passive_epoch,
-                    main_native_handle,
-                }) => {
-                    platform
-                        .window_frame
-                        .show_main_window_no_activate(keep_topmost);
-                    cbx_host::perf_trace::mark("native_show_no_activate");
-                    if passive_epoch != 0 {
-                        platform
-                            .input
-                            .commit_passive_overlay_visible(passive_epoch, main_native_handle);
-                    }
-                }
-                Some(MainWindowShowAction::TopmostOnly(topmost)) => {
-                    platform.window_frame.set_main_window_topmost(topmost);
-                }
-                None => {}
-            }
+        if let Some((min_w, min_h)) = spec.restore_min_visual_size {
+            platform
+                .window_frame
+                .set_main_window_min_visual_size(min_w, min_h);
         }
-        if run_placement
-            && let Some(spec) = placement
-            && bounds_guard
-                .as_ref()
-                .is_some_and(|(cell, token)| cell.get() == *token)
-        {
-            let actual_rect = platform.window_frame.main_window_visual_rect();
-            if !applied_before_show
-                || needs_post_show_bounds_reconciliation(spec.phys_w, spec.phys_h, actual_rect)
-            {
-                if let Some((target_scale, visual_radius)) = spec.shadow_scale_and_radius {
-                    sync_native_shadow_region_scaled(target_scale, visual_radius);
-                }
-                let _ = platform.window_frame.apply_main_window_visual_bounds(
-                    spec.x,
-                    spec.y,
-                    spec.phys_w,
-                    spec.phys_h,
-                    Some(spec.keep_topmost),
-                );
-            }
-            if let Some((min_w, min_h)) = spec.restore_min_visual_size {
-                platform
-                    .window_frame
-                    .set_main_window_min_visual_size(min_w, min_h);
-            }
-        }
-    })
-    .detach();
+    }
 }

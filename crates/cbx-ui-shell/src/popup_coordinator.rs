@@ -23,7 +23,7 @@ use gpui_kit::{
 };
 
 use crate::effect_executor::{
-    MainWindowShowAction, bump_effect_gen, compute_initial_tray_menu_bounds,
+    MainWindowShowAction, PlacementSettled, bump_effect_gen, compute_initial_tray_menu_bounds,
     schedule_hover_popup_hide, schedule_main_window_placement, schedule_pin_sticker_window_bind,
     schedule_transient_tray_popup_config,
 };
@@ -199,6 +199,17 @@ impl ShellController {
                 self.main_native_handle = refreshed_native;
                 self.main_window_hidden = false;
                 self.pending_open_standby = false;
+                let settled_view = view.clone();
+                let on_settled: Option<PlacementSettled> = view
+                    .read(cx)
+                    .capsule_placement_token()
+                    .map(|token| -> PlacementSettled {
+                        Box::new(move |cx: &mut App| {
+                            settled_view.update(cx, |ws, cx| {
+                                ws.finish_capsule_placement(token, cx);
+                            });
+                        })
+                    });
                 schedule_main_window_placement(
                     &self.window_bounds_gen,
                     &self.window_focus_gen,
@@ -208,6 +219,7 @@ impl ShellController {
                         passive_epoch: 0,
                         main_native_handle: self.main_native_handle,
                     }),
+                    on_settled,
                     cx,
                 );
                 return;

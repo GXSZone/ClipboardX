@@ -323,7 +323,7 @@ impl AppWorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Option<MainWindowPlacement> {
-        let _ = self.cancel_pending_geometry();
+        let geom_token = self.cancel_pending_geometry();
         if self.page == ActivePage::Settings {
             self.page = ActivePage::History;
         }
@@ -380,6 +380,7 @@ impl AppWorkspaceView {
             });
             self.is_pointer_over = cursor_on_capsule;
             self.suppress_hover_until_leave = cursor_on_capsule;
+            self.capsule_placement_in_flight = Some(geom_token);
             cx.notify();
             Some(MainWindowPlacement {
                 x: cap_x,

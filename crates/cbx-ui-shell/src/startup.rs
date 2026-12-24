@@ -31,17 +31,24 @@ impl ShellController {
     /// Launches the background adaptive event pump and opens the initial floating panel
     /// (or parks quietly in capsule/tray standby when `--minimized` is requested at OS login).
     /// `initial_settings_tab` (from `--open-settings <tab>`) opens that settings tab directly.
-    pub fn start(
-        runtime: Rc<AppRuntime>,
+    pub(crate) fn start(
+        controller: &Rc<RefCell<Self>>,
         start_minimized: bool,
         initial_settings_tab: Option<SettingsTab>,
         cx: &mut App,
     ) {
+        Self::spawn_wakeup_pump(controller, cx);
+        Self::open_initial_surface(controller, start_minimized, initial_settings_tab, cx);
+        Self::spawn_adaptive_tick_pump(controller, cx);
+    }
+
+    /// Creates the controller with its UI-thread drain hook but without any event pumps, so
+    /// headless tests can drive [`Self::tick`] deterministically.
+    pub(crate) fn build(runtime: Rc<AppRuntime>, cx: &mut App) -> Rc<RefCell<Self>> {
         install_window_selection_copy_handler(&runtime);
         let (action_tx, action_rx) = mpsc::channel();
         let (tray_menu_tx, tray_menu_rx) = mpsc::channel();
         let (pin_close_tx, pin_close_rx) = mpsc::channel();
-        let runtime_for_wake = Rc::clone(&runtime);
         let images = Rc::new(cbx_ui_core::image_registry::ImageRegistry::new(
             runtime.history(),
             runtime.desktop(),
@@ -140,7 +147,12 @@ impl ShellController {
                 .detach();
         });
         controller.borrow_mut().wake_drain = wake_drain;
+        controller
+    }
 
+    /// Wakes the controller from runtime and passive-overlay signals delivered off the UI thread.
+    fn spawn_wakeup_pump(controller: &Rc<RefCell<Self>>, cx: &mut App) {
+        let runtime_for_wake = Rc::clone(&controller.borrow().runtime);
         let (ext_wake_tx, ext_wake_rx) = crossbeam_channel::bounded::<()>(1);
         let bg_signal = ext_wake_tx.clone();
         // Background runtime wakeups (clipboard capture, storage snapshot publish, OCR, CLI wakeup)
@@ -158,7 +170,7 @@ impl ShellController {
                 let _ = passive_wake_tx.send(ShellAction::WakeStandby);
                 let _ = passive_signal.try_send(());
             })));
-        let ext_wake_ctrl = Rc::clone(&controller);
+        let ext_wake_ctrl = Rc::clone(controller);
         cx.spawn(async move |cx| {
             loop {
                 let rx = ext_wake_rx.clone();
@@ -175,8 +187,16 @@ impl ShellController {
             }
         })
         .detach();
-        controller.borrow_mut().weak_self = Rc::downgrade(&controller);
+    }
 
+    /// Opens the first surface: a settings tab, the parked capsule for a minimized start, or
+    /// the panel.
+    pub(crate) fn open_initial_surface(
+        controller: &Rc<RefCell<Self>>,
+        start_minimized: bool,
+        initial_settings_tab: Option<SettingsTab>,
+        cx: &mut App,
+    ) {
         if let Some(tab) = initial_settings_tab {
             controller.borrow_mut().show_settings_tab_inline(tab, cx);
         } else if start_minimized {
@@ -187,8 +207,11 @@ impl ShellController {
         } else {
             controller.borrow_mut().show_panel(cx);
         }
+    }
 
-        let pump_ctrl = Rc::clone(&controller);
+    /// Runs [`Self::tick`] on the adaptive poll interval.
+    fn spawn_adaptive_tick_pump(controller: &Rc<RefCell<Self>>, cx: &mut App) {
+        let pump_ctrl = Rc::clone(controller);
         cx.spawn(async move |cx| {
             loop {
                 let interval = cx.update(|cx| pump_ctrl.borrow().recommended_poll_interval(cx));
@@ -361,7 +384,8 @@ pub fn run_ui_binary(bin_name: &str) -> ExitCode {
         init_gpui_kit_with_fonts(cx);
         runtime.init_desktop_integrations();
         runtime.emit_startup_migration_toast_if_any();
-        ShellController::start(runtime, start_minimized, initial_settings_tab, cx);
+        let controller = ShellController::build(runtime, cx);
+        ShellController::start(&controller, start_minimized, initial_settings_tab, cx);
         launch::confirm_startup(&mut startup_guard, &platform.system, recovery_notice);
     });
 
