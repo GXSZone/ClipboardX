@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use cbx_daemon::daemon;
 use cbx_daemon::daemon::launch;
+use cbx_domain::{SettingsTab, WindowBlurBehavior};
 use cbx_engine::AppPaths;
-use cbx_model::{SettingsTab, WindowBlurBehavior};
 use cbx_runtime::logging;
 use cbx_shell_fsm::{
     ExternalContextHoverTracker, HoverAimTracker, IdleReclaimTier, MouseHoldTriggerFsm,
@@ -409,7 +409,7 @@ pub fn run_ui_binary(bin_name: &str) -> ExitCode {
     let runtime = match AppRuntime::bootstrap_with_paths(paths.clone(), || {
         startup_guard
             .mark_opening_data()
-            .map_err(cbx_model::ClipboardXError::from)
+            .map_err(cbx_domain::ClipboardXError::from)
     }) {
         Ok(rt) => rt,
         Err(err) => {
@@ -488,7 +488,7 @@ fn dispatch_early_cli_modes(cli_args: &[String]) -> Option<ExitCode> {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::SingleInstanceWakeup;
+    use cbx_domain::SingleInstanceWakeup;
 
     #[test]
     fn property_cli_values_never_change_launch_mode_or_relaunch_arguments() {

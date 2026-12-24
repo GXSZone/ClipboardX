@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use cbx_model::{ScreenPoint, ScreenRect, point_in_rect};
+use cbx_domain::{ScreenPoint, ScreenRect, point_in_rect};
 
 /// Converts a Cocoa bottom-left-origin rect `(x, y, w, h)` into global top-left logical coordinates.
 pub fn cocoa_rect_to_top_left(

@@ -6,7 +6,7 @@ use std::ffi::{CString, c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_void}
 use std::ptr::null_mut;
 use std::sync::Mutex;
 
-use cbx_model::{ScreenRect, WindowRole};
+use cbx_domain::{ScreenRect, WindowRole};
 use cbx_platform_shared::global_window_roles;
 use cbx_platform_shared::{should_use_x11_own_window_bridge, x11_keymap_has_keycode};
 

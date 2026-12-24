@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cbx_model::{
+use cbx_domain::{
     ClipboardAccessPermission, OcrError, OcrOutput, OcrProvider, PlatformCapabilities,
     PlatformError, SecretStorePolicy, SoundCue,
 };
@@ -672,7 +672,7 @@ mod tests {
 
     #[test]
     fn pasteboard_access_behavior_classifier_maps_all_apple_enum_variants_and_none() {
-        use cbx_model::{CapabilityBlockReason, CapabilityDegradeReason, CapabilityState};
+        use cbx_domain::{CapabilityBlockReason, CapabilityDegradeReason, CapabilityState};
 
         assert_eq!(
             classify_macos_pasteboard_access_behavior(None),

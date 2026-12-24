@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use cbx_model::{SecretStore, SecretStorePolicy, StorageError};
+use cbx_domain::{SecretStore, SecretStorePolicy, StorageError};
 use chacha20poly1305::XChaCha20Poly1305;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use hkdf::Hkdf;
@@ -531,7 +531,7 @@ mod file_migration {
     use std::io::{self, Write};
     use std::path::{Path, PathBuf};
 
-    use cbx_model::StorageError;
+    use cbx_domain::StorageError;
     use zeroize::Zeroizing;
 
     use super::{decode_master_key_bytes, generate_random_master_key};

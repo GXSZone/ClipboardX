@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use cbx_model::{NativeTrayLabels, OsKind, PlatformError, TrayAction};
+use cbx_domain::{NativeTrayLabels, OsKind, PlatformError, TrayAction};
 use cbx_platform_shared::{
     BRAND_TRAY_TEMPLATE_PNG, DesktopBackend, FileSingleInstanceLock, NativeCapsuleController,
     ShutdownFlushHook, ShutdownFlushSlot, ShutdownHookGuard, TrayCallbackDispatchSlot,

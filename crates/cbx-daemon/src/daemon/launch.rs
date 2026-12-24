@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use cbx_domain::{ClipboardXError, SingleInstanceWakeup};
 use cbx_engine::{AppPaths, paths::cli_options};
-use cbx_model::{ClipboardXError, SingleInstanceWakeup};
 use cbx_platform::{PlatformBundle, SystemBackend, send_single_instance_wakeup};
 use cbx_updater::{
     UpdateRecoveryNotice, UpdateStartupGuard, begin_startup_session, handle_updater_cli_args,

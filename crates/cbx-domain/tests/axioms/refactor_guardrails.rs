@@ -11,7 +11,7 @@ use crate::{collect_rs_files, strip_production_code, workspace_root};
 // A1: error.rs must not grow new bare `String` payload variants
 // ---------------------------------------------------------------------------
 
-/// Variants in `cbx-model/src/error.rs` whose payload is a bare `String`. The error contract now
+/// Variants in `cbx-domain/src/error.rs` whose payload is a bare `String`. The error contract now
 /// carries structured [`ErrorDetail`] payloads everywhere, so the allowlist is empty; any new bare
 /// `String` payload variant is rejected.
 const ERROR_STRING_PAYLOAD_ALLOWLIST: &[&str] = &[];
@@ -57,13 +57,13 @@ pub(crate) fn newly_introduced_string_payloads(
 #[test]
 fn error_model_forbids_new_bare_string_payload_variants() {
     let root = workspace_root();
-    let error_path = root.join("crates/cbx-model/src/error.rs");
+    let error_path = root.join("crates/cbx-domain/src/error.rs");
     let raw = fs::read_to_string(&error_path).unwrap_or_default();
     let stripped = strip_production_code(&raw);
     let introduced = newly_introduced_string_payloads(&stripped, ERROR_STRING_PAYLOAD_ALLOWLIST);
     assert!(
         introduced.is_empty(),
-        "cbx-model/src/error.rs introduced new bare String payload variant(s) {introduced:?}; use a named/structured variant or add to the allowlist only with an explicit shrink plan"
+        "cbx-domain/src/error.rs introduced new bare String payload variant(s) {introduced:?}; use a named/structured variant or add to the allowlist only with an explicit shrink plan"
     );
     // Ratchet: the current count must never exceed the registered baseline.
     let current = string_payload_variants(&stripped);
@@ -143,14 +143,18 @@ impl StorageError {
 /// Registered glob re-export baseline per crate root (`lib.rs`). All three facade roots now use
 /// explicit export lists, so the baseline is zero and any new glob is rejected.
 const GLOB_REEXPORT_BASELINE: &[(&str, usize)] = &[
-    ("crates/cbx-model/src/lib.rs", 0),
+    ("crates/cbx-domain/src/lib.rs", 0),
     ("crates/cbx-shell-fsm/src/lib.rs", 0),
     ("crates/platform/cbx-platform-shared/src/lib.rs", 0),
 ];
 
 /// Facade crates whose production sources must not use glob re-exports anywhere (module-level
 /// `pub use ...::*;` included). Explicit export lists keep every public name reviewable.
-const GLOB_FREE_CRATES: &[&str] = &["cbx-model", "cbx-shell-fsm", "platform/cbx-platform-shared"];
+const GLOB_FREE_CRATES: &[&str] = &[
+    "cbx-domain",
+    "cbx-shell-fsm",
+    "platform/cbx-platform-shared",
+];
 
 /// Returns the module paths of `pub use <path>::*;` glob re-exports found in comment/string-stripped
 /// source. Accepts `pub use`, multi-segment paths, and `self::` prefixes.
@@ -477,7 +481,7 @@ fn production_file_size_ratchet_blocks_growth_of_large_files() {
             .unwrap_or(&file)
             .to_string_lossy()
             .replace('\\', "/");
-        if !rel.starts_with("crates/") || rel.starts_with("crates/cbx-model/tests/") {
+        if !rel.starts_with("crates/") || rel.starts_with("crates/cbx-domain/tests/") {
             continue;
         }
         if rel.contains("/tests/")

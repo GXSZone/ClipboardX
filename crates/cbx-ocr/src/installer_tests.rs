@@ -127,7 +127,7 @@ fn loopback_http_signed_manifest_verifies_ed25519_and_installs_plugin() {
 
     let signing_key = SigningKey::from_bytes(&[19u8; 32]);
     let pub_hex = hex::encode(signing_key.verifying_key().to_bytes());
-    let target_key = cbx_model::current_release_platform_key()
+    let target_key = cbx_domain::current_release_platform_key()
         .map(str::to_owned)
         .unwrap_or_else(|| format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH));
     let msg = canonical_ocr_plugin_signing_bytes("signed.ocr", "1.0.0", &target_key, &zip_sha);

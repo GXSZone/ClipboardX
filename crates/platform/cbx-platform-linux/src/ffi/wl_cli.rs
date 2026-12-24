@@ -38,7 +38,7 @@ mod linux_imp {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use cbx_model::PlatformError;
+    use cbx_domain::PlatformError;
 
     use super::wl_copy_help_supports_sensitive;
     use crate::ffi::child_reaper::{DetachedChildReaper, kill_and_reap_child_now};

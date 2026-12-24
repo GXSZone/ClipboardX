@@ -4,7 +4,7 @@
 //!
 //! Moved verbatim from `history/chrome.rs`; behavior is unchanged.
 
-use cbx_model::{DsRadius, DsType};
+use cbx_domain::{DsRadius, DsType};
 use cbx_ui_primitives::{
     AppIcon, KitIcon, app_icon, brand_app_icon, input_shield, kit_icon,
     reset_blind_drag_click_guard, spx, was_blind_drag_consumed,

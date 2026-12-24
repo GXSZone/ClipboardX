@@ -5,7 +5,7 @@
 //! global root pointer coordinates via `XQueryPointer`, and samples clipped root-window pixel
 //! grids via `XGetImage` when an X11 connection is available.
 
-use cbx_model::{ScreenPixelGrid, ScreenPoint, ScreenRect};
+use cbx_domain::{ScreenPixelGrid, ScreenPoint, ScreenRect};
 use cbx_platform_shared::DisplayBackend;
 
 pub use crate::ffi::resolve_linux_monitor_work_areas;
@@ -35,7 +35,7 @@ impl LinuxDisplayBackend {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use cbx_model::{ScreenPixelGrid, ScreenPoint, ScreenRect, select_work_area_for_point};
+    use cbx_domain::{ScreenPixelGrid, ScreenPoint, ScreenRect, select_work_area_for_point};
 
     use crate::ffi::x11::{
         sample_x11_root_pixel_grid, supports_x11_screen_color_picker, with_own_x11_window, with_x11,
@@ -158,7 +158,7 @@ impl DisplayBackend for LinuxDisplayBackend {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::select_work_area_for_point;
+    use cbx_domain::select_work_area_for_point;
 
     use super::*;
 
@@ -231,7 +231,7 @@ mod tests {
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn non_linux_host_degrades_cleanly_without_panicking() {
-        use cbx_model::DEFAULT_COLOR_PICKER_GRID_RADIUS;
+        use cbx_domain::DEFAULT_COLOR_PICKER_GRID_RADIUS;
 
         let backend = LinuxDisplayBackend::new();
         assert_eq!(backend.cursor_screen_pos(), None);

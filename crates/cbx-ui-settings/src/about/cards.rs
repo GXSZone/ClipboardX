@@ -3,7 +3,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use cbx_model::{AppConfig, LayoutSpec, UpdateReleaseInfo};
+use cbx_domain::{AppConfig, LayoutSpec, UpdateReleaseInfo};
 use cbx_ui_primitives::{
     AppIcon, KitIcon, ThemePalette, app_icon, brand_app_icon, inter_font_family, kit_icon,
 };

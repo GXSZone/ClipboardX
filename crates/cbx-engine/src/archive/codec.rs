@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 
-use cbx_model::{
+use cbx_domain::{
     AppConfig, ArchiveError, CANONICAL_MIME_IMAGE_PNG, CANONICAL_MIME_TEXT_HTML,
     CANONICAL_MIME_TEXT_PLAIN, CANONICAL_MIME_TEXT_RTF, CANONICAL_MIME_URI_LIST, ClipItem,
     ClipKind, ClipboardXError, FormatTier, Group, OsKind, PortablePreferences, VaultEntry,
@@ -28,7 +28,7 @@ pub(super) const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 pub(super) const MAX_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Merges imported [`PortablePreferences`] restored from a `.cbx` archive onto `local` while
-/// preserving [`cbx_model::LocalMachineConfig`], [`cbx_model::WindowGeometryState`], already
+/// preserving [`cbx_domain::LocalMachineConfig`], [`cbx_domain::WindowGeometryState`], already
 /// enabled privacy protections, and OS-incompatible global hotkeys.
 pub fn merge_imported_preferences_for_os(
     local: &AppConfig,
@@ -254,7 +254,7 @@ pub(super) fn derive_archive_key_legacy(
 /// remapped it during extraction or when an identical blob already exists in the local CAS;
 /// returns `None` for dangling references so callers never persist a hash that cannot be read.
 pub(super) fn resolve_archived_blob_ref(
-    blobs: &dyn cbx_model::BlobStorePort,
+    blobs: &dyn cbx_domain::BlobStorePort,
     old_hash: &str,
     blob_remap: &HashMap<String, String>,
     dangling_refs_cleared: &mut usize,
@@ -270,7 +270,7 @@ pub(super) fn resolve_archived_blob_ref(
 }
 
 pub(super) fn reconstruct_archived_formats(
-    blobs: &dyn cbx_model::BlobStorePort,
+    blobs: &dyn cbx_domain::BlobStorePort,
     archived: &CbxArchivedClipItem,
     blob_remap: &HashMap<String, String>,
     blobs_raw: &BTreeMap<String, Vec<u8>>,

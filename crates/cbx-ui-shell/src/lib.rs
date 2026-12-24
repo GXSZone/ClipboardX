@@ -53,7 +53,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
-use cbx_model::{
+use cbx_domain::{
     AppConfig, ForegroundWindowToken, HotkeyEventKind, LayoutSpec, SettingsTab, WindowRole,
 };
 use cbx_platform::TriggerOutcome;

@@ -1,7 +1,7 @@
 //! Native desktop screen magnifier color picker overlay (`9x9` live pixel grid, `1px` arrow-key
 //! precision nudging, negative multi-monitor coordinate display, and one-step `#RRGGBB` ingestion).
 
-use cbx_model::{
+use cbx_domain::{
     ClipboardPayload, DEFAULT_COLOR_PICKER_GRID_RADIUS, FilterTab, RgbColor, ScreenPixelGrid,
 };
 use cbx_ui_primitives::{

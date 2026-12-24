@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, LayoutSpec, OcrLanguageStrategy};
+use cbx_domain::{AppConfig, LayoutSpec, OcrLanguageStrategy};
 use cbx_ocr::{InstalledOcrPlugin, verify_installed_plugin_integrity};
 use cbx_ui_primitives::{ThemePalette, inter_font_family};
 use gpui_kit::prelude::*;
@@ -35,7 +35,7 @@ impl SettingsView {
                     move || {
                         plugins
                             .install_from_local_zip(&path, None)
-                            .map_err(cbx_model::ClipboardXError::from)
+                            .map_err(cbx_domain::ClipboardXError::from)
                     },
                     |view, install_res, cx| {
                         match view.runtime.finish_ocr_plugin_install(install_res) {

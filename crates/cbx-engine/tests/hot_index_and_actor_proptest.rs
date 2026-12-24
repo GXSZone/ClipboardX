@@ -15,12 +15,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::thread;
 
-use cbx_engine::{CoreEngine, CoreEngineActor, HotIndex, UndoCaptureBudget, ViewFilterState};
-use cbx_model::{
+use cbx_domain::{
     AppConfig, CapturedClipboardEvent, ClipItemId, ClipKind, ClipSummary, ClipboardPayload,
     ClipboardXError, FilterTab, GroupId, PinMoveDirection, SmartSubtype, StorageError,
     VaultEntryDraft,
 };
+use cbx_engine::{CoreEngine, CoreEngineActor, HotIndex, UndoCaptureBudget, ViewFilterState};
 use cbx_storage::SearchCandidate;
 use proptest::collection::vec as prop_vec;
 use proptest::prelude::any;
@@ -799,7 +799,7 @@ fn property_undo_capture_budget_enforces_item_and_aggregate_byte_ceilings() -> T
                 byte_size: payload.len() as u64,
                 timestamp_ms: 10_000 + i as i64,
                 formats: vec![cbx_storage::NewFormatRecord::canonical_blob(
-                    cbx_model::CANONICAL_MIME_IMAGE_PNG,
+                    cbx_domain::CANONICAL_MIME_IMAGE_PNG,
                     blob_hash,
                     payload.len() as u64,
                 )],

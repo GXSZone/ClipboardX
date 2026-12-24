@@ -13,7 +13,7 @@ network = ["dep:ureq"]
 workspace = true
 
 [dependencies]
-cbx-model.workspace = true
+cbx-domain.workspace = true
 cbx-platform-shared.workspace = true
 ed25519-dalek.workspace = true
 flate2.workspace = true

@@ -1,5 +1,5 @@
+use cbx_domain::{SecretStore, StorageError};
 use cbx_engine::VaultService;
-use cbx_model::{SecretStore, StorageError};
 use cbx_storage::{BlobStore, HistoryStore, VaultStore};
 use std::path::Path;
 use std::sync::Arc;

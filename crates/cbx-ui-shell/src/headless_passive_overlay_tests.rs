@@ -6,7 +6,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use cbx_model::{
+use cbx_domain::{
     PassivePanelKeyEvent, PasteActionMode, ShortcutAction,
     classify_passive_overlay_key_with_residual,
 };

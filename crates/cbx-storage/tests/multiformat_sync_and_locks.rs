@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cbx_model::{
+use cbx_domain::{
     BlobStorePort, CANONICAL_MIME_IMAGE_PNG, CANONICAL_MIME_TEXT_HTML, CANONICAL_MIME_TEXT_PLAIN,
     CANONICAL_MIME_TEXT_RTF, CANONICAL_MIME_URI_LIST, CapturedNativeFormat, ClipKind,
     ClipboardPayload, FilterTab, FormatTier, HlcTimestamp, OsKind, RetentionPolicy, SmartSubtype,
@@ -514,12 +514,12 @@ fn v2_legacy_rows_backfill_deterministic_uuidv7_canonical_formats_and_favorite_l
     let store = HistoryStore::open(&db_path, blobs)?;
 
     let expected_uuid_1 = UuidV7::deterministic_from_legacy_row(100, 1, "h_txt").to_string();
-    let item1 = store.clips().get_item(cbx_model::ClipItemId(1))?;
+    let item1 = store.clips().get_item(cbx_domain::ClipItemId(1))?;
     assert_eq!(item1.summary.sync_uuid, expected_uuid_1);
     assert_eq!(item1.formats.len(), 1);
     assert_eq!(item1.formats[0].format_name, CANONICAL_MIME_TEXT_PLAIN);
 
-    let item2 = store.clips().get_item(cbx_model::ClipItemId(2))?;
+    let item2 = store.clips().get_item(cbx_domain::ClipItemId(2))?;
     let fmt_names_2: Vec<&str> = item2
         .formats
         .iter()
@@ -534,26 +534,27 @@ fn v2_legacy_rows_backfill_deterministic_uuidv7_canonical_formats_and_favorite_l
         ]
     );
 
-    let item3 = store.clips().get_item(cbx_model::ClipItemId(3))?;
+    let item3 = store.clips().get_item(cbx_domain::ClipItemId(3))?;
     assert_eq!(item3.formats.len(), 1);
     assert_eq!(item3.formats[0].format_name, CANONICAL_MIME_IMAGE_PNG);
 
-    let item4 = store.clips().get_item(cbx_model::ClipItemId(4))?;
+    let item4 = store.clips().get_item(cbx_domain::ClipItemId(4))?;
     assert_eq!(item4.formats.len(), 1);
     assert_eq!(item4.formats[0].format_name, CANONICAL_MIME_URI_LIST);
     let files_native_batch =
         store
             .clips()
-            .load_write_batch(cbx_model::ClipItemId(4), false, None)?;
+            .load_write_batch(cbx_domain::ClipItemId(4), false, None)?;
     assert_eq!(
         files_native_batch.primary,
         ClipboardPayload::Files {
             paths: vec!["/tmp/a.txt".to_owned(), "/tmp/b.txt".to_owned()],
         }
     );
-    let files_plain_batch = store
-        .clips()
-        .load_write_batch(cbx_model::ClipItemId(4), true, None)?;
+    let files_plain_batch =
+        store
+            .clips()
+            .load_write_batch(cbx_domain::ClipItemId(4), true, None)?;
     assert_eq!(
         files_plain_batch.primary,
         ClipboardPayload::Text {
@@ -755,7 +756,7 @@ fn counterexample_v3_to_v4_migration_unpacks_large_richtext_blob_restores_masked
     // 2. Large RichText item has all three canonical formats losslessly reconstructed via item_formats.
     let rich_batch = store
         .clips()
-        .load_write_batch(cbx_model::ClipItemId(1), false, None)?;
+        .load_write_batch(cbx_domain::ClipItemId(1), false, None)?;
     assert_eq!(
         rich_batch.primary,
         ClipboardPayload::RichText {
@@ -766,7 +767,7 @@ fn counterexample_v3_to_v4_migration_unpacks_large_richtext_blob_restores_masked
     );
 
     // 3. Legacy masked_preview row has its sanitized preview restored and legacy meta_json flag removed.
-    let unmasked = store.clips().get_item(cbx_model::ClipItemId(2))?;
+    let unmasked = store.clips().get_item(cbx_domain::ClipItemId(2))?;
     assert_eq!(
         unmasked.summary.preview_text,
         "export API_KEY=ghp_AbCdEfGhIjKlMnOpQrStUvWxYz1234567890"
@@ -780,7 +781,7 @@ fn counterexample_v3_to_v4_migration_unpacks_large_richtext_blob_restores_masked
     assert_eq!(
         store
             .clips()
-            .load_write_batch(cbx_model::ClipItemId(2), false, None)?
+            .load_write_batch(cbx_domain::ClipItemId(2), false, None)?
             .primary,
         ClipboardPayload::Text {
             plain: legacy_secret.to_owned(),

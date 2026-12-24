@@ -5,10 +5,10 @@
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use cbx_engine::ViewFilterState;
 #[cfg(any(test, feature = "test-support"))]
-use cbx_model::GroupId;
-use cbx_model::{ClipItem, ClipItemId, ClipKind, FilterTab, SmartSubtype};
+use cbx_domain::GroupId;
+use cbx_domain::{ClipItem, ClipItemId, ClipKind, FilterTab, SmartSubtype};
+use cbx_engine::ViewFilterState;
 use cbx_ui_primitives::sync_readonly_textarea;
 use gpui_kit::{Context, ListOffset, Window, px};
 

@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::time::Duration;
 
-use cbx_model::SoundCue;
+use cbx_domain::SoundCue;
 use cbx_platform_shared::{AUDIO_CUE_SAMPLE_RATE_HZ, sound_cue_pcm_bytes};
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 

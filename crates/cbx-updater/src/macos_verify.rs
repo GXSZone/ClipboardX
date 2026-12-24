@@ -5,7 +5,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use cbx_model::UpdaterError;
+use cbx_domain::UpdaterError;
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 

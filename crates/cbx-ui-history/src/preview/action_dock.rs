@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use cbx_runtime::i18n::is_zh_locale;
 
-use cbx_model::{ClipItem, ClipKind, DsRadius, DsType, LayoutSpec, SmartSubtype};
+use cbx_domain::{ClipItem, ClipKind, DsRadius, DsType, LayoutSpec, SmartSubtype};
 use cbx_ui_primitives::{
     AppIcon, COMPACT_TOOLTIP_SHOW_DELAY, KitIcon, ThemePalette, action_dock_secondary_btn,
     action_dock_soft_btn, app_icon, build_compact_tooltip, kit_icon, reset_blind_drag_click_guard,

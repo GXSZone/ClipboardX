@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use cbx_model::{UpdateChannel, UpdaterError};
+use cbx_domain::{UpdateChannel, UpdaterError};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
@@ -119,18 +119,18 @@ pub fn verify_ed25519_hex(
 
 /// Returns the canonical platform-architecture key used in [`SignedUpdateManifest::assets`].
 pub fn current_platform_key() -> &'static str {
-    cbx_model::current_release_platform_key().unwrap_or("unknown")
+    cbx_domain::current_release_platform_key().unwrap_or("unknown")
 }
 
 /// Maps a base platform key (`linux-x86_64`, `linux-aarch64`, etc.) and installation `strategy`
 /// to the signed manifest asset key expected for in-app updates.
 pub fn release_asset_platform_key(
     base_key: &'static str,
-    strategy: cbx_model::SelfUpdateStrategy,
+    strategy: cbx_domain::SelfUpdateStrategy,
 ) -> &'static str {
     if matches!(
         strategy,
-        cbx_model::SelfUpdateStrategy::LinuxDualBinaryTarSwap
+        cbx_domain::SelfUpdateStrategy::LinuxDualBinaryTarSwap
     ) {
         match base_key {
             "linux-x86_64" => "linux-x86_64-tarball",
@@ -144,7 +144,7 @@ pub fn release_asset_platform_key(
 
 /// Returns the signed manifest asset key matching the active OS architecture and installation
 /// `strategy`.
-pub fn platform_key_for_strategy(strategy: cbx_model::SelfUpdateStrategy) -> &'static str {
+pub fn platform_key_for_strategy(strategy: cbx_domain::SelfUpdateStrategy) -> &'static str {
     release_asset_platform_key(current_platform_key(), strategy)
 }
 

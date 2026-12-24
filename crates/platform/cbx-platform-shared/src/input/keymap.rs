@@ -1,7 +1,7 @@
 //! Zero-dependency hotkey specification parsing, cross-platform keycode tables (Win32 VK /
 //! macOS Carbon `kVK_*` / X11 `XK_*`), X11 keymap bit operations, and terminal paste routing.
 
-use cbx_model::OsKind;
+use cbx_domain::OsKind;
 
 /// Paste key chord chosen for the active foreground application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

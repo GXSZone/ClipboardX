@@ -5,7 +5,7 @@ use std::io;
 use std::path::PathBuf;
 
 #[cfg(test)]
-use cbx_model::{ClipboardPayload, ClipboardWriteBatch, OsKind};
+use cbx_domain::{ClipboardPayload, ClipboardWriteBatch, OsKind};
 #[cfg(test)]
 use cbx_platform_shared::{
     LINUX_KDE_PASSWORD_MANAGER_HINT_TARGET, LINUX_KDE_PASSWORD_MANAGER_HINT_VALUE,
@@ -599,12 +599,12 @@ mod tests {
                 rtf: None,
             },
             vec![
-                cbx_model::CapturedNativeFormat {
+                cbx_domain::CapturedNativeFormat {
                     os_kind: OsKind::Linux,
                     format_name: "application/x-custom-editor".to_owned(),
                     bytes: b"editor-blob".to_vec(),
                 },
-                cbx_model::CapturedNativeFormat {
+                cbx_domain::CapturedNativeFormat {
                     os_kind: OsKind::Windows,
                     format_name: "CF_IGNORED_WIN".to_owned(),
                     bytes: b"win-only".to_vec(),
@@ -612,7 +612,7 @@ mod tests {
             ],
         );
         batch.staged_file_paths = vec!["/tmp/sample.png".to_owned()];
-        batch.sensitivity = cbx_model::ClipboardSensitivity::Confidential;
+        batch.sensitivity = cbx_domain::ClipboardSensitivity::Confidential;
 
         let entries = build_wayland_source_batch_mime_entries(&batch);
         assert!(entries.iter().any(|(m, _)| m == "text/html"));

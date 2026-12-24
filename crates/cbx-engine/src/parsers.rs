@@ -9,7 +9,7 @@
 use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::RgbColor;
+use cbx_domain::RgbColor;
 
 /// Converted color representations and WCAG 2.1 contrast ratios against white and black.
 #[derive(Clone, Debug, PartialEq)]
@@ -263,7 +263,7 @@ fn pretty_json_or_raw(raw: &str) -> String {
         .unwrap_or_else(|_| raw.to_owned())
 }
 
-pub use cbx_model::{decode_base64_bytes, decode_base64_utf8};
+pub use cbx_domain::{decode_base64_bytes, decode_base64_utf8};
 
 /// Semantic syntax token classification emitted by [`tokenize_syntax`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

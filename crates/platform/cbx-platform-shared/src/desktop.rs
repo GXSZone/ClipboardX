@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use auto_launch::AutoLaunchBuilder;
-use cbx_model::{
+use cbx_domain::{
     CUSTOM_SHADOW_MARGIN_LOGICAL, NativeTrayLabels, OsKind, PlatformError, SingleInstanceWakeup,
     TrayAction, is_valid_quick_paste_slot, parse_quick_paste_slot,
 };

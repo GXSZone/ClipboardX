@@ -515,7 +515,7 @@ fn property_default_log_filter_parses_cleanly_and_preserves_app_diagnostics() {
         "clipboardx_daemon",
         "cbx_app",
         "cbx_runtime",
-        "cbx_model",
+        "cbx_domain",
         "cbx_engine",
         "cbx_storage",
         "cbx_ocr",

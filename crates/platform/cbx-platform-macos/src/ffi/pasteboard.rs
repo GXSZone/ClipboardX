@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use cbx_model::{
+use cbx_domain::{
     CapturedNativeFormat, ClipboardPayload, ClipboardSensitivity, ClipboardWriteBatch,
     MAX_SINGLE_NATIVE_FORMAT_BYTES, MAX_TOTAL_NATIVE_BATCH_BYTES, OsKind, PlatformError,
 };

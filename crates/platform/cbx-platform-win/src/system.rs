@@ -8,8 +8,8 @@ use std::process::Command;
 use std::sync::Arc;
 
 #[cfg(target_os = "windows")]
-use cbx_model::SoundCue;
-use cbx_model::{OcrError, OcrOutput, OcrProvider, PlatformCapabilities, PlatformError};
+use cbx_domain::SoundCue;
+use cbx_domain::{OcrError, OcrOutput, OcrProvider, PlatformCapabilities, PlatformError};
 use cbx_platform_shared::{
     SystemBackend, decode_file_uri_path, swap_directories_with_rollback,
     validate_external_http_url, validate_reveal_path,
@@ -197,7 +197,7 @@ mod win_impl {
     use std::path::Path;
     use std::process::Command;
 
-    use cbx_model::PlatformError;
+    use cbx_domain::PlatformError;
     use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
     use windows::Win32::UI::WindowsAndMessaging::{
         IDOK, MB_ICONWARNING, MB_OKCANCEL, MB_SETFOREGROUND, MESSAGEBOX_RESULT, MessageBoxW,
@@ -405,7 +405,7 @@ mod winrt_ocr {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use cbx_model::{OcrError, OcrOutput};
+    use cbx_domain::{OcrError, OcrOutput};
     use windows::Globalization::Language;
     use windows::Graphics::Imaging::{
         BitmapAlphaMode, BitmapDecoder, BitmapInterpolationMode, BitmapPixelFormat,
@@ -819,7 +819,7 @@ impl SystemBackend for WinSystemBackend {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::SecretStorePolicy;
+    use cbx_domain::SecretStorePolicy;
 
     use super::*;
 

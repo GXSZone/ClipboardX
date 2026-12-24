@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cbx_model::{OcrError, OcrOutput, OcrProvider};
+use cbx_domain::{OcrError, OcrOutput, OcrProvider};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -781,7 +781,7 @@ fn send_rapidocr_json_request(
     png_bytes: &[u8],
     timeout: Duration,
 ) -> Result<OcrOutput, OcrError> {
-    let b64 = cbx_model::encode_base64_standard(png_bytes);
+    let b64 = cbx_domain::encode_base64_standard(png_bytes);
     let payload = json!({ "image_base64": b64 });
     let mut line = serde_json::to_string(&payload)
         .map_err(|err| OcrError::inference(format!("serialize RapidOCR request: {err}")))?;

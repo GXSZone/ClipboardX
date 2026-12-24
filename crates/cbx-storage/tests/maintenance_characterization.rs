@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cbx_model::{
+use cbx_domain::{
     BlobStorePort, CANONICAL_MIME_TEXT_PLAIN, ClipKind, FilterTab, GroupId, RetentionPolicy,
     SmartSubtype, StorageError, SyncOpKind,
 };

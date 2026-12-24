@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use cbx_model::{ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole};
+use cbx_domain::{ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole};
 
 use crate::window_identity::NativeWindowHandle;
 

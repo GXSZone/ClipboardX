@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use cbx_model::Locale;
+use cbx_domain::Locale;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReleaseSectionTone {

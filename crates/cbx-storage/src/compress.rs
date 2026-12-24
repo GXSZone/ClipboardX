@@ -1,7 +1,7 @@
 //! Zero-dependency LZ77/LZSS block compression with strict decompression bounds
 //! and pre-compressed magic header detection.
 
-use cbx_model::StorageError;
+use cbx_domain::StorageError;
 
 /// Maximum decompressed blob payload size accepted (128 MiB) to guard against malformed frames.
 const MAX_DECOMPRESSED_BYTES: usize = 128 * 1024 * 1024;

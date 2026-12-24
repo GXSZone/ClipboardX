@@ -9,7 +9,7 @@ mod chrome_topbar;
 
 use std::rc::Rc;
 
-use cbx_model::{DsRadius, DsType, FilterTab, VaultUnlockPolicy};
+use cbx_domain::{DsRadius, DsType, FilterTab, VaultUnlockPolicy};
 use cbx_ui_primitives::{
     AppIcon, ThemePalette, app_icon, inter_font_family, is_blind_dragging,
     reset_blind_drag_click_guard, spx, was_blind_drag_consumed,
@@ -427,7 +427,7 @@ impl HistoryPanel {
         let update_strategy = self.runtime.self_update_strategy();
         let is_external_manual = matches!(
             update_strategy,
-            cbx_model::SelfUpdateStrategy::ExternalManual
+            cbx_domain::SelfUpdateStrategy::ExternalManual
         );
         let update_is_ready =
             !is_external_manual && matches!(update_state, UpdateStatus::ReadyToRestart { .. });

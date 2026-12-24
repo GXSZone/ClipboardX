@@ -4,8 +4,8 @@
 
 use std::rc::Rc;
 
-use cbx_model::AutofillAction;
-use cbx_model::{
+use cbx_domain::AutofillAction;
+use cbx_domain::{
     BadgeTone, LayoutSpec, TotpSnapshot, VaultCategory, VaultEntryId, VaultRowMeta,
     VaultUnlockPolicy, resolve_vault_monogram,
 };

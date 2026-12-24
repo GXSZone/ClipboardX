@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use cbx_model::{ClipItem, ClipItemId};
+use cbx_domain::{ClipItem, ClipItemId};
 use cbx_runtime::i18n::is_zh_locale;
 use cbx_ui_primitives::{KitIcon, ThemePalette, kit_icon, mono_font_family, spx};
 use gpui_kit::prelude::*;
@@ -885,7 +885,7 @@ fn render_file_row(
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::{ClipItemId, ClipKind, ClipSummary, SmartSubtype};
+    use cbx_domain::{ClipItemId, ClipKind, ClipSummary, SmartSubtype};
 
     use super::*;
 

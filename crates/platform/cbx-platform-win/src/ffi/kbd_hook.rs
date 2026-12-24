@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 
-use cbx_model::{PassivePanelKeyEvent, PlatformError, SimulatedKey};
+use cbx_domain::{PassivePanelKeyEvent, PlatformError, SimulatedKey};
 use cbx_platform_shared::{
     ChordKey, HeldModifierKeys, HookStreamModifierTracker, HotkeyModifiers, KeyInjectionKind,
     PassiveOverlayWakeupCallback, PasteShortcut, plan_modifier_aware_paste_steps,

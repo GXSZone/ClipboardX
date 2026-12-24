@@ -8,12 +8,12 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use cbx_engine::{CoreEngineActor, ImagePasteStaging};
-use cbx_model::{
+use cbx_domain::{
     AppConfig, AppPasteFormatMode, ClipboardPayload, ClipboardWriteBatch, ClipboardXError,
     ForegroundWindowToken, PasteActionMode, PlatformCapabilities, SoundCue,
     is_valid_quick_paste_slot,
 };
+use cbx_engine::{CoreEngineActor, ImagePasteStaging};
 use cbx_platform::PlatformBundle;
 
 use crate::daemon::paste_worker::PasteExecutor;
@@ -270,7 +270,7 @@ pub fn execute_headless_quick_paste_slot(
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::{ClipboardWatchMode, VaultEntryDraft};
+    use cbx_domain::{ClipboardWatchMode, VaultEntryDraft};
 
     use super::*;
 
@@ -310,7 +310,7 @@ mod tests {
             username: "root".to_owned(),
             password: "super-secret-password".to_owned(),
             login_url: String::new(),
-            category: cbx_model::VaultCategory::default(),
+            category: cbx_domain::VaultCategory::default(),
             note: String::new(),
             totp_secret: String::new(),
             auto_submit: false,

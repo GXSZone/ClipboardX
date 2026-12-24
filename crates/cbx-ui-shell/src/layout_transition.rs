@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use cbx_model::LayoutSpec;
+use cbx_domain::LayoutSpec;
 use cbx_shell_fsm::{DOCK_MARGIN_LOGICAL, compute_slim_collapse_target};
 use cbx_ui_primitives::{
     MotionSpec, SpringConfig, SpringState, ThemePalette, ThemeSignature, ease_out_expo_cubic,

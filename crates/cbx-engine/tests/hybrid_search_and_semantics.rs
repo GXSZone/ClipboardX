@@ -5,12 +5,12 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cbx_engine::CbxArchive;
-use cbx_engine::search::{SearchContext, filter_and_rank_candidates_with_context, parse_query};
-use cbx_model::{
+use cbx_domain::{
     AppConfig, CapturedClipboardEvent, ClipItemId, ClipKind, ClipSummary, ClipboardPayload,
     FilterTab, SmartSubtype,
 };
+use cbx_engine::CbxArchive;
+use cbx_engine::search::{SearchContext, filter_and_rank_candidates_with_context, parse_query};
 use cbx_storage::BlobStore;
 use cbx_storage::{HistoryStore, SearchCandidate};
 

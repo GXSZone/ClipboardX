@@ -5,11 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cbx_engine::{CoreEngine, VaultService, ViewFilterState};
-use cbx_model::{
+use cbx_domain::{
     AppConfig, CapturedClipboardEvent, ClipboardPayload, FilterTab, VaultCategory, VaultEntryDraft,
     VaultUnlockPolicy,
 };
+use cbx_engine::{CoreEngine, VaultService, ViewFilterState};
 use cbx_storage::{BlobStore, HistoryStore, OsSecretStore, VaultStore};
 
 struct TempDirGuard(PathBuf);

@@ -8,7 +8,7 @@
 use std::cmp::Reverse;
 use std::sync::OnceLock;
 
-use cbx_model::{PreviewRedaction, RedactionLayer, RedactionSpan, SensitiveKind};
+use cbx_domain::{PreviewRedaction, RedactionLayer, RedactionSpan, SensitiveKind};
 
 use crate::semantic::{is_email, shannon_entropy};
 

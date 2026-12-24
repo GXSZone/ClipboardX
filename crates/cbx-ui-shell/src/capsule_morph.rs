@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cbx_model::{AppConfig, CapsuleExpandTrigger, LayoutSpec, SettingsTab};
+use cbx_domain::{AppConfig, CapsuleExpandTrigger, LayoutSpec, SettingsTab};
 use cbx_shell_fsm::{
     DOCK_MARGIN_LOGICAL, HoverExpandLockState, HoverExpandedCollapseInput, ScreenRect,
     SearchFocusTrigger, compute_capsule_collapse_plan, compute_resting_capsule_bounds,

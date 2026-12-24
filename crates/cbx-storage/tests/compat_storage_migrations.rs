@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::{
+use cbx_domain::{
     BlobStorePort, CANONICAL_MIME_IMAGE_PNG, CANONICAL_MIME_TEXT_HTML, CANONICAL_MIME_TEXT_PLAIN,
     CANONICAL_MIME_TEXT_RTF, ClipItemId, ClipKind, FilterTab, FormatTier, GroupId, HlcTimestamp,
     UuidV7,

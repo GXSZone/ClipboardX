@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 
-use cbx_model::{ActiveWindowInfo, ClipboardPayload, ClipboardWriteBatch};
+use cbx_domain::{ActiveWindowInfo, ClipboardPayload, ClipboardWriteBatch};
 
 use super::gnome_extension::GNOME_BRIDGE_PROTOCOL_VERSION;
 use super::wayland_mime::build_wayland_source_batch_mime_entries;
@@ -180,7 +180,7 @@ mod linux_imp {
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
-    use cbx_model::{ClipboardWriteBatch, PlatformError};
+    use cbx_domain::{ClipboardWriteBatch, PlatformError};
     use zbus::blocking::{Connection, MessageIterator, Proxy};
     use zbus::message::Type as MessageType;
 
@@ -524,7 +524,7 @@ mod linux_imp {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::{CapturedNativeFormat, ClipboardSensitivity, OsKind};
+    use cbx_domain::{CapturedNativeFormat, ClipboardSensitivity, OsKind};
     use cbx_platform_shared::{
         LINUX_KDE_PASSWORD_MANAGER_HINT_TARGET, LINUX_KDE_PASSWORD_MANAGER_HINT_VALUE,
     };

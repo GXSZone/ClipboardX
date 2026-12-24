@@ -4,7 +4,7 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cbx_model::{
+use cbx_domain::{
     ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement, PlatformCapabilities,
     PlatformError, ScreenRect, WindowRole,
 };

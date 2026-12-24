@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use cbx_model::PlatformCapabilities;
+use cbx_domain::PlatformCapabilities;
 
 pub use crate::menu_policy::{
     ExternalContextMenuCloseInput, TRAY_MENU_FOCUS_BLUR_GRACE_MS, TRAY_MENU_OUTSIDE_CLICK_GRACE_MS,
@@ -18,7 +18,7 @@ pub const IDLE_DEEP_RECLAIM_SECS: u64 = 60;
 
 /// Reverse-DNS desktop-entry identity emitted on native Wayland so compositors match
 /// `dev.clipboardx.ClipboardX.desktop` and XDG Desktop Portal `app_id` uniformly.
-pub use cbx_model::WAYLAND_DESKTOP_APP_ID as MAIN_PANEL_WAYLAND_APP_ID;
+pub use cbx_domain::WAYLAND_DESKTOP_APP_ID as MAIN_PANEL_WAYLAND_APP_ID;
 
 /// Returns whether the hover preview popup uses a fixed maximum-size canvas with transparent
 /// hit-test passthrough outside the card.

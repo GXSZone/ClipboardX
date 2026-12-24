@@ -6,13 +6,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use cbx_engine::apply_text_transform;
-use cbx_model::{
+use cbx_domain::{
     AppPasteFormatMode, AppPasteShortcutMode, CapturedClipboardEvent, CapturedNativeFormat,
     ClipboardPayload, DEFAULT_COLOR_PICKER_GRID_RADIUS, FilterTab, ListItemStyle,
     MouseTriggerButton, OsKind, PasteActionMode, RgbColor, ScreenPixelGrid, SettingsTab,
     SmartSubtype, TextTransformKind, TrayAction, VaultCategory, VaultEntryDraft,
 };
+use cbx_engine::apply_text_transform;
 use cbx_runtime::runtime::AppRuntime;
 use cbx_runtime::test_support::{
     IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime, ingest_text,
@@ -191,7 +191,7 @@ fn tray_menu_headless_layout_click_actions_shadow_outside_and_escape(cx: &mut Te
 
     // 5. Verify 140% UI scaling in both Chinese and English keeps every row and header status
     //    strictly inside `tray-menu-card` without clipping or horizontal overflow.
-    for locale in [cbx_model::Locale::ZhCn, cbx_model::Locale::EnUs] {
+    for locale in [cbx_domain::Locale::ZhCn, cbx_domain::Locale::EnUs] {
         runtime.update_config(|cfg| {
             cfg.portable.locale = locale;
             cfg.portable.ui_scale_percent = 140;
@@ -1368,7 +1368,7 @@ fn headless_hotkeys_settings_quick_paste_prefix_selector_and_conflict_banner(
     };
     assert_eq!(
         runtime.snapshot_config().portable.quick_paste_hotkey_prefix,
-        cbx_model::QuickPasteHotkeyPrefix::Disabled
+        cbx_domain::QuickPasteHotkeyPrefix::Disabled
     );
 
     cx.update(gpui_kit::init);
@@ -1400,14 +1400,14 @@ fn headless_hotkeys_settings_quick_paste_prefix_selector_and_conflict_banner(
 
         // Selecting the high-conflict `Ctrl` prefix surfaces the warning banner.
         runtime.update_config(|c| {
-            c.portable.quick_paste_hotkey_prefix = cbx_model::QuickPasteHotkeyPrefix::Ctrl;
+            c.portable.quick_paste_hotkey_prefix = cbx_domain::QuickPasteHotkeyPrefix::Ctrl;
         });
         redraw_headless(&mut vcx);
         assert!(vcx.debug_bounds("quick-paste-conflict-banner").is_some());
 
         // Switching to `CtrlAlt` or `Disabled` clears the high-conflict warning banner.
         runtime.update_config(|c| {
-            c.portable.quick_paste_hotkey_prefix = cbx_model::QuickPasteHotkeyPrefix::CtrlAlt;
+            c.portable.quick_paste_hotkey_prefix = cbx_domain::QuickPasteHotkeyPrefix::CtrlAlt;
         });
         redraw_headless(&mut vcx);
         assert!(vcx.debug_bounds("quick-paste-conflict-banner").is_none());

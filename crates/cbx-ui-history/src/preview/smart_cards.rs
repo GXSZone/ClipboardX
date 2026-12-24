@@ -3,8 +3,8 @@
 
 use std::rc::Rc;
 
+use cbx_domain::{ClipItem, ClipItemId, DsRadius, DsType};
 use cbx_engine::{ColorFormats, UrlParts, compute_color_formats, parse_url_parts};
-use cbx_model::{ClipItem, ClipItemId, DsRadius, DsType};
 use cbx_ui_primitives::{
     ThemePalette, bento_subcard, contrasting_fg_for_hex, inter_font_family, mono_font_family,
     parse_hex_str_hsla, reset_blind_drag_click_guard, spx, was_blind_drag_consumed,

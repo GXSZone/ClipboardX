@@ -4,7 +4,7 @@
 //! Moved verbatim from `history/mod.rs`; behavior is unchanged.
 
 use super::*;
-use cbx_model::AppConfig;
+use cbx_domain::AppConfig;
 use gpui_kit::AnyElement;
 
 /// Per-frame state computed before building the panel element tree.
@@ -162,7 +162,7 @@ impl Render for HistoryPanel {
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
             .relative()
             .size_full()
-            .rounded(px(cbx_model::LayoutSpec::WINDOW_RADIUS))
+            .rounded(px(cbx_domain::LayoutSpec::WINDOW_RADIUS))
             .bg(palette.bg_window)
             .pt(px(layout.pad_top))
             .pb(px(layout.pad_bottom))
@@ -377,7 +377,7 @@ impl HistoryPanel {
         );
         let body_gap = drawer.drawer_layout.map_or(
             if show_right {
-                spx(ui_scale, cbx_model::LayoutSpec::DUAL_COLUMN_GAP)
+                spx(ui_scale, cbx_domain::LayoutSpec::DUAL_COLUMN_GAP)
             } else {
                 0.0
             },

@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 
-use cbx_model::{
+use cbx_domain::{
     CANONICAL_MIME_TEXT_PLAIN, ClipItemId, ClipKind, GroupId, META_KEY_SOURCE_WINDOW_TITLE,
     StorageError, SyncOpKind, UuidV7,
 };

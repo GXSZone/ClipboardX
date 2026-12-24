@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use cbx_model::WindowBlurBehavior;
+use cbx_domain::WindowBlurBehavior;
 
 use crate::policy::IdleReclaimTier;
 

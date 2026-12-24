@@ -1,7 +1,7 @@
 use std::thread;
 use std::time::Duration;
 
-use cbx_model::AppConfig;
+use cbx_domain::AppConfig;
 use cbx_platform_shared::{
     LINUX_CONFIDENTIAL_TARGET_NAMES, WaylandImagePollThrottle, WaylandWatchStreamTracker,
     should_resync_wayland_baseline,

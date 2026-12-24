@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::{CANONICAL_MIME_TEXT_PLAIN, ClipKind, FilterTab, SmartSubtype};
+use cbx_domain::{CANONICAL_MIME_TEXT_PLAIN, ClipKind, FilterTab, SmartSubtype};
 use cbx_storage::{
     BlobStore, HistoryStore, ImportClipOptions, NewClipRecord, NewFormatRecord,
     SQLITE_JOURNAL_SIZE_LIMIT_BYTES, compress_lz77, decompress_lz77, sha256_hex,
@@ -176,7 +176,7 @@ proptest! {
 struct TestDir(std::path::PathBuf);
 
 impl TestDir {
-    fn open(&self, name: &str) -> Result<HistoryStore, cbx_model::StorageError> {
+    fn open(&self, name: &str) -> Result<HistoryStore, cbx_domain::StorageError> {
         HistoryStore::open(
             &self.0.join(name),
             Arc::new(BlobStore::new(self.0.join("blobs"))?),
@@ -251,7 +251,7 @@ fn pin_sync_honors_each_target_rank_in_both_directions() -> TestResult {
             assert!(dst.sync_oplog().apply_remote_sync_event(&event, 2_000)?);
             assert!(!dst.sync_oplog().apply_remote_sync_event(&event, 2_000)?);
         }
-        let order = |store: &HistoryStore| -> Result<Vec<_>, cbx_model::StorageError> {
+        let order = |store: &HistoryStore| -> Result<Vec<_>, cbx_domain::StorageError> {
             store
                 .clips()
                 .list_pinned_ids()?
@@ -308,7 +308,7 @@ fn pin_sync_retires_a_conflicting_pinned_hash_without_leaving_a_gap() -> TestRes
 #[test]
 #[ignore = "manual SQLite latency benchmark"]
 fn benchmark_pin_and_paste_moves_in_50k_history() -> TestResult {
-    use cbx_model::ClipItemId;
+    use cbx_domain::ClipItemId;
     use std::time::Instant;
     let dir = TestDir(unique_temp_dir("bench_pins"));
     let store = dir.open("history.db")?;

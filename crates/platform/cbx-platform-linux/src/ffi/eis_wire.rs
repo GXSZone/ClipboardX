@@ -2,7 +2,7 @@
 
 use std::io::{self, Read};
 
-use cbx_model::SimulatedKey;
+use cbx_domain::SimulatedKey;
 use cbx_platform_shared::PasteShortcut;
 
 /// Fixed 16-byte EIS wire frame header size (`object_id: u64`, `msglen: u32`, `opcode: u32`).

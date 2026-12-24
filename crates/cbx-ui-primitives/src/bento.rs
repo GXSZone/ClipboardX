@@ -5,7 +5,7 @@
 //! window, account vault, and nine-page settings center so cross-view geometry and tokens
 //! stay strictly consistent.
 
-use cbx_model::{BadgeTone, DsRadius, DsType, LayoutSpec, ThemeTokens};
+use cbx_domain::{BadgeTone, DsRadius, DsType, LayoutSpec, ThemeTokens};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Div, ElementId, FontWeight, Hsla, KeyDownEvent, MouseButton, Role,

@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const PORTAL_APP_ID: &str = cbx_model::WAYLAND_DESKTOP_APP_ID;
+pub const PORTAL_APP_ID: &str = cbx_domain::WAYLAND_DESKTOP_APP_ID;
 pub const PORTAL_HOST_REGISTRY_IFACE: &str = "org.freedesktop.host.portal.Registry";
 
 const PORTAL_DESKTOP_FILENAME: &str = "dev.clipboardx.ClipboardX.desktop";

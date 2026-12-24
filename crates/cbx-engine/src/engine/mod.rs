@@ -9,7 +9,7 @@ use std::ops::BitOr;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use cbx_model::{
+use cbx_domain::{
     AppConfig, ClipItem, ClipItemId, ClipKind, ClipSummary, ClipboardPayload, ClipboardWriteBatch,
     ClipboardXError, FilterTab, Group, GroupId, OsKind, PendingEvictionStats, StorageError,
     TagSummary, VaultRowMeta, VaultUnlockPolicy,
@@ -339,7 +339,7 @@ impl CoreEngine {
         &self,
         slot: u8,
     ) -> Result<Option<ClipItemId>, ClipboardXError> {
-        if !cbx_model::is_valid_quick_paste_slot(slot) {
+        if !cbx_domain::is_valid_quick_paste_slot(slot) {
             return Ok(None);
         }
         let idx = usize::from(slot - 1);
@@ -529,7 +529,7 @@ impl CoreEngine {
         self.vault.checkpoint_wal_passive();
     }
 
-    pub fn reclaim_disk_space(&self) -> Result<cbx_model::DiskReclaimOutcome, ClipboardXError> {
+    pub fn reclaim_disk_space(&self) -> Result<cbx_domain::DiskReclaimOutcome, ClipboardXError> {
         Ok(self.store.reclaim_disk_space()?)
     }
 

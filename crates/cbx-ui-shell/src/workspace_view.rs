@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use cbx_model::{AppConfig, CapsuleExpandTrigger, LayoutSpec};
+use cbx_domain::{AppConfig, CapsuleExpandTrigger, LayoutSpec};
 use cbx_platform_shared::{compute_resize_handle_layout, global_window_chrome};
 use cbx_shell_fsm::{
     CapsulePlacement, DragVelocityTracker, ScreenRect, clamp_height_to_work_area,

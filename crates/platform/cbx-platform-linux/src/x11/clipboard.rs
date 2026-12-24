@@ -9,7 +9,7 @@
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 
-use cbx_model::{
+use cbx_domain::{
     ClipboardEventHandler, ClipboardPayload, ClipboardWatchMode, ClipboardWriteBatch, PlatformError,
 };
 use cbx_platform_shared::{
@@ -175,7 +175,7 @@ impl ClipboardBackend for LinuxX11ClipboardBackend {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::AppConfig;
+    use cbx_domain::AppConfig;
     use cbx_platform_shared::LINUX_CONFIDENTIAL_TARGET_NAMES;
 
     use super::*;

@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cbx_model::{
+use cbx_domain::{
     ClipItemId, PendingEvictionStats, RetentionPolicy, StorageError, SyncOpKind, TagSummary, UuidV7,
 };
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};

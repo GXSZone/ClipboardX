@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cbx_model::{BlobStorePort, ClipKind, SmartSubtype};
+use cbx_domain::{BlobStorePort, ClipKind, SmartSubtype};
 
 use super::*;
 use crate::crypto::BlobStore;
@@ -46,12 +46,12 @@ fn sample_rec(
 ) -> NewClipRecord {
     let formats = match blob_ref {
         Some(blob_hash) => vec![crate::history_formats::NewFormatRecord::canonical_blob(
-            cbx_model::CANONICAL_MIME_TEXT_PLAIN,
+            cbx_domain::CANONICAL_MIME_TEXT_PLAIN,
             blob_hash,
             text.len() as u64,
         )],
         None => vec![crate::history_formats::NewFormatRecord::canonical_inline(
-            cbx_model::CANONICAL_MIME_TEXT_PLAIN,
+            cbx_domain::CANONICAL_MIME_TEXT_PLAIN,
             text.as_bytes().to_vec(),
         )],
     };

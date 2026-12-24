@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use cbx_model::{AppConfig, VaultUnlockPolicy};
+use cbx_domain::{AppConfig, VaultUnlockPolicy};
 use zeroize::Zeroizing;
 
 pub const DAEMON_LOOP_POLL_INTERVAL: Duration = Duration::from_millis(60);
@@ -404,13 +404,13 @@ pub const fn decide_worker_dispatch(
     }
 }
 
-/// Parses an IPC required-hotkey slot token into its corresponding [`cbx_model::HotkeyEventKind`].
-pub fn parse_required_hotkey_slot(token: Option<&str>) -> Option<cbx_model::HotkeyEventKind> {
+/// Parses an IPC required-hotkey slot token into its corresponding [`cbx_domain::HotkeyEventKind`].
+pub fn parse_required_hotkey_slot(token: Option<&str>) -> Option<cbx_domain::HotkeyEventKind> {
     match token? {
-        "toggle" => Some(cbx_model::HotkeyEventKind::TogglePanelPressed),
-        "compact" => Some(cbx_model::HotkeyEventKind::ToggleCompactPressed),
-        "pause" => Some(cbx_model::HotkeyEventKind::TogglePausePressed),
-        "queue_advance" => Some(cbx_model::HotkeyEventKind::AdvancePasteQueuePressed),
+        "toggle" => Some(cbx_domain::HotkeyEventKind::TogglePanelPressed),
+        "compact" => Some(cbx_domain::HotkeyEventKind::ToggleCompactPressed),
+        "pause" => Some(cbx_domain::HotkeyEventKind::TogglePausePressed),
+        "queue_advance" => Some(cbx_domain::HotkeyEventKind::AdvancePasteQueuePressed),
         _ => None,
     }
 }
@@ -419,7 +419,7 @@ pub fn parse_required_hotkey_slot(token: Option<&str>) -> Option<cbx_model::Hotk
 pub fn build_daemon_tray_labels(
     paused: bool,
     ignore_next_armed: bool,
-) -> cbx_model::NativeTrayLabels {
+) -> cbx_domain::NativeTrayLabels {
     let pause_toggle = if paused {
         crate::t!("tray.resume").into_owned()
     } else {
@@ -430,7 +430,7 @@ pub fn build_daemon_tray_labels(
     } else {
         crate::t!("tray.ignore_next_copy").into_owned()
     };
-    cbx_model::NativeTrayLabels {
+    cbx_domain::NativeTrayLabels {
         show_hide: crate::t!("tray.show_hide").into_owned(),
         pause_toggle,
         ignore_next_copy,
@@ -471,7 +471,7 @@ pub fn run_daemon_sync_once_subprocess(
     };
     let ui_bin = super::shared::resolve_sibling_ui_binary(&cur);
     let mut cmd = std::process::Command::new(ui_bin);
-    cmd.arg(cbx_model::SYNC_WEBDAV_ONCE_CLI_FLAG)
+    cmd.arg(cbx_domain::SYNC_WEBDAV_ONCE_CLI_FLAG)
         .arg(format!("--sync-trigger={trigger_token}"))
         .arg(format!("--sync-direction={direction_token}"));
     if let Some(dir) = data_dir_arg {

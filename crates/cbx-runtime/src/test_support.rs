@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::{CapturedClipboardEvent, ClipboardPayload};
+use cbx_domain::{CapturedClipboardEvent, ClipboardPayload};
 
 use crate::runtime::AppRuntime;
 

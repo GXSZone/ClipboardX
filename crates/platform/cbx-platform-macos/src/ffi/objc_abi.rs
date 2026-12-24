@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 #[cfg(any(target_os = "macos", test))]
 use std::time::Duration;
 
-use cbx_model::ClipboardSensitivity;
+use cbx_domain::ClipboardSensitivity;
 
 #[cfg(target_arch = "aarch64")]
 type ObjcBoolRaw = bool;

@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use cbx_model::{
+use cbx_domain::{
     AppConfig, CapabilityDegradeReason, CapabilityState, DesktopCompanionBridgeStatus, LayoutSpec,
     Locale, PlatformCapabilities, SelfUpdateStrategy, UpdateChannel, UpdateReleaseInfo,
 };

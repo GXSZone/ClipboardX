@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use cbx_model::SoundCue;
+use cbx_domain::SoundCue;
 
 /// Standard CD-grade PCM sample rate (`44,100 Hz`) supported universally by WinMM, AppKit, and PipeWire/ALSA.
 pub const AUDIO_CUE_SAMPLE_RATE_HZ: u32 = 44_100;

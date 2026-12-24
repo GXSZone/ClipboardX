@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use cbx_model::{
+use cbx_domain::{
     AppConfig, CapsuleExpandTrigger, PlatformCapabilities, ThemeMode, WindowBlurBehavior,
 };
 use cbx_platform::{
@@ -105,7 +105,7 @@ pub(crate) fn resolve_native_capsule_bounds(
         let cx = bx.saturating_add(bw / 2);
         let cy = by.saturating_add(bh / 2);
         let handoff_online = online_monitors.is_empty()
-            || cbx_model::select_work_area_for_point(online_monitors, cx, cy).is_some();
+            || cbx_domain::select_work_area_for_point(online_monitors, cx, cy).is_some();
         if handoff_online {
             return (bounds, placement);
         }
@@ -685,7 +685,7 @@ mod tests {
                 phys_x: i32,
                 phys_y: i32,
             ) -> Option<(i32, i32, i32, i32)> {
-                cbx_model::select_work_area_for_point(
+                cbx_domain::select_work_area_for_point(
                     &[self.screen_a, self.screen_b],
                     phys_x,
                     phys_y,

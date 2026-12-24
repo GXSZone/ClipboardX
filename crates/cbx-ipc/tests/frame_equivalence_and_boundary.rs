@@ -2,6 +2,7 @@
 
 use std::io::Cursor;
 
+use cbx_domain::{AutofillAction, VaultCategory};
 use cbx_ipc::ipc::{
     DaemonNotice, DaemonToWorkerMsg, IPC_FRAME_PREFIX, IpcFrameRead, MAX_IPC_FRAME_BYTES,
     WORKER_IPC_PROTOCOL_VERSION, WorkerToDaemonMsg, ZeroizedString,
@@ -9,7 +10,6 @@ use cbx_ipc::ipc::{
     encode_autofill_action, encode_dek_hex, encode_ipc_frame, read_next_ipc_frame,
     worker_ready_matches_daemon,
 };
-use cbx_model::{AutofillAction, VaultCategory};
 
 fn sample_ready_message() -> WorkerToDaemonMsg {
     WorkerToDaemonMsg::Notice {
@@ -315,7 +315,7 @@ fn transient_autofill_secret_builds_daemon_side_secret_detail() {
     assert_eq!(secret.totp_secret, "JBSWY3DPEHPK3PXP");
     assert_eq!(secret.category, VaultCategory::Common);
     assert!(secret.auto_submit);
-    assert_eq!(secret.id, cbx_model::VaultEntryId(0));
+    assert_eq!(secret.id, cbx_domain::VaultEntryId(0));
     assert!(secret.title.is_empty());
     assert!(secret.login_url.is_empty());
     assert!(secret.note.is_empty());

@@ -3,7 +3,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use cbx_model::ClipboardXError;
+use cbx_domain::ClipboardXError;
 
 /// Executes an untrusted payload parsing or decoding closure inside an unwind bulkhead.
 ///

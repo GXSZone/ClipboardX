@@ -121,17 +121,17 @@ fn counterexample_macos_restore_fails_fast_and_tray_reset_clears_shadow_margin()
 
     let _guard = popup_role_test_guard();
     let backend = MacosWindowFocusBackend::new();
-    backend.unbind_popup_window_role(cbx_model::WindowRole::TrayMenu, None);
-    backend.unbind_popup_window_role(cbx_model::WindowRole::ContextPopup, None);
-    backend.unbind_popup_window_role(cbx_model::WindowRole::ColorLoupe, None);
+    backend.unbind_popup_window_role(cbx_domain::WindowRole::TrayMenu, None);
+    backend.unbind_popup_window_role(cbx_domain::WindowRole::ContextPopup, None);
+    backend.unbind_popup_window_role(cbx_domain::WindowRole::ColorLoupe, None);
     if let Some(tray_h) = cbx_platform_shared::NativeWindowHandle::from_appkit_ns_view(0x9001) {
-        backend.bind_popup_window_role(cbx_model::WindowRole::TrayMenu, tray_h);
+        backend.bind_popup_window_role(cbx_domain::WindowRole::TrayMenu, tray_h);
         cbx_platform_shared::global_window_chrome().set_tray_shadow_margin_phys(28);
         assert_eq!(
             cbx_platform_shared::global_window_chrome().tray_shadow_margin_phys(),
             28
         );
-        backend.unbind_popup_window_role(cbx_model::WindowRole::TrayMenu, Some(tray_h));
+        backend.unbind_popup_window_role(cbx_domain::WindowRole::TrayMenu, Some(tray_h));
         assert_eq!(
             cbx_platform_shared::global_window_chrome().tray_shadow_margin_phys(),
             0
@@ -218,19 +218,19 @@ fn popup_role_test_guard() -> std::sync::MutexGuard<'static, ()> {
 fn counterexample_macos_popup_cas_unbind_preserves_superseded_transient_popup() {
     let _guard = popup_role_test_guard();
     let backend = MacosWindowFocusBackend::new();
-    backend.unbind_popup_window_role(cbx_model::WindowRole::TrayMenu, None);
-    backend.unbind_popup_window_role(cbx_model::WindowRole::ContextPopup, None);
-    backend.unbind_popup_window_role(cbx_model::WindowRole::ColorLoupe, None);
+    backend.unbind_popup_window_role(cbx_domain::WindowRole::TrayMenu, None);
+    backend.unbind_popup_window_role(cbx_domain::WindowRole::ContextPopup, None);
+    backend.unbind_popup_window_role(cbx_domain::WindowRole::ColorLoupe, None);
     let Some(old_h) = cbx_platform_shared::NativeWindowHandle::from_appkit_ns_view(0x1001) else {
         return;
     };
     let Some(new_h) = cbx_platform_shared::NativeWindowHandle::from_appkit_ns_view(0x2002) else {
         return;
     };
-    backend.bind_popup_window_role(cbx_model::WindowRole::ContextPopup, old_h);
+    backend.bind_popup_window_role(cbx_domain::WindowRole::ContextPopup, old_h);
     cbx_platform_shared::global_window_chrome().set_tray_shadow_margin_phys(22);
-    backend.bind_popup_window_role(cbx_model::WindowRole::ColorLoupe, new_h);
-    backend.unbind_popup_window_role(cbx_model::WindowRole::ContextPopup, Some(old_h));
+    backend.bind_popup_window_role(cbx_domain::WindowRole::ColorLoupe, new_h);
+    backend.unbind_popup_window_role(cbx_domain::WindowRole::ContextPopup, Some(old_h));
     assert_eq!(
         cbx_platform_shared::global_window_roles().active_transient_popup(),
         0x2002
@@ -239,7 +239,7 @@ fn counterexample_macos_popup_cas_unbind_preserves_superseded_transient_popup() 
         cbx_platform_shared::global_window_chrome().tray_shadow_margin_phys(),
         22
     );
-    backend.unbind_popup_window_role(cbx_model::WindowRole::ColorLoupe, Some(new_h));
+    backend.unbind_popup_window_role(cbx_domain::WindowRole::ColorLoupe, Some(new_h));
     assert_eq!(
         cbx_platform_shared::global_window_chrome().tray_shadow_margin_phys(),
         0

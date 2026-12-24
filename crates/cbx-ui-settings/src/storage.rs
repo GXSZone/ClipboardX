@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, LayoutSpec, Locale, SettingsTab};
+use cbx_domain::{AppConfig, LayoutSpec, Locale, SettingsTab};
 use cbx_ui_primitives::{
     KitIcon, ThemePalette, kit_icon, mono_font_family, reset_blind_drag_click_guard,
     was_blind_drag_consumed,
@@ -509,7 +509,7 @@ impl SettingsView {
                             &data_dir,
                             &updates_dir,
                         );
-                        Ok::<_, cbx_model::ClipboardXError>(removed)
+                        Ok::<_, cbx_domain::ClipboardXError>(removed)
                     },
                     move |view, result, cx| match result {
                         Ok(removed) => {
@@ -566,7 +566,7 @@ impl SettingsView {
                             &data_dir,
                             &updates_dir,
                         );
-                        Ok::<(cbx_model::DiskReclaimOutcome, u64), cbx_model::ClipboardXError>((
+                        Ok::<(cbx_domain::DiskReclaimOutcome, u64), cbx_domain::ClipboardXError>((
                             reclaim_outcome,
                             transient_reclaimed,
                         ))
@@ -758,7 +758,7 @@ impl SettingsView {
                             move || {
                                 let restored = engine.restore_all_pending_eviction()?;
                                 let _ = engine.sync_barrier();
-                                Ok::<usize, cbx_model::ClipboardXError>(restored)
+                                Ok::<usize, cbx_domain::ClipboardXError>(restored)
                             },
                             move |view, result, cx| {
                                 view.refresh_tab_metrics(SettingsTab::StorageBackup);
@@ -802,7 +802,7 @@ impl SettingsView {
                                         );
                                     }
                                 }
-                                Ok::<usize, cbx_model::ClipboardXError>(purged)
+                                Ok::<usize, cbx_domain::ClipboardXError>(purged)
                             },
                             move |view, result, cx| {
                                 view.refresh_tab_metrics(SettingsTab::StorageBackup);
@@ -1281,7 +1281,7 @@ fn format_thousands_u64(n: u64) -> String {
 }
 
 fn format_eviction_restore_feedback(
-    result: Result<usize, cbx_model::ClipboardXError>,
+    result: Result<usize, cbx_domain::ClipboardXError>,
 ) -> (String, bool) {
     match result {
         Ok(restored) => (

@@ -196,7 +196,7 @@ mod linux_imp {
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
-    use cbx_model::{ClipboardWriteBatch, PlatformError};
+    use cbx_domain::{ClipboardWriteBatch, PlatformError};
     use cbx_platform_shared::trim_utf8_bytes_to_char_boundary;
     use zbus::blocking::{Connection, MessageIterator, Proxy};
     use zbus::message::Type as MessageType;

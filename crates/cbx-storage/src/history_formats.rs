@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use cbx_model::{
+use cbx_domain::{
     CANONICAL_MIME_IMAGE_PNG, CANONICAL_MIME_TEXT_HTML, CANONICAL_MIME_TEXT_PLAIN,
     CANONICAL_MIME_TEXT_RTF, CANONICAL_MIME_URI_LIST, CapturedNativeFormat, ClipFormatDescriptor,
     ClipItemId, ClipKind, ClipboardPayload, ClipboardWriteBatch, FormatTier, GroupId, OsKind,

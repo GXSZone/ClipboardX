@@ -357,7 +357,7 @@ name = "cbx-sample"
 workspace = true
 
 [dependencies]
-cbx-model.workspace = true
+cbx-domain.workspace = true
 stealth_alias = { version = "0.1", package = "rusqlite" }
 
 [dependencies.subtable_dep]
@@ -376,7 +376,7 @@ package = "libappindicator"
     assert_eq!(parsed.name, "cbx-sample");
     assert!(parsed.inherits_workspace_lints);
     for expected_uncond in [
-        "cbx-model",
+        "cbx-domain",
         "stealth_alias",
         "rusqlite",
         "subtable_dep",

@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use cbx_model::BlobStorePort;
+use cbx_domain::BlobStorePort;
 use cbx_storage::{HistoryStore, SyncBatchEvent, collect_sync_batch_blob_hashes, sha256_hex};
 use serde::{Deserialize, Serialize};
 

@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use cbx_daemon::daemon;
 use cbx_daemon::daemon::launch;
+use cbx_domain::{CapturedClipboardEvent, ClipboardPayload, LayoutSpec, WindowRole};
 use cbx_engine::AppPaths;
-use cbx_model::{CapturedClipboardEvent, ClipboardPayload, LayoutSpec, WindowRole};
 use cbx_platform_shared::NativeWindowHandle;
 use cbx_runtime::runtime::AppRuntime;
 use cbx_ui_core::platform_bridge::{
@@ -368,7 +368,7 @@ mod tests {
     use super::{parse_smoke_launch_config, smoke_test_event, smoke_window_options};
     use crate::startup::should_preinit_logging_for_cli;
     use cbx_daemon::daemon::{self, launch};
-    use cbx_model::ClipboardPayload;
+    use cbx_domain::ClipboardPayload;
 
     #[test]
     fn smoke_launch_config_parses_cli_and_env_overrides() {
@@ -499,7 +499,7 @@ mod tests {
         let wayland = smoke_window_options("Wayland");
         assert_eq!(
             wayland.app_id,
-            Some(cbx_model::WAYLAND_DESKTOP_APP_ID.to_owned())
+            Some(cbx_domain::WAYLAND_DESKTOP_APP_ID.to_owned())
         );
         assert!(!wayland.focus);
         assert!(wayland.show);

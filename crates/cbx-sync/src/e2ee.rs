@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use cbx_model::StorageError;
+use cbx_domain::StorageError;
 use cbx_storage::{
     AEAD_KEY_LEN, AEAD_SALT_LEN, AeadEnvelope, AeadEnvelopeKey, DEFAULT_ARGON2_M_COST_KIB,
     DEFAULT_ARGON2_T_COST, MIN_AEAD_PASSPHRASE_BYTES, generate_aead_salt,

@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender};
 
+use cbx_domain::ForegroundWindowToken;
 use cbx_engine::DataDirSource;
-use cbx_model::ForegroundWindowToken;
 
 use super::{PendingToastSlot, UiEvent, UiWakeupSlot};
 

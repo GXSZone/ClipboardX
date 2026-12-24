@@ -10,7 +10,7 @@ workspace = true
 
 
 [dependencies]
-cbx-model.workspace = true
+cbx-domain.workspace = true
 cbx-platform-shared.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]

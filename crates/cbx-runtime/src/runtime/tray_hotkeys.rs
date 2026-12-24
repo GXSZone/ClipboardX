@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use cbx_model::{HotkeyEventKind, NativeTrayLabels, TrayAction};
+use cbx_domain::{HotkeyEventKind, NativeTrayLabels, TrayAction};
 use cbx_platform::{
     GlobalHotkeySlots, HotkeyCaptureSubscription, HotkeyRegistrationIssueCallback,
     HotkeySubscription,
@@ -60,7 +60,7 @@ impl AppRuntime {
         &self,
         slots: &GlobalHotkeySlots,
         required_slot: Option<HotkeyEventKind>,
-    ) -> Result<Box<dyn HotkeySubscription>, cbx_model::PlatformError> {
+    ) -> Result<Box<dyn HotkeySubscription>, cbx_domain::PlatformError> {
         if let Ok(mut guard) = self.last_hotkey_issue.lock() {
             *guard = None;
         }

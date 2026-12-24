@@ -4,7 +4,7 @@ use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cbx_model::{SecretStore, StorageError};
+use cbx_domain::{SecretStore, StorageError};
 use cbx_storage::BlobStore;
 use cbx_storage::VaultStore;
 
@@ -254,7 +254,7 @@ fn cbx_archive_roundtrips_portable_config_strips_machine_fields_and_is_fault_tol
     let dst_history = open_test_history(&dir.join("dst"))?;
 
     let mut cfg = AppConfig::default();
-    cfg.portable.locale = cbx_model::Locale::EnUs;
+    cfg.portable.locale = cbx_domain::Locale::EnUs;
     cfg.portable.ui_scale_percent = 125;
     cfg.portable.mask_sensitive_preview = false;
     cfg.window.remembered_window_origin = Some((1920, 420));
@@ -285,7 +285,7 @@ fn cbx_archive_roundtrips_portable_config_strips_machine_fields_and_is_fault_tol
     )?;
     assert!(imp.config_imported);
     let restored = restored_opt.ok_or("expected restored PortablePreferences")?;
-    assert_eq!(restored.locale, cbx_model::Locale::EnUs);
+    assert_eq!(restored.locale, cbx_domain::Locale::EnUs);
     assert_eq!(restored.ui_scale_percent, 125);
     assert!(!restored.mask_sensitive_preview);
 
@@ -332,7 +332,7 @@ fn cbx_archive_roundtrips_portable_config_strips_machine_fields_and_is_fault_tol
         CbxArchive::import_from_path_with_config(&partial_corrupt_path, &dst_history, None, None)?;
     assert!(partial_stats.config_imported);
     let partial_cfg = partial_cfg_opt.ok_or("expected partial restored preferences")?;
-    assert_eq!(partial_cfg.locale, cbx_model::Locale::EnUs);
+    assert_eq!(partial_cfg.locale, cbx_domain::Locale::EnUs);
     assert!(!partial_cfg.mask_sensitive_preview);
     assert_eq!(partial_cfg.ui_scale_percent, AppConfig::UI_SCALE_DEFAULT);
 
@@ -370,7 +370,7 @@ fn cross_os_archive_config_merge_preserves_local_hotkeys_and_allows_same_os_cust
 
     // 1. Archive exported on macOS (`Cmd+Shift+V`) imported onto Windows preserves Windows hotkeys.
     let mut mac_cfg = AppConfig::default_for_os(OsKind::MacOs);
-    mac_cfg.portable.locale = cbx_model::Locale::EnUs;
+    mac_cfg.portable.locale = cbx_domain::Locale::EnUs;
     mac_cfg.portable.ui_scale_percent = 120;
     mac_cfg.portable.compact_hotkey = "Cmd+\\".to_owned();
     mac_cfg.portable.pause_hotkey = "Cmd+Opt+P".to_owned();
@@ -399,7 +399,7 @@ fn cross_os_archive_config_merge_preserves_local_hotkeys_and_allows_same_os_cust
         mac_stats.source_os,
         OsKind::Windows,
     );
-    assert_eq!(merged_on_win.portable.locale, cbx_model::Locale::EnUs);
+    assert_eq!(merged_on_win.portable.locale, cbx_domain::Locale::EnUs);
     assert_eq!(merged_on_win.portable.ui_scale_percent, 120);
     assert_eq!(merged_on_win.portable.toggle_hotkey, "Alt+V");
     assert_eq!(merged_on_win.portable.compact_hotkey, "Ctrl+\\");
@@ -469,7 +469,7 @@ fn counterexample_encrypted_export_reports_locked_vault_and_fails_closed_on_vaul
         username: "dev@example.com".to_owned(),
         password: "secret-password-value".to_owned(),
         login_url: "https://github.com/login".to_owned(),
-        category: cbx_model::VaultCategory::Work,
+        category: cbx_domain::VaultCategory::Work,
         totp_secret: String::new(),
         note: String::new(),
         auto_submit: false,
@@ -529,7 +529,7 @@ fn counterexample_vault_restore_preserves_distinct_sites_with_same_title_and_use
         username: "admin@example.com".to_owned(),
         password: "prod-password-1".to_owned(),
         login_url: "https://prod.example.com/login".to_owned(),
-        category: cbx_model::VaultCategory::Server,
+        category: cbx_domain::VaultCategory::Server,
         totp_secret: String::new(),
         note: "prod".to_owned(),
         auto_submit: false,
@@ -539,7 +539,7 @@ fn counterexample_vault_restore_preserves_distinct_sites_with_same_title_and_use
         username: "admin@example.com".to_owned(),
         password: "staging-password-2".to_owned(),
         login_url: "https://staging.example.com/login".to_owned(),
-        category: cbx_model::VaultCategory::Server,
+        category: cbx_domain::VaultCategory::Server,
         totp_secret: String::new(),
         note: "staging".to_owned(),
         auto_submit: false,
@@ -610,8 +610,8 @@ fn counterexample_import_missing_blob_leaves_zero_orphan_groups()
     let blob_hash = src_history.blobs().put_bytes(png_bytes)?;
     let rec = NewClipRecord {
         content_hash: sha256_hex(png_bytes),
-        kind: cbx_model::ClipKind::Image,
-        subtype: cbx_model::SmartSubtype::Plain,
+        kind: cbx_domain::ClipKind::Image,
+        subtype: cbx_domain::SmartSubtype::Plain,
         detected_lang: None,
         preview_text: "Screenshot".to_owned(),
         search_text: String::new(),
@@ -623,9 +623,9 @@ fn counterexample_import_missing_blob_leaves_zero_orphan_groups()
         byte_size: png_bytes.len() as u64,
         timestamp_ms: 1_700_000_001_000,
         formats: vec![cbx_storage::NewFormatRecord {
-            tier: cbx_model::FormatTier::Canonical,
+            tier: cbx_domain::FormatTier::Canonical,
             os_kind: None,
-            format_name: cbx_model::CANONICAL_MIME_IMAGE_PNG.to_owned(),
+            format_name: cbx_domain::CANONICAL_MIME_IMAGE_PNG.to_owned(),
             inline_data: None,
             blob_hash: Some(blob_hash),
             byte_size: png_bytes.len() as u64,
@@ -692,8 +692,8 @@ fn counterexample_import_clears_dangling_thumb_and_format_blob_refs_absent_from_
     let missing_format = "b".repeat(64);
     let rec = NewClipRecord {
         content_hash: sha256_hex(b"dangling-ref-clip"),
-        kind: cbx_model::ClipKind::Text,
-        subtype: cbx_model::SmartSubtype::Plain,
+        kind: cbx_domain::ClipKind::Text,
+        subtype: cbx_domain::SmartSubtype::Plain,
         detected_lang: None,
         preview_text: "dangling".to_owned(),
         search_text: "dangling".to_owned(),
@@ -705,7 +705,7 @@ fn counterexample_import_clears_dangling_thumb_and_format_blob_refs_absent_from_
         byte_size: 8,
         timestamp_ms: 1_700_000_002_000,
         formats: vec![cbx_storage::NewFormatRecord {
-            tier: cbx_model::FormatTier::Canonical,
+            tier: cbx_domain::FormatTier::Canonical,
             os_kind: None,
             format_name: "application/x-custom-blob".to_owned(),
             inline_data: None,
@@ -733,7 +733,7 @@ fn counterexample_import_clears_dangling_thumb_and_format_blob_refs_absent_from_
     let imported =
         dst_history
             .clips()
-            .query_summary_rows_only(cbx_model::FilterTab::All, None, false, 10)?;
+            .query_summary_rows_only(cbx_domain::FilterTab::All, None, false, 10)?;
     assert_eq!(imported.len(), 1);
     assert_eq!(
         imported[0].thumb_ref, None,
@@ -752,8 +752,8 @@ fn counterexample_import_clears_dangling_thumb_and_format_blob_refs_absent_from_
     let real_hash = src_ok.blobs().put_bytes(&payload)?;
     let ok_rec = NewClipRecord {
         content_hash: sha256_hex(b"present-ref-clip"),
-        kind: cbx_model::ClipKind::Text,
-        subtype: cbx_model::SmartSubtype::Plain,
+        kind: cbx_domain::ClipKind::Text,
+        subtype: cbx_domain::SmartSubtype::Plain,
         detected_lang: None,
         preview_text: "present".to_owned(),
         search_text: "present".to_owned(),
@@ -765,7 +765,7 @@ fn counterexample_import_clears_dangling_thumb_and_format_blob_refs_absent_from_
         byte_size: payload.len() as u64,
         timestamp_ms: 1_700_000_003_000,
         formats: vec![cbx_storage::NewFormatRecord::canonical_blob(
-            cbx_model::CANONICAL_MIME_TEXT_PLAIN,
+            cbx_domain::CANONICAL_MIME_TEXT_PLAIN,
             real_hash.clone(),
             payload.len() as u64,
         )],
@@ -780,7 +780,7 @@ fn counterexample_import_clears_dangling_thumb_and_format_blob_refs_absent_from_
     let ok_rows =
         dst_ok
             .clips()
-            .query_summary_rows_only(cbx_model::FilterTab::All, None, false, 10)?;
+            .query_summary_rows_only(cbx_domain::FilterTab::All, None, false, 10)?;
     assert_eq!(ok_rows.len(), 1);
     assert_eq!(ok_rows[0].thumb_ref.as_deref(), Some(real_hash.as_str()));
     let ok_full = dst_ok.clips().get_item(ok_rows[0].id)?;

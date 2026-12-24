@@ -38,7 +38,7 @@ pub(crate) mod x11_clipboard;
 pub(crate) mod x11_conn;
 pub(crate) mod x11_incr;
 
-use cbx_model::{ScreenRect, intersect_monitor_with_workarea};
+use cbx_domain::{ScreenRect, intersect_monitor_with_workarea};
 use cbx_platform_shared::parse_net_workarea_quads;
 
 /// Resolves per-monitor usable work areas by intersecting physical monitor rectangles with the

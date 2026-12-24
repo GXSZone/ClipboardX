@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use cbx_model::{Locale, SettingsTab, UpdateReleaseInfo, WindowPopupPosition};
+use cbx_domain::{Locale, SettingsTab, UpdateReleaseInfo, WindowPopupPosition};
 use cbx_runtime::runtime::UpdateStatus;
 use cbx_runtime::test_support::{
     IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime,

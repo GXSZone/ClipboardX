@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::{UpdateChannel, UpdateReleaseInfo, UpdaterError};
+use cbx_domain::{UpdateChannel, UpdateReleaseInfo, UpdaterError};
 use cbx_updater::{
     GitHubUpdateClient, MAX_EXTRACTED_BINARY_BYTES, MAX_UPDATE_ARCHIVE_BYTES, ManifestAsset,
     RELEASE_MANIFEST_ASSET_NAME, SignedUpdateManifest, canonical_asset_signing_bytes,

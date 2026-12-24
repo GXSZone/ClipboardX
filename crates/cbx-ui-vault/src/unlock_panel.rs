@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use cbx_model::{LayoutSpec, VaultUnlockPolicy};
+use cbx_domain::{LayoutSpec, VaultUnlockPolicy};
 use cbx_ui_primitives::{
     AppIcon, KitIcon, ThemePalette, app_icon, input_shield, kit_icon, mono_font_family,
     reset_blind_drag_click_guard, spx, was_blind_drag_consumed,

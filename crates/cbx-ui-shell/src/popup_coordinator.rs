@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cbx_model::{
+use cbx_domain::{
     AppConfig, ClipItemId, ClipKind, HoverPopupPlacement, SmartSubtype, TrayAction,
     WindowBlurBehavior, WindowRole,
 };
@@ -928,7 +928,7 @@ impl ShellController {
             });
             let view = cx.new(|cx| PinStickerView::new(runtime, payload, on_close, window, cx));
             *built_view_capture.borrow_mut() = Some(view.clone());
-            mount_borderless_window_root(view, cbx_model::LayoutSpec::WINDOW_RADIUS, window, cx)
+            mount_borderless_window_root(view, cbx_domain::LayoutSpec::WINDOW_RADIUS, window, cx)
         });
 
         let weak_ctrl = self.weak_self.clone();

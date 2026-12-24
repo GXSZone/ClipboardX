@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use cbx_model::{
+use cbx_domain::{
     BlobStorePort, CANONICAL_MIME_IMAGE_PNG, CANONICAL_MIME_TEXT_HTML, CANONICAL_MIME_TEXT_PLAIN,
     CANONICAL_MIME_TEXT_RTF, CANONICAL_MIME_URI_LIST, CapturedNativeFormat, ClipKind,
     ClipboardPayload, ClipboardXError, MAX_SINGLE_NATIVE_FORMAT_BYTES,

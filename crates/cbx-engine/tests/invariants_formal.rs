@@ -5,15 +5,15 @@ use std::sync::Arc;
 mod common;
 use common::TempDirGuard;
 
+use cbx_domain::{
+    AppConfig, CapturedClipboardEvent, ClipItemId, ClipKind, ClipSummary, ClipboardPayload,
+    FilterTab, SmartSubtype,
+};
 use cbx_engine::hot_index::{
     HotIndex, compute_haystack_char_mask, compute_haystack_masks, compute_query_required_mask,
     compute_query_required_masks,
 };
 use cbx_engine::search::{SearchContext, filter_and_rank_candidates_with_context, parse_query};
-use cbx_model::{
-    AppConfig, CapturedClipboardEvent, ClipItemId, ClipKind, ClipSummary, ClipboardPayload,
-    FilterTab, SmartSubtype,
-};
 use cbx_storage::{BlobStore, HistoryStore, SearchCandidate};
 use proptest::prelude::*;
 
@@ -145,7 +145,7 @@ proptest! {
             match mode {
                 1 => row.summary.pin_order = Some(id + 1),
                 2 => row.summary.is_favorite = true,
-                3 => row.summary.group_id = Some(cbx_model::GroupId(1)),
+                3 => row.summary.group_id = Some(cbx_domain::GroupId(1)),
                 4 => row.summary.tags.push("keep".to_owned()),
                 _ => {}
             }
@@ -192,7 +192,7 @@ proptest! {
             match mode {
                 1 => cand.summary.is_favorite = true,
                 2 => cand.summary.pin_order = Some(i as i64),
-                3 => cand.summary.group_id = Some(cbx_model::GroupId(1)),
+                3 => cand.summary.group_id = Some(cbx_domain::GroupId(1)),
                 _ => {}
             }
             if mode != 0 {

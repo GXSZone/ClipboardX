@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(target_os = "macos")]
 use std::thread::{self, JoinHandle};
 
-use cbx_model::{ClipboardEventHandler, ClipboardPayload, ClipboardWriteBatch, PlatformError};
+use cbx_domain::{ClipboardEventHandler, ClipboardPayload, ClipboardWriteBatch, PlatformError};
 use cbx_platform_shared::{
     CaptureGate, ClipboardBackend, ClipboardWatchSubscription, ForegroundWindowProbe,
     SelfWriteSuppressor, is_macos_confidential_pasteboard_type,
@@ -284,7 +284,7 @@ impl ClipboardBackend for MacosClipboardBackend {
                             .iter()
                             .any(|fmt| is_macos_confidential_pasteboard_type(fmt));
                     if is_confidential {
-                        batch.sensitivity = cbx_model::ClipboardSensitivity::Confidential;
+                        batch.sensitivity = cbx_domain::ClipboardSensitivity::Confidential;
                     }
                     Ok(Some(batch))
                 }

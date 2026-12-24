@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
+use cbx_domain::{AppConfig, AutoWebDavSyncScheduler, PlatformCapabilities};
 use cbx_engine::{AppPaths, ConfigStore, CoreEngineActor};
-use cbx_model::{AppConfig, AutoWebDavSyncScheduler, PlatformCapabilities};
 use cbx_ocr::OcrRuntimeRegistry;
 use cbx_platform::{CaptureGate, HotkeySubscription, PlatformBundle, TrayController};
 use cbx_shell_fsm::SequentialPasteQueue;
@@ -150,7 +150,7 @@ fn execute_daemon_command<F: FnOnce()>(
         DaemonCommand::AutoPasteChecked { target, label } => {
             let res = match target {
                 Some(tok) => ctx.platform.verify_and_paste_rapid(tok),
-                None => Err(cbx_model::PlatformError::input_simulation(
+                None => Err(cbx_domain::PlatformError::input_simulation(
                     "no foreground target window for auto-paste".to_owned(),
                 )),
             };
@@ -350,8 +350,8 @@ fn handle_daemon_notice<F: FnOnce()>(
                 let degraded_copy = !plat.capabilities().auto_paste
                     && matches!(
                         action,
-                        cbx_model::AutofillAction::FullSequence
-                            | cbx_model::AutofillAction::PasswordOnly
+                        cbx_domain::AutofillAction::FullSequence
+                            | cbx_domain::AutofillAction::PasswordOnly
                     );
                 if let Err(err) = plat.autofill_secret(target, &secret, action, restore_clipboard) {
                     tracing::warn!(error = %err, "daemon vault autofill failed");

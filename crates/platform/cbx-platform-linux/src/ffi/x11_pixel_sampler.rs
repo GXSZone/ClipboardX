@@ -7,7 +7,7 @@ use std::ffi::{c_int, c_uint, c_ulong, c_void};
 use std::ptr::null_mut;
 use std::sync::Mutex;
 
-use cbx_model::{RgbColor, ScreenPixelGrid};
+use cbx_domain::{RgbColor, ScreenPixelGrid};
 use cbx_platform_shared::{compute_root_clipped_grid_region, extract_masked_pixel_rgb};
 
 use super::{

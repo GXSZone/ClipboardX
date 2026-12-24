@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use cbx_model::{
+use cbx_domain::{
     AppConfig, CapturedClipboardEvent, ClipItem, ClipItemId, ClipboardPayload, ClipboardWriteBatch,
     ClipboardXError, FilterTab, GroupId, OsKind, PinMoveDirection, StorageError, VaultEntryDraft,
     VaultEntryId, VaultSecretDetail,
@@ -639,7 +639,7 @@ impl CoreEngineActor {
         self.exec(move |e| load_merged_plain_text(e.store(), &ids, &separator))
     }
 
-    pub fn reclaim_disk_space(&self) -> Result<cbx_model::DiskReclaimOutcome, ClipboardXError> {
+    pub fn reclaim_disk_space(&self) -> Result<cbx_domain::DiskReclaimOutcome, ClipboardXError> {
         self.exec(|e| e.reclaim_disk_space())
     }
 
@@ -682,7 +682,7 @@ impl CoreEngineActor {
         &self,
         path: &Path,
         passphrase: Option<&[u8]>,
-    ) -> Result<(CbxImportStats, Option<cbx_model::PortablePreferences>), ClipboardXError> {
+    ) -> Result<(CbxImportStats, Option<cbx_domain::PortablePreferences>), ClipboardXError> {
         let pass = passphrase.map(|p| Zeroizing::new(p.to_vec()));
         let target = path.to_path_buf();
         self.exec(move |e| e.import_cbx(&target, pass.as_deref().map(Vec::as_slice)))

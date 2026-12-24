@@ -82,7 +82,7 @@ fn property_prune_and_reclaim_feedback_messages_remain_non_empty_and_monotonic()
 
 #[test]
 fn counterexample_eviction_restore_error_surfaces_error_instead_of_zero_restored() {
-    let err = cbx_model::ClipboardXError::Storage(cbx_model::StorageError::database(
+    let err = cbx_domain::ClipboardXError::Storage(cbx_domain::StorageError::database(
         "database is locked".to_owned(),
     ));
     let (msg, is_error) = format_eviction_restore_feedback(Err(err));

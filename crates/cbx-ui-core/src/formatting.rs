@@ -6,7 +6,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::SelfUpdateStrategy;
+use cbx_domain::SelfUpdateStrategy;
 use cbx_sync::{WebDavSyncStatusRecord, WebDavSyncTrigger};
 
 /// Formats relative elapsed timestamps concisely for list rows and metadata.

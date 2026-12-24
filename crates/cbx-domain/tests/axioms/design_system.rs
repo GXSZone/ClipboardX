@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 
-use cbx_model::{DsRadius, DsType, LayoutSpec, TextTransformKind};
+use cbx_domain::{DsRadius, DsType, LayoutSpec, TextTransformKind};
 
 use crate::workspace_root;
 

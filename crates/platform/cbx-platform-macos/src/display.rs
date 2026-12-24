@@ -6,7 +6,7 @@
 //! so mixed Retina (2x) and external (1x) monitors map without overlap or coordinate drift.
 
 use crate::ffi::cocoa_display::CocoaMultiDisplaySpace;
-use cbx_model::{ScreenPixelGrid, ScreenPoint, ScreenRect, select_work_area_for_point};
+use cbx_domain::{ScreenPixelGrid, ScreenPoint, ScreenRect, select_work_area_for_point};
 use cbx_platform_shared::{DisplayBackend, clamp_color_picker_grid_radius};
 
 #[cfg(target_os = "macos")]
@@ -76,7 +76,7 @@ mod cg_capture {
     use std::ffi::c_void;
     use std::ptr::null_mut;
 
-    use cbx_model::ScreenPixelGrid;
+    use cbx_domain::ScreenPixelGrid;
     use cbx_platform_shared::decode_rgba32_grid_to_rgb;
 
     use crate::ffi::appkit;
@@ -517,7 +517,7 @@ impl DisplayBackend for MacosDisplayBackend {
 #[cfg(test)]
 mod tests {
     use crate::ffi::cocoa_display::CocoaScreenMetrics;
-    use cbx_model::DEFAULT_COLOR_PICKER_GRID_RADIUS;
+    use cbx_domain::DEFAULT_COLOR_PICKER_GRID_RADIUS;
 
     use super::*;
 

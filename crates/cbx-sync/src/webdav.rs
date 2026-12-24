@@ -503,7 +503,7 @@ impl WebDavTransport {
         let user = username.into();
         let credentials = Zeroizing::new(format!("{user}:{}", password.as_str()));
         let encoded_creds =
-            Zeroizing::new(cbx_model::encode_base64_standard(credentials.as_bytes()));
+            Zeroizing::new(cbx_domain::encode_base64_standard(credentials.as_bytes()));
         let auth_header = Zeroizing::new(format!("Basic {}", encoded_creds.as_str()));
 
         // Loopback endpoints connect directly; all other endpoints strictly honor configured proxy
@@ -930,7 +930,7 @@ fn percent_encode_path_segment(segment: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::encode_base64_standard;
+    use cbx_domain::encode_base64_standard;
 
     use super::*;
 

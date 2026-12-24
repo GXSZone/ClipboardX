@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cbx_model::{SecretStore, StorageError, VaultEntryDraft, VaultEntryId, VaultUnlockPolicy};
+use cbx_domain::{SecretStore, StorageError, VaultEntryDraft, VaultEntryId, VaultUnlockPolicy};
 use cbx_storage::VaultStore;
 use proptest::prelude::*;
 use zeroize::Zeroizing;

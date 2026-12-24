@@ -15,7 +15,7 @@ pub mod registry;
 use std::path::Path;
 use std::sync::Arc;
 
-use cbx_model::{OcrError, OcrOutput, OcrProvider};
+use cbx_domain::{OcrError, OcrOutput, OcrProvider};
 
 pub use catalog::compute_file_sha256_hex;
 pub use installer::{

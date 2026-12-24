@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use cbx_model::{AppConfig, LayoutSpec, WindowPopupPosition};
+use cbx_domain::{AppConfig, LayoutSpec, WindowPopupPosition};
 use cbx_shell_fsm::{
     DOCK_MARGIN_LOGICAL, ScreenRect, clamp_height_to_work_area, compute_panel_bounds_from_capsule,
     estimate_display_scale_factor,

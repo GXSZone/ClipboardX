@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
-use cbx_model::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
+use cbx_domain::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
 #[cfg(target_os = "macos")]
 use cbx_platform_shared::{
     GlobalHotkeyDispatchSlot, HotkeyDispatchGenerationGuard, macos_virtual_keycode,
@@ -428,7 +428,7 @@ impl InputBackend for MacosInputBackend {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use cbx_model::QuickPasteHotkeyPrefix;
+    use cbx_domain::QuickPasteHotkeyPrefix;
     use cbx_platform_shared::{
         HotkeyRegistrationIssue, parse_hotkey, plan_and_register_global_hotkeys,
         resolve_hotkey_event,

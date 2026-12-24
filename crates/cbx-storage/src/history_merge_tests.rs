@@ -2,7 +2,7 @@ use crate::history_repo::HistoryStore;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cbx_model::{
+use cbx_domain::{
     BlobStorePort, CANONICAL_MIME_TEXT_HTML, CANONICAL_MIME_TEXT_RTF, ClipboardPayload, OsKind,
     SmartSubtype,
 };

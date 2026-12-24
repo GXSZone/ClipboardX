@@ -1,6 +1,6 @@
 //! Headless GPUI test inspection and driving helpers for [`HistoryPanel`].
 
-use cbx_model::{ClipItemId, ClipSummary, FilterTab};
+use cbx_domain::{ClipItemId, ClipSummary, FilterTab};
 use gpui_kit::{App, Context, Window};
 
 use super::{HistoryPanel, RowEntry};
@@ -153,7 +153,7 @@ mod regression_tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use cbx_model::{ClipItemId, FilterTab};
+    use cbx_domain::{ClipItemId, FilterTab};
     use cbx_shell_fsm::FocusTarget;
     use gpui_kit::{AppContext, Entity, VisualTestContext, px, size};
 

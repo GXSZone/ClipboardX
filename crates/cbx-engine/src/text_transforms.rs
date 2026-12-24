@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use cbx_model::TextTransformKind;
+use cbx_domain::TextTransformKind;
 
 /// Applies a pure offline [`TextTransformKind`] transformation to `input`.
 pub fn apply_text_transform(input: &str, kind: TextTransformKind) -> String {

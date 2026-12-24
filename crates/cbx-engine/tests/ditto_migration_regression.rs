@@ -10,8 +10,8 @@ use std::sync::Arc;
 mod common;
 use common::TempDirGuard;
 
+use cbx_domain::{ClipKind, ClipboardPayload, ClipboardXError, FilterTab, StorageError};
 use cbx_engine::import_ditto_database;
-use cbx_model::{ClipKind, ClipboardPayload, ClipboardXError, FilterTab, StorageError};
 use cbx_storage::HistoryStore;
 use cbx_storage::{BlobStore, sha256_hex};
 use image::{ImageFormat, Rgba, RgbaImage};

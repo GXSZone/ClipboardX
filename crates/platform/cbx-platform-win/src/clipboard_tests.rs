@@ -93,7 +93,7 @@ fn privacy_format_dword_evaluation_blocks_zero_and_allows_nonzero() {
 #[cfg(target_os = "windows")]
 #[test]
 fn cached_privacy_formats_and_native_watcher_lifecycle_work_on_windows() {
-    use cbx_model::{ActiveWindowInfo, AppConfig};
+    use cbx_domain::{ActiveWindowInfo, AppConfig};
     use cbx_platform_shared::{
         WINDOWS_DWORD_FLAG_CONFIDENTIAL_FORMATS, WINDOWS_PRESENCE_CONFIDENTIAL_FORMATS,
     };

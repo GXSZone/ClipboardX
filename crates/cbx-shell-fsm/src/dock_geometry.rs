@@ -12,7 +12,7 @@ pub use crate::popup_geometry::{
     compute_popup_visual_origin, compute_slim_collapse_target, estimate_display_scale_factor,
     resolve_popup_physical_placement, resolve_popup_target_work_area, tray_menu_scaled_size,
 };
-use cbx_model::work_span_bounds;
+use cbx_domain::work_span_bounds;
 
 /// Logical width of the vertical idle mini-capsule docked along left or right screen edges.
 pub const CAPSULE_IDLE_WIDTH: f32 = 38.0;

@@ -7,7 +7,7 @@
 //! operations degrade cleanly to `None`, `false`, or `Err(PlatformError::Unsupported)` without
 //! panicking or reporting false success.
 
-use cbx_model::{ActiveWindowInfo, BASE_DPI, WindowRole};
+use cbx_domain::{ActiveWindowInfo, BASE_DPI, WindowRole};
 use cbx_platform_shared::{NativeWindowHandle, WindowFocusBackend, WindowFrameBackend};
 use cbx_platform_shared::{global_window_chrome, global_window_roles};
 
@@ -139,7 +139,7 @@ impl WindowFocusBackend for LinuxWaylandWindowFocusBackend {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::{ForegroundWindowToken, HoverPopupPlacement, PlatformError};
+    use cbx_domain::{ForegroundWindowToken, HoverPopupPlacement, PlatformError};
 
     use super::*;
 

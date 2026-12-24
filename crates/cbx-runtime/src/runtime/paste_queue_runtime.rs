@@ -1,7 +1,9 @@
 //! Runtime orchestration for the sequential paste queue: batch loading from multi-select,
 //! continuous copy-capture enqueueing, deletion synchronization, and step-by-step verified paste.
 
-use cbx_model::{ClipItemId, ClipboardWriteBatch, ClipboardXError, PasteActionMode, PlatformError};
+use cbx_domain::{
+    ClipItemId, ClipboardWriteBatch, ClipboardXError, PasteActionMode, PlatformError,
+};
 use cbx_shell_fsm::{PasteQueueSnapshot, QueueAdvanceOutcome};
 
 use super::paste_executor::attach_dual_channel_staged_image;
@@ -197,7 +199,7 @@ impl AppRuntime {
     pub fn advance_sequential_paste_queue_with_ops(
         &self,
         write: impl FnOnce(&ClipboardWriteBatch) -> Result<(), PlatformError>,
-        auto_paste: impl FnOnce(Option<cbx_model::ForegroundWindowToken>) -> Result<(), PlatformError>,
+        auto_paste: impl FnOnce(Option<cbx_domain::ForegroundWindowToken>) -> Result<(), PlatformError>,
     ) -> Result<QueueAdvanceOutcome, ClipboardXError> {
         let queue = || {
             self.paste_queue
@@ -351,9 +353,9 @@ mod tests {
             assert_eq!(rt.paste_queue_snapshot().badge_fraction(), (1, 1));
             assert!(matches!(
                 result,
-                Err(ClipboardXError::Storage(cbx_model::StorageError::NotFound(
-                    _
-                )))
+                Err(ClipboardXError::Storage(
+                    cbx_domain::StorageError::NotFound(_)
+                ))
             ));
         })
     }

@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cbx_model::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
+use cbx_domain::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
 use cbx_platform_shared::{
     DragBackend, GlobalHotkeySlots, HotkeyRegistrationIssue, HotkeyRegistrationIssueCallback,
     HotkeySubscription, InputBackend, NativeDragBadgeVisual, NativeDragData, NativeDragOutcome,
@@ -357,7 +357,7 @@ mod tests {
                 compact: Some("Ctrl+\\".to_owned()),
                 pause: Some("Ctrl+Alt+P".to_owned()),
                 queue_paste: None,
-                quick_paste_prefix: cbx_model::QuickPasteHotkeyPrefix::Disabled,
+                quick_paste_prefix: cbx_domain::QuickPasteHotkeyPrefix::Disabled,
             },
             Some(HotkeyEventKind::ToggleCompactPressed),
             cb,
@@ -377,7 +377,7 @@ mod tests {
                 compact: Some("Ctrl+\\".to_owned()),
                 pause: Some("Ctrl+Alt+P".to_owned()),
                 queue_paste: Some("alt+v".to_owned()),
-                quick_paste_prefix: cbx_model::QuickPasteHotkeyPrefix::Disabled,
+                quick_paste_prefix: cbx_domain::QuickPasteHotkeyPrefix::Disabled,
             },
             Some(HotkeyEventKind::AdvancePasteQueuePressed),
             Arc::new(|_| {}),
@@ -392,7 +392,7 @@ mod tests {
                 compact: Some("Ctrl+\\".to_owned()),
                 pause: Some("Ctrl+Alt+P".to_owned()),
                 queue_paste: Some("Ctrl+Shift+G".to_owned()),
-                quick_paste_prefix: cbx_model::QuickPasteHotkeyPrefix::Disabled,
+                quick_paste_prefix: cbx_domain::QuickPasteHotkeyPrefix::Disabled,
             },
             Some(HotkeyEventKind::AdvancePasteQueuePressed),
             Arc::new(move |issue| {
@@ -679,7 +679,7 @@ mod tests {
                     compact: Some(compact.to_owned()),
                     pause: Some(pause.to_owned()),
                     queue_paste: queue.map(str::to_owned),
-                    quick_paste_prefix: cbx_model::QuickPasteHotkeyPrefix::Disabled,
+                    quick_paste_prefix: cbx_domain::QuickPasteHotkeyPrefix::Disabled,
                 },
                 Some(HotkeyEventKind::TogglePanelPressed),
                 make_cb(),
@@ -703,7 +703,7 @@ mod tests {
                 compact: Some("Ctrl+Shift+C".to_owned()),
                 pause: Some("Ctrl+Shift+P".to_owned()),
                 queue_paste: Some("Ctrl+Shift+Q".to_owned()),
-                quick_paste_prefix: cbx_model::QuickPasteHotkeyPrefix::Disabled,
+                quick_paste_prefix: cbx_domain::QuickPasteHotkeyPrefix::Disabled,
             },
             Some(HotkeyEventKind::TogglePanelPressed),
             make_cb(),
@@ -743,7 +743,7 @@ mod tests {
                 compact: Some(c.to_owned()),
                 pause: Some(p.to_owned()),
                 queue_paste: q.map(str::to_owned),
-                quick_paste_prefix: cbx_model::QuickPasteHotkeyPrefix::Disabled,
+                quick_paste_prefix: cbx_domain::QuickPasteHotkeyPrefix::Disabled,
             };
             let shared_ok = validate_global_hotkey_slots(&slots).is_ok();
             let wayland_res = backend.register_global_hotkeys(
@@ -767,7 +767,7 @@ mod tests {
 
     #[test]
     fn counterexample_wayland_drag_backend_matches_honest_capability_table() {
-        use cbx_model::{
+        use cbx_domain::{
             CapabilityBlockReason, CapabilityState, ClipboardWatchMode, PlatformCapabilities,
         };
 

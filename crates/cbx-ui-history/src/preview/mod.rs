@@ -12,6 +12,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 
+use cbx_domain::{ClipItem, ClipItemId, ClipKind, LayoutSpec, SemanticInsights, SmartSubtype};
 pub use cbx_engine::format_bytes;
 pub use cbx_engine::parsers::{
     ColorFormats, JwtParts, SyntaxTokenKind, TimestampFormats, UrlParts, compute_color_formats,
@@ -19,7 +20,6 @@ pub use cbx_engine::parsers::{
     parse_url_parts, tokenize_syntax,
 };
 use cbx_engine::{analyze_semantics, strip_tracking_params};
-use cbx_model::{ClipItem, ClipItemId, ClipKind, LayoutSpec, SemanticInsights, SmartSubtype};
 use cbx_platform_shared::{PreviewableImageFile, probe_previewable_image_file};
 use cbx_ui_primitives::{ThemePalette, mono_font_family, spx};
 use gpui_kit::component::input::TextareaState;
@@ -646,7 +646,7 @@ fn probe_preview_file_entry_exists(idx: usize, raw_path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::ClipSummary;
+    use cbx_domain::ClipSummary;
 
     use super::*;
 

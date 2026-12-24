@@ -5,8 +5,8 @@
 use std::sync::atomic::{AtomicI32, Ordering};
 
 #[cfg(not(target_os = "macos"))]
-use cbx_model::{ActiveWindowInfo, HoverPopupPlacement, WindowRole};
-use cbx_model::{ForegroundWindowToken, PlatformError, ScreenRect};
+use cbx_domain::{ActiveWindowInfo, HoverPopupPlacement, WindowRole};
+use cbx_domain::{ForegroundWindowToken, PlatformError, ScreenRect};
 #[cfg(not(target_os = "macos"))]
 use cbx_platform_shared::NativeWindowHandle;
 #[cfg(any(not(target_os = "macos"), test))]
@@ -195,7 +195,7 @@ mod macos_impl {
     use std::ffi::c_void;
     use std::ptr::null_mut;
 
-    use cbx_model::{
+    use cbx_domain::{
         ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement, PlatformError, ScreenRect,
         WindowRole, compute_hover_popup_layout, compute_transient_popup_origin, point_in_rect,
         rect_covers_display,

@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cbx_model::{
+use cbx_domain::{
     DEFAULT_COLOR_PICKER_GRID_RADIUS, RgbColor, ScreenPixelGrid, ScreenRect, WindowRole,
 };
 use cbx_ui_primitives::{ThemePalette, mono_font_family};
@@ -995,7 +995,7 @@ mod tests {
     /// Lightweight fake implementing only [`ColorLoupePort`] (no `AppRuntime`), proving the loupe
     /// popup can be exercised through the narrow capability port.
     struct FakeColorLoupePort {
-        config: Arc<cbx_model::AppConfig>,
+        config: Arc<cbx_domain::AppConfig>,
         left_down: bool,
         any_down: bool,
         sampled_radius: std::cell::Cell<Option<u32>>,
@@ -1004,7 +1004,7 @@ mod tests {
     }
 
     impl ColorLoupePort for FakeColorLoupePort {
-        fn snapshot_config(&self) -> Arc<cbx_model::AppConfig> {
+        fn snapshot_config(&self) -> Arc<cbx_domain::AppConfig> {
             Arc::clone(&self.config)
         }
         fn is_left_mouse_button_down(&self) -> bool {
@@ -1036,7 +1036,7 @@ mod tests {
     #[test]
     fn color_loupe_popup_depends_only_on_narrow_port_and_consumes_pointer_and_sample_queries() {
         let port: Rc<dyn ColorLoupePort> = Rc::new(FakeColorLoupePort {
-            config: Arc::new(cbx_model::AppConfig::default()),
+            config: Arc::new(cbx_domain::AppConfig::default()),
             left_down: true,
             any_down: false,
             sampled_radius: std::cell::Cell::new(None),

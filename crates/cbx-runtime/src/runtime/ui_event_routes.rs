@@ -56,7 +56,7 @@ pub const fn classify_ui_event(ev: UiEvent) -> UiEventRoute {
 mod tests {
     use super::*;
     use crate::runtime::UiEvent;
-    use cbx_model::ClipItemId;
+    use cbx_domain::ClipItemId;
 
     #[test]
     fn every_ui_event_variant_has_one_explicit_route() {

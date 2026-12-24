@@ -3,7 +3,7 @@
 
 use std::net::IpAddr;
 
-use cbx_model::{CronDescription, SemanticInsights, SemanticKind, SensitiveMatch};
+use cbx_domain::{CronDescription, SemanticInsights, SemanticKind, SensitiveMatch};
 
 const MAX_SEMANTIC_BYTES: usize = 64 * 1024;
 
@@ -305,7 +305,7 @@ pub fn detect_sensitive_credential(raw: &str) -> Option<SensitiveMatch> {
     })
 }
 
-pub use cbx_model::detect_otp_code;
+pub use cbx_domain::detect_otp_code;
 
 fn is_http_url(s: &str) -> bool {
     if s.contains(char::is_whitespace) || s.len() > 4096 {

@@ -18,12 +18,12 @@ use common::TempDirGuard;
 use services::open_services;
 use std::time::{Duration, Instant};
 
-use cbx_engine::{
-    CoreEngine, DEFAULT_HOT_INDEX_SOFT_CAP, HotIndex, SearchContext, build_pinyin_index,
-};
-use cbx_model::{
+use cbx_domain::{
     AppConfig, CANONICAL_MIME_TEXT_HTML, CANONICAL_MIME_TEXT_PLAIN, ClipItemId, ClipKind,
     FilterTab, FormatTier, HlcTimestamp, OsKind, RetentionPolicy, SmartSubtype, UuidV7,
+};
+use cbx_engine::{
+    CoreEngine, DEFAULT_HOT_INDEX_SOFT_CAP, HotIndex, SearchContext, build_pinyin_index,
 };
 use cbx_storage::MAX_PENDING_EVICTION_POOL_ITEMS;
 use rusqlite::{Connection, TransactionBehavior, params};
@@ -233,7 +233,7 @@ fn build_seed_row(id: i64) -> SeedRowSpec {
 
 fn seed_50k_multiformat_rows(
     db_path: &std::path::Path,
-    group_id: cbx_model::GroupId,
+    group_id: cbx_domain::GroupId,
 ) -> TestResult {
     // Batch-populate 50,000 multi-format rows inside one explicit SQLite transaction so FTS5
     // triggers, `item_formats`, `favorite_locks` triggers, and `item_tags` populate atomically.

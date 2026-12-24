@@ -3,7 +3,7 @@
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
 
-use cbx_model::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
+use cbx_domain::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
 #[cfg(test)]
 use cbx_platform_shared::GlobalHotkeyDispatchSlot;
 pub use cbx_platform_shared::HotkeyDispatchGenerationGuard;
@@ -149,7 +149,7 @@ mod imp {
     use std::sync::{Arc, Mutex, OnceLock};
     use std::thread;
 
-    use cbx_model::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
+    use cbx_domain::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
     use cbx_platform_shared::{
         CanonicalKey, GlobalHotkeyDispatchSlot, GlobalHotkeySlots, HotkeyRegistrationIssueCallback,
         HotkeySubscription, PasteShortcut, XK_ALT_L, XK_ALT_R, XK_CONTROL_L, XK_CONTROL_R,
@@ -666,7 +666,7 @@ impl InputBackend for LinuxX11InputBackend {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use cbx_model::QuickPasteHotkeyPrefix;
+    use cbx_domain::QuickPasteHotkeyPrefix;
     use cbx_platform_shared::{
         parse_hotkey, plan_and_register_global_hotkeys, resolve_hotkey_event,
     };

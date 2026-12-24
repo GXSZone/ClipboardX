@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ffi::subclass_table::global_subclass_chain_table;
-use cbx_model::{BASE_DPI, ScreenPoint, ScreenRect, WindowRole};
+use cbx_domain::{BASE_DPI, ScreenPoint, ScreenRect, WindowRole};
 use cbx_platform_shared::{global_window_chrome, global_window_roles};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{

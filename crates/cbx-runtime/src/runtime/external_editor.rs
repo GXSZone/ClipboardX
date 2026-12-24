@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use cbx_domain::{ClipItemId, ClipboardPayload, SmartSubtype};
 use cbx_engine::CoreEngineActor;
-use cbx_model::{ClipItemId, ClipboardPayload, SmartSubtype};
 use cbx_platform::{
     SystemBackend, build_configured_editor_invocation, is_async_launcher_editor,
     write_private_scratch_file,
@@ -292,7 +292,7 @@ fn commit_external_editor_scratch_file(
     toast_slot: &PendingToastSlot,
     ui_tx: &Sender<UiEvent>,
     ui_wakeup: &UiWakeupSlot,
-    persist: impl FnOnce(String) -> Result<(), cbx_model::ClipboardXError>,
+    persist: impl FnOnce(String) -> Result<(), cbx_domain::ClipboardXError>,
 ) -> bool {
     let modified = match fs::read_to_string(scratch_path) {
         Ok(content) => content,
@@ -414,7 +414,7 @@ impl AppRuntime {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::CapturedClipboardEvent;
+    use cbx_domain::CapturedClipboardEvent;
 
     use super::*;
 
@@ -775,8 +775,8 @@ mod tests {
                 &ui_tx,
                 &ui_wakeup,
                 |_modified| {
-                    Err(cbx_model::ClipboardXError::Storage(
-                        cbx_model::StorageError::database(
+                    Err(cbx_domain::ClipboardXError::Storage(
+                        cbx_domain::StorageError::database(
                             "simulated derived_text write failure".to_owned(),
                         ),
                     ))

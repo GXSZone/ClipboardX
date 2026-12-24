@@ -2,8 +2,8 @@
 
 use std::time::{Duration, Instant};
 
-use cbx_model::AutofillAction;
-use cbx_model::{
+use cbx_domain::AutofillAction;
+use cbx_domain::{
     ClipItemId, ClipKind, ClipboardPayload, FilterTab, HotkeyKeyDecision, ShortcutAction,
     resolve_panel_shortcut,
 };

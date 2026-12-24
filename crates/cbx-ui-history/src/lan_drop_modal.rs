@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use cbx_domain::{ClipItem, ClipKind, ClipboardPayload};
 use cbx_engine::{LanDropConfig, LanDropServer, LanReceivedItem, LanSharedClip};
-use cbx_model::{ClipItem, ClipKind, ClipboardPayload};
 use cbx_ui_primitives::{
     AppIcon, KitIcon, ThemePalette, app_icon, inter_font_family, is_blind_dragging, kit_icon,
     mono_font_family, reset_blind_drag_click_guard, settings_close_button, spx,

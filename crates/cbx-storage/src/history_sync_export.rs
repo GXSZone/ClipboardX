@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use cbx_model::{
+use cbx_domain::{
     CANONICAL_MIME_IMAGE_PNG, ClipKind, ClipLifecycleState, FormatTier, SmartSubtype, StorageError,
     SyncOpKind,
 };
@@ -77,7 +77,7 @@ pub(crate) fn reconcile_meta_json_otp(meta_json: &str, effective_text: Option<&s
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
     let is_otp = effective_text
-        .and_then(cbx_model::detect_otp_code)
+        .and_then(cbx_domain::detect_otp_code)
         .is_some();
     if is_otp {
         obj.insert("is_otp".to_owned(), Value::Bool(true));
@@ -91,7 +91,7 @@ pub(crate) fn reconcile_meta_json_otp(meta_json: &str, effective_text: Option<&s
 /// Returns `true` when an item should be treated as an ephemeral OTP code for remote sync
 /// filtering (either already flagged in `meta_json` or carrying an OTP inside `derived_text`).
 pub(crate) fn item_is_otp_for_sync(meta_json: &str, derived_text: Option<&str>) -> bool {
-    meta_json_is_otp(meta_json) || derived_text.and_then(cbx_model::detect_otp_code).is_some()
+    meta_json_is_otp(meta_json) || derived_text.and_then(cbx_domain::detect_otp_code).is_some()
 }
 
 /// Returns `true` when an active clip is eligible to leave the local device during E2EE sync.
@@ -469,7 +469,7 @@ impl SyncOplogRepo<'_> {
     ) -> Result<Vec<SyncFormatPayload>, StorageError> {
         if raw_formats.is_empty() && matches!(item.kind, ClipKind::Text | ClipKind::RichText) {
             raw_formats.push(NewFormatRecord::canonical_inline(
-                cbx_model::CANONICAL_MIME_TEXT_PLAIN,
+                cbx_domain::CANONICAL_MIME_TEXT_PLAIN,
                 item.search_text.as_bytes().to_vec(),
             ));
         }

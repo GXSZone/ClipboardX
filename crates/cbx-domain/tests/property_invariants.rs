@@ -1,7 +1,7 @@
-//! Property-based invariants for `cbx-model` domain types, theme color math,
+//! Property-based invariants for `cbx-domain` domain types, theme color math,
 //! multi-monitor display geometry, configuration clamping, and window input arbitration.
 
-use cbx_model::{
+use cbx_domain::{
     AppConfig, BlindDragOrigin, RgbColor, RoundedBox, WindowInputArbiter, WindowInputPhase,
     clamp_origin_in_work_area, logical_x100_to_phys, phys_to_logical_x100,
 };

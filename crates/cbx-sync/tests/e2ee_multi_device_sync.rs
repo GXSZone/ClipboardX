@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use cbx_model::{
+use cbx_domain::{
     AppConfig, BlobStorePort, CANONICAL_MIME_IMAGE_PNG, CANONICAL_MIME_TEXT_HTML,
     CANONICAL_MIME_TEXT_PLAIN, CANONICAL_MIME_TEXT_RTF, ClipKind, ClipboardPayload, FilterTab,
     OsKind, SmartSubtype,
@@ -376,8 +376,8 @@ fn generate_test_png(width: u32, height: u32) -> Result<Vec<u8>, Box<dyn std::er
 }
 
 struct SeededDeviceAMedia {
-    id_rich_a: cbx_model::ClipItemId,
-    id_img_a: cbx_model::ClipItemId,
+    id_rich_a: cbx_domain::ClipItemId,
+    id_img_a: cbx_domain::ClipItemId,
     rich_plain: &'static str,
     rich_html: &'static str,
     rich_rtf: &'static str,
@@ -562,8 +562,8 @@ fn verify_wrong_passphrase_and_device_b_pull(
 }
 
 struct DeviceBSummaryIds {
-    img_id: cbx_model::ClipItemId,
-    rich_id: cbx_model::ClipItemId,
+    img_id: cbx_domain::ClipItemId,
+    rich_id: cbx_domain::ClipItemId,
 }
 
 fn verify_device_b_synced_payloads(
@@ -1399,33 +1399,31 @@ fn counterexample_pull_checks_local_blob_via_exists_without_reading_disk_payload
         exists_calls: Arc<AtomicUsize>,
     }
 
+    use cbx_domain::StorageError;
     impl BlobStorePort for CountingBlobStore {
-        fn put_bytes(&self, plaintext: &[u8]) -> Result<String, cbx_model::StorageError> {
+        fn put_bytes(&self, plaintext: &[u8]) -> Result<String, StorageError> {
             self.inner.put_bytes(plaintext)
         }
-        fn put_uncompressed_bytes(
-            &self,
-            plaintext: &[u8],
-        ) -> Result<String, cbx_model::StorageError> {
+        fn put_uncompressed_bytes(&self, plaintext: &[u8]) -> Result<String, StorageError> {
             self.inner.put_uncompressed_bytes(plaintext)
         }
-        fn get_bytes(&self, hash: &str) -> Result<Vec<u8>, cbx_model::StorageError> {
+        fn get_bytes(&self, hash: &str) -> Result<Vec<u8>, StorageError> {
             self.get_bytes_calls.fetch_add(1, Ordering::AcqRel);
             self.inner.get_bytes(hash)
         }
         fn put_optimized_image(
             &self,
             png_bytes: &[u8],
-        ) -> Result<(String, u64, &'static str), cbx_model::StorageError> {
+        ) -> Result<(String, u64, &'static str), StorageError> {
             self.inner.put_optimized_image(png_bytes)
         }
-        fn get_image_png_bytes(&self, hash: &str) -> Result<Vec<u8>, cbx_model::StorageError> {
+        fn get_image_png_bytes(&self, hash: &str) -> Result<Vec<u8>, StorageError> {
             self.inner.get_image_png_bytes(hash)
         }
-        fn put_image_thumbnail(&self, png_bytes: &[u8]) -> Result<String, cbx_model::StorageError> {
+        fn put_image_thumbnail(&self, png_bytes: &[u8]) -> Result<String, StorageError> {
             self.inner.put_image_thumbnail(png_bytes)
         }
-        fn remove_if_exists(&self, hash: &str) -> Result<(), cbx_model::StorageError> {
+        fn remove_if_exists(&self, hash: &str) -> Result<(), StorageError> {
             self.inner.remove_if_exists(hash)
         }
         fn blob_file_len(&self, hash: &str) -> u64 {

@@ -10,8 +10,8 @@ use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::thread;
 use std::time::Duration;
 
+use cbx_domain::{AppConfig, ClipboardXError, PlatformCapabilities, SecretStorePolicy};
 use cbx_engine::{AppPaths, CoreEngine, CoreEngineActor, EngineWakeup, VaultService};
-use cbx_model::{AppConfig, ClipboardXError, PlatformCapabilities, SecretStorePolicy};
 use cbx_storage::{BlobStore, HistoryStore, OsSecretStore, VaultStore};
 
 use crate::logging::redact_home_paths;

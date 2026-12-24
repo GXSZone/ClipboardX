@@ -5,7 +5,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::{
+use cbx_domain::{
     AppConfig, CANONICAL_MIME_TEXT_PLAIN, CapturedClipboardEvent, ClipItem, ClipItemId, ClipKind,
     ClipboardPayload, ClipboardXError, GroupId, StorageError,
 };
@@ -451,7 +451,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use cbx_model::{AppConfig, CapturedClipboardEvent, CapturedNativeFormat, FilterTab, OsKind};
+    use cbx_domain::{AppConfig, CapturedClipboardEvent, CapturedNativeFormat, FilterTab, OsKind};
     use cbx_storage::BlobStore;
     use image::{ImageFormat, Rgba, RgbaImage};
 

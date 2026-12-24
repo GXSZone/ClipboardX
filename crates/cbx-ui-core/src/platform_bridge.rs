@@ -3,7 +3,7 @@
 
 use std::num::NonZeroUsize;
 
-use cbx_model::{PlatformCapabilities, WindowResizeEdge, WindowRole};
+use cbx_domain::{PlatformCapabilities, WindowResizeEdge, WindowRole};
 use cbx_platform_shared::NativeWindowHandle;
 use cbx_shell_fsm::uses_wayland_client_decorations;
 use cbx_ui_primitives::{BorderlessWindowRoot, ui_weight_bold_for};
@@ -212,7 +212,7 @@ mod tests {
         assert_eq!(
             main_panel_window_kind_for(&PlatformCapabilities::linux_wayland(
                 false,
-                cbx_model::ClipboardWatchMode::EventDriven,
+                cbx_domain::ClipboardWatchMode::EventDriven,
             )),
             WindowKind::PopUp
         );

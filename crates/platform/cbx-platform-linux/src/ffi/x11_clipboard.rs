@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use cbx_model::{
+use cbx_domain::{
     CapturedNativeFormat, ClipboardEventHandler, ClipboardPayload, ClipboardSensitivity,
     ClipboardWatchMode, ClipboardWriteBatch, MAX_SINGLE_NATIVE_FORMAT_BYTES,
     MAX_TOTAL_NATIVE_BATCH_BYTES, OsKind, PlatformError,
@@ -594,7 +594,7 @@ pub(crate) fn read_batch_snapshot() -> Result<Option<ClipboardWriteBatch>, Platf
                     .iter()
                     .any(|fmt| cbx_platform_shared::is_linux_confidential_target_name(fmt));
             if is_confidential {
-                batch.sensitivity = cbx_model::ClipboardSensitivity::Confidential;
+                batch.sensitivity = cbx_domain::ClipboardSensitivity::Confidential;
             }
             Ok(Some(batch))
         }

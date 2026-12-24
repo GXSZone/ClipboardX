@@ -15,7 +15,7 @@ fn workspace_converges_to_exact_22_crates_with_zero_legacy_crates() {
     let root = workspace_root();
     let members = parse_workspace_members(&root);
     let expected: BTreeSet<&str> = BTreeSet::from([
-        "crates/cbx-model",
+        "crates/cbx-domain",
         "crates/platform/cbx-platform-shared",
         "crates/platform/cbx-platform-win",
         "crates/platform/cbx-platform-macos",
@@ -118,22 +118,22 @@ fn strict_22_crate_dag_and_zero_cross_os_platform_dependencies() {
             .cloned()
             .collect();
 
-        if name == "cbx-model" {
+        if name == "cbx-domain" {
             assert!(
                 internal_deps.is_empty(),
-                "cbx-model must have zero internal dependencies, found {internal_deps:?}"
+                "cbx-domain must have zero internal dependencies, found {internal_deps:?}"
             );
         } else if name == "cbx-platform-shared" {
             assert_eq!(
                 internal_deps,
-                BTreeSet::from(["cbx-model".to_owned()]),
-                "cbx-platform-shared must depend internally only on `cbx-model`"
+                BTreeSet::from(["cbx-domain".to_owned()]),
+                "cbx-platform-shared must depend internally only on `cbx-domain`"
             );
         } else if os_impl_names.contains(name) {
             assert_eq!(
                 internal_deps,
-                BTreeSet::from(["cbx-model".to_owned(), "cbx-platform-shared".to_owned()]),
-                "OS platform crate `{name}` must depend internally only on `cbx-model` + `cbx-platform-shared` and never on sibling OS crates"
+                BTreeSet::from(["cbx-domain".to_owned(), "cbx-platform-shared".to_owned()]),
+                "OS platform crate `{name}` must depend internally only on `cbx-domain` + `cbx-platform-shared` and never on sibling OS crates"
             );
         } else if name == "cbx-platform" {
             let unconditional_internal: BTreeSet<String> = manifest
@@ -143,15 +143,15 @@ fn strict_22_crate_dag_and_zero_cross_os_platform_dependencies() {
                 .collect();
             assert_eq!(
                 unconditional_internal,
-                BTreeSet::from(["cbx-model".to_owned(), "cbx-platform-shared".to_owned()]),
-                "cbx-platform unconditional internal deps must be `cbx-model` + `cbx-platform-shared` (OS crates must stay target_os cfg-gated)"
+                BTreeSet::from(["cbx-domain".to_owned(), "cbx-platform-shared".to_owned()]),
+                "cbx-platform unconditional internal deps must be `cbx-domain` + `cbx-platform-shared` (OS crates must stay target_os cfg-gated)"
             );
             let mut expected_all = os_impl_names.clone();
-            expected_all.insert("cbx-model".to_owned());
+            expected_all.insert("cbx-domain".to_owned());
             expected_all.insert("cbx-platform-shared".to_owned());
             assert_eq!(
                 internal_deps, expected_all,
-                "cbx-platform total internal deps must be `cbx-model` + `cbx-platform-shared` + 3 OS platform crates"
+                "cbx-platform total internal deps must be `cbx-domain` + `cbx-platform-shared` + 3 OS platform crates"
             );
         } else {
             for dep in &internal_deps {
@@ -162,13 +162,13 @@ fn strict_22_crate_dag_and_zero_cross_os_platform_dependencies() {
             }
             let allowed: BTreeSet<&str> = match name.as_str() {
                 "cbx-storage" | "cbx-ocr" | "cbx-shell-fsm" | "cbx-ipc" | "cbx-ui-primitives" => {
-                    BTreeSet::from(["cbx-model"])
+                    BTreeSet::from(["cbx-domain"])
                 }
-                "cbx-updater" => BTreeSet::from(["cbx-model", "cbx-platform-shared"]),
-                "cbx-sync" => BTreeSet::from(["cbx-model", "cbx-storage"]),
-                "cbx-engine" => BTreeSet::from(["cbx-model", "cbx-storage", "cbx-sync"]),
+                "cbx-updater" => BTreeSet::from(["cbx-domain", "cbx-platform-shared"]),
+                "cbx-sync" => BTreeSet::from(["cbx-domain", "cbx-storage"]),
+                "cbx-engine" => BTreeSet::from(["cbx-domain", "cbx-storage", "cbx-sync"]),
                 "cbx-ui-core" => BTreeSet::from([
-                    "cbx-model",
+                    "cbx-domain",
                     "cbx-platform-shared",
                     "cbx-runtime",
                     "cbx-shell-fsm",
@@ -176,7 +176,7 @@ fn strict_22_crate_dag_and_zero_cross_os_platform_dependencies() {
                     "cbx-ui-primitives",
                 ]),
                 "cbx-ui-vault" => BTreeSet::from([
-                    "cbx-model",
+                    "cbx-domain",
                     "cbx-runtime",
                     "cbx-storage",
                     "cbx-ui-core",
@@ -184,7 +184,7 @@ fn strict_22_crate_dag_and_zero_cross_os_platform_dependencies() {
                 ]),
                 "cbx-ui-history" => BTreeSet::from([
                     "cbx-engine",
-                    "cbx-model",
+                    "cbx-domain",
                     "cbx-platform",
                     "cbx-platform-shared",
                     "cbx-runtime",
@@ -196,7 +196,7 @@ fn strict_22_crate_dag_and_zero_cross_os_platform_dependencies() {
                 ]),
                 "cbx-ui-settings" => BTreeSet::from([
                     "cbx-engine",
-                    "cbx-model",
+                    "cbx-domain",
                     "cbx-ocr",
                     "cbx-platform",
                     "cbx-platform-shared",
@@ -209,7 +209,7 @@ fn strict_22_crate_dag_and_zero_cross_os_platform_dependencies() {
                 "cbx-ui-shell" => BTreeSet::from([
                     "cbx-daemon",
                     "cbx-engine",
-                    "cbx-model",
+                    "cbx-domain",
                     "cbx-platform",
                     "cbx-platform-shared",
                     "cbx-runtime",
@@ -224,7 +224,7 @@ fn strict_22_crate_dag_and_zero_cross_os_platform_dependencies() {
                     "cbx-updater",
                 ]),
                 "cbx-runtime" => BTreeSet::from([
-                    "cbx-model",
+                    "cbx-domain",
                     "cbx-platform",
                     "cbx-platform-shared",
                     "cbx-storage",
@@ -237,7 +237,7 @@ fn strict_22_crate_dag_and_zero_cross_os_platform_dependencies() {
                     "cbx-ui-primitives",
                 ]),
                 "cbx-daemon" => BTreeSet::from([
-                    "cbx-model",
+                    "cbx-domain",
                     "cbx-platform",
                     "cbx-platform-shared",
                     "cbx-ocr",
@@ -470,21 +470,21 @@ fn cbx_app_enforces_single_focus_driver_single_storage_boundary_and_binary_name(
     );
     assert!(
         history_actions.contains("resolve_panel_shortcut("),
-        "history/actions.rs must delegate shortcut resolution to `cbx_model::resolve_panel_shortcut`"
+        "history/actions.rs must delegate shortcut resolution to `cbx_domain::resolve_panel_shortcut`"
     );
 
     let history_overlays =
         fs::read_to_string(root.join("crates/cbx-ui-history/src/overlays.rs")).unwrap_or_default();
     assert!(
         history_overlays.contains("ShortcutAction::") && !history_overlays.contains("fn mod_key("),
-        "history/overlays.rs must source context-menu shortcut badges exclusively from `cbx_model::ShortcutAction`"
+        "history/overlays.rs must source context-menu shortcut badges exclusively from `cbx_domain::ShortcutAction`"
     );
 
     let settings_hotkeys =
         fs::read_to_string(root.join("crates/cbx-ui-settings/src/hotkeys.rs")).unwrap_or_default();
     assert!(
         settings_hotkeys.contains("ShortcutAction::"),
-        "settings/hotkeys.rs cheat-sheet must source keycap labels from `cbx_model::ShortcutAction`"
+        "settings/hotkeys.rs cheat-sheet must source keycap labels from `cbx_domain::ShortcutAction`"
     );
 
     for forbidden_dep in [
@@ -594,7 +594,7 @@ fn thin_daemon_host_forbids_gpu_and_ui_toolkit_imports() {
         "cbx-sync",
         "cbx-engine",
         "cbx-runtime",
-        "cbx-model",
+        "cbx-domain",
         "cbx-ipc",
         "cbx-shell-fsm",
         "mimalloc",

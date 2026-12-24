@@ -3,8 +3,8 @@
 
 use std::rc::Rc;
 
+use cbx_domain::{ClipItem, CronDescription, SensitiveMatch, SmartSubtype};
 use cbx_engine::format_unix_timestamp_with_offset;
-use cbx_model::{ClipItem, CronDescription, SensitiveMatch, SmartSubtype};
 use cbx_ui_primitives::{ThemePalette, bento_subcard, mono_font_family, spx};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, FontWeight, ObjectFit, SharedString, div, img, px};

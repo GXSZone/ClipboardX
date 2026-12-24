@@ -5,7 +5,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use cbx_model::{ClipboardPayload, StorageError};
+use cbx_domain::{ClipboardPayload, StorageError};
 use image::ImageFormat;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, Row, params};

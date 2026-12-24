@@ -7,7 +7,7 @@
 
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, LayoutSpec, SettingsTab, StorageError, WebDavSyncCadence};
+use cbx_domain::{AppConfig, LayoutSpec, SettingsTab, StorageError, WebDavSyncCadence};
 use cbx_ui_core::formatting::format_last_sync_summary;
 use cbx_ui_primitives::{
     ThemePalette, reset_blind_drag_click_guard, scaled_toggle_track, was_blind_drag_consumed,

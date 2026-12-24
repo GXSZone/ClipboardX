@@ -2,8 +2,8 @@
 
 use std::rc::Rc;
 
+use cbx_domain::{ClipItem, ClipKind, DsRadius, DsType, SmartSubtype};
 use cbx_engine::format_bytes;
-use cbx_model::{ClipItem, ClipKind, DsRadius, DsType, SmartSubtype};
 use cbx_ui_primitives::{
     AppIcon, COMPACT_TOOLTIP_SHOW_DELAY, ThemePalette, app_icon, build_compact_tooltip,
     inter_font_family, reset_blind_drag_click_guard, spx, was_blind_drag_consumed,

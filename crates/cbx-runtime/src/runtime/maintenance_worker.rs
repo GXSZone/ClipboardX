@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
+use cbx_domain::{AppConfig, SingleInstanceWakeup};
 use cbx_engine::CoreEngineActor;
-use cbx_model::{AppConfig, SingleInstanceWakeup};
 use cbx_platform::{
     PlatformBundle, clear_stale_single_instance_wakeup, poll_single_instance_wakeup,
 };
@@ -516,8 +516,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(1_700_000_000_000);
-        let _ = rt.engine.ingest_event(cbx_model::CapturedClipboardEvent {
-            payload: cbx_model::ClipboardPayload::Text {
+        let _ = rt.engine.ingest_event(cbx_domain::CapturedClipboardEvent {
+            payload: cbx_domain::ClipboardPayload::Text {
                 plain: "Your verification code is 492817".to_owned(),
             },
             native_formats: Vec::new(),

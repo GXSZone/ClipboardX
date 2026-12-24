@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cbx_model::UpdaterError;
+use cbx_domain::UpdaterError;
 use cbx_platform_shared::SystemBackend;
 
 pub(crate) use crate::macos_stage::stage_bundle;
@@ -518,7 +518,7 @@ mod tests {
     use std::sync::{Arc, mpsc};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use cbx_model::{PlatformCapabilities, PlatformError};
+    use cbx_domain::{PlatformCapabilities, PlatformError};
     use zip::ZipWriter;
     use zip::write::SimpleFileOptions;
 

@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use cbx_model::AppConfig;
+use cbx_domain::AppConfig;
 
 use super::host_client::ConfigSyncError;
 use super::{AppRuntime, UiEvent};
@@ -103,7 +103,7 @@ impl AppRuntime {
     }
 
     /// Updates user-defined per-application paste rules and refreshes the quirk engine.
-    pub fn mutate_app_paste_rules(&self, mutator: impl FnOnce(&mut Vec<cbx_model::AppPasteRule>)) {
+    pub fn mutate_app_paste_rules(&self, mutator: impl FnOnce(&mut Vec<cbx_domain::AppPasteRule>)) {
         self.update_config(|cfg| mutator(&mut cfg.portable.app_paste_rules));
     }
 

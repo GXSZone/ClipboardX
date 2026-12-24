@@ -9,8 +9,8 @@ mod unlock_panel;
 
 use std::rc::Rc;
 
-use cbx_model::AutofillAction;
-use cbx_model::{
+use cbx_domain::AutofillAction;
+use cbx_domain::{
     LayoutSpec, TotpSnapshot, VaultCategory, VaultEntryDraft, VaultEntryId, VaultFilterTab,
     VaultRowMeta, VaultSecretDetail, VaultUnlockPolicy,
 };
@@ -541,7 +541,7 @@ fn render_empty_vault_island(ui_scale: f32, palette: &ThemePalette) -> AnyElemen
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::{BadgeTone, resolve_vault_monogram};
+    use cbx_domain::{BadgeTone, resolve_vault_monogram};
 
     use super::*;
 

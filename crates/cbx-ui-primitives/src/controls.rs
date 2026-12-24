@@ -4,7 +4,7 @@
 use std::rc::Rc;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use cbx_model::{
+use cbx_domain::{
     AppConfig, BlindDragMoveDecision, BlindDragOrigin, HotkeyKeyDecision, LayoutSpec,
     WindowInputArbiter,
 };
@@ -307,7 +307,7 @@ pub fn next_cycle<T: Copy + PartialEq>(options: &[T], current: T) -> T {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::WindowInputPhase;
+    use cbx_domain::WindowInputPhase;
 
     use super::*;
 

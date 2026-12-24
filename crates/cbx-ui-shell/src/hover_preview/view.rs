@@ -4,8 +4,8 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use cbx_domain::{ClipItem, ClipKind, SmartSubtype};
 use cbx_engine::format_bytes;
-use cbx_model::{ClipItem, ClipKind, SmartSubtype};
 use cbx_ui_primitives::{
     SelectableTextSpec, ThemePalette, inter_font_family, mono_font_family,
     render_selectable_text_box, selected_textarea_snippet, spx, ui_font_family,

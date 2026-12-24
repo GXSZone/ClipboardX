@@ -2,8 +2,8 @@
 //! `global-hotkey` registration, and single-track `WH_KEYBOARD_LL` pre-arm & passive key routing.
 
 #[cfg(target_os = "windows")]
-use cbx_model::PassivePanelKeyEvent;
-use cbx_model::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
+use cbx_domain::PassivePanelKeyEvent;
+use cbx_domain::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
 use cbx_platform_shared::{
     GlobalHotkeySlots, HotkeyCaptureSubscription, HotkeyRegistrationIssueCallback,
     HotkeySubscription, InputBackend, PasteShortcut,
@@ -41,7 +41,7 @@ impl WinInputBackend {
 
 #[cfg(target_os = "windows")]
 mod sim {
-    use cbx_model::MouseTriggerButton;
+    use cbx_domain::MouseTriggerButton;
     use cbx_platform_shared::{parse_hotkey_spec, split_hotkey_spec, windows_vk_for_key};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RWIN, VK_SHIFT,

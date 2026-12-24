@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use cbx_model::{ClipboardXError, StorageError};
+use cbx_domain::{ClipboardXError, StorageError};
 
 /// Error hierarchy produced by `cbx-sync` components.
 #[derive(Debug, Clone, PartialEq, Eq)]

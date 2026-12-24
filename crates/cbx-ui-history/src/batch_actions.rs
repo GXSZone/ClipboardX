@@ -7,10 +7,10 @@ mod batch_actions_render;
 
 use std::time::Instant;
 
-use cbx_engine::{UndoCaptureBudget, ViewFilterState, apply_text_transform};
-use cbx_model::{
+use cbx_domain::{
     ClipItemId, ClipKind, ClipboardPayload, FilterTab, GroupId, PinMoveDirection, TextTransformKind,
 };
+use cbx_engine::{UndoCaptureBudget, ViewFilterState, apply_text_transform};
 use gpui_kit::Window;
 use gpui_kit::prelude::*;
 
@@ -313,7 +313,7 @@ impl HistoryPanel {
                             }
                         }
                     }
-                    Ok::<_, cbx_model::ClipboardXError>(out)
+                    Ok::<_, cbx_domain::ClipboardXError>(out)
                 })
                 .await;
             let _ = this.update(cx, |panel, cx| {
@@ -439,7 +439,7 @@ impl HistoryPanel {
     /// the vault detail pane uses, and reports failures instead of swallowing them.
     pub(super) fn request_vault_delete(
         &mut self,
-        id: cbx_model::VaultEntryId,
+        id: cbx_domain::VaultEntryId,
         cx: &mut Context<'_, Self>,
     ) {
         if self.vault_ui.confirm_delete_id == Some(id) {

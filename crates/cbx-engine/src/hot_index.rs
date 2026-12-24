@@ -7,7 +7,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::{ClipItemId, ClipKind, ClipSummary, FilterTab, GroupId, SmartSubtype};
+use cbx_domain::{ClipItemId, ClipKind, ClipSummary, FilterTab, GroupId, SmartSubtype};
 use cbx_storage::SearchCandidate;
 
 use crate::search::{

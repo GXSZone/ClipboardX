@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, LayoutSpec, ListItemStyle, RgbColor, ThemeId, ThemeMode};
+use cbx_domain::{AppConfig, LayoutSpec, ListItemStyle, RgbColor, ThemeId, ThemeMode};
 use cbx_ui_primitives::{
     ThemePalette, hex_to_hsla, inter_font_family, mono_font_family, parse_hex_str_hsla,
     reset_blind_drag_click_guard, was_blind_drag_consumed,

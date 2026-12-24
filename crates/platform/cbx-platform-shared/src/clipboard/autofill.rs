@@ -3,7 +3,7 @@
 use std::thread;
 use std::time::Duration;
 
-use cbx_model::{
+use cbx_domain::{
     AutofillAction, ClipboardPayload, ClipboardSensitivity, ClipboardWriteBatch, ClipboardXError,
     ForegroundWindowToken, PlatformCapabilities, PlatformError, SimulatedKey, VaultEntry,
     VaultSecretDetail,
@@ -283,7 +283,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
-    use cbx_model::{ClipboardWatchMode, VaultEntryId};
+    use cbx_domain::{ClipboardWatchMode, VaultEntryId};
 
     use super::*;
 
@@ -464,7 +464,7 @@ mod tests {
             username: "dev@clipboardx.io".to_owned(),
             password: "s3cr3t-password".to_owned(),
             login_url: String::new(),
-            category: cbx_model::VaultCategory::Common,
+            category: cbx_domain::VaultCategory::Common,
             totp_secret: String::new(),
             note: String::new(),
             auto_submit,

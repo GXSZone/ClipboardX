@@ -13,7 +13,7 @@ sync = ["dep:cbx-sync"]
 workspace = true
 
 [dependencies]
-cbx-model.workspace = true
+cbx-domain.workspace = true
 cbx-storage.workspace = true
 cbx-sync = { workspace = true, optional = true }
 arc-swap.workspace = true

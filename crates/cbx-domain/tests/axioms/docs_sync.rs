@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use cbx_model::{find_cli_option_spec, public_cli_option_specs, render_cli_help};
+use cbx_domain::{find_cli_option_spec, public_cli_option_specs, render_cli_help};
 
 use crate::{collect_rs_files, workspace_root};
 
@@ -194,7 +194,7 @@ fn lessons_referenced_axiom_tests_exist_in_axiom_suite() {
     let lessons = fs::read_to_string(root.join("LESSONS.md")).unwrap_or_default();
 
     let mut test_files = Vec::new();
-    collect_rs_files(&root.join("crates/cbx-model/tests"), &mut test_files);
+    collect_rs_files(&root.join("crates/cbx-domain/tests"), &mut test_files);
     let mut all_test_src = String::new();
     for tf in test_files {
         all_test_src.push_str(&fs::read_to_string(tf).unwrap_or_default());
@@ -312,7 +312,7 @@ fn declarative_cli_spec_stays_synced_with_help_and_bilingual_website_docs() {
         }
         assert_eq!(
             en_flags, expected_public_flags,
-            "`website/src/content/docs/en/cli.md` option table must match `cbx_model::public_cli_option_specs()` 1:1"
+            "`website/src/content/docs/en/cli.md` option table must match `cbx_domain::public_cli_option_specs()` 1:1"
         );
         for flag in &en_flags {
             assert!(

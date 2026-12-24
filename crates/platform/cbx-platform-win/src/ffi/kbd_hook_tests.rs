@@ -186,8 +186,8 @@ fn property_lock_free_passive_key_ring_roundtrips_fifo_and_handles_mpmc_concurre
     assert_eq!(ring.pop(), None);
 
     let sample = [
-        PassivePanelKeyEvent::Action(cbx_model::ShortcutAction::SelectNext),
-        PassivePanelKeyEvent::Action(cbx_model::ShortcutAction::QuickPasteIndex(3)),
+        PassivePanelKeyEvent::Action(cbx_domain::ShortcutAction::SelectNext),
+        PassivePanelKeyEvent::Action(cbx_domain::ShortcutAction::QuickPasteIndex(3)),
         PassivePanelKeyEvent::TypeToSearch('a'),
         PassivePanelKeyEvent::TypeToSearch('中'),
     ];

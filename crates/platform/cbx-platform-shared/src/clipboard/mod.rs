@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use cbx_model::{
+use cbx_domain::{
     ActiveWindowInfo, CapturedNativeFormat, ClipboardEventHandler, ClipboardPayload,
     ClipboardWatchMode, ClipboardWriteBatch, PlatformError,
 };
@@ -326,7 +326,7 @@ pub fn should_skip_file_list_capture(
     source_app_id: Option<&str>,
 ) -> bool {
     file_count == 0
-        || file_count > cbx_model::AppConfig::MAX_CAPTURED_FILE_LIST_ENTRIES
+        || file_count > cbx_domain::AppConfig::MAX_CAPTURED_FILE_LIST_ENTRIES
         || (!capture_file_manager_files && is_file_manager_app(source_app_name, source_app_id))
 }
 
@@ -427,7 +427,7 @@ where
                 return ClipboardReadOutcome::Captured(payload, hash);
             }
         }
-        if raw.files.len() > cbx_model::AppConfig::MAX_CAPTURED_FILE_LIST_ENTRIES {
+        if raw.files.len() > cbx_domain::AppConfig::MAX_CAPTURED_FILE_LIST_ENTRIES {
             return ClipboardReadOutcome::Skipped;
         }
         let payload = ClipboardPayload::Files { paths: raw.files };
@@ -720,7 +720,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cbx_model::CapturedClipboardEvent;
+    use cbx_domain::CapturedClipboardEvent;
 
     #[test]
     fn retry_backoff_and_deferred_image_helpers_behave_accurately() {
@@ -777,7 +777,7 @@ mod tests {
 
         let oversized_fm = RawClipboardData {
             formats: vec!["CF_HDROP".to_owned()],
-            files: (0..=cbx_model::AppConfig::MAX_CAPTURED_FILE_LIST_ENTRIES)
+            files: (0..=cbx_domain::AppConfig::MAX_CAPTURED_FILE_LIST_ENTRIES)
                 .map(|idx| format!(r"C:\Temp\batch_{idx}.txt"))
                 .collect(),
             ..RawClipboardData::default()
@@ -802,7 +802,7 @@ mod tests {
 
     #[test]
     fn property_file_list_capture_gate_enforces_count_bounds_and_file_manager_toggle() {
-        let max_entries = cbx_model::AppConfig::MAX_CAPTURED_FILE_LIST_ENTRIES;
+        let max_entries = cbx_domain::AppConfig::MAX_CAPTURED_FILE_LIST_ENTRIES;
         for capture_enabled in [false, true] {
             for &(app_name, app_id, is_fm) in &[
                 (Some("explorer.exe"), None, true),
@@ -826,7 +826,7 @@ mod tests {
     fn default_batch_methods_and_change_processor_propagate_native_formats() {
         use std::sync::Mutex;
 
-        use cbx_model::{AppConfig, OsKind};
+        use cbx_domain::{AppConfig, OsKind};
 
         #[derive(Default)]
         struct MockClip(Mutex<Option<ClipboardPayload>>);
@@ -1179,7 +1179,7 @@ mod tests {
      {
         use std::sync::Mutex;
 
-        use cbx_model::AppConfig;
+        use cbx_domain::AppConfig;
 
         struct NoopClip;
         impl ClipboardBackend for NoopClip {

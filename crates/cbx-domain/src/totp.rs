@@ -1,7 +1,7 @@
 //! Offline RFC 6238 Time-Based One-Time Password (TOTP) generator and Base32 decoder.
 //!
 //! Computes 6-digit authentication codes and 30-second countdown intervals locally with
-//! zero external network or crypto-crate dependencies in `cbx-model`.
+//! zero external network or crypto-crate dependencies in `cbx-domain`.
 
 use zeroize::Zeroizing;
 

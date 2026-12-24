@@ -2,7 +2,7 @@
 //! CSS color normalization, programming language detection, Base64 verification, and data-image
 //! URI extraction.
 
-use cbx_model::{SemanticInsights, SemanticKind, SmartSubtype};
+use cbx_domain::{SemanticInsights, SemanticKind, SmartSubtype};
 
 use crate::semantic::{analyze_semantics, clean_url_tracking};
 

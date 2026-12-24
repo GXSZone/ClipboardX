@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use cbx_model::{
+use cbx_domain::{
     CapturedClipboardEvent, ClipItemId, ClipboardPayload, FilterTab, GroupId, VaultCategory,
     VaultEntryDraft,
 };
@@ -1119,7 +1119,7 @@ fn counterexample_headless_group_popover_supports_inline_create_rename_conflict_
     let personal_gid = runtime
         .engine
         .create_group("Personal")
-        .unwrap_or(cbx_model::GroupId(0));
+        .unwrap_or(cbx_domain::GroupId(0));
     let clip_id = ingest_text_id(&runtime, "grouped-ui-clip", "Editor", 1_700_500_000_000);
     assert!(clip_id.is_some());
     if let Some(cid) = clip_id {

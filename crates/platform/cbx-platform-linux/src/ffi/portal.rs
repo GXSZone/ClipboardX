@@ -1,6 +1,6 @@
 //! XDG Desktop Portal `GlobalShortcuts` D-Bus session helpers and shared portal request utilities.
 
-use cbx_model::HotkeyEventKind;
+use cbx_domain::HotkeyEventKind;
 use cbx_platform_shared::{
     CanonicalKey, HotkeyRegistrationIssue, is_reserved_system_hotkey, parse_hotkey_spec,
 };
@@ -230,7 +230,7 @@ mod linux_imp {
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
-    use cbx_model::{HotkeyEventKind, PlatformError};
+    use cbx_domain::{HotkeyEventKind, PlatformError};
     use cbx_platform_shared::{
         HotkeyRegistrationIssue, HotkeyRegistrationIssueCallback, HotkeySubscription,
     };

@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use cbx_model::{
+use cbx_domain::{
     AppConfig, HotkeyTriggerMode, LayoutSpec, MouseTriggerButton, QuickPasteHotkeyPrefix,
 };
 use cbx_ui_primitives::{
@@ -222,45 +222,45 @@ impl SettingsView {
 
         let cheat_rows: &[(&str, &str, &str, &str)] = &[
             (
-                cbx_model::cheatsheet_filter_tab_cycle_label(),
+                cbx_domain::cheatsheet_filter_tab_cycle_label(),
                 "settings.general.cheatsheet_switch_tab",
-                cbx_model::cheatsheet_enter_pair_label(),
+                cbx_domain::cheatsheet_enter_pair_label(),
                 "settings.general.cheatsheet_enter",
             ),
             (
-                cbx_model::ShortcutAction::CopyOnlyAndDismiss.cheatsheet_label(is_cmd_mod),
+                cbx_domain::ShortcutAction::CopyOnlyAndDismiss.cheatsheet_label(is_cmd_mod),
                 "settings.general.cheatsheet_copy_dismiss",
-                cbx_model::ShortcutAction::CopyOnly.cheatsheet_label(is_cmd_mod),
+                cbx_domain::ShortcutAction::CopyOnly.cheatsheet_label(is_cmd_mod),
                 "settings.general.cheatsheet_copy_only",
             ),
             (
-                cbx_model::cheatsheet_quick_paste_range_label(is_cmd_mod),
+                cbx_domain::cheatsheet_quick_paste_range_label(is_cmd_mod),
                 "settings.general.cheatsheet_1_9",
-                cbx_model::ShortcutAction::ToggleBatchSelectAll.cheatsheet_label(is_cmd_mod),
+                cbx_domain::ShortcutAction::ToggleBatchSelectAll.cheatsheet_label(is_cmd_mod),
                 "settings.general.cheatsheet_select_all",
             ),
             (
-                cbx_model::cheatsheet_edit_content_and_alias_label(is_cmd_mod),
+                cbx_domain::cheatsheet_edit_content_and_alias_label(is_cmd_mod),
                 "settings.general.cheatsheet_edit_alias",
-                cbx_model::cheatsheet_pin_and_favorite_label(is_cmd_mod),
+                cbx_domain::cheatsheet_pin_and_favorite_label(is_cmd_mod),
                 "settings.general.cheatsheet_pin_fav",
             ),
             (
-                cbx_model::cheatsheet_group_assign_and_filter_label(is_cmd_mod),
+                cbx_domain::cheatsheet_group_assign_and_filter_label(is_cmd_mod),
                 "settings.general.cheatsheet_group",
-                cbx_model::ShortcutAction::PinToScreen.cheatsheet_label(is_cmd_mod),
+                cbx_domain::ShortcutAction::PinToScreen.cheatsheet_label(is_cmd_mod),
                 "settings.general.cheatsheet_pin_screen",
             ),
             (
-                cbx_model::cheatsheet_delete_and_undo_label(is_cmd_mod),
+                cbx_domain::cheatsheet_delete_and_undo_label(is_cmd_mod),
                 "settings.general.cheatsheet_del_undo",
-                cbx_model::cheatsheet_search_and_compact_label(is_cmd_mod),
+                cbx_domain::cheatsheet_search_and_compact_label(is_cmd_mod),
                 "settings.general.cheatsheet_search_compact",
             ),
             (
-                cbx_model::ShortcutAction::ToggleSpacePreview.cheatsheet_label(is_cmd_mod),
+                cbx_domain::ShortcutAction::ToggleSpacePreview.cheatsheet_label(is_cmd_mod),
                 "settings.general.cheatsheet_space",
-                cbx_model::ShortcutAction::HideOrClearSearch.cheatsheet_label(is_cmd_mod),
+                cbx_domain::ShortcutAction::HideOrClearSearch.cheatsheet_label(is_cmd_mod),
                 "settings.general.cheatsheet_esc",
             ),
         ];

@@ -11,7 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-cbx-model.workspace = true
+cbx-domain.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true

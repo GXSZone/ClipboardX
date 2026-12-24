@@ -2,7 +2,7 @@
 resolver = "3"
 members = [
     # Domain models, configuration, themes, geometry space, and error contracts
-    "crates/cbx-model",
+    "crates/cbx-domain",
 
     # Three-layer OS platform subsystem: shared contracts/algorithms, per-OS isolated crates, and safe facade
     "crates/platform/cbx-platform-shared",
@@ -55,7 +55,7 @@ unimplemented = "deny"
 dbg_macro = "deny"
 
 [workspace.dependencies]
-cbx-model = { path = "crates/cbx-model" }
+cbx-domain = { path = "crates/cbx-domain" }
 cbx-platform-shared = { path = "crates/platform/cbx-platform-shared" }
 cbx-platform-win = { path = "crates/platform/cbx-platform-win" }
 cbx-platform-macos = { path = "crates/platform/cbx-platform-macos" }

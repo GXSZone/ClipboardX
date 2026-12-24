@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use cbx_model::PlatformError;
+use cbx_domain::PlatformError;
 use cbx_platform_shared::MACOS_VK_ANSI_V;
 
 use super::appkit;

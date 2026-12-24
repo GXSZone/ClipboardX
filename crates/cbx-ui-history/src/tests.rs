@@ -84,9 +84,9 @@ fn fluid_drawer_layout_matches_exact_slim_and_dual_endpoints_without_overflow() 
 
 #[test]
 fn property_drawer_transition_locks_left_column_width_and_zero_slide_across_full_progress() {
-    let slim_w = cbx_model::LayoutSpec::WINDOW_SLIM_WIDTH;
-    let dual_w = cbx_model::LayoutSpec::WINDOW_DUAL_WIDTH;
-    let left_w = cbx_model::LayoutSpec::LEFT_LIST_WIDTH;
+    let slim_w = cbx_domain::LayoutSpec::WINDOW_SLIM_WIDTH;
+    let dual_w = cbx_domain::LayoutSpec::WINDOW_DUAL_WIDTH;
+    let left_w = cbx_domain::LayoutSpec::LEFT_LIST_WIDTH;
     for step in 0..=40 {
         let open = step as f32 / 40.0;
         let cur_w = slim_w + (dual_w - slim_w) * open;

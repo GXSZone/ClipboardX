@@ -4,11 +4,11 @@
 use std::fs;
 use std::sync::Arc;
 
-use cbx_engine::{CbxArchive, VaultService, merge_imported_preferences_for_os};
-use cbx_model::{
+use cbx_domain::{
     AppConfig, CapturedClipboardEvent, ClipboardPayload, FilterTab, OsKind, PortablePreferences,
     SecretStore, StorageError, UpdateChannel, VaultEntryDraft, VaultUnlockPolicy,
 };
+use cbx_engine::{CbxArchive, VaultService, merge_imported_preferences_for_os};
 use cbx_storage::BlobStore;
 use cbx_storage::{HistoryStore, VaultStore};
 use zeroize::Zeroizing;

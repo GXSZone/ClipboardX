@@ -2,7 +2,7 @@
 //! screen magnifier pixel-grid decoding, root-window boundary clipping, EWMH `_NET_WORKAREA`
 //! quad parsing, and Wayland display environment detection.
 
-use cbx_model::{
+use cbx_domain::{
     MAX_COLOR_PICKER_GRID_RADIUS, RgbColor, ScreenPixelGrid, ScreenPoint, ScreenRect,
     WindowResizeEdge,
 };
@@ -404,7 +404,7 @@ pub fn should_use_linux_wayland_backends_from_process() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::DEFAULT_COLOR_PICKER_GRID_RADIUS;
+    use cbx_domain::DEFAULT_COLOR_PICKER_GRID_RADIUS;
     use proptest::prelude::*;
 
     use super::*;

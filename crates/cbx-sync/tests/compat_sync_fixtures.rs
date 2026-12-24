@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::BlobStorePort;
+use cbx_domain::BlobStorePort;
 use cbx_storage::{BlobStore, CachedDerivedSyncKey, HistoryStore};
 use cbx_sync::{
     CachedNodeBatchDescriptor, CachedNodeFingerprint, E2eeMasterKey, E2eeSyncCoordinator,

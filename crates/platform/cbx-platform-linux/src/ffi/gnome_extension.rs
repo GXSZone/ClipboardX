@@ -15,7 +15,7 @@ use std::io::Read;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use cbx_model::DesktopCompanionBridgeStatus;
+use cbx_domain::DesktopCompanionBridgeStatus;
 
 #[cfg(unix)]
 use super::portal_remote_desktop::is_private_portal_token_mode;
@@ -1006,7 +1006,7 @@ mod linux_imp {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use cbx_model::{CompanionBridgeInstallReport, DesktopCompanionBridgeStatus, PlatformError};
+    use cbx_domain::{CompanionBridgeInstallReport, DesktopCompanionBridgeStatus, PlatformError};
 
     use super::{
         GNOME_BRIDGE_EXTENSION_UUID, GnomeExtensionDiskState,

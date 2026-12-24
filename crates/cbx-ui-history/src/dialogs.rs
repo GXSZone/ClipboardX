@@ -1,7 +1,7 @@
 //! Zero-border floating modals for note/group editing and unpinned history clear confirmation,
 //! plus the inline multi-line text/code content editor and PNG disk export dialog for [`HistoryPanel`].
 
-use cbx_model::{
+use cbx_domain::{
     ClipItemId, ClipKind, ClipboardPayload, DsRadius, DsType, GroupId, ShortcutAction, SmartSubtype,
 };
 use cbx_ui_primitives::{

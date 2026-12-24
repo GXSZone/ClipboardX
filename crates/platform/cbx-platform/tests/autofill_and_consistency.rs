@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cbx_model::{
+use cbx_domain::{
     ActiveWindowInfo, ClipboardEventHandler, ClipboardPayload, ClipboardWatchMode,
     ForegroundWindowToken, HotkeyEventKind, HoverPopupPlacement, NativeTrayLabels,
     PlatformCapabilities, PlatformError, ScreenPoint, ScreenRect, SimulatedKey, WindowResizeEdge,
@@ -541,7 +541,7 @@ fn counterexample_autofill_target_restore_honors_focus_bounce_and_blocks_own_foc
 
 #[test]
 fn counterexample_autofill_paste_and_key_tap_abort_if_target_changes_during_modifier_wait() {
-    use cbx_model::VaultSecretDetail;
+    use cbx_domain::VaultSecretDetail;
     use cbx_platform::execute_secret_autofill;
 
     // RDP-style app yields an extra modifier wait. After focus verification and restore, the
@@ -618,12 +618,12 @@ fn counterexample_autofill_paste_and_key_tap_abort_if_target_changes_during_modi
     }
     let full_bundle = bundle_from(Arc::clone(&full_state));
     let secret = VaultSecretDetail {
-        id: cbx_model::VaultEntryId(1),
+        id: cbx_domain::VaultEntryId(1),
         title: "Example".to_owned(),
         username: "user@example.com".to_owned(),
         password: "s3cr3t-password".to_owned(),
         login_url: String::new(),
-        category: cbx_model::VaultCategory::Common,
+        category: cbx_domain::VaultCategory::Common,
         totp_secret: String::new(),
         note: String::new(),
         auto_submit: false,
@@ -633,7 +633,7 @@ fn counterexample_autofill_paste_and_key_tap_abort_if_target_changes_during_modi
         &full_bundle.suppressor,
         Some(ForegroundWindowToken(80)),
         &secret,
-        cbx_model::AutofillAction::FullSequence,
+        cbx_domain::AutofillAction::FullSequence,
         true,
     );
     assert!(

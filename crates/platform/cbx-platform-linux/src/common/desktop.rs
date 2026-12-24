@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cbx_model::{NativeTrayLabels, OsKind, PlatformError, SingleInstanceWakeup, TrayAction};
+use cbx_domain::{NativeTrayLabels, OsKind, PlatformError, SingleInstanceWakeup, TrayAction};
 use cbx_platform_shared::{
     BRAND_TRAY_ICON_PNG, DesktopBackend, FileSingleInstanceLock, ShutdownFlushHook,
     ShutdownFlushSlot, ShutdownHookGuard, TrayCallbackDispatchSlot, TrayController,
@@ -166,7 +166,7 @@ mod ksni_imp {
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Mutex};
 
-    use cbx_model::{NativeTrayLabels, PlatformError, TrayAction};
+    use cbx_domain::{NativeTrayLabels, PlatformError, TrayAction};
     use cbx_platform_shared::{
         TRAY_APP_TITLE, TRAY_ICON_ID, TrayCallbackDispatchSlot, TrayController,
     };
@@ -398,7 +398,7 @@ mod unix_wakeup {
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
-    use cbx_model::SingleInstanceWakeup;
+    use cbx_domain::SingleInstanceWakeup;
 
     use super::{decode_wakeup_byte, encode_wakeup_byte, wakeup_socket_path_for_data_dir};
 

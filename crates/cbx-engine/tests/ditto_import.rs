@@ -5,8 +5,8 @@ use std::fs;
 use std::io::Cursor;
 use std::sync::Arc;
 
+use cbx_domain::{ClipKind, FilterTab};
 use cbx_engine::import_ditto_database;
-use cbx_model::{ClipKind, FilterTab};
 use cbx_storage::BlobStore;
 use cbx_storage::HistoryStore;
 use image::{ImageFormat, Rgba, RgbaImage};

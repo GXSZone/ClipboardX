@@ -3,7 +3,7 @@
 //! Supports filtering by group or `#tag`, inline creation independent of item selection,
 //! inline group renaming with validation, and two-step inline deletion confirmation.
 
-use cbx_model::{ClipboardXError, FilterTab, Group, GroupId, MAX_GROUP_NAME_CHARS, StorageError};
+use cbx_domain::{ClipboardXError, FilterTab, Group, GroupId, MAX_GROUP_NAME_CHARS, StorageError};
 use cbx_shell_fsm::SearchFocusTrigger;
 use cbx_ui_primitives::{KitIcon, ThemePalette, input_shield, inter_font_family, kit_icon, spx};
 use gpui_kit::component::input::Input;
@@ -1122,7 +1122,7 @@ pub(crate) const fn compute_group_popover_geometry(slim_visual: bool) -> (f32, f
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::LayoutSpec;
+    use cbx_domain::LayoutSpec;
 
     use super::*;
 

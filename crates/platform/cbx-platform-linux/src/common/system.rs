@@ -12,7 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use cbx_model::{
+use cbx_domain::{
     ClipboardWatchMode, CompanionBridgeInstallReport, DesktopCompanionBridgeStatus, OcrError,
     OcrOutput, OcrProvider, PlatformCapabilities, PlatformError, SecretStorePolicy, SoundCue,
 };
@@ -436,7 +436,7 @@ mod linux_imp {
     use std::path::Path;
     use std::process::Command;
 
-    use cbx_model::PlatformError;
+    use cbx_domain::PlatformError;
     use cbx_platform_shared::spawn_detached_shell_command;
 
     use super::{build_kdialog_confirm_args, build_xdg_open_path_arg, build_zenity_confirm_args};
@@ -555,7 +555,7 @@ mod linux_imp {
         None
     }
 
-    pub(super) fn play_sound_cue_on_linux(cue: cbx_model::SoundCue) {
+    pub(super) fn play_sound_cue_on_linux(cue: cbx_domain::SoundCue) {
         use std::io::Write;
         use std::process::Stdio;
         use std::sync::{OnceLock, mpsc};
@@ -563,12 +563,12 @@ mod linux_imp {
 
         const AUDIO_CUE_KILL_TIMEOUT: Duration = Duration::from_millis(800);
 
-        static AUDIO_QUEUE: OnceLock<Option<mpsc::SyncSender<cbx_model::SoundCue>>> =
+        static AUDIO_QUEUE: OnceLock<Option<mpsc::SyncSender<cbx_domain::SoundCue>>> =
             OnceLock::new();
         let Some(tx) = AUDIO_QUEUE.get_or_init(|| {
             let player = detect_linux_cli_audio_player()?;
             let (bin, args) = player.binary_and_args();
-            let (tx, rx) = mpsc::sync_channel::<cbx_model::SoundCue>(1);
+            let (tx, rx) = mpsc::sync_channel::<cbx_domain::SoundCue>(1);
             std::thread::Builder::new()
                 .name("cbx-audio-cue".to_owned())
                 .spawn(move || {
@@ -846,7 +846,7 @@ impl SystemBackend for LinuxSystemBackend {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::{
+    use cbx_domain::{
         CapabilityBlockReason, CapabilityDegradeReason, CapabilityState, DisplaySession,
     };
 

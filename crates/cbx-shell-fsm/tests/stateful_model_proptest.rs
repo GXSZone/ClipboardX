@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use cbx_model::{FilterTab, WindowPopupPosition};
+use cbx_domain::{FilterTab, WindowPopupPosition};
 use cbx_shell_fsm::{
     EscResolution, FocusStack, FocusTarget, PopupPositionInput,
     clamp_remembered_origin_to_online_monitors, compute_popup_visual_origin,

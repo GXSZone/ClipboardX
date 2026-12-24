@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use cbx_model::{AppConfig, LayoutSpec, Locale};
+use cbx_domain::{AppConfig, LayoutSpec, Locale};
 use cbx_ui_primitives::{
     AppIcon, ThemePalette, app_icon, inter_font_family, reset_blind_drag_click_guard,
     settings_close_button, was_blind_drag_consumed,
@@ -262,7 +262,7 @@ impl SettingsView {
             let update_strategy = self.runtime.self_update_strategy();
             let is_external_manual = matches!(
                 update_strategy,
-                cbx_model::SelfUpdateStrategy::ExternalManual
+                cbx_domain::SelfUpdateStrategy::ExternalManual
             );
             let primary_label = super::shared::update_primary_action_label(
                 update_strategy,

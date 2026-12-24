@@ -1,8 +1,8 @@
-//! Property-based invariant tests and counterexample regressions for `cbx-model` domain rules:
+//! Property-based invariant tests and counterexample regressions for `cbx-domain` domain rules:
 //! `Ctrl+T` vs `Ctrl+S` shortcut orthogonality, multi-monitor popup upward flip containment,
 //! TOTP invariants, and safe HTML visible-text extraction.
 
-use cbx_model::{
+use cbx_domain::{
     ShortcutAction, compute_transient_popup_origin, evaluate_totp_at,
     extract_visible_text_from_html, has_valid_totp_secret, resolve_panel_shortcut,
 };

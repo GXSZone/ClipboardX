@@ -7,7 +7,7 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use cbx_model::{BlobLifecycleLease, BlobStorePort, StorageError};
+use cbx_domain::{BlobLifecycleLease, BlobStorePort, StorageError};
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
 use image::{ImageDecoder, ImageEncoder, ImageFormat, ImageReader};

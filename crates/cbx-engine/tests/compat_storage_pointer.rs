@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use cbx_domain::ErrorCode;
 use cbx_engine::storage_migration::{
     MIGRATION_IN_PROGRESS_MARKER, directory_has_incomplete_migration,
 };
@@ -16,7 +17,6 @@ use cbx_engine::{
     save_storage_location_config_atomic, stage_pending_storage_switch,
     storage_location_pointer_path,
 };
-use cbx_model::ErrorCode;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 

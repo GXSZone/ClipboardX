@@ -19,7 +19,7 @@ mod macos_stage;
 pub mod macos_verify;
 pub mod manifest;
 
-pub use cbx_model::SelfUpdateStrategy;
+pub use cbx_domain::SelfUpdateStrategy;
 pub use dual_tar::apply_atomic_dual_binary_replacement;
 #[cfg(feature = "network")]
 pub use github::GitHubUpdateClient;

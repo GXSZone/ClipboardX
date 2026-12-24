@@ -1,7 +1,7 @@
 //! Native replay helpers for printable characters captured before an IME-capable search input
 //! received focus.
 
-use cbx_model::PlatformError;
+use cbx_domain::PlatformError;
 use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, VIRTUAL_KEY, VK_LSHIFT, VK_SHIFT};
 
 use super::{make_keyboard_input, panel_search_char_to_vk_shift, send_batch_recovering_on_partial};

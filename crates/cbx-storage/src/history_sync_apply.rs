@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use cbx_model::{
+use cbx_domain::{
     CANONICAL_MIME_IMAGE_PNG, CANONICAL_MIME_TEXT_PLAIN, CANONICAL_MIME_URI_LIST, ClipKind,
     ClipLifecycleState, HlcTimestamp, StorageError, SyncOpKind,
 };
@@ -60,7 +60,7 @@ struct RemoteClipApplyCtx<'a> {
 impl SyncOplogRepo<'_> {
     /// Applies an incoming remote [`SyncBatchEvent`] causally and idempotently without writing
     /// echo entries back into `sync_oplog`:
-    /// - Advances the local [`cbx_model::HlcClock`] past `event.hlc_clock`.
+    /// - Advances the local [`cbx_domain::HlcClock`] past `event.hlc_clock`.
     /// - Never resurrects a local `'tombstone'` whose `hlc_clock >= event.hlc_clock`.
     /// - Executes remote deletes (`SyncOpKind::Tombstone`) and LWW insertions/updates atomically
     ///   inside a single `IMMEDIATE` SQLite transaction, garbage-collecting orphaned CAS blobs.
@@ -946,7 +946,7 @@ mod group_lww_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use cbx_model::HlcClock;
+    use cbx_domain::HlcClock;
 
     use super::*;
     use crate::{BlobStore, HistoryStore};

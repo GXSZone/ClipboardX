@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use cbx_model::{
+use cbx_domain::{
     AppConfig, HotkeyEventKind, PlatformError, QuickPasteHotkeyPrefix, SingleInstanceWakeup,
 };
 use cbx_platform_shared::{

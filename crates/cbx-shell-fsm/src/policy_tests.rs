@@ -1,4 +1,4 @@
-use cbx_model::ClipboardWatchMode;
+use cbx_domain::ClipboardWatchMode;
 
 use super::*;
 
@@ -34,11 +34,11 @@ fn shortcut_labels_and_launch_policies_follow_semantic_capabilities() {
 
     assert_eq!(
         hover_popup_shadow_margin_for(&win),
-        cbx_model::CUSTOM_SHADOW_MARGIN_LOGICAL
+        cbx_domain::CUSTOM_SHADOW_MARGIN_LOGICAL
     );
     assert_eq!(
         hover_popup_shadow_margin_for(&mac),
-        cbx_model::CUSTOM_SHADOW_MARGIN_LOGICAL
+        cbx_domain::CUSTOM_SHADOW_MARGIN_LOGICAL
     );
     assert_eq!(hover_popup_shadow_margin_for(&linux_x11), 0.0);
     assert_eq!(hover_popup_shadow_margin_for(&linux_wayland), 0.0);
@@ -62,13 +62,13 @@ fn counterexample_macos_hover_popup_reserves_custom_shadow_margin_without_fixed_
     let mac = PlatformCapabilities::macos_cocoa(true);
     assert_eq!(
         mac.hover_popup_strategy,
-        cbx_model::HoverPopupSurfaceStrategy::FitToCardCustomShadow
+        cbx_domain::HoverPopupSurfaceStrategy::FitToCardCustomShadow
     );
     assert!(!uses_fixed_hover_popup_canvas_for(&mac));
     assert!(uses_custom_hover_popup_shadow_for(&mac));
     assert_eq!(
         hover_popup_shadow_margin_for(&mac),
-        cbx_model::CUSTOM_SHADOW_MARGIN_LOGICAL
+        cbx_domain::CUSTOM_SHADOW_MARGIN_LOGICAL
     );
     assert_eq!(
         hover_popup_canvas_size_for(&mac, 280.0, 180.0, 520.0, 520.0),
@@ -710,7 +710,7 @@ fn counterexample_passive_overlay_unfocused_tick_preserves_batch_mode_and_popove
 
 #[test]
 fn counterexample_blind_drag_native_fallback_avoids_toolkit_move_on_macos_windows_and_x11() {
-    use cbx_model::ClipboardWatchMode;
+    use cbx_domain::ClipboardWatchMode;
 
     // macOS must route blind-drag fallback through `begin_native_window_drag()` (never GPUI's
     // unchecked `performWindowDragWithEvent:` inside a `MouseMoveEvent`), and X11/Windows

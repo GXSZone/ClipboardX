@@ -1,7 +1,7 @@
 //! Tooltip catalog, dynamic state resolver, and GPUI attachment helper for the icon-only
 //! top-toolbar controls in the main history panel.
 
-use cbx_model::ShortcutAction;
+use cbx_domain::ShortcutAction;
 use cbx_ui_primitives::{COMPACT_TOOLTIP_SHOW_DELAY, ThemePalette, build_compact_tooltip};
 use gpui_kit::{SharedString, StatefulInteractiveElement};
 

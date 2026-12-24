@@ -7,8 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
+use cbx_domain::{AppConfig, PlatformError};
 use cbx_engine::ConfigStore;
-use cbx_model::{AppConfig, PlatformError};
 
 pub use crate::daemon::shared::should_skip_captured_payload;
 
@@ -370,7 +370,7 @@ pub(super) fn take_fresh_toast_from_slot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cbx_model::ClipboardPayload;
+    use cbx_domain::ClipboardPayload;
 
     #[test]
     fn serial_config_persister_always_writes_latest_snapshot_in_order() {

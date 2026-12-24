@@ -80,7 +80,7 @@ pub struct PreviewRedaction {
 /// Detects a 4-to-6 digit verification or OTP code, either standalone or embedded in a short
 /// verification message.
 ///
-/// Defined in `cbx-model` as the single source of truth shared by capture classification,
+/// Defined in `cbx-domain` as the single source of truth shared by capture classification,
 /// in-place text editing, OTP auto-expiry, and E2EE sync export/apply filters.
 pub fn detect_otp_code(raw: &str) -> Option<String> {
     let trimmed = raw.trim();

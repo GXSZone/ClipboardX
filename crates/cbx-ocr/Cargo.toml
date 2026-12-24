@@ -13,7 +13,7 @@ network = ["dep:ureq"]
 workspace = true
 
 [dependencies]
-cbx-model.workspace = true
+cbx-domain.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
 serde.workspace = true

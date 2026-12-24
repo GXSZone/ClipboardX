@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 use super::{
     ISOLATED_SECRET_CLI_FLAG, OPEN_SETTINGS_CLI_FLAG, UI_WORKER_CLI_FLAG, settings_tab_cli_token,
 };
+use cbx_domain::SettingsTab;
 use cbx_ipc::ipc::{
     DaemonToWorkerMsg, IpcFrameRead, WorkerToDaemonMsg, encode_ipc_frame, read_next_ipc_frame,
 };
-use cbx_model::SettingsTab;
 use cbx_runtime::daemon::shared::resolve_sibling_ui_binary;
 
 const WORKER_SHUTDOWN_GRACE: Duration = Duration::from_millis(1_500);

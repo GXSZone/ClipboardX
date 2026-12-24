@@ -133,7 +133,7 @@ fn counterexample_heavy_text_and_native_format_captures_trigger_watcher_allocato
     assert!(should_trim_allocator_after_capture(&large_text, &[]));
 
     let heavy_native = vec![CapturedNativeFormat {
-        os_kind: cbx_model::OsKind::MacOs,
+        os_kind: cbx_domain::OsKind::MacOs,
         format_name: "public.html".to_owned(),
         bytes: vec![b'x'; HEAVY_CAPTURE_ALLOCATOR_TRIM_THRESHOLD_BYTES],
     }];
@@ -219,8 +219,8 @@ fn counterexample_ocr_provider_cache_reuses_warm_instance_across_requests_and_dr
             &self,
             _png_bytes: &[u8],
             _lang_hint: Option<&str>,
-        ) -> Result<cbx_model::OcrOutput, cbx_model::OcrError> {
-            Ok(cbx_model::OcrOutput {
+        ) -> Result<cbx_domain::OcrOutput, cbx_domain::OcrError> {
+            Ok(cbx_domain::OcrOutput {
                 full_text: "ok".to_owned(),
                 provider_id: self.id.clone(),
             })

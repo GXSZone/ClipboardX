@@ -5,11 +5,11 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use cbx_domain::{ClipboardPayload, LayoutSpec};
 use cbx_engine::{
     DataDirSource, PlannedStorageSwitch, StorageSwitchMode, StorageSwitchValidationError,
     inspect_and_plan_storage_switch, plan_restore_default_storage,
 };
-use cbx_model::{ClipboardPayload, LayoutSpec};
 use cbx_ui_primitives::{ThemePalette, mono_font_family};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, FontWeight, Hsla, PathPromptOptions, SharedString, div, px};
@@ -525,8 +525,8 @@ mod tests {
     ) {
         use std::cell::RefCell;
 
+        use cbx_domain::SettingsTab;
         use cbx_engine::AppPaths;
-        use cbx_model::SettingsTab;
         use gpui_kit::{AppContext, VisualTestContext, px, size};
 
         use cbx_runtime::runtime::AppRuntime;

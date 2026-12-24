@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cbx_model::{ClipKind, SmartSubtype, StorageError, SyncOpKind, UuidV7};
+use cbx_domain::{ClipKind, SmartSubtype, StorageError, SyncOpKind, UuidV7};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -148,7 +148,7 @@ pub fn sanitize_meta_json_for_sync(raw: &str) -> String {
         return "{}".to_owned();
     };
     const FORBIDDEN_MACHINE_KEYS: &[&str] = &[
-        cbx_model::META_KEY_SOURCE_WINDOW_TITLE,
+        cbx_domain::META_KEY_SOURCE_WINDOW_TITLE,
         "window_origin",
         "remembered_window_origin",
         "window_bounds",
@@ -288,7 +288,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    use cbx_model::{
+    use cbx_domain::{
         BlobStorePort, CANONICAL_MIME_TEXT_HTML, CANONICAL_MIME_TEXT_PLAIN, FilterTab, OsKind,
         RetentionPolicy,
     };
@@ -496,7 +496,7 @@ mod tests {
             byte_size: 30,
             timestamp_ms: 2_000,
             formats: vec![NewFormatRecord::canonical_inline(
-                cbx_model::CANONICAL_MIME_URI_LIST,
+                cbx_domain::CANONICAL_MIME_URI_LIST,
                 b"C:\\Users\\Alice\\secret.docx".to_vec(),
             )],
         };

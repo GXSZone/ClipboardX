@@ -5,7 +5,7 @@
 //! (`_NET_ACTIVE_WINDOW` + `XSetInputFocus`), and positions/hit-tests the hover-preview and
 //! tray popups via `cbx_platform_shared::{global_window_roles, global_window_chrome}`.
 
-use cbx_model::{
+use cbx_domain::{
     ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement, PlatformError, ScreenRect,
     WindowRole,
 };
@@ -84,7 +84,7 @@ mod imp {
     use std::collections::BTreeSet;
     use std::ffi::c_ulong;
 
-    use cbx_model::{
+    use cbx_domain::{
         ActiveWindowInfo, BASE_DPI, ForegroundWindowToken, HOVER_PREVIEW_FALLBACK_WORK_AREA,
         HoverPopupPlacement, PlatformError, RoundedBox, WindowRole, compute_hover_popup_layout,
         compute_transient_popup_origin, point_in_rect, rect_covers_display,

@@ -6,12 +6,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_engine::ConfigStore;
-use cbx_engine::config::WINDOW_STATE_FILE_NAME;
-use cbx_model::{
+use cbx_domain::{
     AppConfig, ErrorCode, HotkeyTriggerMode, ListItemStyle, Locale, OcrLanguageStrategy, OsKind,
     ThemeId, ThemeMode, UpdateChannel, VaultUnlockPolicy, WebDavSyncCadence,
 };
+use cbx_engine::ConfigStore;
+use cbx_engine::config::WINDOW_STATE_FILE_NAME;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 

@@ -13,7 +13,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-use cbx_model::{ClipboardXError, OsKind};
+use cbx_domain::{ClipboardXError, OsKind};
 
 use crate::storage_migration::{
     MigrationNotice, load_storage_location_config, reconcile_pending_storage_migration_in,
@@ -195,8 +195,8 @@ impl AppPaths {
     }
 }
 
-use cbx_model::{CliValueArity, cli_option_arity};
-pub use cbx_model::{
+use cbx_domain::{CliValueArity, cli_option_arity};
+pub use cbx_domain::{
     DATA_DIR_CLI_FLAG, INSTALL_MACOS_UPDATE_CLI_FLAG, OPEN_SETTINGS_CLI_FLAG, PASTE_SLOT_CLI_FLAG,
     START_MACOS_UPDATE_CLI_FLAG,
 };

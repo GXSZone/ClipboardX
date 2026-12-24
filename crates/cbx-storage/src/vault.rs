@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cbx_model::{
+use cbx_domain::{
     SecretStore, StorageError, VaultCategory, VaultEntry, VaultEntryDraft, VaultEntryId,
     VaultRowMeta, VaultSecretDetail, VaultUnlockPolicy, has_valid_totp_secret,
 };
@@ -42,7 +42,7 @@ mod session_gate {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use cbx_model::{StorageError, VaultUnlockPolicy};
+    use cbx_domain::{StorageError, VaultUnlockPolicy};
     use rusqlite::Connection;
     use zeroize::Zeroizing;
 

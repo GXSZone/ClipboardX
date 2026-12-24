@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::{AppConfig, ClipboardXError, OsKind, WindowGeometryState};
+use cbx_domain::{AppConfig, ClipboardXError, OsKind, WindowGeometryState};
 use cbx_storage::write_bytes_atomic;
 
 /// Filename storing transient per-machine window coordinates, sizes, and compact-mode state.
@@ -282,7 +282,7 @@ mod tests {
             max_days = 90
             "#,
         )?;
-        assert_eq!(partial.portable.locale, cbx_model::Locale::EnUs);
+        assert_eq!(partial.portable.locale, cbx_domain::Locale::EnUs);
         assert_eq!(partial.portable.retention.max_days, 90);
         assert_eq!(partial.portable.retention.max_items, 2000);
         assert_eq!(partial.local.vault_timeout_minutes, 10);
@@ -462,7 +462,7 @@ mod tests {
         let store = ConfigStore::new(dir.join("config.toml"));
 
         let mut cfg = store.load_or_default()?;
-        cfg.portable.locale = cbx_model::Locale::EnUs;
+        cfg.portable.locale = cbx_domain::Locale::EnUs;
         cfg.local.external_editor_command = "nvim --remote".to_owned();
         store.save(&cfg)?;
 
@@ -473,7 +473,7 @@ mod tests {
         store.save_window_state(&window_state)?;
 
         let reloaded = store.load_or_default()?;
-        assert_eq!(reloaded.portable.locale, cbx_model::Locale::EnUs);
+        assert_eq!(reloaded.portable.locale, cbx_domain::Locale::EnUs);
         assert_eq!(reloaded.local.external_editor_command, "nvim --remote");
         assert_eq!(reloaded.window.remembered_capsule_origin, Some((1900, 320)));
         assert!(reloaded.window.is_compact_mode);

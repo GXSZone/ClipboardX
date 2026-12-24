@@ -5,7 +5,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::{
+use cbx_domain::{
     ClipboardXError, SecretStore, StorageError, VaultEntry, VaultEntryDraft, VaultEntryId,
     VaultRowMeta, VaultSecretDetail, VaultUnlockPolicy,
 };

@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use cbx_model::{SettingsTab, WindowRole};
+use cbx_domain::{SettingsTab, WindowRole};
 use cbx_shell_fsm::{
     PanelFocusMode, ShellEffect, ShellInput, ShellLifecycle, TransientPopupSlotKind,
 };

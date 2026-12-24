@@ -9,12 +9,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_engine::CoreEngineActor;
-use cbx_model::AutofillAction;
-use cbx_model::{
+use cbx_domain::AutofillAction;
+use cbx_domain::{
     AppConfig, AppPasteRule, ClipboardPayload, ClipboardWriteBatch, ForegroundWindowToken,
     HotkeyTriggerMode, Locale, PlatformError, VaultEntryId,
 };
+use cbx_engine::CoreEngineActor;
 use cbx_platform::CaptureGate;
 
 use super::ConfigPersister;
@@ -338,8 +338,8 @@ fn characterization_mutate_app_paste_rules_persists_and_publishes() -> TestResul
     rt.mutate_app_paste_rules(|rules| {
         rules.push(AppPasteRule {
             app_pattern: "com.example.editor".to_string(),
-            format_mode: cbx_model::AppPasteFormatMode::ForcePlainText,
-            shortcut_mode: cbx_model::AppPasteShortcutMode::AutoQuirk,
+            format_mode: cbx_domain::AppPasteFormatMode::ForcePlainText,
+            shortcut_mode: cbx_domain::AppPasteShortcutMode::AutoQuirk,
             extra_delay_ms: 0,
             enabled: true,
         });
@@ -367,12 +367,12 @@ fn characterization_window_state_persistence_clamps_and_stays_out_of_config_toml
     rt.persist_window_height(Some(10_000.0));
     assert_eq!(
         rt.snapshot_config().effective_window_height(),
-        cbx_model::AppConfig::WINDOW_HEIGHT_MAX
+        cbx_domain::AppConfig::WINDOW_HEIGHT_MAX
     );
     rt.persist_window_height(Some(10.0));
     assert_eq!(
         rt.snapshot_config().effective_window_height(),
-        cbx_model::AppConfig::WINDOW_HEIGHT_MIN
+        cbx_domain::AppConfig::WINDOW_HEIGHT_MIN
     );
     rt.persist_window_height(Some(f32::NAN));
     assert_eq!(rt.snapshot_config().window.remembered_window_height, None);
@@ -381,12 +381,12 @@ fn characterization_window_state_persistence_clamps_and_stays_out_of_config_toml
     rt.persist_window_width(true, Some(9_999.0));
     assert_eq!(
         rt.snapshot_config().window.remembered_slim_width,
-        Some(cbx_model::AppConfig::SLIM_WIDTH_MAX)
+        Some(cbx_domain::AppConfig::SLIM_WIDTH_MAX)
     );
     rt.persist_window_width(false, Some(1.0));
     assert_eq!(
         rt.snapshot_config().window.remembered_dual_width,
-        Some(cbx_model::AppConfig::DUAL_WIDTH_MIN)
+        Some(cbx_domain::AppConfig::DUAL_WIDTH_MIN)
     );
     rt.persist_window_width(false, Some(f32::INFINITY));
     assert_eq!(rt.snapshot_config().window.remembered_dual_width, None);

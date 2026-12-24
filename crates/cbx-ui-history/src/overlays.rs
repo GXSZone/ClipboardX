@@ -4,8 +4,8 @@
 
 use std::rc::Rc;
 
-use cbx_model::AutofillAction;
-use cbx_model::{
+use cbx_domain::AutofillAction;
+use cbx_domain::{
     ClipItemId, ClipKind, DsRadius, DsType, PinMoveDirection, ShortcutAction, TextTransformKind,
     VaultEntryId, VaultRowMeta,
 };
@@ -768,7 +768,7 @@ pub fn compute_context_menu_height(menu: &BuiltContextMenu, ui_scale: f32) -> f3
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::{ClipSummary, SmartSubtype, VaultCategory, VaultEntryId, VaultRowMeta};
+    use cbx_domain::{ClipSummary, SmartSubtype, VaultCategory, VaultEntryId, VaultRowMeta};
 
     use super::*;
 

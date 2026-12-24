@@ -3,10 +3,10 @@
 //! explicitly bound hover-preview / transient popup coordination.
 
 #[cfg(any(target_os = "windows", test))]
-use cbx_model::ScreenRect;
+use cbx_domain::ScreenRect;
 #[cfg(target_os = "windows")]
-use cbx_model::{ActiveWindowInfo, HoverPopupPlacement};
-use cbx_model::{ForegroundWindowToken, PlatformError, WindowRole};
+use cbx_domain::{ActiveWindowInfo, HoverPopupPlacement};
+use cbx_domain::{ForegroundWindowToken, PlatformError, WindowRole};
 use cbx_platform_shared::{NativeWindowHandle, WindowFocusBackend};
 
 /// Windows native implementation of [`WindowFocusBackend`].
@@ -168,7 +168,7 @@ mod foreground {
     use std::path::Path;
     use std::sync::OnceLock;
 
-    use cbx_model::{
+    use cbx_domain::{
         ActiveWindowInfo, ForegroundWindowToken, PlatformError, ScreenRect, WindowRole,
     };
     use cbx_platform_shared::global_window_roles;

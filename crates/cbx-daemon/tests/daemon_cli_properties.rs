@@ -7,7 +7,7 @@ use cbx_daemon::daemon::{
     parse_paste_slot_arg, parse_settings_tab_arg, parse_ui_worker_args, settings_tab_cli_token,
     should_use_ephemeral_ui_worker,
 };
-use cbx_model::{ClipboardWatchMode, PlatformCapabilities, SettingsTab};
+use cbx_domain::{ClipboardWatchMode, PlatformCapabilities, SettingsTab};
 use proptest::prelude::*;
 
 #[test]

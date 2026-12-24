@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, LayoutSpec};
+use cbx_domain::{AppConfig, LayoutSpec};
 use cbx_ui_primitives::{ThemePalette, reset_blind_drag_click_guard, was_blind_drag_consumed};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, FontWeight, MouseButton, SharedString, Window, div, px};

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cbx_model::{
+use cbx_domain::{
     CompanionBridgeInstallReport, OcrError, OcrOutput, OcrProvider, PlatformCapabilities,
     PlatformError, SoundCue,
 };

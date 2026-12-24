@@ -1,7 +1,7 @@
 //! Multi-monitor work-area clamping, popup invocation positioning, DPI scale estimation,
 //! drawer expand/collapse origin planning, and toolkit-agnostic logical popup bounds.
 
-use cbx_model::{
+use cbx_domain::{
     AppConfig, WindowPopupPosition, compute_transient_popup_origin, select_work_area_for_point,
     work_span_bounds,
 };

@@ -15,7 +15,7 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::{
+use cbx_domain::{
     AppConfig, ArchiveError, ClipboardXError, GroupId, OsKind, PortablePreferences, VaultEntryDraft,
 };
 use cbx_storage::{
@@ -74,7 +74,7 @@ pub struct CbxImportStats {
 /// Computes a length-prefixed SHA-256 fingerprint over all semantic fields of a vault entry so
 /// duplicate detection never conflates distinct logins sharing a title and username and never
 /// retains extra copies of plaintext secrets in memory.
-fn vault_entry_dedup_digest(entry: &cbx_model::VaultEntry) -> String {
+fn vault_entry_dedup_digest(entry: &cbx_domain::VaultEntry) -> String {
     let mut buf = Zeroizing::new(Vec::new());
     let mut push_field = |bytes: &[u8]| {
         buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
@@ -87,9 +87,9 @@ fn vault_entry_dedup_digest(entry: &cbx_model::VaultEntry) -> String {
     push_field(entry.totp_secret.as_bytes());
     push_field(entry.note.as_bytes());
     let cat_tag: u8 = match entry.category {
-        cbx_model::VaultCategory::Common => 0,
-        cbx_model::VaultCategory::Work => 1,
-        cbx_model::VaultCategory::Server => 2,
+        cbx_domain::VaultCategory::Common => 0,
+        cbx_domain::VaultCategory::Work => 1,
+        cbx_domain::VaultCategory::Server => 2,
     };
     buf.push(cat_tag);
     buf.push(u8::from(entry.auto_submit));
@@ -783,7 +783,7 @@ fn import_archived_history_items(
 fn import_archived_vault_entries(
     vault: Option<&VaultService>,
     existing_vault_digests: Option<HashSet<String>>,
-    entries: &[cbx_model::VaultEntry],
+    entries: &[cbx_domain::VaultEntry],
 ) -> Result<(usize, usize), ClipboardXError> {
     let mut vault_imported = 0usize;
     let mut vault_skipped_duplicates = 0usize;

@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cbx_model::{ClipItemId, ClipKind, RgbColor, SmartSubtype};
+use cbx_domain::{ClipItemId, ClipKind, RgbColor, SmartSubtype};
 use cbx_platform::{NativeDragData, NativeDragOutcome, write_temp_drag_png};
 use cbx_platform_shared::NativeDragBadgeVisual;
 use cbx_ui_primitives::{ThemePalette, extract_color_swatch_hsla};
@@ -61,7 +61,7 @@ impl MultiSelection {
 
     /// Returns `true` when a clip row is neither top-pinned nor starred as a favorite,
     /// making it eligible for `Select All Unpinned` and `Clear Unpinned` bulk operations.
-    pub(crate) fn is_clip_unprotected(summary: &cbx_model::ClipSummary) -> bool {
+    pub(crate) fn is_clip_unprotected(summary: &cbx_domain::ClipSummary) -> bool {
         !summary.is_favorite && !summary.is_top_pinned()
     }
 
@@ -627,7 +627,7 @@ impl HistoryPanel {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::{ClipSummary, SmartSubtype};
+    use cbx_domain::{ClipSummary, SmartSubtype};
 
     use super::*;
 
@@ -792,8 +792,8 @@ mod tests {
 
     #[test]
     fn native_drag_badge_maps_types_languages_and_active_theme_colors() {
-        let dark = ThemePalette::from_theme_id(cbx_model::ThemeId::ZedOneDark);
-        let light = ThemePalette::from_theme_id(cbx_model::ThemeId::MinimalLight);
+        let dark = ThemePalette::from_theme_id(cbx_domain::ThemeId::ZedOneDark);
+        let light = ThemePalette::from_theme_id(cbx_domain::ThemeId::MinimalLight);
 
         let cases = [
             (ClipKind::Image, SmartSubtype::Plain, None, "", "IMG"),

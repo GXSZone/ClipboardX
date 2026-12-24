@@ -1,12 +1,12 @@
 //! Semantic theme palette projection, Fira Code font registration, ambient drop shadows,
-//! and easing curves derived strictly from `cbx_model::ThemeTokens`.
+//! and easing curves derived strictly from `cbx_domain::ThemeTokens`.
 
 use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cbx_model::{AppConfig, BadgeTone, RgbColor, ThemeId, ThemeMode, ThemeTokens};
+use cbx_domain::{AppConfig, BadgeTone, RgbColor, ThemeId, ThemeMode, ThemeTokens};
 use gpui_kit::component::{
     Theme as ComponentTheme, ThemeConfig as ComponentThemeConfig, ThemeMode as ComponentThemeMode,
 };
@@ -128,7 +128,7 @@ pub const fn ui_weight_bold_for(prefer_semibold: bool) -> FontWeight {
     }
 }
 
-/// Resolved GPUI color palette derived strictly from `cbx_model::ThemeTokens`.
+/// Resolved GPUI color palette derived strictly from `cbx_domain::ThemeTokens`.
 #[derive(Clone, Debug)]
 pub struct ThemePalette {
     pub is_dark: bool,
@@ -849,7 +849,7 @@ mod tests {
 
     #[test]
     fn counterexample_custom_shadow_margin_never_blocks_wide_external_app_band_or_hard_clips() {
-        let margin = cbx_model::CUSTOM_SHADOW_MARGIN_LOGICAL;
+        let margin = cbx_domain::CUSTOM_SHADOW_MARGIN_LOGICAL;
         // Previously `52.0px` trapped cross-process mouse clicks in a wide invisible ring around
         // the panel, while `16.0px` popup margins hard-clipped a `39px` shadow reach.
         assert!(
@@ -860,7 +860,7 @@ mod tests {
 
     #[test]
     fn property_all_theme_window_and_popup_shadows_fit_strictly_inside_shadow_margin() {
-        let margin = cbx_model::CUSTOM_SHADOW_MARGIN_LOGICAL;
+        let margin = cbx_domain::CUSTOM_SHADOW_MARGIN_LOGICAL;
         for &theme_id in ThemeId::ALL {
             let palette = ThemePalette::from_theme_id(theme_id);
             for shadow in palette

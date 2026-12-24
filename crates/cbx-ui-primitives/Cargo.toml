@@ -9,6 +9,6 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-cbx-model.workspace = true
+cbx-domain.workspace = true
 gpui-kit.workspace = true
 tracing.workspace = true

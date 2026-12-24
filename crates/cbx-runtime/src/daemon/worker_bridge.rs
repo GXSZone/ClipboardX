@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use cbx_model::AutofillAction;
-use cbx_model::{
+use cbx_domain::AutofillAction;
+use cbx_domain::{
     ClipboardPayload, ClipboardWriteBatch, ForegroundWindowToken, PlatformError, SettingsTab,
     VaultSecretDetail,
 };
@@ -977,12 +977,12 @@ mod tests {
             Arc::new(|_| {}),
         );
         let sample_secret = VaultSecretDetail {
-            id: cbx_model::VaultEntryId(1),
+            id: cbx_domain::VaultEntryId(1),
             title: "GitHub".to_owned(),
             username: "alice".to_owned(),
             password: "secret".to_owned(),
             login_url: "https://github.com/login".to_owned(),
-            category: cbx_model::VaultCategory::Work,
+            category: cbx_domain::VaultCategory::Work,
             totp_secret: String::new(),
             note: String::new(),
             auto_submit: false,

@@ -6,7 +6,7 @@
 //! design format filters, per-application cooperative clipboard read backoffs, and strict
 //! allow/deny invariants for capturing platform-native binary clipboard streams.
 
-use cbx_model::{
+use cbx_domain::{
     CapturedNativeFormat, MAX_SINGLE_NATIVE_FORMAT_BYTES, MAX_TOTAL_NATIVE_BATCH_BYTES, OsKind,
 };
 
@@ -1036,11 +1036,11 @@ pub fn validate_macos_richtext_write_outcome(
     wrote_plain: bool,
     wrote_html: bool,
     wrote_rtf: bool,
-) -> Result<(), cbx_model::PlatformError> {
+) -> Result<(), cbx_domain::PlatformError> {
     if wrote_plain || wrote_html || wrote_rtf {
         Ok(())
     } else {
-        Err(cbx_model::PlatformError::clipboard(
+        Err(cbx_domain::PlatformError::clipboard(
             "NSPasteboard RichText write failed for all representations".to_owned(),
         ))
     }

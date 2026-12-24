@@ -12,7 +12,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cbx_model::OcrError;
+use cbx_domain::OcrError;
 
 use crate::plugin::{ChildCommandConfigurator, apply_default_background_flags};
 

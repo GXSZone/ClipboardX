@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use cbx_model::{ClipboardXError, StorageError, VaultEntryDraft, VaultEntryId, VaultSecretDetail};
+use cbx_domain::{ClipboardXError, StorageError, VaultEntryDraft, VaultEntryId, VaultSecretDetail};
 use zeroize::Zeroizing;
 
 use crate::vault_service::VaultSyncHooks;

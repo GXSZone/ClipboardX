@@ -3,7 +3,7 @@
 //! LAN QR quick-drop, group filter, batch selection, and settings shortcut) across both
 //! single-column slim and dual-pane layouts.
 
-use cbx_model::{DsRadius, DsType, FilterTab, ShortcutAction};
+use cbx_domain::{DsRadius, DsType, FilterTab, ShortcutAction};
 use cbx_ui_primitives::{
     AppIcon, KeycapTone, KitIcon, ThemePalette, app_icon, keycap_pill, kit_icon,
     reset_blind_drag_click_guard, spx, was_blind_drag_consumed,
@@ -164,7 +164,7 @@ impl HistoryPanel {
 
     fn toolbox_popover_state(
         &self,
-        cfg: &cbx_model::AppConfig,
+        cfg: &cbx_domain::AppConfig,
         primary_is_cmd: bool,
         slim_visual: bool,
         palette: &ThemePalette,

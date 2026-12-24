@@ -11,13 +11,13 @@ pub(crate) mod worker_process;
 
 use std::path::{Path, PathBuf};
 
-use cbx_engine::paths::cli_options;
-pub use cbx_model::{
+pub use cbx_domain::{
     CHECK_UPDATE_ONCE_CLI_FLAG, DAEMON_SMOKE_CLI_FLAG, INSTALL_GNOME_EXTENSION_CLI_FLAG,
     ISOLATED_SECRET_CLI_FLAG, OPEN_SETTINGS_CLI_FLAG, PASTE_SLOT_CLI_FLAG,
     SYNC_WEBDAV_ONCE_CLI_FLAG, UI_WORKER_CLI_FLAG,
 };
-use cbx_model::{PlatformCapabilities, SettingsTab, parse_quick_paste_slot, render_cli_help};
+use cbx_domain::{PlatformCapabilities, SettingsTab, parse_quick_paste_slot, render_cli_help};
+use cbx_engine::paths::cli_options;
 
 /// Environment override forcing single-process GPUI mode for diagnostics or benchmarking.
 pub const SINGLE_PROCESS_ENV_VAR: &str = "CLIPBOARDX_SINGLE_PROCESS";
@@ -209,7 +209,7 @@ pub fn format_cli_help(bin_name: &str, version: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::ClipboardWatchMode;
+    use cbx_domain::ClipboardWatchMode;
     use cbx_runtime::daemon::shared::resolve_sibling_ui_binary;
 
     use super::*;

@@ -1,9 +1,9 @@
 //! macOS AppKit `NSWindow` framing, menu-bar Accessory activation policy, multi-Space floating
 //! z-order, screen-capture exclusion, pin-sticker chrome, and multi-monitor visual bounds clamping.
 
-use cbx_model::WindowResizeEdge;
+use cbx_domain::WindowResizeEdge;
 #[cfg(not(target_os = "macos"))]
-use cbx_model::{ScreenPoint, ScreenRect, WindowRole};
+use cbx_domain::{ScreenPoint, ScreenRect, WindowRole};
 #[cfg(not(target_os = "macos"))]
 use cbx_platform_shared::NativeWindowHandle;
 #[cfg(any(not(target_os = "macos"), test))]
@@ -333,7 +333,7 @@ mod macos_impl {
     use std::ptr::null_mut;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use cbx_model::{
+    use cbx_domain::{
         BASE_DPI, CUSTOM_SHADOW_MARGIN_LOGICAL, ScreenPoint, ScreenRect, WindowResizeEdge,
         WindowRole, clamp_origin_in_work_area,
     };
@@ -1022,7 +1022,7 @@ impl WindowFrameBackend for MacosWindowFrameBackend {
         cbx_platform_shared::global_window_chrome().record_main_chrome(
             phys_shadow_margin,
             phys_corner_radius,
-            cbx_model::BASE_DPI,
+            cbx_domain::BASE_DPI,
         );
     }
 

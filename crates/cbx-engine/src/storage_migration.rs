@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::ClipboardXError;
+use cbx_domain::ClipboardXError;
 use cbx_storage::{rename_replacing_with_retry, write_bytes_atomic};
 use serde::{Deserialize, Serialize};
 

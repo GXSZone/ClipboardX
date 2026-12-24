@@ -122,7 +122,7 @@ mod macos_impl {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use cbx_model::WindowRole;
+    use cbx_domain::WindowRole;
     use cbx_platform_shared::global_window_roles;
     use cbx_platform_shared::{
         DRAG_BADGE_BITMAP_DIM, DragBackend, NativeDragBadgeVisual, NativeDragData,

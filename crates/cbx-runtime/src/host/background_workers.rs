@@ -11,13 +11,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
+use cbx_domain::{
+    AppConfig, CapturedClipboardEvent, CapturedNativeFormat, ClipItemId, ClipKind,
+    ClipboardPayload, HotkeyEventKind, OcrProvider, SoundCue,
+};
 use cbx_engine::{
     ClipboardCoalescer, CoreEngineActor, DEFAULT_IMAGE_STAGING_MAX_BYTES,
     DEFAULT_IMAGE_STAGING_MAX_FILES, DEFAULT_IMAGE_STAGING_MIN_AGE_SECS, ImagePasteStaging,
-};
-use cbx_model::{
-    AppConfig, CapturedClipboardEvent, CapturedNativeFormat, ClipItemId, ClipKind,
-    ClipboardPayload, HotkeyEventKind, OcrProvider, SoundCue,
 };
 use cbx_ocr::OcrRuntimeRegistry;
 use cbx_platform::{
@@ -84,7 +84,7 @@ pub struct WorkerOwnedHotkeySubscription {
 impl WorkerOwnedHotkeySubscription {
     pub fn spawn<F>(register_fn: F, on_ready: impl FnOnce() + Send + 'static) -> Self
     where
-        F: FnOnce() -> Result<Box<dyn HotkeySubscription>, cbx_model::PlatformError>
+        F: FnOnce() -> Result<Box<dyn HotkeySubscription>, cbx_domain::PlatformError>
             + Send
             + 'static,
     {
@@ -370,7 +370,7 @@ pub fn start_background_clipboard_watcher(deps: ClipboardWatcherDeps) -> Started
         let paste_queue = Arc::clone(&paste_queue);
         let on_queue_captured = on_queue_captured.clone();
         let on_history_updated = Arc::clone(&on_history_updated);
-        move || -> cbx_model::ClipboardEventHandler {
+        move || -> cbx_domain::ClipboardEventHandler {
             let platform_for_watch = Arc::clone(&platform_for_watch);
             let coalescer = Arc::clone(&coalescer);
             let engine = engine.clone();

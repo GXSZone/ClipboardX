@@ -282,7 +282,7 @@ fn business_and_ui_crates_forbid_os_family_cfg_and_implicit_platform_branching()
     // 1. Pure business, state-machine, and UI crates must contain zero `#[cfg(unix)]` or
     //    `#[cfg(windows)]` conditionals inside `src/`.
     for crate_dir in [
-        "crates/cbx-model",
+        "crates/cbx-domain",
         "crates/cbx-engine",
         "crates/cbx-sync",
         "crates/cbx-shell-fsm",

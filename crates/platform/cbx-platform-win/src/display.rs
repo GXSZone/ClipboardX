@@ -1,7 +1,7 @@
 //! Windows multi-monitor HiDPI display work-area discovery, physical pointer geometry queries,
 //! and RAII-guarded GDI 32-bit DIB screen pixel-grid sampling for the color picker magnifier.
 
-use cbx_model::{ScreenPixelGrid, ScreenPoint, ScreenRect};
+use cbx_domain::{ScreenPixelGrid, ScreenPoint, ScreenRect};
 use cbx_platform_shared::DisplayBackend;
 
 /// Windows native implementation of [`DisplayBackend`].
@@ -19,7 +19,7 @@ mod win_impl {
     use std::ffi::c_void;
     use std::ptr::null_mut;
 
-    use cbx_model::{ScreenPixelGrid, ScreenRect};
+    use cbx_domain::{ScreenPixelGrid, ScreenRect};
     use cbx_platform_shared::{
         clamp_color_picker_grid_radius, compute_virtual_desktop_clipped_grid_region,
         decode_bgra32_grid_to_rgb,
@@ -495,7 +495,7 @@ impl DisplayBackend for WinDisplayBackend {
 
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
-    use cbx_model::{DEFAULT_COLOR_PICKER_GRID_RADIUS, MAX_COLOR_PICKER_GRID_RADIUS, RgbColor};
+    use cbx_domain::{DEFAULT_COLOR_PICKER_GRID_RADIUS, MAX_COLOR_PICKER_GRID_RADIUS, RgbColor};
     use windows::Win32::Graphics::Gdi::{GdiFlush, SRCCOPY, SetWindowOrgEx};
     use windows::Win32::System::Threading::{GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources};
 

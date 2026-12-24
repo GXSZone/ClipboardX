@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
-use cbx_model::{OsKind, SelfUpdateStrategy, UpdaterError};
+use cbx_domain::{OsKind, SelfUpdateStrategy, UpdaterError};
 use cbx_platform_shared::SystemBackend;
 use serde::{Deserialize, Serialize};
 
@@ -763,7 +763,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use cbx_model::{PlatformCapabilities, PlatformError};
+    use cbx_domain::{PlatformCapabilities, PlatformError};
 
     use super::*;
 

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::mpsc;
 
-use cbx_model::FilterTab;
+use cbx_domain::FilterTab;
 
 use super::*;
 use crate::crypto::BlobStore;
@@ -37,12 +37,12 @@ impl Drop for TempDirGuard {
 fn sample_text_rec(hash: &str, text: &str, ts: i64, blob_ref: Option<String>) -> NewClipRecord {
     let formats = match blob_ref {
         Some(blob_hash) => vec![NewFormatRecord::canonical_blob(
-            cbx_model::CANONICAL_MIME_TEXT_PLAIN,
+            cbx_domain::CANONICAL_MIME_TEXT_PLAIN,
             blob_hash,
             text.len() as u64,
         )],
         None => vec![NewFormatRecord::canonical_inline(
-            cbx_model::CANONICAL_MIME_TEXT_PLAIN,
+            cbx_domain::CANONICAL_MIME_TEXT_PLAIN,
             text.as_bytes().to_vec(),
         )],
     };

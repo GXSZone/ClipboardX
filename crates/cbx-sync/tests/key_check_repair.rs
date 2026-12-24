@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cbx_model::{BlobStorePort, CANONICAL_MIME_TEXT_PLAIN, ClipKind, SmartSubtype};
+use cbx_domain::{BlobStorePort, CANONICAL_MIME_TEXT_PLAIN, ClipKind, SmartSubtype};
 use cbx_storage::{BlobStore, HistoryStore, NewClipRecord, NewFormatRecord};
 use cbx_sync::{E2eeSyncCoordinator, InMemorySyncTransport, SyncError};
 

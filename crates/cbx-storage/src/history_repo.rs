@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cbx_model::{
+use cbx_domain::{
     BlobStorePort, ClipItemId, ClipKind, ClipLifecycleState, ClipSummary, GroupId, HlcClock,
     HlcTimestamp, SmartSubtype, StorageError, SyncOpKind, UuidV7,
 };

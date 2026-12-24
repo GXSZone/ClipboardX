@@ -4,11 +4,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use cbx_engine::{parse_data_image_uri, parse_query};
-use cbx_model::{
+use cbx_domain::{
     ClipItem, ClipItemId, ClipKind, ClipSummary, FilterTab, GroupId, SmartSubtype, VaultFilterTab,
     VaultRowMeta,
 };
+use cbx_engine::{parse_data_image_uri, parse_query};
 use cbx_storage::{decode_image_to_bgra_for_gpu, downscale_image_for_gpu_budget};
 use gpui_kit::{Image, ImageFormat, Pixels, Point};
 
@@ -617,7 +617,7 @@ fn search_placeholder_in_locale(tab: FilterTab, locale: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::{ClipKind, ClipSummary, SmartSubtype, VaultCategory, VaultEntryId};
+    use cbx_domain::{ClipKind, ClipSummary, SmartSubtype, VaultCategory, VaultEntryId};
 
     use super::*;
 
@@ -743,7 +743,7 @@ mod tests {
     fn dummy_clip_item(id: i64, text_len: usize) -> ClipItem {
         let text = "x".repeat(text_len);
         ClipItem {
-            summary: cbx_model::ClipSummary {
+            summary: cbx_domain::ClipSummary {
                 id: ClipItemId(id),
                 content_hash: format!("h_{id}"),
                 kind: ClipKind::Text,

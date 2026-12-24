@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use cbx_model::{ClipItemId, ClipKind, SmartSubtype};
+use cbx_domain::{ClipItemId, ClipKind, SmartSubtype};
 use cbx_ui_primitives::{
     SelectableTextSpec, ThemePalette, contrasting_fg_for_hex, mono_font_family, parse_hex_str_hsla,
     render_selectable_text_box, selected_textarea_snippet, ui_font_family,

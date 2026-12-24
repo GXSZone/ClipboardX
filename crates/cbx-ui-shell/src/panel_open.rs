@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cbx_model::{
+use cbx_domain::{
     AppConfig, LayoutSpec, PlatformCapabilities, WindowBlurBehavior, WindowPopupPosition,
     WindowRole,
 };

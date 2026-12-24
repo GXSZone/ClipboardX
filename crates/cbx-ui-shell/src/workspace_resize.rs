@@ -4,7 +4,7 @@
 
 use std::sync::atomic::Ordering;
 
-use cbx_model::WindowResizeEdge;
+use cbx_domain::WindowResizeEdge;
 use cbx_platform_shared::ResizeHandleLayout;
 use cbx_ui_primitives::reset_blind_drag_click_guard;
 use gpui_kit::prelude::*;

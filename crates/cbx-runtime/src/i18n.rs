@@ -215,7 +215,7 @@ macro_rules! t {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::{CapabilityBlockReason, CapabilityDegradeReason};
+    use cbx_domain::{CapabilityBlockReason, CapabilityDegradeReason};
 
     use super::*;
 

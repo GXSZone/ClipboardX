@@ -4,8 +4,8 @@
 
 use std::rc::Rc;
 
-use cbx_model::AutofillAction;
-use cbx_model::{
+use cbx_domain::AutofillAction;
+use cbx_domain::{
     AppConfig, BadgeTone, DsType, LayoutSpec, ListItemStyle, VaultFilterTab, VaultRowMeta,
 };
 use cbx_ui_primitives::{

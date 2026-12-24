@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cbx_model::{
+use cbx_domain::{
     ActiveWindowInfo, CapturedClipboardEvent, CapturedNativeFormat, ClipboardEventHandler,
     ClipboardPayload,
 };

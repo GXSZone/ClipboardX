@@ -3,7 +3,7 @@
 use std::rc::Rc;
 use std::time::Instant;
 
-use cbx_model::{LayoutSpec, TrayAction};
+use cbx_domain::{LayoutSpec, TrayAction};
 pub use cbx_shell_fsm::{TRAY_MENU_HEIGHT, TRAY_MENU_WIDTH, tray_menu_scaled_size};
 use cbx_ui_primitives::{
     AppIcon, MotionSpec, ThemePalette, app_icon, brand_app_icon, ease_out_expo_cubic, lerp_f32,

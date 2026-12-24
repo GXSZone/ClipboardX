@@ -24,7 +24,7 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cbx_model::{HoverPopupPlacement, LayoutSpec, WindowPopupPosition, WindowRole};
+use cbx_domain::{HoverPopupPlacement, LayoutSpec, WindowPopupPosition, WindowRole};
 use cbx_platform_shared::NativeWindowHandle;
 use cbx_shell_fsm::{
     DOCK_MARGIN_LOGICAL, LogicalRect, ResolvedPopupPlacement, TargetMonitorInput,
@@ -331,7 +331,7 @@ pub(super) fn sync_native_shadow_region_scaled(scale: f32, visual_radius: f32) {
         );
     let chrome = cbx_platform_shared::global_window_chrome();
     chrome.record_main_chrome_logical(logical_margin, visual_radius);
-    let resize_slop = if visual_radius <= cbx_model::LayoutSpec::WINDOW_RADIUS + 0.5 {
+    let resize_slop = if visual_radius <= cbx_domain::LayoutSpec::WINDOW_RADIUS + 0.5 {
         cbx_platform_shared::compute_resize_handle_layout(logical_margin).outer_hit_slop
     } else {
         0.0
@@ -413,7 +413,8 @@ pub(super) fn handoff_and_exit_ephemeral_ui_worker(shell: &mut ShellController, 
         let cfg = shell.runtime.snapshot_config();
         let caps = static_capabilities();
         let show_native_capsule = caps.supports_native_standby_capsule()
-            && cfg.effective_blur_behavior(caps) == cbx_model::WindowBlurBehavior::DockRightCapsule;
+            && cfg.effective_blur_behavior(caps)
+                == cbx_domain::WindowBlurBehavior::DockRightCapsule;
         let capsule_bounds = if show_native_capsule {
             shell
                 .runtime
@@ -428,7 +429,9 @@ pub(super) fn handoff_and_exit_ephemeral_ui_worker(shell: &mut ShellController, 
             .active_window
             .as_ref()
             .map(|(_, view)| view.read(cx).active_theme_sig.is_dark)
-            .unwrap_or_else(|| matches!(cfg.portable.theme_mode, cbx_model::ThemeMode::AlwaysDark));
+            .unwrap_or_else(|| {
+                matches!(cfg.portable.theme_mode, cbx_domain::ThemeMode::AlwaysDark)
+            });
         let queue_snap = shell.runtime.paste_queue_snapshot();
         let queue_remaining = queue_snap.total.saturating_sub(queue_snap.cursor);
         shell

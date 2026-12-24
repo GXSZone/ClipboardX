@@ -2,7 +2,7 @@
 
 use std::fs;
 
-use cbx_model::{StorageError, VaultEntryId};
+use cbx_domain::{StorageError, VaultEntryId};
 use cbx_storage::{VaultStore, decode_image_to_bgra_for_gpu, downscale_image_for_gpu_budget};
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder};

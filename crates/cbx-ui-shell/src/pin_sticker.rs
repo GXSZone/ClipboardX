@@ -5,8 +5,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use cbx_domain::{ClipItem, ClipItemId, ClipKind, ClipboardPayload, LayoutSpec, SmartSubtype};
 use cbx_engine::{decode_base64_bytes, parse_data_image_uri};
-use cbx_model::{ClipItem, ClipItemId, ClipKind, ClipboardPayload, LayoutSpec, SmartSubtype};
 use cbx_ui_primitives::{
     ThemePalette, mono_font_family, selected_textarea_snippet, sync_readonly_textarea,
 };
@@ -842,7 +842,7 @@ pub(super) fn pin_step_button(
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::{ClipItemId, ClipSummary};
+    use cbx_domain::{ClipItemId, ClipSummary};
 
     use super::*;
 
@@ -958,7 +958,7 @@ mod tests {
         assert!(clip_item_needs_sticker_refresh(&before, &after));
 
         let mut other_item = after.clone();
-        other_item.summary.id = cbx_model::ClipItemId(999);
+        other_item.summary.id = cbx_domain::ClipItemId(999);
         assert!(!clip_item_needs_sticker_refresh(&before, &other_item));
     }
 

@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use arc_swap::{ArcSwap, Guard};
-use cbx_model::{
+use cbx_domain::{
     ClipSummary, FilterTab, Group, GroupId, PendingEvictionStats, TagSummary, VaultRowMeta,
 };
 

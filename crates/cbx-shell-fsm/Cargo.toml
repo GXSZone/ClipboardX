@@ -9,7 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-cbx-model.workspace = true
+cbx-domain.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

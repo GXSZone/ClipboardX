@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
+use cbx_domain::{AppConfig, ClipItemId, ClipKind, ClipSummary, FilterTab, SmartSubtype};
 use cbx_engine::hot_index::HotIndex;
 use cbx_engine::search::SearchContext;
-use cbx_model::{AppConfig, ClipItemId, ClipKind, ClipSummary, FilterTab, SmartSubtype};
 use cbx_storage::SearchCandidate;
 
 fn build_large_hot_index(count: usize) -> HotIndex {
@@ -152,9 +152,9 @@ fn perf_hot_index_and_config_read_smoke_budget() {
 #[test]
 fn perf_lazy_hidden_snapshot_materializes_on_wakeup_and_cuts_background_write_overhead()
 -> Result<(), Box<dyn std::error::Error>> {
+    use cbx_domain::VaultUnlockPolicy;
     use cbx_engine::engine::CoreEngine;
     use cbx_engine::vault_service::VaultService;
-    use cbx_model::VaultUnlockPolicy;
     use cbx_storage::{BlobStore, HistoryStore, OsSecretStore, VaultStore};
 
     let dir = TempDirGuard::new("lazy_bench")?;
@@ -195,8 +195,8 @@ fn perf_lazy_hidden_snapshot_materializes_on_wakeup_and_cuts_background_write_ov
         + 10_000;
     let t_hid = Instant::now();
     for i in 0..40 {
-        engine.ingest_event(cbx_model::CapturedClipboardEvent {
-            payload: cbx_model::ClipboardPayload::Text {
+        engine.ingest_event(cbx_domain::CapturedClipboardEvent {
+            payload: cbx_domain::ClipboardPayload::Text {
                 plain: format!("hidden-write-{i}"),
             },
             native_formats: Vec::new(),

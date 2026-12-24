@@ -531,7 +531,7 @@ fn extract_image_bytes(raw: &[u8]) -> Result<Vec<u8>, ()> {
         && let Ok(as_str) = std::str::from_utf8(trimmed)
         && let Some((_, b64_part)) = as_str.split_once(";base64,")
     {
-        return cbx_model::decode_base64_strict(b64_part).ok_or(());
+        return cbx_domain::decode_base64_strict(b64_part).ok_or(());
     }
     Ok(raw.to_vec())
 }

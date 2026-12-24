@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use cbx_model::{ScreenRect, TextTransformKind, WindowRole};
+use cbx_domain::{ScreenRect, TextTransformKind, WindowRole};
 use cbx_platform::PlatformBundle;
 use cbx_platform_shared::global_window_chrome;
 use cbx_shell_fsm::{

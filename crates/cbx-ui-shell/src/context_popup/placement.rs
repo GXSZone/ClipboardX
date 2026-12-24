@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use cbx_model::ScreenRect;
+use cbx_domain::ScreenRect;
 use cbx_platform_shared::global_window_chrome;
 use gpui_kit::{App, Window};
 

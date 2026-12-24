@@ -4,7 +4,7 @@
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
-use cbx_model::{AppConfig, PlatformCapabilities, WindowBlurBehavior, WindowRole};
+use cbx_domain::{AppConfig, PlatformCapabilities, WindowBlurBehavior, WindowRole};
 pub use cbx_platform::PlatformBundle;
 use cbx_platform_shared::wayland_window_app_id;
 use cbx_shell_fsm::{
@@ -44,7 +44,7 @@ pub fn resolve_headless_test_platform_bundle() -> Arc<PlatformBundle> {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use cbx_model::{
+    use cbx_domain::{
         ClipboardEventHandler, ClipboardPayload, ClipboardSensitivity, ClipboardWriteBatch,
         PlatformError,
     };
@@ -319,11 +319,11 @@ mod tests {
     fn window_role_app_ids_target_wayland_compositor_distinctly() {
         assert_eq!(
             resolve_window_role_app_id("Wayland", WindowRole::Main),
-            Some(cbx_model::WAYLAND_DESKTOP_APP_ID.to_owned())
+            Some(cbx_domain::WAYLAND_DESKTOP_APP_ID.to_owned())
         );
         assert_eq!(
             resolve_window_role_app_id("Wayland", WindowRole::PinSticker),
-            Some(cbx_model::WAYLAND_DESKTOP_APP_ID.to_owned())
+            Some(cbx_domain::WAYLAND_DESKTOP_APP_ID.to_owned())
         );
         assert_eq!(resolve_window_role_app_id("X11", WindowRole::Main), None);
     }

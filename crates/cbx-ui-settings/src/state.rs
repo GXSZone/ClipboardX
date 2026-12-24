@@ -174,7 +174,7 @@ mod tests {
     use std::collections::HashSet;
     use std::rc::Rc;
 
-    use cbx_model::SettingsTab;
+    use cbx_domain::SettingsTab;
     use gpui_kit::{AppContext, VisualTestContext, px, size};
 
     use super::*;

@@ -7,7 +7,7 @@
 use std::io::ErrorKind;
 use std::path::Path;
 
-use cbx_model::{DiskReclaimOutcome, StorageError};
+use cbx_domain::{DiskReclaimOutcome, StorageError};
 
 /// Logs a failed best-effort disk-space reclaim with its operation context.
 pub(crate) fn reclaim(result: Result<DiskReclaimOutcome, StorageError>, context: &str) {

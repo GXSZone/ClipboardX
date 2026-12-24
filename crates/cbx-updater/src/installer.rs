@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-use cbx_model::{UpdateReleaseInfo, UpdaterError};
+use cbx_domain::{UpdateReleaseInfo, UpdaterError};
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 

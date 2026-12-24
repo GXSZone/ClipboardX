@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cbx_model::{ClipboardXError, StorageError};
+use cbx_domain::{ClipboardXError, StorageError};
 use cbx_storage::sha256_hex;
 
 /// Maximum number of staged `.png` files retained in `paste_staging/` during pruning.

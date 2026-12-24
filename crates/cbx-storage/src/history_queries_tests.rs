@@ -2,7 +2,7 @@ use crate::history_repo::HistoryStore;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cbx_model::BlobStorePort;
+use cbx_domain::BlobStorePort;
 
 use super::*;
 use crate::crypto::BlobStore;
@@ -52,7 +52,7 @@ fn sample_text_rec(hash: &str, text: &str, ts: i64) -> NewClipRecord {
         byte_size: text.len() as u64,
         timestamp_ms: ts,
         formats: vec![crate::history_formats::NewFormatRecord::canonical_inline(
-            cbx_model::CANONICAL_MIME_TEXT_PLAIN,
+            cbx_domain::CANONICAL_MIME_TEXT_PLAIN,
             text.as_bytes().to_vec(),
         )],
     }

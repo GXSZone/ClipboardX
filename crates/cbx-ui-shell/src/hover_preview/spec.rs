@@ -2,7 +2,7 @@
 //! with independent image/non-image step resolution, CJK line-wrapping estimation, and
 //! selectable-text extraction for the pooled slim-mode hover preview popup.
 
-use cbx_model::{AppConfig, ClipKind, SmartSubtype};
+use cbx_domain::{AppConfig, ClipKind, SmartSubtype};
 pub use cbx_shell_fsm::HOVER_CARD_GAP;
 
 use cbx_ui_history::HoverPreviewContent;
@@ -443,7 +443,7 @@ pub(super) fn extract_hover_selectable_text(
 mod tests {
     use std::rc::Rc;
 
-    use cbx_model::{ClipItem, ClipItemId, ClipSummary, VaultEntryId, VaultRowMeta};
+    use cbx_domain::{ClipItem, ClipItemId, ClipSummary, VaultEntryId, VaultRowMeta};
 
     use super::*;
     use cbx_ui_history::preview::PreparedPreview;
@@ -538,7 +538,7 @@ mod tests {
             title: "GitHub".to_owned(),
             username: "octocat".to_owned(),
             login_url: String::new(),
-            category: cbx_model::VaultCategory::Common,
+            category: cbx_domain::VaultCategory::Common,
             has_totp: false,
             note: "work".to_owned(),
             auto_submit: true,
@@ -636,7 +636,7 @@ mod tests {
                 title: "Google".to_owned(),
                 username: "user@gmail.com".to_owned(),
                 login_url: String::new(),
-                category: cbx_model::VaultCategory::Common,
+                category: cbx_domain::VaultCategory::Common,
                 has_totp: false,
                 note: "primary".to_owned(),
                 auto_submit: true,

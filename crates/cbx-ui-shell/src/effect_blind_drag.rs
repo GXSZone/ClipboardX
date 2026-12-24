@@ -6,7 +6,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use cbx_model::{BlindDragMoveDecision, BlindDragOrigin};
+use cbx_domain::{BlindDragMoveDecision, BlindDragOrigin};
 use cbx_ui_primitives::{
     arm_shell_blind_drag, evaluate_shell_blind_drag_move, finish_shell_blind_drag,
 };

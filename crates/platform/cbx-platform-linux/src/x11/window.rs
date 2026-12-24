@@ -5,7 +5,7 @@
 //! `_NET_WM_MOVERESIZE`, `XMapRaised`, `XUnmapWindow`, and `XMoveResizeWindow`, coordinating
 //! handles and chrome metrics through `cbx_platform_shared::{global_window_roles, global_window_chrome}`.
 
-use cbx_model::{BASE_DPI, ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole};
+use cbx_domain::{BASE_DPI, ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole};
 use cbx_platform_shared::{NativeWindowHandle, WindowFrameBackend};
 use cbx_platform_shared::{global_window_chrome, global_window_roles};
 pub use cbx_platform_shared::{parse_net_workarea_quads, x11_moveresize_direction};
@@ -55,7 +55,7 @@ pub const fn outer_to_visual_rect(outer: ScreenRect, margin: i32) -> ScreenRect 
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use cbx_model::{
+    use cbx_domain::{
         BASE_DPI, ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole, clamp_origin_in_work_area,
         select_work_area_for_point,
     };

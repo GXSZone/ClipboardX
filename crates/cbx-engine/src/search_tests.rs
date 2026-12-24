@@ -1,4 +1,4 @@
-use cbx_model::ClipItemId;
+use cbx_domain::ClipItemId;
 
 use super::*;
 

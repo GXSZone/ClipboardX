@@ -45,7 +45,7 @@ fn counterexample_single_instance_mutex_isolates_custom_data_dirs_case_insensiti
 #[cfg(target_os = "windows")]
 #[test]
 fn embedded_brand_tray_icon_and_click_router_behave_accurately() {
-    use cbx_model::TrayAction;
+    use cbx_domain::TrayAction;
     use cbx_platform_shared::BRAND_TRAY_ICON_PNG;
     use tray_icon::{MouseButton, MouseButtonState};
 

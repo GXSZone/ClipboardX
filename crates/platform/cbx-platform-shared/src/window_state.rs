@@ -4,7 +4,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
-use cbx_model::{
+use cbx_domain::{
     RESIZE_HANDLE_OUTER_HIT_SLOP_LOGICAL, RoundedBox, ScreenRect, WindowRole, logical_x100_to_phys,
     phys_to_logical_x100,
 };
@@ -718,7 +718,7 @@ pub fn global_window_chrome() -> &'static WindowChromeMetrics {
 mod tests {
     use std::collections::BTreeSet;
 
-    use cbx_model::CUSTOM_SHADOW_MARGIN_LOGICAL;
+    use cbx_domain::CUSTOM_SHADOW_MARGIN_LOGICAL;
 
     use super::*;
 

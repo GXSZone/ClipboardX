@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use cbx_model::{
+use cbx_domain::{
     ClipItemId, ClipLifecycleState, Group, GroupId, MAX_GROUP_NAME_CHARS, PinMoveDirection,
     StorageError, SyncOpKind, UuidV7,
 };
@@ -80,7 +80,7 @@ impl HistoryStore {
 
     /// Reclaims freed SQLite pages, checkpoints and truncates the WAL journal while surfacing
     /// whether an active reader blocked truncation (`busy != 0`), and shrinks SQLite heap memory.
-    pub fn reclaim_disk_space(&self) -> Result<cbx_model::DiskReclaimOutcome, StorageError> {
+    pub fn reclaim_disk_space(&self) -> Result<cbx_domain::DiskReclaimOutcome, StorageError> {
         let conn = self.lock_conn()?;
         conn.execute_batch("PRAGMA incremental_vacuum;")
             .map_err(|err| StorageError::database(format!("incremental_vacuum failed: {err}")))?;
@@ -93,7 +93,7 @@ impl HistoryStore {
             })?;
         conn.execute_batch("PRAGMA shrink_memory;")
             .map_err(|err| StorageError::database(format!("shrink_memory failed: {err}")))?;
-        let outcome = cbx_model::DiskReclaimOutcome {
+        let outcome = cbx_domain::DiskReclaimOutcome {
             wal_checkpoint_busy: busy != 0,
             wal_log_frames: u64::try_from(log_frames.max(0)).unwrap_or(0),
             wal_checkpointed_frames: u64::try_from(checkpointed_frames.max(0)).unwrap_or(0),

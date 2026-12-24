@@ -4,8 +4,8 @@
 
 use std::rc::Rc;
 
+use cbx_domain::{ClipItemId, ClipKind, DsRadius, DsType, SmartSubtype, TextTransformKind};
 use cbx_engine::apply_text_transform;
-use cbx_model::{ClipItemId, ClipKind, DsRadius, DsType, SmartSubtype, TextTransformKind};
 use cbx_ui_primitives::{
     AppIcon, ThemePalette, app_icon, mono_font_family, reset_blind_drag_click_guard, spx,
     was_blind_drag_consumed,

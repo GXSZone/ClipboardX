@@ -9,7 +9,7 @@ pub(super) use cbx_ui_primitives::{
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, LayoutSpec, Locale, SelfUpdateStrategy};
+use cbx_domain::{AppConfig, LayoutSpec, Locale, SelfUpdateStrategy};
 use cbx_ui_primitives::{
     ThemePalette, input_shield, inter_font_family, mono_font_family, reset_blind_drag_click_guard,
     was_blind_drag_consumed,

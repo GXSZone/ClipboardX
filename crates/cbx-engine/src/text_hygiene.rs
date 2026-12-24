@@ -2,7 +2,7 @@
 //! grapheme-cluster-safe preview truncation, secret pattern detection, bounded ignore-regex
 //! validation, byte-size formatting, and ordered plain-text multi-selection concatenation.
 
-use cbx_model::{META_KEY_SOURCE_WINDOW_TITLE, normalize_source_window_title};
+use cbx_domain::{META_KEY_SOURCE_WINDOW_TITLE, normalize_source_window_title};
 use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value};
 
@@ -608,7 +608,7 @@ mod tests {
                 if let Some(ref cleaned) = once {
                     assert!(!cleaned.is_empty());
                     assert!(
-                        cleaned.chars().count() <= cbx_model::MAX_SOURCE_WINDOW_TITLE_CHARS,
+                        cleaned.chars().count() <= cbx_domain::MAX_SOURCE_WINDOW_TITLE_CHARS,
                         "cleaned title exceeded char cap: {cleaned}"
                     );
                     assert!(

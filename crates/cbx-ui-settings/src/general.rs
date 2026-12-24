@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, LayoutSpec, PasteActionMode, SoundCue};
+use cbx_domain::{AppConfig, LayoutSpec, PasteActionMode, SoundCue};
 use cbx_ui_primitives::ThemePalette;
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, div, px};

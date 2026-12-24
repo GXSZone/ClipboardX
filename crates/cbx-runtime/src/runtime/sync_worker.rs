@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
+use cbx_domain::AppConfig;
 use cbx_engine::CoreEngineActor;
-use cbx_model::AppConfig;
 use cbx_platform::PlatformBundle;
 
 use crate::host::storage_worker::SyncCredentialsStore;
@@ -240,8 +240,10 @@ fn run_periodic_webdav_sync_loop(deps: PeriodicWebDavSyncDeps, wake_rx: Receiver
         ui_wakeup,
     } = deps;
     let init_cfg = config.load();
-    let mut scheduler =
-        cbx_model::AutoWebDavSyncScheduler::new(Instant::now(), init_cfg.local.webdav_sync_cadence);
+    let mut scheduler = cbx_domain::AutoWebDavSyncScheduler::new(
+        Instant::now(),
+        init_cfg.local.webdav_sync_cadence,
+    );
     let mut was_enabled = init_cfg.local.webdav_sync_enabled;
     let mut last_cadence = init_cfg.local.webdav_sync_cadence;
     let mut last_seen_revision = engine.snapshot_handle().load().revision;
@@ -380,7 +382,7 @@ enum AutoSyncWakeup {
 /// Blocks until the scheduler timer expires or a wakeup signal arrives, then reports what woke
 /// the loop; `Closed` means the wakeup channel disconnected and the worker should exit.
 fn wait_for_auto_sync_wakeup(
-    scheduler: &cbx_model::AutoWebDavSyncScheduler,
+    scheduler: &cbx_domain::AutoWebDavSyncScheduler,
     config: &Arc<ArcSwap<AppConfig>>,
     wake_rx: &Receiver<AutoSyncSignal>,
 ) -> AutoSyncWakeup {
@@ -418,14 +420,14 @@ fn wait_for_auto_sync_wakeup(
 )]
 fn load_auto_sync_credentials(
     sync_credentials: &SyncCredentialsStore,
-    scheduler: &mut cbx_model::AutoWebDavSyncScheduler,
+    scheduler: &mut cbx_domain::AutoWebDavSyncScheduler,
     cached_creds: &mut Option<cbx_storage::StoredSyncCredentialsWithCache>,
     creds_loaded: &mut bool,
     data_dir: &Path,
     last_sync_status: &Arc<Mutex<Option<cbx_sync::WebDavSyncStatusRecord>>>,
     ui_tx: &Sender<UiEvent>,
     ui_wakeup: &UiWakeupSlot,
-    cadence: cbx_model::WebDavSyncCadence,
+    cadence: cbx_domain::WebDavSyncCadence,
 ) -> bool {
     if !*creds_loaded {
         match sync_credentials.load_with_cache() {
@@ -515,7 +517,7 @@ fn execute_auto_sync_attempt(
     last_sync_status: &Arc<Mutex<Option<cbx_sync::WebDavSyncStatusRecord>>>,
     ui_tx: &Sender<UiEvent>,
     ui_wakeup: &UiWakeupSlot,
-    scheduler: &mut cbx_model::AutoWebDavSyncScheduler,
+    scheduler: &mut cbx_domain::AutoWebDavSyncScheduler,
     cached_creds: &mut Option<cbx_storage::StoredSyncCredentialsWithCache>,
     cfg: &AppConfig,
     endpoint: String,
@@ -528,9 +530,9 @@ fn execute_auto_sync_attempt(
     let (trigger_kind, dir_token) = scheduler.mark_started_plan();
     let sync_trigger = map_auto_sync_trigger(trigger_kind);
     let direction = match dir_token {
-        cbx_model::AutoSyncDirectionToken::PushOnly => cbx_sync::SyncDirection::PushOnly,
-        cbx_model::AutoSyncDirectionToken::PullOnly => cbx_sync::SyncDirection::PullOnly,
-        cbx_model::AutoSyncDirectionToken::Bidirectional => cbx_sync::SyncDirection::Bidirectional,
+        cbx_domain::AutoSyncDirectionToken::PushOnly => cbx_sync::SyncDirection::PushOnly,
+        cbx_domain::AutoSyncDirectionToken::PullOnly => cbx_sync::SyncDirection::PullOnly,
+        cbx_domain::AutoSyncDirectionToken::Bidirectional => cbx_sync::SyncDirection::Bidirectional,
     };
     let remote_dir = if cfg.local.webdav_remote_dir.trim().is_empty() {
         "ClipboardX-Sync".to_owned()
@@ -619,12 +621,12 @@ fn execute_auto_sync_attempt(
 }
 
 const fn map_auto_sync_trigger(
-    kind: cbx_model::AutoSyncTriggerKind,
+    kind: cbx_domain::AutoSyncTriggerKind,
 ) -> cbx_sync::WebDavSyncTrigger {
     match kind {
-        cbx_model::AutoSyncTriggerKind::Periodic => cbx_sync::WebDavSyncTrigger::AutoPeriodic,
-        cbx_model::AutoSyncTriggerKind::Mutation => cbx_sync::WebDavSyncTrigger::AutoMutation,
-        cbx_model::AutoSyncTriggerKind::PanelSummon => cbx_sync::WebDavSyncTrigger::PanelSummon,
+        cbx_domain::AutoSyncTriggerKind::Periodic => cbx_sync::WebDavSyncTrigger::AutoPeriodic,
+        cbx_domain::AutoSyncTriggerKind::Mutation => cbx_sync::WebDavSyncTrigger::AutoMutation,
+        cbx_domain::AutoSyncTriggerKind::PanelSummon => cbx_sync::WebDavSyncTrigger::PanelSummon,
     }
 }
 

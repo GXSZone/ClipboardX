@@ -10,7 +10,7 @@ use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cbx_model::{
+use cbx_domain::{
     AppPasteFormatMode, AppPasteRule, AutofillAction, ClipboardEventHandler, ClipboardPayload,
     ClipboardWatchMode, ClipboardWriteBatch, ClipboardXError, DesktopCompanionBridgeStatus,
     ForegroundWindowToken, OsKind, PlatformCapabilities, PlatformError, ScreenPixelGrid,

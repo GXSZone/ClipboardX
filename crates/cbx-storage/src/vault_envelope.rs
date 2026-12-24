@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use cbx_model::StorageError;
+use cbx_domain::StorageError;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 

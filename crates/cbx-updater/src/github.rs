@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use cbx_model::{UpdateChannel, UpdateClient, UpdateReleaseInfo, UpdaterError};
+use cbx_domain::{UpdateChannel, UpdateClient, UpdateReleaseInfo, UpdaterError};
 use serde::Deserialize;
 use ureq::ResponseExt;
 

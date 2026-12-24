@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use cbx_model::{CapturedClipboardEvent, ClipboardPayload};
+use cbx_domain::{CapturedClipboardEvent, ClipboardPayload};
 use gpui_kit::{AppContext, Modifiers, Styled, TestAppContext, VisualTestContext, px, size};
 
 use crate::AppWorkspaceView;
@@ -237,7 +237,7 @@ fn headless_refresh_rows_preserves_image_zoom_pan_and_reloads_metadata_updates(
 fn verify_hover_url_preview_wraps(
     cx: &mut TestAppContext,
     runtime: &Rc<cbx_runtime::runtime::AppRuntime>,
-    outlook_item: &cbx_model::ClipItem,
+    outlook_item: &cbx_domain::ClipItem,
 ) {
     // 5. Slim-mode hover preview URL card must also wrap unbroken long URLs within its width.
     let hover_content = cbx_ui_history::HoverPreviewContent::Clip {
@@ -312,7 +312,7 @@ fn headless_url_preview_wraps_long_unbroken_links_without_overflow_or_clipping_a
         c.portable.hide_favorites_in_all = false;
     });
 
-    let ingest_url = |url: &str, ts_ms: i64| -> cbx_model::ClipItemId {
+    let ingest_url = |url: &str, ts_ms: i64| -> cbx_domain::ClipItemId {
         let res = runtime.engine.ingest_event(CapturedClipboardEvent {
             payload: ClipboardPayload::Text {
                 plain: url.to_owned(),
@@ -500,7 +500,7 @@ fn verify_summon_passive_hover_and_search(
     vcx: &mut VisualTestContext,
     history: &gpui_kit::Entity<cbx_ui_history::HistoryPanel>,
     workspace: &gpui_kit::Entity<AppWorkspaceView>,
-    seeded_ids: &[cbx_model::ClipItemId],
+    seeded_ids: &[cbx_domain::ClipItemId],
 ) {
     // Passive hover delivered under a stationary cursor right after summon must not hijack index 0.
     let now = std::time::Instant::now();
@@ -562,7 +562,7 @@ fn verify_summon_protections_during_batch_and_edit(
     vcx: &mut VisualTestContext,
     history: &gpui_kit::Entity<cbx_ui_history::HistoryPanel>,
     workspace: &gpui_kit::Entity<AppWorkspaceView>,
-    old_clip_id: cbx_model::ClipItemId,
+    old_clip_id: cbx_domain::ClipItemId,
 ) {
     // Reverse invariant 2: batch multi-select mode protects selection and scroll from summon reset.
     vcx.update(|window, cx| {
@@ -634,7 +634,7 @@ fn counterexample_panel_summon_resets_scroll_selection_and_fetch_limit_to_top(
         c.window.is_compact_mode = false;
     });
 
-    let ingest_text_id = |body: &str, app: &str, ts_ms: i64| -> cbx_model::ClipItemId {
+    let ingest_text_id = |body: &str, app: &str, ts_ms: i64| -> cbx_domain::ClipItemId {
         let res = runtime.engine.ingest_event(CapturedClipboardEvent {
             payload: ClipboardPayload::Text {
                 plain: body.to_owned(),

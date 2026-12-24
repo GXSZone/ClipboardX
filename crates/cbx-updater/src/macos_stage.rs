@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::UpdaterError;
+use cbx_domain::UpdaterError;
 
 use crate::macos_verify::{
     APP_NAME, BUNDLE_ID, extract_bundle_archive, install_error, installed_bundle,

@@ -1,6 +1,6 @@
 //! Pure MIME encoding shared by the Wayland source, Portal, and GNOME bridge.
 
-use cbx_model::{
+use cbx_domain::{
     ClipboardPayload, ClipboardWriteBatch, MAX_SINGLE_NATIVE_FORMAT_BYTES,
     MAX_TOTAL_NATIVE_BATCH_BYTES, OsKind,
 };

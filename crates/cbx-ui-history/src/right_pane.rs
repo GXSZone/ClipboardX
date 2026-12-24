@@ -4,7 +4,7 @@
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::{
+use cbx_domain::{
     AppConfig, ClipItemId, ClipboardPayload, FilterTab, TotpSnapshot, VaultEntryId,
     VaultUnlockPolicy, evaluate_totp_at,
 };
@@ -676,7 +676,7 @@ impl HistoryPanel {
                 runtime_ocr.trigger_ocr_now(id);
             }),
             on_toggle_pin: Rc::new({
-                let filtered_when_favorited = self.active_tab == cbx_model::FilterTab::All
+                let filtered_when_favorited = self.active_tab == cbx_domain::FilterTab::All
                     && self.active_group.is_none()
                     && self.search_query.trim().is_empty();
                 move |id| {

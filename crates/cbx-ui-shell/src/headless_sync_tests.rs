@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use cbx_domain::{CapturedClipboardEvent, ClipboardPayload, Locale, PasteActionMode, SettingsTab};
 use cbx_engine::{LAN_QUICK_DROP_SOURCE_APP, LanDropConfig};
-use cbx_model::{CapturedClipboardEvent, ClipboardPayload, Locale, PasteActionMode, SettingsTab};
 use gpui_kit::{
     AppContext, Modifiers, MouseButton, Styled, TestAppContext, VisualTestContext, px, size,
 };
@@ -895,7 +895,7 @@ fn verify_e2ee_device_b_pull_and_settings_summary(
     redraw(&mut vcx_b);
     assert_eq!(
         runtime_b.snapshot_config().local.webdav_sync_cadence,
-        cbx_model::WebDavSyncCadence::Realtime
+        cbx_domain::WebDavSyncCadence::Realtime
     );
     click_selector(&mut vcx_b, "sync-pull-on-summon-toggle");
     redraw(&mut vcx_b);

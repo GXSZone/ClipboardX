@@ -2,7 +2,7 @@
 //! enqueueing and continuous copy-capture enqueue mode with progress reporting for the
 //! standby floating capsule and history chrome.
 
-use cbx_model::ClipItemId;
+use cbx_domain::ClipItemId;
 
 /// Snapshot of the current sequential paste queue state for lock-free UI rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

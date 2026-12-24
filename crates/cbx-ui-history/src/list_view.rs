@@ -13,8 +13,8 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use cbx_model::AutofillAction;
-use cbx_model::{ClipItemId, ClipKind, ClipSummary, LayoutSpec, ListItemStyle, SmartSubtype};
+use cbx_domain::AutofillAction;
+use cbx_domain::{ClipItemId, ClipKind, ClipSummary, LayoutSpec, ListItemStyle, SmartSubtype};
 use cbx_ui_primitives::spx;
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, ListOffset, Pixels, Point, WeakEntity, div, list, px};
@@ -146,7 +146,7 @@ fn build_clip_row_actions(
     let on_press: ClipPressCb = Rc::new(
         move |clip_id, row_ix, toggle_multi, shift_held, cx: &mut App| {
             let _ = weak_press.update(cx, |panel, cx| {
-                if panel.is_slim || panel.active_tab == cbx_model::FilterTab::Accounts {
+                if panel.is_slim || panel.active_tab == cbx_domain::FilterTab::Accounts {
                     panel.pressed_clip_id = Some(clip_id);
                     return;
                 }
@@ -260,7 +260,7 @@ fn build_vault_row_actions(
 
     let rt_af = Rc::clone(runtime);
     let req_af = Rc::clone(on_request);
-    let on_autofill_inline: Rc<dyn Fn(cbx_model::VaultEntryId, AutofillAction)> =
+    let on_autofill_inline: Rc<dyn Fn(cbx_domain::VaultEntryId, AutofillAction)> =
         Rc::new(move |id, action| {
             rt_af.execute_vault_autofill(id, action);
             (req_af)(PanelRequest::AfterPaste);

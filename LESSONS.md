@@ -4,7 +4,7 @@
 > 本文件记录真实踩坑沉淀的高信号规则。**改动代码前必读。**
 >
 > **运作规则**：
-> 1. 每条活跃教训须包含 **规则 → 原因 → 铁证 → `Seen`**；同一模式在不同日期命中 ≥3 次即晋升至 [docs/subsystems/engineering-workflow.md](docs/subsystems/engineering-workflow.md) 或 `crates/cbx-model/tests/architecture_axioms.rs` 机器门禁。
+> 1. 每条活跃教训须包含 **规则 → 原因 → 铁证 → `Seen`**；同一模式在不同日期命中 ≥3 次即晋升至 [docs/subsystems/engineering-workflow.md](docs/subsystems/engineering-workflow.md) 或 `crates/cbx-domain/tests/architecture_axioms.rs` 机器门禁。
 > 2. 已由机器门禁拦截的规则归入下方速查表，正文仅保留无法静态检查的实战踩坑。
 
 ---

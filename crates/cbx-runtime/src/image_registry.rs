@@ -8,7 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cbx_model::{ClipItem, ClipItemId, ClipKind, ClipSummary};
+use cbx_domain::{ClipItem, ClipItemId, ClipKind, ClipSummary};
 use cbx_platform_shared::{
     EncodedImageFormat, PreviewableImageFile, dimensions_within_decode_budget,
     read_bounded_image_file_bytes,
@@ -1137,8 +1137,8 @@ mod tests {
 
         // Loading a normal `ClipKind::Image` at full resolution shares `full_image_cache` (cap = 1)
         // and evicts the file-image handle through the exact same eviction queue.
-        let event = cbx_model::CapturedClipboardEvent {
-            payload: cbx_model::ClipboardPayload::Image {
+        let event = cbx_domain::CapturedClipboardEvent {
+            payload: cbx_domain::ClipboardPayload::Image {
                 png_bytes: include_bytes!("../../../assets/brand/tray_icon_64.png").to_vec(),
                 width: 64,
                 height: 64,

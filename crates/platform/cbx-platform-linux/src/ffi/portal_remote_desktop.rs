@@ -139,7 +139,7 @@ mod linux_imp {
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
-    use cbx_model::PlatformError;
+    use cbx_domain::PlatformError;
     use cbx_platform_shared::PasteShortcut;
     use zbus::blocking::{Connection, Proxy};
     use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};

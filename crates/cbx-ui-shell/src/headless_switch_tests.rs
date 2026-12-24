@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use cbx_model::ThemeId;
+use cbx_domain::ThemeId;
 use cbx_ui_primitives::{ThemePalette, bento_switch_card};
 use gpui_kit::{
     AppContext, Context, IntoElement, ParentElement, Render, Styled, TestAppContext,

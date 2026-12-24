@@ -3,7 +3,7 @@
 
 use std::sync::OnceLock;
 
-use cbx_model::WindowRole;
+use cbx_domain::WindowRole;
 use cbx_platform_shared::{global_window_chrome, global_window_roles};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmFlush, DwmSetWindowAttribute};

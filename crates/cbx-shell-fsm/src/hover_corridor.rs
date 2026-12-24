@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use cbx_model::{
+use cbx_domain::{
     HOVER_PREVIEW_FALLBACK_WORK_AREA, HoverPopupPlacement, WindowBlurBehavior,
     compute_hover_popup_layout,
 };

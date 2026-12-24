@@ -4,7 +4,7 @@
 //! (context menus, modal editors, settings panels) open and close, and prevents duplicate
 //! focus entries from trapping repeated `Esc` presses on the same layer.
 
-use cbx_model::FilterTab;
+use cbx_domain::FilterTab;
 
 /// Logical keyboard focus targets inside the floating ClipboardX workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

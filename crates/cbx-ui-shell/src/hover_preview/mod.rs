@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use cbx_model::{
+use cbx_domain::{
     ClipItem, ClipItemId, ClipKind, ClipSummary, ClipboardPayload, HoverPopupPlacement,
     SmartSubtype,
 };

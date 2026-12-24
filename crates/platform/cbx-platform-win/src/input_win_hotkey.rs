@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 
-use cbx_model::{HotkeyEventKind, PassivePanelKeyEvent, PlatformError};
+use cbx_domain::{HotkeyEventKind, PassivePanelKeyEvent, PlatformError};
 use cbx_platform_shared::{
     CapturedHotkeyEvent, GlobalHotkeyDispatchSlot, GlobalHotkeySlots, HotkeyCaptureSubscription,
     HotkeyRegistrationIssueCallback, HotkeySubscription, NativeWindowHandle, PassiveOverlayEpoch,

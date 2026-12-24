@@ -25,10 +25,10 @@ mod window_sticker;
 use std::rc::Rc;
 use std::time::Duration;
 
-use cbx_engine::detect_default_ditto_db_path;
-use cbx_model::{
+use cbx_domain::{
     AppConfig, LayoutSpec, Locale, PlatformCapabilities, SelfUpdateStrategy, SettingsTab,
 };
+use cbx_engine::detect_default_ditto_db_path;
 use cbx_ocr::InstalledOcrPlugin;
 use cbx_platform::{CapturedHotkeyEvent, is_reserved_system_hotkey, parse_hotkey};
 use cbx_ui_primitives::{

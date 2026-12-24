@@ -2,9 +2,9 @@
 //! pin-sticker windows, rounded-corner hit-test pass-through, capture exclusion, and zero-tear
 //! atomic transitions.
 
-use cbx_model::{AppConfig, BASE_DPI, WindowRole};
+use cbx_domain::{AppConfig, BASE_DPI, WindowRole};
 #[cfg(target_os = "windows")]
-use cbx_model::{ScreenPoint, ScreenRect, WindowResizeEdge};
+use cbx_domain::{ScreenPoint, ScreenRect, WindowResizeEdge};
 use cbx_platform_shared::{NativeWindowHandle, WindowFrameBackend};
 
 /// Computes the outer Win32 `(min_track, max_track)` sizes for `WM_GETMINMAXINFO`, ensuring
@@ -80,7 +80,7 @@ pub const fn compute_win32_outer_frame_for_visual(
 #[cfg(target_os = "windows")]
 mod frame {
     use crate::ffi::subclass_table::global_subclass_chain_table;
-    use cbx_model::{
+    use cbx_domain::{
         BASE_DPI, RoundedBox, ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole,
         clamp_origin_in_work_area,
     };
@@ -1098,7 +1098,7 @@ impl WindowFrameBackend for WinWindowFrameBackend {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::BASE_DPI;
+    use cbx_domain::BASE_DPI;
     use cbx_platform_shared::global_window_roles;
 
     use super::*;

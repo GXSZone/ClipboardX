@@ -31,7 +31,7 @@ mod linux_imp {
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
-    use cbx_model::{ClipboardWriteBatch, PlatformError};
+    use cbx_domain::{ClipboardWriteBatch, PlatformError};
 
     use super::super::unix_ancillary::{
         BoundedOfferRing, close_transferred_raw_fd, unpack_scm_rights_transactional,

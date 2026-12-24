@@ -1,7 +1,7 @@
 //! Shared floating modal shells, dismissible backdrops, and tonal action buttons reused
 //! across history dialogs, batch operations, context menus, and the LAN quick-drop modal.
 
-use cbx_model::{BadgeTone, ClipKind, ClipSummary, ListItemStyle, SmartSubtype};
+use cbx_domain::{BadgeTone, ClipKind, ClipSummary, ListItemStyle, SmartSubtype};
 use cbx_shell_fsm::FocusTarget;
 use cbx_ui_primitives::{
     ThemePalette, is_blind_dragging, reset_blind_drag_click_guard, spx, type_badge_tile,
@@ -276,7 +276,7 @@ mod tests {
     #[test]
     fn counterexample_plain_text_keeps_minimal_micro_tag_neutral_while_classic_tile_uses_blue() {
         let mut summary = ClipSummary {
-            id: cbx_model::ClipItemId(1),
+            id: cbx_domain::ClipItemId(1),
             content_hash: "h".to_owned(),
             kind: ClipKind::Text,
             subtype: SmartSubtype::Plain,

@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use cbx_model::{
+use cbx_domain::{
     ClipItem, ClipItemId, ClipKind, ClipSummary, FilterTab, Group, GroupId, ListItemStyle,
     SmartSubtype, TextTransformKind, VaultEntryId, VaultRowMeta,
 };
@@ -196,7 +196,7 @@ fn compute_drawer_layout(
 ) -> DrawerLayoutMetrics {
     let open = dt.open.clamp(0.0, 1.0);
     let pad_x = spx(ui_scale, 10.0);
-    let dual_col_gap = spx(ui_scale, cbx_model::LayoutSpec::DUAL_COLUMN_GAP);
+    let dual_col_gap = spx(ui_scale, cbx_domain::LayoutSpec::DUAL_COLUMN_GAP);
 
     let pad_top = lerp_f32(spx(ui_scale, 9.0), spx(ui_scale, 10.0), open);
     let pad_bottom = spx(ui_scale, 9.0);
@@ -259,7 +259,7 @@ pub struct HistoryPanel {
     pub(crate) preview_textarea: Entity<TextareaState>,
     pub(crate) last_synced_preview_sig: Option<(ClipItemId, u64, usize)>,
     pub(crate) vault_totp_cache:
-        RefCell<Option<(VaultEntryId, u64, Option<cbx_model::TotpSnapshot>)>>,
+        RefCell<Option<(VaultEntryId, u64, Option<cbx_domain::TotpSnapshot>)>>,
     pub(crate) color_picker: Option<ColorPickerOverlayState>,
     pub(crate) lan_drop: Option<LanDropModalState>,
     pub(crate) group_popover: GroupPopoverState,
@@ -417,7 +417,7 @@ impl HistoryPanel {
         focus_raw_handle(&focus_handle, window, cx);
 
         let initial_stride =
-            cfg.scaled_list_row_stride_for(cbx_model::LayoutSpec::LIST_ROW_HEIGHT, 2.0);
+            cfg.scaled_list_row_stride_for(cbx_domain::LayoutSpec::LIST_ROW_HEIGHT, 2.0);
 
         let mut panel = Self {
             runtime,
@@ -922,10 +922,10 @@ impl HistoryPanel {
         }
     }
 
-    pub(crate) fn current_list_row_stride(&self, cfg: &cbx_model::AppConfig) -> f32 {
+    pub(crate) fn current_list_row_stride(&self, cfg: &cbx_domain::AppConfig) -> f32 {
         cfg.scaled_list_row_stride_for(
-            cbx_model::LayoutSpec::LIST_ROW_HEIGHT,
-            cbx_model::LayoutSpec::LIST_ROW_GAP,
+            cbx_domain::LayoutSpec::LIST_ROW_HEIGHT,
+            cbx_domain::LayoutSpec::LIST_ROW_GAP,
         )
     }
 

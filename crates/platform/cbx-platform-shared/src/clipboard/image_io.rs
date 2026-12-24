@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate::is_network_unc_path;
-use cbx_model::{ClipboardPayload, PlatformError, extract_visible_text_from_html};
+use cbx_domain::{ClipboardPayload, PlatformError, extract_visible_text_from_html};
 use image::ImageFormat;
 use sha2::{Digest, Sha256};
 

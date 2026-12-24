@@ -1,7 +1,7 @@
 //! Unit, counterexample, and property tests for decoupled main-window placement, post-show
 //! bounds reconciliation, oversized capsule self-healing, and dynamic dual-pane width floors.
 
-use cbx_model::WindowPopupPosition;
+use cbx_domain::WindowPopupPosition;
 use cbx_shell_fsm::{TRAY_MENU_HEIGHT, TRAY_MENU_WIDTH, tray_menu_scaled_size};
 
 use super::*;
@@ -114,7 +114,7 @@ fn remember_last_across_mixed_dpi_monitors_preserves_full_logical_bounds() {
 
 #[test]
 fn stage_min_visual_size_locks_slim_and_dual_while_freeing_capsule_morphs() {
-    use cbx_model::AppConfig;
+    use cbx_domain::AppConfig;
     assert_eq!(
         AppWorkspaceView::stage_min_visual_size(true, true),
         (CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_WIDTH)
@@ -329,7 +329,7 @@ fn counterexample_oversized_mini_capsule_render_guard_catches_stretched_700x440_
 
 #[test]
 fn property_dual_pane_min_visual_width_protects_right_preview_across_all_slim_widths() {
-    use cbx_model::AppConfig;
+    use cbx_domain::AppConfig;
     for slim_w in (280..=520).step_by(20) {
         let (min_dual, min_h) =
             AppWorkspaceView::stage_min_visual_size_for_slim(false, true, slim_w as f32);
@@ -360,7 +360,7 @@ impl cbx_platform::DisplayBackend for StubDualMonitorDisplay {
     }
 
     fn monitor_work_area_at(&self, phys_x: i32, phys_y: i32) -> Option<(i32, i32, i32, i32)> {
-        cbx_model::select_work_area_for_point(&[self.screen_a, self.screen_b], phys_x, phys_y)
+        cbx_domain::select_work_area_for_point(&[self.screen_a, self.screen_b], phys_x, phys_y)
     }
 
     fn monitor_scale_factor_at(&self, phys_x: i32, _phys_y: i32) -> Option<f32> {
@@ -428,7 +428,7 @@ fn cross_monitor_cursor_summon_and_screen_center_follow_active_mouse_display() {
 // Characterization tests locking the pure decision surfaces of `shell/effect_executor.rs`
 // as a refactor safety net. Additive tests only; no production change.
 
-use cbx_model::AppConfig;
+use cbx_domain::AppConfig;
 use cbx_platform_shared::NativeWindowHandle;
 use cbx_shell_fsm::LogicalRect;
 use gpui_kit::{Bounds, Point, px, size};
@@ -661,7 +661,7 @@ fn characterization_stage_min_visual_size_matrix_and_slim_aware_dual_floor() {
     let default_slim = AppWorkspaceView::stage_min_visual_size_for_slim(
         false,
         true,
-        cbx_model::LayoutSpec::WINDOW_SLIM_WIDTH,
+        cbx_domain::LayoutSpec::WINDOW_SLIM_WIDTH,
     );
     assert_eq!(fallback, default_slim);
     // Capsule stages ignore the slim width entirely; slim-only stages stay at the slim floor.

@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cbx_model::{CapturedClipboardEvent, ClipItemId, ClipboardPayload, ClipboardXError};
+use cbx_domain::{CapturedClipboardEvent, ClipItemId, ClipboardPayload, ClipboardXError};
 use cbx_storage::{CachedDerivedSyncKey, sha256_hex};
 use cbx_sync::{
     E2eeSyncCoordinator, LanDropIngestError, LanReceivedItem, SyncDirection, SyncError,
@@ -480,7 +480,7 @@ mod tests {
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
-    use cbx_model::{AppConfig, OsKind, SecretStore, StorageError};
+    use cbx_domain::{AppConfig, OsKind, SecretStore, StorageError};
     use cbx_storage::{BlobStore, HistoryStore, VaultStore};
     use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 

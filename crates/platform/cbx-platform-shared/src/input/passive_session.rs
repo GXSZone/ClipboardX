@@ -542,7 +542,7 @@ impl PassiveOverlaySession {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::{
+    use cbx_domain::{
         PassivePanelKeyEvent, ShortcutAction, classify_passive_overlay_key_with_residual,
     };
     use proptest::prelude::*;

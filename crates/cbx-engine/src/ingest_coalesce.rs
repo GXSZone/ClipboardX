@@ -7,7 +7,7 @@
 //! item alongside a newly created candidate item and authorizes retraction of `B` only when `A`
 //! returns within [`TRANSIENT_BORROW_MAX_MS`] and `B` carries zero user-assigned metadata.
 
-use cbx_model::{ClipItemId, ClipSummary};
+use cbx_domain::{ClipItemId, ClipSummary};
 use cbx_storage::sha256_hex;
 
 /// Maximum elapsed duration (`300ms`) between a newly created clipboard capture `B` and
@@ -242,7 +242,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    use cbx_model::{
+    use cbx_domain::{
         AppConfig, CapturedClipboardEvent, CapturedNativeFormat, ClipKind, ClipboardPayload,
         FilterTab, OsKind, SecretStore, StorageError,
     };

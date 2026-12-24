@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use cbx_model::{
+use cbx_domain::{
     PassivePanelKeyEvent, ScreenRect, ShortcutAction, WindowBlurBehavior, WindowPopupPosition,
 };
 use cbx_platform::{PlatformBundle, cleanup_stale_temp_drag_pngs};
@@ -646,7 +646,7 @@ impl ShellController {
 
     pub(super) fn poll_mouse_hold_trigger(
         &mut self,
-        cfg: &cbx_model::AppConfig,
+        cfg: &cbx_domain::AppConfig,
         now: Instant,
         cx: &mut App,
     ) {

@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, AppPasteFormatMode, AppPasteRule, AppPasteShortcutMode, LayoutSpec};
+use cbx_domain::{AppConfig, AppPasteFormatMode, AppPasteRule, AppPasteShortcutMode, LayoutSpec};
 use cbx_ui_primitives::{
     ThemePalette, mono_font_family, reset_blind_drag_click_guard, was_blind_drag_consumed,
 };

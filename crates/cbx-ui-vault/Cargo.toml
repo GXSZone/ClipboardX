@@ -15,7 +15,7 @@ test-support = ["cbx-ui-core/test-support", "cbx-runtime/test-support"]
 workspace = true
 
 [dependencies]
-cbx-model.workspace = true
+cbx-domain.workspace = true
 cbx-runtime.workspace = true
 cbx-storage.workspace = true
 cbx-ui-core.workspace = true

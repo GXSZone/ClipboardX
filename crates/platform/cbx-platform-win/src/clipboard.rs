@@ -11,7 +11,7 @@ use std::path::Path;
 #[cfg(target_os = "windows")]
 use std::sync::Arc;
 
-use cbx_model::{ClipboardEventHandler, ClipboardPayload, ClipboardWriteBatch, PlatformError};
+use cbx_domain::{ClipboardEventHandler, ClipboardPayload, ClipboardWriteBatch, PlatformError};
 use cbx_platform_shared::is_network_unc_path;
 #[cfg(target_os = "windows")]
 use cbx_platform_shared::{
@@ -203,7 +203,7 @@ mod win_native {
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread::{self, JoinHandle};
 
-    use cbx_model::{
+    use cbx_domain::{
         CapturedNativeFormat, ClipboardEventHandler, ClipboardPayload, ClipboardSensitivity,
         ClipboardWriteBatch, PlatformError,
     };
@@ -622,7 +622,7 @@ mod win_native {
                         cbx_platform_shared::is_windows_presence_confidential_format(fmt)
                     });
                 if is_confidential {
-                    batch.sensitivity = cbx_model::ClipboardSensitivity::Confidential;
+                    batch.sensitivity = cbx_domain::ClipboardSensitivity::Confidential;
                 }
                 Ok(Some(batch))
             }

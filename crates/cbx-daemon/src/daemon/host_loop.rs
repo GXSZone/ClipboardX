@@ -11,11 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use cbx_engine::{AppPaths, ConfigStore, CoreEngineActor};
-use cbx_model::{
+use cbx_domain::{
     AppConfig, AutoWebDavSyncScheduler, HotkeyEventKind, PlatformCapabilities, SettingsTab,
     SingleInstanceWakeup, TrayAction,
 };
+use cbx_engine::{AppPaths, ConfigStore, CoreEngineActor};
 use cbx_ocr::OcrRuntimeRegistry;
 use cbx_platform::{
     CaptureGate, HotkeySubscription, PlatformBundle, TrayController, poll_single_instance_wakeup,

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cbx_model::{
+use cbx_domain::{
     ActiveWindowInfo, ClipboardEventHandler, ClipboardPayload, ClipboardWatchMode,
     ClipboardWriteBatch, DEFAULT_COLOR_PICKER_GRID_RADIUS, ForegroundWindowToken, HotkeyEventKind,
     HoverPopupPlacement, NativeTrayLabels, PlatformCapabilities, PlatformError, RgbColor,
@@ -660,7 +660,7 @@ action = { kind = "paste_shortcut", ctrl_shift_v = true }
 
 #[test]
 fn own_focus_paste_rule_resolution_uses_pre_panel_fallback_app() {
-    use cbx_model::{AppPasteFormatMode, AppPasteRule};
+    use cbx_domain::{AppPasteFormatMode, AppPasteRule};
 
     let rule = AppPasteRule::new("notepad");
     let mut rule = rule;

@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
-use cbx_model::UpdateChannel;
+use cbx_domain::UpdateChannel;
 use cbx_updater::{
     DEFAULT_RELEASE_PUBLIC_KEY_HEX, ManifestAsset, RELEASE_MANIFEST_ASSET_NAME,
     SignedUpdateManifest, canonical_asset_signing_bytes, canonical_manifest_signing_bytes,

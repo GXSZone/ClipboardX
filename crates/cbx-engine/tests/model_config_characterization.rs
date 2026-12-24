@@ -1,16 +1,16 @@
-//! Characterization tests locking `cbx-model` shortcut resolution/SSOT tables and configuration
+//! Characterization tests locking `cbx-domain` shortcut resolution/SSOT tables and configuration
 //! serialization/migration behavior as a refactor safety net. Additive tests only.
 
 use std::collections::BTreeSet;
 
-use cbx_engine::ConfigStore;
-use cbx_engine::config::{
-    WINDOW_STATE_FILE_NAME, apply_os_hotkey_defaults_for_missing_keys, migrate_legacy_ui_font_scale,
-};
-use cbx_model::{
+use cbx_domain::{
     AppConfig, HotkeyTriggerMode, ListItemStyle, Locale, OsKind, PassivePanelKeyEvent,
     PlatformCapabilities, SHORTCUT_SPECS, SettingsTab, ShortcutAction, UpdateChannel,
     classify_passive_overlay_key, resolve_panel_shortcut,
+};
+use cbx_engine::ConfigStore;
+use cbx_engine::config::{
+    WINDOW_STATE_FILE_NAME, apply_os_hotkey_defaults_for_missing_keys, migrate_legacy_ui_font_scale,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -22,7 +22,7 @@ struct TempDirGuard {
 impl TempDirGuard {
     fn new(label: &str) -> Self {
         let path = std::env::temp_dir().join(format!(
-            "cbx_model_char_{label}_{}_{}",
+            "cbx_domain_char_{label}_{}_{}",
             std::process::id(),
             rand::random::<u64>()
         ));
@@ -636,14 +636,14 @@ fn a04_readonly_config_fails_closed_without_touching_disk_while_corrupt_window_s
         .load_existing_readonly_for_os(OsKind::Windows)
         .err()
         .ok_or("wrong-typed config must fail closed")?;
-    assert_eq!(err.code(), cbx_model::ErrorCode::Config);
+    assert_eq!(err.code(), cbx_domain::ErrorCode::Config);
     assert_eq!(std::fs::read_to_string(&cfg_path)?, wrong_type);
     assert!(!win_path.exists());
     // Transient window geometry is isolated from config.toml: a corrupt window-state.toml is
     // backed up and reset to defaults while config.toml stays byte-identical.
     std::fs::write(&win_path, "remembered_window_height = \"tall\"\n")?;
     let state = store.load_window_state()?;
-    assert_eq!(state, cbx_model::WindowGeometryState::default());
+    assert_eq!(state, cbx_domain::WindowGeometryState::default());
     assert_eq!(std::fs::read_to_string(&cfg_path)?, wrong_type);
     let backups = std::fs::read_dir(dir.path())?
         .flatten()

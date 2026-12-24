@@ -51,7 +51,7 @@ use crate::ffi::wl_cli::{
     wl_copy_supports_sensitive_flag, wl_paste_supports_watch_flag,
 };
 
-use cbx_model::{
+use cbx_domain::{
     ClipboardEventHandler, ClipboardPayload, ClipboardWatchMode, ClipboardWriteBatch, PlatformError,
 };
 use cbx_platform_shared::{
@@ -914,7 +914,7 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
                             .iter()
                             .any(|fmt| cbx_platform_shared::is_linux_confidential_target_name(fmt));
                     if is_confidential {
-                        batch.sensitivity = cbx_model::ClipboardSensitivity::Confidential;
+                        batch.sensitivity = cbx_domain::ClipboardSensitivity::Confidential;
                     }
                     Ok(Some(batch))
                 }

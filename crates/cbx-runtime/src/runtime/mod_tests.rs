@@ -1,5 +1,5 @@
 use super::*;
-use cbx_model::HotkeyTriggerMode;
+use cbx_domain::HotkeyTriggerMode;
 
 #[test]
 fn hotkey_trigger_syncs_after_external_focus_blur_hide() {

@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, LayoutSpec, Locale, VaultUnlockPolicy};
+use cbx_domain::{AppConfig, LayoutSpec, Locale, VaultUnlockPolicy};
 use cbx_ui_primitives::{AppIcon, ThemePalette, app_icon};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, FontWeight, Window, div, px};
@@ -589,7 +589,7 @@ fn apply_trusted_policy_transition(
 
 #[cfg(test)]
 mod vault_policy_tests {
-    use cbx_model::VaultUnlockPolicy;
+    use cbx_domain::VaultUnlockPolicy;
 
     use super::apply_trusted_policy_transition;
 

@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::Path;
 
-use cbx_model::{AppPasteFormatMode, AppPasteRule, AppPasteShortcutMode, OsKind};
+use cbx_domain::{AppPasteFormatMode, AppPasteRule, AppPasteShortcutMode, OsKind};
 use serde::{Deserialize, Serialize};
 
 use crate::PasteShortcut;

@@ -1,7 +1,7 @@
 //! Shared cross-view request and hover-preview target contracts decoupling
 //! `history`, `vault`, `settings`, and `shell`.
 
-use cbx_model::{ClipItemId, VaultEntryId};
+use cbx_domain::{ClipItemId, VaultEntryId};
 
 /// Target item kind for the slim-mode external hover preview popup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

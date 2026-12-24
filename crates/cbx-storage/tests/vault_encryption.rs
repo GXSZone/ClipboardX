@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use cbx_model::{SecretStore, StorageError, VaultEntryDraft, VaultEntryId, VaultUnlockPolicy};
+use cbx_domain::{SecretStore, StorageError, VaultEntryDraft, VaultEntryId, VaultUnlockPolicy};
 use cbx_storage::VaultStore;
 use rand::Rng;
 use zeroize::Zeroizing;

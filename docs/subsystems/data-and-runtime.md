@@ -28,7 +28,7 @@
 
 ## 3. 声明式 CLI、双进程 IPC v2 与配置落盘
 
-- **声明式 CLI 与薄入口**：[paths.rs](../../crates/cbx-engine/src/paths.rs) 由 [ALL_CLI_OPTION_SPECS](../../crates/cbx-model/src/cli_spec.rs) 唯一驱动；数据目录取最后一个非空覆盖值，主程序（[startup.rs](../../crates/cbx-ui-shell/src/startup.rs)）与守护进程（[daemon/mod.rs](../../crates/cbx-daemon/src/daemon/mod.rs)、[launch.rs](../../crates/cbx-daemon/src/daemon/launch.rs)）共享解析规则；`cbx-app/src` 仅保留 `main.rs` 与 `daemon_main.rs`，无头一次性任务位于 [cli_ops.rs](../../crates/cbx-runtime/src/cli_ops.rs)，原生冒烟流程位于 [smoke.rs](../../crates/cbx-ui-shell/src/smoke.rs)。
+- **声明式 CLI 与薄入口**：[paths.rs](../../crates/cbx-engine/src/paths.rs) 由 [ALL_CLI_OPTION_SPECS](../../crates/cbx-domain/src/cli_spec.rs) 唯一驱动；数据目录取最后一个非空覆盖值，主程序（[startup.rs](../../crates/cbx-ui-shell/src/startup.rs)）与守护进程（[daemon/mod.rs](../../crates/cbx-daemon/src/daemon/mod.rs)、[launch.rs](../../crates/cbx-daemon/src/daemon/launch.rs)）共享解析规则；`cbx-app/src` 仅保留 `main.rs` 与 `daemon_main.rs`，无头一次性任务位于 [cli_ops.rs](../../crates/cbx-runtime/src/cli_ops.rs)，原生冒烟流程位于 [smoke.rs](../../crates/cbx-ui-shell/src/smoke.rs)。
 - **IPC v2 线协议与非阻塞写通道**：[ipc.rs](../../crates/cbx-ipc/src/ipc.rs) 统一经 `read_next_ipc_frame` 按原始字节扫描（上限 `32 MiB`，退出前零化缓冲），抗驱动非 UTF-8 噪声；消息拆分为强制回执 `Command`、被动查询 `QueryVaultDek` 与单向 `Notice`（协议版本 `2`）。[ipc_dispatch.rs](../../crates/cbx-daemon/src/daemon/ipc_dispatch.rs) 对 `!is_current` 陈旧 worker 直接返回并在唯一出口回 `Ack`。[worker_bridge.rs](../../crates/cbx-runtime/src/daemon/worker_bridge.rs) 与 [worker_process.rs](../../crates/cbx-daemon/src/daemon/worker_process.rs) 采用有界写队列与独立 writer thread，ACK 或写帧超时统一按 `AckUncertain` 处理。
 - **受管线程、自愈与配置一致性**：
   - [worker_supervisor.rs](../../crates/cbx-runtime/src/runtime/worker_supervisor.rs) 提供 `spawn_named_worker`、`spawn_tracked_task` 与 `SelfHealingActor`，生产代码禁止丢弃线程创建错误；

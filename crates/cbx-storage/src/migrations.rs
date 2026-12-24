@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use cbx_model::{
+use cbx_domain::{
     BlobStorePort, CANONICAL_MIME_IMAGE_PNG, CANONICAL_MIME_TEXT_HTML, CANONICAL_MIME_TEXT_PLAIN,
     CANONICAL_MIME_TEXT_RTF, CANONICAL_MIME_URI_LIST, ClipKind, HlcTimestamp, OsKind, StorageError,
     UuidV7,

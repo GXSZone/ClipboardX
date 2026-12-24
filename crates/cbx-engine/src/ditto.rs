@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::{ClipboardPayload, ClipboardXError, GroupId};
+use cbx_domain::{ClipboardPayload, ClipboardXError, GroupId};
 use cbx_storage::{
     DittoStreamItem, HistoryStore, ImportClipOptions, NewClipRecord, stream_ditto_database,
 };
@@ -159,7 +159,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use cbx_model::{AppConfig, CapturedClipboardEvent, ClipboardPayload};
+    use cbx_domain::{AppConfig, CapturedClipboardEvent, ClipboardPayload};
     use cbx_storage::BlobStore;
     use rusqlite::{Connection, params};
 

@@ -1,7 +1,7 @@
 //! Deterministic contract, boundary, counterexample, and property tests for the shared
 //! formatting helpers extracted into `cbx_ui_core::formatting`.
 
-use cbx_model::SelfUpdateStrategy;
+use cbx_domain::SelfUpdateStrategy;
 use cbx_sync::{WebDavSyncStatusRecord, WebDavSyncTrigger};
 use cbx_ui_core::formatting::{
     format_last_sync_summary, format_last_sync_summary_at, format_relative_sync_age,

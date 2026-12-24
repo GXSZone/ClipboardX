@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cbx_model::AppConfig;
+use cbx_domain::AppConfig;
 use cbx_shell_fsm::{
     PASSIVE_OVERLAY_ANCHOR_SWITCH_GRACE_MS, PanelFocusMode, merge_panel_cursor_coverage,
     resolve_visible_panel_topmost, should_promote_hover_expanded_to_focused,

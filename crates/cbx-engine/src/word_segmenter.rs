@@ -3,7 +3,7 @@
 //! Pure offline lexical word segmentation and smart mixed-script token concatenation
 //! for interactive token chip selection.
 
-use cbx_model::{
+use cbx_domain::{
     ExplodedWordResult, ExplodedWordToken, WordExplodeJoinMode, WordExplodeMode, WordTokenKind,
 };
 

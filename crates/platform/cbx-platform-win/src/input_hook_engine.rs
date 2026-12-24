@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use cbx_model::{
+use cbx_domain::{
     HotkeyEventKind, PassivePanelKeyEvent, ShortcutAction,
     classify_passive_overlay_key_with_residual,
 };

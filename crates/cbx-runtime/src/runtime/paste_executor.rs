@@ -4,12 +4,12 @@
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
-use cbx_engine::CoreEngineActor;
-use cbx_model::AutofillAction;
-use cbx_model::{
+use cbx_domain::AutofillAction;
+use cbx_domain::{
     AppConfig, AppPasteFormatMode, ClipItemId, ClipboardPayload, ClipboardXError,
     ForegroundWindowToken, PasteActionMode, PlatformError, SoundCue, VaultEntryId,
 };
+use cbx_engine::CoreEngineActor;
 use cbx_platform::PlatformBundle;
 
 pub use crate::daemon::paste_worker::PasteExecutor;
@@ -52,7 +52,7 @@ pub enum AutoPasteRoute {
 }
 
 pub const fn resolve_auto_paste_route(
-    caps: &cbx_model::PlatformCapabilities,
+    caps: &cbx_domain::PlatformCapabilities,
     token: Option<ForegroundWindowToken>,
 ) -> AutoPasteRoute {
     match token {
@@ -444,7 +444,7 @@ impl AppRuntime {
         }
     }
 
-    /// Loads `id`'s zeroizing [`cbx_model::VaultSecretDetail`] on demand off the GPUI render
+    /// Loads `id`'s zeroizing [`cbx_domain::VaultSecretDetail`] on demand off the GPUI render
     /// thread and runs credential autofill (or single-field paste) on the serial [`PasteExecutor`]
     /// with RAII prior-clipboard snapshot restoration so plaintext passwords never reside in list state.
     pub fn execute_vault_autofill(&self, id: VaultEntryId, action: AutofillAction) {
@@ -499,7 +499,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use cbx_model::{ClipboardWriteBatch, PlatformCapabilities};
+    use cbx_domain::{ClipboardWriteBatch, PlatformCapabilities};
 
     use super::*;
 
@@ -658,11 +658,11 @@ mod tests {
             PlatformCapabilities::linux_x11(),
             PlatformCapabilities::linux_wayland(
                 false,
-                cbx_model::ClipboardWatchMode::WaylandDataControlEventStream,
+                cbx_domain::ClipboardWatchMode::WaylandDataControlEventStream,
             ),
             PlatformCapabilities::linux_wayland(
                 false,
-                cbx_model::ClipboardWatchMode::WaylandDataControlEventStream,
+                cbx_domain::ClipboardWatchMode::WaylandDataControlEventStream,
             )
             .with_wayland_portal_auto_paste(true),
         ];
@@ -731,7 +731,7 @@ mod tests {
     #[test]
     fn counterexample_gnome_bridge_reports_no_foreground_capture_and_tokenless_route_pastes_directly()
      {
-        use cbx_model::{ClipboardWatchMode, DesktopCompanionBridgeStatus};
+        use cbx_domain::{ClipboardWatchMode, DesktopCompanionBridgeStatus};
         // Model the real Linux classifier output: bridge Active + RemoteDesktop/EIS available.
         let bridged =
             PlatformCapabilities::linux_wayland(true, ClipboardWatchMode::WaylandGnomeShellBridge)

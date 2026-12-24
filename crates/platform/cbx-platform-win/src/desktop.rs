@@ -5,8 +5,8 @@
 //! self-healing and lock-free `WM_ENDSESSION` shutdown flushes.
 
 #[cfg(any(target_os = "windows", test))]
-use cbx_model::OsKind;
-use cbx_model::{NativeTrayLabels, PlatformError};
+use cbx_domain::OsKind;
+use cbx_domain::{NativeTrayLabels, PlatformError};
 use cbx_platform_shared::{
     DesktopBackend, ShutdownFlushHook, ShutdownFlushSlot, ShutdownHookGuard, TrayController,
 };
@@ -107,7 +107,7 @@ mod win_impl {
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread::{self, JoinHandle};
 
-    use cbx_model::{NativeTrayLabels, OsKind, PlatformError, TrayAction};
+    use cbx_domain::{NativeTrayLabels, OsKind, PlatformError, TrayAction};
     use cbx_platform_shared::{
         BRAND_TRAY_ICON_PNG, FileSingleInstanceLock, TRAY_APP_TITLE, TRAY_ICON_ID,
         TrayCallbackDispatchSlot, TrayController,

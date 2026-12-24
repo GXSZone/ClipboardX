@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cbx_model::{
+use cbx_domain::{
     PlatformCapabilities, PlatformError, UpdateChannel, UpdateReleaseInfo, UpdaterError,
 };
 use cbx_platform_shared::SystemBackend;

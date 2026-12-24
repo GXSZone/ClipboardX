@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use cbx_model::{ClipItem, SmartSubtype, VaultRowMeta};
+use cbx_domain::{ClipItem, SmartSubtype, VaultRowMeta};
 use cbx_ui_primitives::{
     SelectableTextSpec, ThemePalette, contrasting_fg_for_hex, inter_font_family, mono_font_family,
     parse_hex_str_hsla, render_selectable_text_box, spx, ui_font_family,

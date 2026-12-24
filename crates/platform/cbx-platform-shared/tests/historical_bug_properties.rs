@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use cbx_model::{ClipboardPayload, ClipboardWriteBatch};
+use cbx_domain::{ClipboardPayload, ClipboardWriteBatch};
 use cbx_platform_shared::{
     AUDIO_CUE_COOLDOWN_MS, AudioCueThrottle, CaptureGate, ClipboardBackend, ClipboardReadOutcome,
     ClipboardWatchSubscription, FALLBACK_FINGERPRINT_TTL, ForegroundWindowProbe,
@@ -304,17 +304,20 @@ fn counterexample_default_write_batch_preserves_staged_file_suppression_and_conf
         fn native_png_format_name(&self) -> &'static str {
             "image/png"
         }
-        fn read_snapshot(&self) -> Result<Option<ClipboardPayload>, cbx_model::PlatformError> {
+        fn read_snapshot(&self) -> Result<Option<ClipboardPayload>, cbx_domain::PlatformError> {
             Ok(None)
         }
         fn write_payload(
             &self,
             _payload: &ClipboardPayload,
             _suppressor: &SelfWriteSuppressor,
-        ) -> Result<(), cbx_model::PlatformError> {
+        ) -> Result<(), cbx_domain::PlatformError> {
             Ok(())
         }
-        fn clear(&self, _suppressor: &SelfWriteSuppressor) -> Result<(), cbx_model::PlatformError> {
+        fn clear(
+            &self,
+            _suppressor: &SelfWriteSuppressor,
+        ) -> Result<(), cbx_domain::PlatformError> {
             Ok(())
         }
         fn start_watcher(
@@ -322,9 +325,9 @@ fn counterexample_default_write_batch_preserves_staged_file_suppression_and_conf
             _gate: CaptureGate,
             _suppressor: SelfWriteSuppressor,
             _foreground_probe: ForegroundWindowProbe,
-            _on_event: cbx_model::ClipboardEventHandler,
-        ) -> Result<Box<dyn ClipboardWatchSubscription>, cbx_model::PlatformError> {
-            Err(cbx_model::PlatformError::unsupported("stub".to_owned()))
+            _on_event: cbx_domain::ClipboardEventHandler,
+        ) -> Result<Box<dyn ClipboardWatchSubscription>, cbx_domain::PlatformError> {
+            Err(cbx_domain::PlatformError::unsupported("stub".to_owned()))
         }
     }
 

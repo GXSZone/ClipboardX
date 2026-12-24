@@ -8,14 +8,14 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use cbx_domain::{
+    ClipboardPayload, ClipboardWriteBatch, ClipboardXError, PlatformCapabilities, PlatformError,
+    PortablePreferences, SelfUpdateStrategy, StorageError, UpdateReleaseInfo, VaultUnlockPolicy,
+};
 use cbx_engine::{
     AppPaths, CbxExportStats, CbxImportStats, CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP,
     DataDirSource, DittoImportStats, MigrationNoticeKind, PlannedStorageSwitch, VaultFailureKind,
     merge_imported_preferences_for_os, stage_pending_storage_switch, take_last_migration_notice,
-};
-use cbx_model::{
-    ClipboardPayload, ClipboardWriteBatch, ClipboardXError, PlatformCapabilities, PlatformError,
-    PortablePreferences, SelfUpdateStrategy, StorageError, UpdateReleaseInfo, VaultUnlockPolicy,
 };
 use cbx_updater::{UpdateApplyOutcome, detect_self_update_strategy};
 use zeroize::Zeroizing;
@@ -220,7 +220,7 @@ impl AppRuntime {
     /// suppression active so the report never pollutes clipboard history.
     pub fn copy_diagnostic_report_to_clipboard(&self) -> Result<(), ClipboardXError> {
         let plain = self.generate_diagnostic_markdown();
-        self.write_clipboard_with_copy_cue(&cbx_model::ClipboardPayload::Text { plain })
+        self.write_clipboard_with_copy_cue(&cbx_domain::ClipboardPayload::Text { plain })
             .map_err(ClipboardXError::Platform)
     }
 
@@ -246,7 +246,7 @@ impl AppRuntime {
             tracing::warn!(error = %msg, "storage switch relaunch request was not confirmed");
             self.push_toast(msg.clone());
             return Err(ClipboardXError::Platform(
-                cbx_model::PlatformError::clipboard(msg),
+                cbx_domain::PlatformError::clipboard(msg),
             ));
         }
         self.notify_ui(UiEvent::ShutdownAndRelaunch);
@@ -458,7 +458,7 @@ impl AppRuntime {
     /// Applies optional portable preferences restored from a `.cbx` import and notifies the UI.
     pub fn apply_imported_cbx_preferences(
         &self,
-        source_os: Option<cbx_model::OsKind>,
+        source_os: Option<cbx_domain::OsKind>,
         restored_cfg_opt: Option<PortablePreferences>,
     ) {
         if let Some(restored) = restored_cfg_opt {
@@ -524,7 +524,7 @@ impl AppRuntime {
     /// for image cards (`is_image == true`) and non-image cards (`is_image == false`) without
     /// broadcasting `ConfigUpdated`.
     pub fn persist_hover_zoom_steps(&self, is_image: bool, steps: i32) {
-        let clamped = cbx_model::AppConfig::clamp_hover_zoom_steps(steps);
+        let clamped = cbx_domain::AppConfig::clamp_hover_zoom_steps(steps);
         let unchanged = {
             let cfg = self.config.load();
             if is_image {
@@ -874,7 +874,7 @@ impl AppRuntime {
     }
 
     /// Opens the official release page in the OS browser when the active installation uses
-    /// [`cbx_model::SelfUpdateStrategy::ExternalManual`], surfacing a toast if launching fails.
+    /// [`cbx_domain::SelfUpdateStrategy::ExternalManual`], surfacing a toast if launching fails.
     pub fn open_external_release_page(&self, release_url: &str) -> bool {
         let trimmed = release_url.trim();
         if trimmed.is_empty() {
@@ -908,7 +908,7 @@ impl AppRuntime {
         }
         if matches!(
             self.self_update_strategy(),
-            cbx_model::SelfUpdateStrategy::ExternalManual
+            cbx_domain::SelfUpdateStrategy::ExternalManual
         ) {
             let _ = self.open_external_release_page(&info.release_url);
             return;
@@ -1018,7 +1018,7 @@ impl AppRuntime {
                         }
                         self.push_toast(msg.clone());
                         self.notify_ui(UiEvent::UpdateStateChanged);
-                        Err(ClipboardXError::Updater(cbx_model::UpdaterError::install(
+                        Err(ClipboardXError::Updater(cbx_domain::UpdaterError::install(
                             msg,
                         )))
                     }
@@ -1040,7 +1040,7 @@ impl AppRuntime {
                     }
                     self.push_toast(msg.clone());
                     self.notify_ui(UiEvent::UpdateStateChanged);
-                    return Err(ClipboardXError::Updater(cbx_model::UpdaterError::install(
+                    return Err(ClipboardXError::Updater(cbx_domain::UpdaterError::install(
                         msg,
                     )));
                 }
@@ -1136,8 +1136,8 @@ impl AppRuntime {
     /// persistence/synchronization so config memory can never lead config.toml.
     pub(super) fn rollback_config_update(
         &self,
-        previous: &cbx_model::AppConfig,
-        snapshot: &cbx_model::AppConfig,
+        previous: &cbx_domain::AppConfig,
+        snapshot: &cbx_domain::AppConfig,
     ) {
         self.config.store(Arc::new(previous.clone()));
         crate::i18n::set_locale(previous.portable.locale.code());
@@ -1172,7 +1172,7 @@ mod launch_startup_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use cbx_model::{NativeTrayLabels, PlatformError};
+    use cbx_domain::{NativeTrayLabels, PlatformError};
     use cbx_platform::{DesktopBackend, TrayController};
 
     use super::AppRuntime;

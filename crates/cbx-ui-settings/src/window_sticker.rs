@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use cbx_model::{
+use cbx_domain::{
     AppConfig, CapabilityState, CapsuleExpandTrigger, LayoutSpec, WindowBlurBehavior,
     WindowPopupPosition,
 };

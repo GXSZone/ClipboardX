@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::{
+use cbx_domain::{
     CANONICAL_MIME_TEXT_PLAIN, ClipKind, RetentionPolicy, SmartSubtype, StorageError,
     VaultCategory, VaultEntryDraft, VaultUnlockPolicy,
 };
@@ -124,15 +124,15 @@ fn formal_cas_blob_reference_conservation_across_dedup_pending_eviction_and_gc()
     let id_a = store
         .clips()
         .upsert_item(&rec_a)
-        .unwrap_or(cbx_model::ClipItemId(0));
+        .unwrap_or(cbx_domain::ClipItemId(0));
     let id_b = store
         .clips()
         .upsert_item(&rec_b)
-        .unwrap_or(cbx_model::ClipItemId(0));
+        .unwrap_or(cbx_domain::ClipItemId(0));
     let id_c = store
         .clips()
         .upsert_item(&rec_c)
-        .unwrap_or(cbx_model::ClipItemId(0));
+        .unwrap_or(cbx_domain::ClipItemId(0));
     assert!(id_a.0 > 0 && id_b.0 > 0 && id_c.0 > 0);
 
     // Deleting A while B still shares `hash_shared` must keep `hash_shared` alive,
@@ -265,7 +265,7 @@ fn formal_dual_connection_sqlite_data_version_tracks_cross_process_writes() {
     let daemon_id = daemon_store
         .clips()
         .upsert_item(&rec_from_daemon)
-        .unwrap_or(cbx_model::ClipItemId(0));
+        .unwrap_or(cbx_domain::ClipItemId(0));
     assert!(daemon_id.0 > 0);
 
     // Worker's connection must observe a strictly newer PRAGMA data_version and the new row.

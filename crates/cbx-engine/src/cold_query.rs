@@ -1,7 +1,7 @@
 //! Zero-miss cold-storage summary queries with `tag:` `AND/OR` pushdown, bounded `/regex/`
 //! cursor streaming, and global subsequence fallback when FTS5/LIKE yields no direct hits.
 
-use cbx_model::{ClipSummary, ClipboardXError, FilterTab, GroupId};
+use cbx_domain::{ClipSummary, ClipboardXError, FilterTab, GroupId};
 use cbx_storage::{ColdSearchQuery, HistoryStore, SearchCandidate};
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
@@ -180,7 +180,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use cbx_model::{
+    use cbx_domain::{
         AppConfig, CapturedClipboardEvent, ClipItemId, ClipboardPayload, RetentionPolicy,
         SecretStore, StorageError, TagSummary,
     };

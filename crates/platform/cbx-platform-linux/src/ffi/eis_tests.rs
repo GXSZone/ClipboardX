@@ -1,6 +1,6 @@
 use std::io::Cursor;
 
-use cbx_model::SimulatedKey;
+use cbx_domain::SimulatedKey;
 use cbx_platform_shared::PasteShortcut;
 
 use super::*;

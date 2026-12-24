@@ -1,7 +1,7 @@
 //! HTML and RTF clipboard payload normalization, visible-text extraction, single-`<img>` shell
 //! classification, and byte-budget guards.
 
-pub use cbx_model::{
+pub use cbx_domain::{
     extract_visible_text_from_html, is_cf_html_header_line, normalize_html_for_clipboard_write,
 };
 

@@ -28,14 +28,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use cbx_engine::{
-    AppPaths, ConfigStore, CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP, EngineCommand,
-    EngineWakeup, RenderSnapshot, SnapshotReadHandle,
-};
-use cbx_model::{
+use cbx_domain::{
     AppConfig, ClipItemId, ClipboardXError, ForegroundWindowToken, HotkeyEventKind,
     PlatformCapabilities, QuickPasteHotkeyPrefix, SettingsTab, SingleInstanceWakeup,
     UpdateReleaseInfo,
+};
+use cbx_engine::{
+    AppPaths, ConfigStore, CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP, EngineCommand,
+    EngineWakeup, RenderSnapshot, SnapshotReadHandle,
 };
 use cbx_ocr::{ChildCommandConfigurator, OcrPluginManager, OcrRuntimeRegistry};
 use cbx_platform::{

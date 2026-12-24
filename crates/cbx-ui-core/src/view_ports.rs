@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use cbx_model::{AppConfig, ScreenPixelGrid, ScreenRect};
+use cbx_domain::{AppConfig, ScreenPixelGrid, ScreenRect};
 
 use cbx_runtime::runtime::AppRuntime;
 

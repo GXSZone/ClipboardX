@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::{ClipKind, FilterTab, SmartSubtype};
+use cbx_domain::{ClipKind, FilterTab, SmartSubtype};
 use cbx_storage::{BlobStore, HistoryStore, NewClipRecord, sha256_hex};
 use cbx_sync::{E2eeSyncCoordinator, InMemorySyncTransport, SyncTransport};
 
@@ -42,7 +42,7 @@ fn open_node(root: &std::path::Path, name: &str) -> HistoryStore {
     }
 }
 
-fn insert_text(store: &HistoryStore, text: &str, app: &str, ts: i64) -> cbx_model::ClipItemId {
+fn insert_text(store: &HistoryStore, text: &str, app: &str, ts: i64) -> cbx_domain::ClipItemId {
     let rec = NewClipRecord {
         content_hash: sha256_hex(text.as_bytes()),
         kind: ClipKind::Text,
@@ -58,14 +58,14 @@ fn insert_text(store: &HistoryStore, text: &str, app: &str, ts: i64) -> cbx_mode
         byte_size: text.len() as u64,
         timestamp_ms: ts,
         formats: vec![cbx_storage::NewFormatRecord::canonical_inline(
-            cbx_model::CANONICAL_MIME_TEXT_PLAIN,
+            cbx_domain::CANONICAL_MIME_TEXT_PLAIN,
             text.as_bytes().to_vec(),
         )],
     };
     store
         .clips()
         .upsert_item(&rec)
-        .unwrap_or(cbx_model::ClipItemId(0))
+        .unwrap_or(cbx_domain::ClipItemId(0))
 }
 
 fn active_state_projection(store: &HistoryStore) -> BTreeMap<String, (String, String, bool)> {

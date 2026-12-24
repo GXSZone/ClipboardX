@@ -3,11 +3,11 @@
 use std::fs;
 use std::sync::Arc;
 
-use cbx_engine::{CoreEngine, VaultService};
-use cbx_model::{
+use cbx_domain::{
     AppConfig, CapturedClipboardEvent, ClipboardPayload, ClipboardXError, FilterTab, SecretStore,
     StorageError,
 };
+use cbx_engine::{CoreEngine, VaultService};
 use cbx_storage::{BlobStore, HistoryStore, VaultStore};
 use zeroize::Zeroizing;
 

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
-use cbx_model::{
+use cbx_domain::{
     AppConfig, HotkeyEventKind, HotkeyTriggerMode, MouseTriggerButton, PassivePanelKeyEvent,
     PlatformError, QuickPasteHotkeyPrefix, SimulatedKey,
 };
@@ -972,7 +972,7 @@ mod tests {
 
     #[test]
     fn counterexample_slow_380ms_win_v_chord_stays_open_and_user_interaction_disarms_hold_hide() {
-        let default_threshold = cbx_model::AppConfig::DEFAULT_HOLD_THRESHOLD_MS;
+        let default_threshold = cbx_domain::AppConfig::DEFAULT_HOLD_THRESHOLD_MS;
         let t0 = Instant::now();
 
         // 1. A deliberate 380ms `Win+V` chord release must keep the summoned panel open instead of

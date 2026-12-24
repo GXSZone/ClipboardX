@@ -75,14 +75,14 @@ fn counterexample_settings_card_typography_rejects_blurry_small_bold_and_faint_s
 
     // Explicit historical contrast counterexamples: muted text fell below WCAG AA 4.5:1
     // on Minimal Light island and Catppuccin Latte surfaces, whereas tertiary passes.
-    let minimal_light = cbx_model::ThemeId::MinimalLight.tokens();
+    let minimal_light = cbx_domain::ThemeId::MinimalLight.tokens();
     assert!(
         minimal_light
             .text_muted
             .contrast_ratio(minimal_light.bg_surface)
             < SettingsTypography::MIN_SUBTITLE_CONTRAST
     );
-    let latte = cbx_model::ThemeId::CatppuccinLatte.tokens();
+    let latte = cbx_domain::ThemeId::CatppuccinLatte.tokens();
     assert!(
         latte.text_muted.contrast_ratio(latte.bg_subcard)
             < SettingsTypography::MIN_SUBTITLE_CONTRAST
@@ -138,7 +138,7 @@ fn property_settings_typography_invariants_across_all_scales_styles_and_themes()
     }
 
     // All built-in themes must satisfy WCAG AA with strict title > subtitle hierarchy.
-    for id in cbx_model::ThemeId::ALL {
+    for id in cbx_domain::ThemeId::ALL {
         let report = SettingsTypography::validate_theme_readability(&id.tokens());
         assert!(
             report.meets_wcag_aa(),
@@ -175,9 +175,9 @@ fn property_settings_typography_invariants_across_all_scales_styles_and_themes()
         let surface_hex = format!("#{r:02X}{g:02X}{b:02X}");
         let accent_hex = format!("#{:02X}{:02X}{:02X}", next_u8(), next_u8(), next_u8());
         let base = if is_light {
-            cbx_model::MINIMAL_LIGHT_TOKENS
+            cbx_domain::MINIMAL_LIGHT_TOKENS
         } else {
-            cbx_model::ONE_DARK_TOKENS
+            cbx_domain::ONE_DARK_TOKENS
         };
         let (derived, _) =
             base.with_custom_colors(!is_light, Some(&surface_hex), Some(&accent_hex));
@@ -191,7 +191,7 @@ fn property_settings_typography_invariants_across_all_scales_styles_and_themes()
 
 #[test]
 fn counterexample_semantic_micro_type_tags_distinguish_non_plain_types_and_lift_on_selected_row() {
-    let palette = ThemePalette::from_theme_id(cbx_model::ThemeId::MinimalLight);
+    let palette = ThemePalette::from_theme_id(cbx_domain::ThemeId::MinimalLight);
     let (slate_bg, slate_fg) = micro_type_tag_colors(BadgeTone::Slate, false, &palette);
     let (url_bg, url_fg) = micro_type_tag_colors(BadgeTone::Green, false, &palette);
     let (jwt_bg, jwt_fg) = micro_type_tag_colors(BadgeTone::Purple, false, &palette);
@@ -221,7 +221,7 @@ fn property_micro_type_tag_colors_preserve_distinct_fg_bg_across_all_themes_and_
         BadgeTone::Ink,
         BadgeTone::Red,
     ];
-    for &id in cbx_model::ThemeId::ALL {
+    for &id in cbx_domain::ThemeId::ALL {
         let palette = ThemePalette::from_theme_id(id);
         for tone in tones {
             for elevated in [false, true] {
@@ -237,8 +237,8 @@ fn property_micro_type_tag_colors_preserve_distinct_fg_bg_across_all_themes_and_
 
 #[test]
 fn counterexample_classic_badge_tile_colors_stay_vivid_and_interpolate_cleanly() {
-    let light = ThemePalette::from_theme_id(cbx_model::ThemeId::MinimalLight);
-    let dark = ThemePalette::from_theme_id(cbx_model::ThemeId::ZedOneDark);
+    let light = ThemePalette::from_theme_id(cbx_domain::ThemeId::MinimalLight);
+    let dark = ThemePalette::from_theme_id(cbx_domain::ThemeId::ZedOneDark);
     let mid = ThemePalette::lerp(&light, &dark, 0.5);
 
     for &tone in BadgeTone::ALL {

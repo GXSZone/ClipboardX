@@ -6,7 +6,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cbx_model::{
+use cbx_domain::{
     BlobStorePort, CANONICAL_MIME_TEXT_PLAIN, ClipKind, FilterTab, GroupId, MAX_GROUP_NAME_CHARS,
     PinMoveDirection, RetentionPolicy, SmartSubtype, StorageError,
 };

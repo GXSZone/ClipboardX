@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cbx_model::AppConfig;
+use cbx_domain::AppConfig;
 
 use super::privacy_markers::{
     is_linux_confidential_target_name, is_macos_confidential_pasteboard_type,

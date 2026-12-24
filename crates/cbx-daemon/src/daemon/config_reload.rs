@@ -10,8 +10,8 @@ use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
+use cbx_domain::{AutoWebDavSyncScheduler, PlatformCapabilities};
 use cbx_engine::{AppPaths, ConfigStore, CoreEngineActor};
-use cbx_model::{AutoWebDavSyncScheduler, PlatformCapabilities};
 use cbx_ocr::OcrRuntimeRegistry;
 use cbx_platform::{CaptureGate, HotkeySubscription, PlatformBundle, TrayController};
 
@@ -27,7 +27,7 @@ use cbx_runtime::host::background_workers::LazyOcrWorker;
 
 pub(super) struct DaemonReloadCtx<'a> {
     pub(super) config_store: &'a ConfigStore,
-    pub(super) shared_config: &'a Arc<ArcSwap<cbx_model::AppConfig>>,
+    pub(super) shared_config: &'a Arc<ArcSwap<cbx_domain::AppConfig>>,
     pub(super) caps: &'a PlatformCapabilities,
     pub(super) paths: &'a AppPaths,
     pub(super) platform: &'a Arc<PlatformBundle>,

@@ -17,12 +17,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use cbx_engine::{AppPaths, ConfigStore, CoreEngineActor, EngineWakeup};
-use cbx_model::AutoWebDavSyncScheduler;
-use cbx_model::{
+use cbx_domain::AutoWebDavSyncScheduler;
+use cbx_domain::{
     AppConfig, ClipItemId, ClipboardXError, HotkeyEventKind, PlatformCapabilities, SettingsTab,
     SingleInstanceWakeup,
 };
+use cbx_engine::{AppPaths, ConfigStore, CoreEngineActor, EngineWakeup};
 use cbx_ocr::{ChildCommandConfigurator, OcrRuntimeRegistry};
 use cbx_platform::{
     CaptureGate, ClipboardWatchSubscription, HotkeySubscription, PlatformBundle,

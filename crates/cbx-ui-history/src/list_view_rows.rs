@@ -11,7 +11,7 @@ use super::list_row_widgets::{
 use std::ops::Range;
 use std::rc::Rc;
 
-use cbx_model::{ClipKind, DsRadius, DsType, ListItemStyle, SmartSubtype};
+use cbx_domain::{ClipKind, DsRadius, DsType, ListItemStyle, SmartSubtype};
 use cbx_ui_primitives::{
     AppIcon, KeycapTone, KitIcon, SeamlessRowGeometry, ThemePalette, app_icon,
     extract_color_swatch_hsla, inter_font_family, is_blind_dragging, keycap_pill, kit_icon,

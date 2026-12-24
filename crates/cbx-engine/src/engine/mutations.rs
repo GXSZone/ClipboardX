@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use cbx_model::{
+use cbx_domain::{
     CapturedClipboardEvent, ClipItemId, ClipboardXError, GroupId, PinMoveDirection,
     PortablePreferences,
 };

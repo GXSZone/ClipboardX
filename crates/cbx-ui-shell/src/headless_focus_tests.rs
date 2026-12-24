@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use cbx_model::{PasteActionMode, SettingsTab};
+use cbx_domain::{PasteActionMode, SettingsTab};
 use cbx_shell_fsm::SearchFocusTrigger;
 use gpui_kit::{AppContext, Modifiers, Styled, TestAppContext, VisualTestContext, point, px, size};
 
@@ -669,7 +669,7 @@ fn counterexample_headless_brand_pin_slot_hovers_pins_unpins_and_resets_on_escap
     };
     runtime.update_config(|c| {
         c.window.is_compact_mode = true;
-        c.portable.blur_behavior = cbx_model::WindowBlurBehavior::DockRightCapsule;
+        c.portable.blur_behavior = cbx_domain::WindowBlurBehavior::DockRightCapsule;
         c.portable.smooth_collapse_animation = false;
     });
 
@@ -935,7 +935,7 @@ fn counterexample_headless_passive_overlay_batch_mode_never_flashes_away_and_cle
 fn counterexample_headless_tab_shortcuts_cycle_filter_tabs_preserve_search_and_yield_to_subforms(
     cx: &mut TestAppContext,
 ) {
-    use cbx_model::FilterTab;
+    use cbx_domain::FilterTab;
 
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("tab_filter_cycling_and_cheatsheet");
@@ -1111,7 +1111,7 @@ async fn counterexample_headless_init_gpui_kit_with_fonts_avoids_missing_mono_fo
     // verify explicit UI and monospace families survive dark/light component theme syncs.
     cx.run_until_parked();
     cx.update(|cx| {
-        let dark = cbx_ui_primitives::ThemePalette::from_theme_id(cbx_model::ThemeId::ZedOneDark);
+        let dark = cbx_ui_primitives::ThemePalette::from_theme_id(cbx_domain::ThemeId::ZedOneDark);
         cbx_ui_primitives::sync_component_theme(&dark, None, cx);
         let theme = gpui_kit::component::Theme::global(cx);
         assert!(theme.is_dark());
@@ -1122,7 +1122,7 @@ async fn counterexample_headless_init_gpui_kit_with_fonts_avoids_missing_mono_fo
         );
 
         let light =
-            cbx_ui_primitives::ThemePalette::from_theme_id(cbx_model::ThemeId::MinimalLight);
+            cbx_ui_primitives::ThemePalette::from_theme_id(cbx_domain::ThemeId::MinimalLight);
         cbx_ui_primitives::sync_component_theme(&light, None, cx);
         let theme = gpui_kit::component::Theme::global(cx);
         assert!(!theme.is_dark());
@@ -1391,7 +1391,7 @@ fn counterexample_headless_topbar_icon_buttons_show_hover_tooltips_inside_viewpo
 
 #[gpui_kit::test]
 fn counterexample_headless_direct_type_to_search_and_vault_copy_shortcut(cx: &mut TestAppContext) {
-    use cbx_model::{FilterTab, ShortcutAction, VaultCategory, VaultEntryDraft};
+    use cbx_domain::{FilterTab, ShortcutAction, VaultCategory, VaultEntryDraft};
 
     let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("direct_type_to_search_and_vault_copy");

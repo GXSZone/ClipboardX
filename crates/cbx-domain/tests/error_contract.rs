@@ -1,7 +1,7 @@
-//! Contract tests for the structured error payloads in `cbx-model`: stable [`ErrorCode`]
+//! Contract tests for the structured error payloads in `cbx-domain`: stable [`ErrorCode`]
 //! classification, helper constructors, Display compatibility and `From` conversions.
 
-use cbx_model::{
+use cbx_domain::{
     ArchiveError, ClipboardXError, ErrorCode, ErrorDetail, OcrError, PlatformError, StorageError,
     UpdaterError,
 };

@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cbx_model::{
+use cbx_domain::{
     ActiveWindowInfo, AppConfig, ClipboardPayload, ClipboardWriteBatch, PlatformError,
 };
 use cbx_platform_shared::{
@@ -76,7 +76,7 @@ impl ClipboardBackend for StubClipboardBackend {
         _gate: CaptureGate,
         _suppressor: SelfWriteSuppressor,
         _foreground_probe: ForegroundWindowProbe,
-        _on_event: cbx_model::ClipboardEventHandler,
+        _on_event: cbx_domain::ClipboardEventHandler,
     ) -> Result<Box<dyn ClipboardWatchSubscription>, PlatformError> {
         Err(PlatformError::clipboard("stub".to_owned()))
     }

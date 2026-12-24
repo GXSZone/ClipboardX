@@ -81,7 +81,7 @@ impl DeletedClipUndoStack {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::{ClipItem, ClipItemId, ClipKind, ClipSummary, SmartSubtype};
+    use cbx_domain::{ClipItem, ClipItemId, ClipKind, ClipSummary, SmartSubtype};
 
     use super::*;
 

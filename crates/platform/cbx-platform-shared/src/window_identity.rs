@@ -3,7 +3,7 @@
 
 use std::num::{NonZeroIsize, NonZeroU32, NonZeroUsize};
 
-use cbx_model::{WAYLAND_DESKTOP_APP_ID, WindowRole};
+use cbx_domain::{WAYLAND_DESKTOP_APP_ID, WindowRole};
 
 /// Deterministic OS window/view handle extracted directly from `raw-window-handle`, eliminating
 /// heuristic `EnumWindows` / `[NSApp windows]` / `_NET_CLIENT_LIST` guessing.

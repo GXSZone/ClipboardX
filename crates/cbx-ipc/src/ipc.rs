@@ -5,7 +5,7 @@ use std::fmt;
 use std::io::{self, BufRead};
 use std::ops::Deref;
 
-use cbx_model::{
+use cbx_domain::{
     AutofillAction, ClipboardPayload, ClipboardWriteBatch, ForegroundWindowToken, SettingsTab,
     VaultCategory, VaultSecretDetail,
 };
@@ -434,7 +434,7 @@ pub fn build_transient_autofill_secret(
     auto_submit: bool,
 ) -> VaultSecretDetail {
     VaultSecretDetail {
-        id: cbx_model::VaultEntryId(0),
+        id: cbx_domain::VaultEntryId(0),
         title: String::new(),
         username: username.as_str().to_owned(),
         password: password.as_str().to_owned(),

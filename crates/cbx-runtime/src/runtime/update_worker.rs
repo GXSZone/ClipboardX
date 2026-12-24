@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
-use cbx_model::{AppConfig, UpdateChannel, UpdateClient, UpdateReleaseInfo};
+use cbx_domain::{AppConfig, UpdateChannel, UpdateClient, UpdateReleaseInfo};
 use cbx_platform::PlatformBundle;
 use cbx_updater::{GitHubUpdateClient, download_and_verify_release};
 use serde::{Deserialize, Serialize};
@@ -269,7 +269,7 @@ fn spawn_update_download_with<F>(
         move || {
             let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
             let staged = std::env::current_exe()
-                .map_err(|err| cbx_model::UpdaterError::install(err.to_string()))
+                .map_err(|err| cbx_domain::UpdaterError::install(err.to_string()))
                 .and_then(|current_exe| {
                     download_and_verify_release(
                         &info,

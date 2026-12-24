@@ -19,7 +19,7 @@ mod win_isolated_winsta {
     use std::ptr::{null, null_mut};
     use std::thread;
 
-    use cbx_model::{CapturedNativeFormat, ClipboardPayload, ClipboardWriteBatch, OsKind};
+    use cbx_domain::{CapturedNativeFormat, ClipboardPayload, ClipboardWriteBatch, OsKind};
     use cbx_platform_shared::{
         ClipboardBackend, SelfWriteSuppressor, WIN_FORMAT_CAN_INCLUDE_IN_HISTORY,
         WIN_FORMAT_CAN_UPLOAD_TO_CLOUD, WIN_FORMAT_CLIPBOARD_VIEWER_IGNORE,

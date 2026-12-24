@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "network")]
 use std::time::Duration;
 
-use cbx_model::{OcrError, OsKind};
+use cbx_domain::{OcrError, OsKind};
 #[cfg(feature = "network")]
 use ureq::{Agent, Error as UreqError};
 use zip::ZipArchive;
@@ -642,7 +642,7 @@ impl OcrPluginManager {
             )));
         }
 
-        let target_key = cbx_model::current_release_platform_key()
+        let target_key = cbx_domain::current_release_platform_key()
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH));
         let asset = parse_and_verify_manifest_asset(

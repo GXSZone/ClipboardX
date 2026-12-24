@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use cbx_model::{
+use cbx_domain::{
     ClipItem, ClipItemId, ClipKind, ClipSummary, FilterTab, GroupId, SmartSubtype, StorageError,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -777,7 +777,7 @@ impl ClipRepo<'_> {
             let formats = crate::history_formats::load_item_formats_conn(&conn, item.summary.id.0)?;
             item.formats = formats
                 .iter()
-                .map(|f| cbx_model::ClipFormatDescriptor {
+                .map(|f| cbx_domain::ClipFormatDescriptor {
                     tier: f.tier,
                     os_kind: f.os_kind,
                     format_name: f.format_name.clone(),

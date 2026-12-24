@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "network")]
 use std::time::Duration;
 
-use cbx_model::OcrError;
+use cbx_domain::OcrError;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
 #[cfg(feature = "network")]

@@ -1,6 +1,6 @@
 //! Helpers for the Note, Group & #Tags organize popover sections.
 
-use cbx_model::{ClipItemId, DsRadius, DsType, GroupId};
+use cbx_domain::{ClipItemId, DsRadius, DsType, GroupId};
 use cbx_ui_primitives::{
     KeycapTone, KitIcon, ThemePalette, input_shield, keycap_pill, kit_icon,
     reset_blind_drag_click_guard, settings_close_button, spx, was_blind_drag_consumed,

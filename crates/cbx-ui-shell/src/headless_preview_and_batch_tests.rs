@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use cbx_model::{CapturedClipboardEvent, ClipboardPayload, SettingsTab};
+use cbx_domain::{CapturedClipboardEvent, ClipboardPayload, SettingsTab};
 use gpui_kit::{AppContext, Modifiers, Styled, TestAppContext, VisualTestContext, px, size};
 
 use crate::AppWorkspaceView;
@@ -116,7 +116,7 @@ fn counterexample_slim_topbar_image_zoom_credits_and_settings_width_invariants(
 
     runtime.update_config(|c| {
         c.window.is_compact_mode = true;
-        c.portable.blur_behavior = cbx_model::WindowBlurBehavior::AutoHide;
+        c.portable.blur_behavior = cbx_domain::WindowBlurBehavior::AutoHide;
     });
     vcx.update(|window, cx| {
         workspace.update(cx, |ws, cx| {
@@ -409,7 +409,7 @@ fn counterexample_slim_mode_toolbox_and_shortcut_open_group_popover(cx: &mut Tes
     vcx.update(|window, cx| {
         history.update(cx, |h, cx| {
             let _ = h.dispatch_shortcut_action(
-                cbx_model::ShortcutAction::ToggleGroupFilter,
+                cbx_domain::ShortcutAction::ToggleGroupFilter,
                 false,
                 true,
                 window,
@@ -436,7 +436,7 @@ fn counterexample_slim_mode_toolbox_and_shortcut_open_group_popover(cx: &mut Tes
     vcx.update(|window, cx| {
         history.update(cx, |h, cx| {
             let _ = h.dispatch_shortcut_action(
-                cbx_model::ShortcutAction::HideOrClearSearch,
+                cbx_domain::ShortcutAction::HideOrClearSearch,
                 false,
                 true,
                 window,

@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use cbx_model::{DsType, VaultUnlockPolicy};
+use cbx_domain::{DsType, VaultUnlockPolicy};
 use cbx_ui_primitives::{
     AppIcon, KeycapTone, ThemePalette, app_icon, keycap_pill, reset_blind_drag_click_guard, spx,
     was_blind_drag_consumed,
@@ -282,7 +282,7 @@ impl HistoryPanel {
             .left(px(body_px))
             .when(slim_visual, |d| d.right(px(body_px)))
             .when(!slim_visual, |d| {
-                d.w(px(spx(ui_scale, cbx_model::LayoutSpec::LEFT_LIST_WIDTH)))
+                d.w(px(spx(ui_scale, cbx_domain::LayoutSpec::LEFT_LIST_WIDTH)))
             })
             .flex()
             .items_center()

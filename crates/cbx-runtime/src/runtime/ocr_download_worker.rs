@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use cbx_domain::AppConfig;
 use cbx_engine::CoreEngineActor;
-use cbx_model::AppConfig;
 use cbx_ocr::{InstalledOcrPlugin, OcrPluginManager, OcrRuntimeRegistry};
 
 use super::host_client::HostClient;

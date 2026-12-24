@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use cbx_domain::{AppConfig, ClipboardPayload, ClipboardXError};
 use cbx_engine::{AppPaths, is_high_confidence_secret_text, matches_any_ignore_regex};
-use cbx_model::{AppConfig, ClipboardPayload, ClipboardXError};
 
 static INITIAL_LAUNCH_EXE: OnceLock<PathBuf> = OnceLock::new();
 static PENDING_RELAUNCH_TARGET: Mutex<Option<Option<PathBuf>>> = Mutex::new(None);
@@ -126,7 +126,7 @@ pub const fn should_poll_wakeup_fallback(has_native_wakeup_listener: bool) -> bo
 pub fn ensure_runtime_dirs(paths: &AppPaths) -> Result<(), ClipboardXError> {
     if let Some(cfg_parent) = paths.config_path.parent() {
         std::fs::create_dir_all(cfg_parent).map_err(|err| {
-            ClipboardXError::Storage(cbx_model::StorageError::blob_io(err.to_string()))
+            ClipboardXError::Storage(cbx_domain::StorageError::blob_io(err.to_string()))
         })?;
     }
     for dir in [
@@ -137,7 +137,7 @@ pub fn ensure_runtime_dirs(paths: &AppPaths) -> Result<(), ClipboardXError> {
         &paths.updates_dir,
     ] {
         std::fs::create_dir_all(dir).map_err(|err| {
-            ClipboardXError::Storage(cbx_model::StorageError::blob_io(err.to_string()))
+            ClipboardXError::Storage(cbx_domain::StorageError::blob_io(err.to_string()))
         })?;
     }
     Ok(())

@@ -7,7 +7,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cbx_model::ClipboardPayload;
+use cbx_domain::ClipboardPayload;
 use cbx_platform::{PlatformBundle, payload_hash};
 
 /// Default lifetime before an unchanged vault secret copied to the OS clipboard is cleared.

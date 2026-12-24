@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use cbx_model::OcrProvider;
+use cbx_domain::OcrProvider;
 
 use crate::installer::{InstalledOcrPlugin, OcrPluginManager, verify_installed_plugin_integrity};
 use crate::plugin::{ChildCommandConfigurator, JsonRpcOcrProvider};
@@ -192,7 +192,7 @@ mod tests {
     use std::fs;
     use std::sync::atomic::AtomicU64;
 
-    use cbx_model::{OcrError, OcrOutput};
+    use cbx_domain::{OcrError, OcrOutput};
 
     use super::*;
     use crate::UnavailableNativeOcrProvider;

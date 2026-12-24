@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use cbx_model::UpdaterError;
+use cbx_domain::UpdaterError;
 use flate2::read::GzDecoder;
 
 use crate::installer::{

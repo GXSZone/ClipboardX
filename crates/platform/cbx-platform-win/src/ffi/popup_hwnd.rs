@@ -19,7 +19,7 @@ mod imp {
     use std::sync::{Mutex, OnceLock};
 
     use crate::ffi::subclass_table::global_subclass_chain_table;
-    use cbx_model::{HoverPopupPlacement, RoundedBox, WindowRole, compute_transient_popup_origin};
+    use cbx_domain::{HoverPopupPlacement, RoundedBox, WindowRole, compute_transient_popup_origin};
     use cbx_platform_shared::{
         NativeWindowHandle, global_window_chrome, global_window_roles, main_window_interactive_box,
     };
