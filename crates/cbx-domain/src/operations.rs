@@ -180,3 +180,5 @@ pub struct VaultPassphraseChangePlan {
     pub unlocked: bool,
     pub cache_trusted: bool,
 }
+/// Legacy minimum accepted only when opening data written before the stricter policy.
+pub const MIN_LEGACY_AEAD_PASSPHRASE_BYTES: usize = 4;

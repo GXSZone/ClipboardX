@@ -60,9 +60,8 @@ pub use ingest_coalesce::{
     is_safe_to_retract_transient,
 };
 pub use search::{
-    MAX_HIGHLIGHT_RANGES, ParsedQuery, SearchContext, columns_match_filter_tab,
-    filter_and_rank_candidates, filter_and_rank_candidates_with_context, highlight_match_ranges,
-    matches_filter_tab, parse_query, tags_match_filter_groups,
+    SearchContext, columns_match_filter_tab, filter_and_rank_candidates,
+    filter_and_rank_candidates_with_context, matches_filter_tab,
 };
 #[cfg(feature = "sync")]
 pub use service_sync::LAN_QUICK_DROP_SOURCE_APP;

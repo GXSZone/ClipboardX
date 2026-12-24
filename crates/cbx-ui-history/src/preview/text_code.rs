@@ -5,8 +5,8 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use cbx_content::SyntaxTokenKind;
+use cbx_content::highlight_match_ranges;
 use cbx_domain::{ClipItem, ClipKind};
-use cbx_engine::highlight_match_ranges;
 use cbx_ui_primitives::{
     SelectableTextSpec, ThemePalette, mono_font_family, render_selectable_text_box, spx,
     ui_font_family,

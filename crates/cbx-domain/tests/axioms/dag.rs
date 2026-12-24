@@ -188,6 +188,7 @@ fn strict_crate_dag_and_zero_cross_os_platform_dependencies() {
                 ]),
                 "cbx-ui-vault" => BTreeSet::from([
                     "cbx-config",
+                    "cbx-content",
                     "cbx-domain",
                     "cbx-runtime",
                     "cbx-storage",

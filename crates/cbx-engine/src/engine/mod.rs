@@ -5,6 +5,7 @@
 mod mutations;
 mod vault;
 
+use cbx_content::parse_query;
 use cbx_domain::{DeletedClipSnapshot, RenderSnapshot, ViewFilterState};
 use std::ops::BitOr;
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use crate::clip_ops::{self, current_unix_ms};
 use crate::cold_query::query_summaries_with_search_context;
 use crate::hot_index::{DEFAULT_HOT_INDEX_MAX_BYTES, DEFAULT_HOT_INDEX_SOFT_CAP, HotIndex};
 use crate::ingest_coalesce::TransientBorrowTracker;
-use crate::search::{SearchContext, parse_query};
+use crate::search::SearchContext;
 use crate::snapshot::SnapshotReadHandle;
 use crate::vault_service::VaultService;
 
@@ -694,7 +695,7 @@ impl CoreEngine {
 
     pub(super) fn publish_snapshot(&mut self) -> Result<(), ClipboardXError> {
         let parsed = parse_query(&self.view_filter.search_query);
-        let invalid_regex = crate::search::validate_query_regex(&parsed)
+        let invalid_regex = cbx_content::validate_query_regex(&parsed)
             .err()
             .map(Arc::<str>::from);
 

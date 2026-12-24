@@ -9,12 +9,12 @@ mod unlock_panel;
 
 use std::rc::Rc;
 
+use cbx_content::generate_strong_password;
 use cbx_domain::AutofillAction;
 use cbx_domain::{
     LayoutSpec, TotpSnapshot, VaultCategory, VaultEntryDraft, VaultEntryId, VaultFilterTab,
     VaultRowMeta, VaultSecretDetail, VaultUnlockPolicy,
 };
-use cbx_storage::generate_strong_password;
 use cbx_ui_primitives::{AppIcon, ThemePalette, app_icon, spx};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;

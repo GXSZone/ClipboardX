@@ -1,6 +1,7 @@
 //! Zero-miss cold-storage summary queries with `tag:` `AND/OR` pushdown, bounded `/regex/`
 //! cursor streaming, and global subsequence fallback when FTS5/LIKE yields no direct hits.
 
+use cbx_content::{ParsedQuery, compile_safe_regex, parse_query};
 use cbx_domain::{ClipSummary, ClipboardXError, FilterTab, GroupId};
 use cbx_storage::{ColdSearchQuery, HistoryStore, SearchCandidate};
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
@@ -9,8 +10,8 @@ use nucleo_matcher::{Config, Matcher, Utf32Str};
 use crate::clip_ops::current_unix_ms;
 use crate::hot_index::{compute_haystack_char_mask, compute_query_required_mask};
 use crate::search::{
-    ParsedQuery, SearchContext, compile_safe_regex, filter_and_rank_candidate_refs_top_k,
-    parse_query, regex_matches_candidate, write_fuzzy_haystack_into,
+    SearchContext, filter_and_rank_candidate_refs_top_k, regex_matches_candidate,
+    write_fuzzy_haystack_into,
 };
 
 /// Queries and ranks cold history summaries without foreground application context.

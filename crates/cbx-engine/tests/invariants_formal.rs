@@ -5,6 +5,7 @@ use std::sync::Arc;
 mod common;
 use common::TempDirGuard;
 
+use cbx_content::parse_query;
 use cbx_domain::{
     AppConfig, CapturedClipboardEvent, ClipItemId, ClipKind, ClipSummary, ClipboardPayload,
     FilterTab, SmartSubtype,
@@ -13,7 +14,7 @@ use cbx_engine::hot_index::{
     HotIndex, compute_haystack_char_mask, compute_haystack_masks, compute_query_required_mask,
     compute_query_required_masks,
 };
-use cbx_engine::search::{SearchContext, filter_and_rank_candidates_with_context, parse_query};
+use cbx_engine::search::{SearchContext, filter_and_rank_candidates_with_context};
 use cbx_storage::{BlobStore, HistoryStore, SearchCandidate};
 use proptest::prelude::*;
 

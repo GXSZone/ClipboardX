@@ -156,7 +156,7 @@ fn matches_saved_legacy_e2ee_passphrase(creds_store: &dyn SyncService, passphras
         .ok()
         .flatten()
         .is_some_and(|(_, saved)| {
-            saved.len() >= cbx_storage::MIN_LEGACY_AEAD_PASSPHRASE_BYTES
+            saved.len() >= cbx_domain::MIN_LEGACY_AEAD_PASSPHRASE_BYTES
                 && saved.as_slice() == passphrase.as_bytes()
         })
 }
@@ -188,7 +188,7 @@ fn persist_webdav_credentials_after_connection_test(
     } else {
         match creds_store.load_credentials()? {
             Some((_, existing))
-                if existing.len() >= cbx_storage::MIN_LEGACY_AEAD_PASSPHRASE_BYTES
+                if existing.len() >= cbx_domain::MIN_LEGACY_AEAD_PASSPHRASE_BYTES
                     && existing.as_slice() == form_e2ee_passphrase.as_bytes() =>
             {
                 existing

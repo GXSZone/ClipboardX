@@ -9,7 +9,7 @@ repository.workspace = true
 
 [features]
 default = []
-test-support = ["cbx-ui-core/test-support", "cbx-runtime/test-support"]
+test-support = ["cbx-ui-core/test-support"]
 
 [lints]
 workspace = true
@@ -17,8 +17,7 @@ workspace = true
 [dependencies]
 cbx-domain.workspace = true
 cbx-config.workspace = true
-cbx-runtime.workspace = true
-cbx-storage.workspace = true
+cbx-content.workspace = true
 cbx-ui-core.workspace = true
 cbx-ui-primitives.workspace = true
 gpui-kit.workspace = true

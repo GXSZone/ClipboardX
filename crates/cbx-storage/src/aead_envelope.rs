@@ -2,6 +2,7 @@
 //! envelope primitives shared across vault DEK wrapping, WebDAV E2EE sync, and `.cbx` archives.
 
 use argon2::{Algorithm, Argon2, Params, Version};
+use cbx_domain::MIN_LEGACY_AEAD_PASSPHRASE_BYTES;
 use cbx_domain::StorageError;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -20,8 +21,6 @@ pub const AEAD_NONCE_LEN: usize = 24;
 pub const AEAD_TAG_LEN: usize = 16;
 /// Minimum accepted passphrase byte length across storage, sync, and archive envelopes.
 pub const MIN_AEAD_PASSPHRASE_BYTES: usize = 8;
-/// Legacy minimum accepted only when opening data written before the stricter policy.
-pub const MIN_LEGACY_AEAD_PASSPHRASE_BYTES: usize = 4;
 /// Standard interactive `Argon2id` memory cost (`64 MiB`).
 pub const DEFAULT_ARGON2_M_COST_KIB: u32 = 64 * 1024;
 /// Standard interactive `Argon2id` iteration count (`t = 3`).

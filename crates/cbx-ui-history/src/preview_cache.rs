@@ -5,11 +5,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use cbx_content::parse_data_image_uri;
+use cbx_content::parse_query;
 use cbx_domain::{
     ClipItem, ClipItemId, ClipKind, ClipSummary, FilterTab, GroupId, SmartSubtype, VaultFilterTab,
     VaultRowMeta,
 };
-use cbx_engine::parse_query;
 use cbx_storage::{decode_image_to_bgra_for_gpu, downscale_image_for_gpu_budget};
 use gpui_kit::{Image, ImageFormat, Pixels, Point};
 

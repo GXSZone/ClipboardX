@@ -1,3 +1,5 @@
+use cbx_content::MAX_REGEX_PATTERN_BYTES;
+use cbx_content::query::{MAX_HIGHLIGHT_RANGES, highlight_match_ranges, parse_query};
 use cbx_domain::ClipItemId;
 
 use super::*;

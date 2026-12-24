@@ -11,7 +11,6 @@ use cbx_domain::{BlobLifecycleLease, BlobStorePort, StorageError};
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
 use image::{ImageDecoder, ImageEncoder, ImageFormat, ImageReader};
-use rand::RngExt;
 use sha2::{Digest, Sha256};
 
 use crate::compress::{compress_lz77, decompress_lz77, is_likely_precompressed};
@@ -730,31 +729,6 @@ impl BlobStorePort for BlobStore {
     }
 }
 
-/// Generates a random password containing uppercase, lowercase, digit, and symbol characters.
-pub fn generate_strong_password(length: usize) -> String {
-    const UPPER: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ";
-    const LOWER: &[u8] = b"abcdefghijkmnopqrstuvwxyz";
-    const DIGIT: &[u8] = b"23456789";
-    const SYMBOL: &[u8] = b"!@#$%^&*-_+=?";
-    const ALL: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*-_+=?";
-
-    let target_len = length.max(12);
-    let mut rng = rand::rng();
-    let mut chars = Vec::with_capacity(target_len);
-    chars.push(UPPER[rng.random_range(0..UPPER.len())] as char);
-    chars.push(LOWER[rng.random_range(0..LOWER.len())] as char);
-    chars.push(DIGIT[rng.random_range(0..DIGIT.len())] as char);
-    chars.push(SYMBOL[rng.random_range(0..SYMBOL.len())] as char);
-    while chars.len() < target_len {
-        chars.push(ALL[rng.random_range(0..ALL.len())] as char);
-    }
-    for i in (1..chars.len()).rev() {
-        let j = rng.random_range(0..=i);
-        chars.swap(i, j);
-    }
-    chars.into_iter().collect()
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Barrier};
@@ -883,7 +857,7 @@ mod tests {
     }
 
     #[test]
-    fn blob_port_image_slimming_thumbnail_and_strong_password_generation() -> TestResult {
+    fn blob_port_image_slimming_and_thumbnail() -> TestResult {
         let dir = TempDirGuard::new("image_and_port")?;
         let port: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().to_path_buf())?);
 
@@ -919,12 +893,6 @@ mod tests {
 
         port.remove_if_exists(&img_hash)?;
         assert_eq!(port.blob_file_len(&img_hash), 0);
-
-        let pwd = generate_strong_password(16);
-        assert_eq!(pwd.len(), 16);
-        assert!(pwd.chars().any(|c| c.is_ascii_uppercase()));
-        assert!(pwd.chars().any(|c| c.is_ascii_lowercase()));
-        assert!(pwd.chars().any(|c| c.is_ascii_digit()));
 
         Ok(())
     }

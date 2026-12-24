@@ -19,12 +19,10 @@ test-support = [
 workspace = true
 
 [dependencies]
-cbx-engine.workspace = true
 cbx-domain.workspace = true
 cbx-ipc.workspace = true
 cbx-config.workspace = true
 cbx-content.workspace = true
-cbx-platform.workspace = true
 cbx-platform-shared.workspace = true
 cbx-runtime.workspace = true
 cbx-shell-fsm.workspace = true

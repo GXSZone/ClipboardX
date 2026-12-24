@@ -2,6 +2,7 @@
 //! `O(1)` `u64` character-bitmask zero-false-negative search pre-filtering, hybrid search
 //! ranking, and protected-item eviction invariants.
 
+use cbx_content::{parse_query, tags_match_filter_groups};
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -11,8 +12,7 @@ use cbx_domain::{ClipItemId, ClipKind, ClipSummary, FilterTab, GroupId, SmartSub
 use cbx_storage::SearchCandidate;
 
 use crate::search::{
-    SearchContext, columns_match_filter_tab, filter_and_rank_candidate_refs_top_k, parse_query,
-    tags_match_filter_groups,
+    SearchContext, columns_match_filter_tab, filter_and_rank_candidate_refs_top_k,
 };
 
 /// Default soft capacity of [`HotIndex`] before evicting oldest unprotected ordinary entries.
