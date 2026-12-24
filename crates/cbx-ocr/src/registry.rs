@@ -8,8 +8,9 @@ use std::sync::{Arc, RwLock};
 
 use cbx_domain::OcrProvider;
 
-use crate::installer::{InstalledOcrPlugin, OcrPluginManager, verify_installed_plugin_integrity};
+use crate::installer::{OcrPluginManager, verify_installed_plugin_integrity};
 use crate::plugin::{ChildCommandConfigurator, JsonRpcOcrProvider};
+use cbx_domain::InstalledOcrPlugin;
 
 struct RegistryState {
     active_plugin: Option<String>,
@@ -197,7 +198,7 @@ mod tests {
     use super::*;
     use crate::UnavailableNativeOcrProvider;
     use crate::catalog::compute_file_sha256_hex;
-    use crate::plugin::{OcrPluginManifest, OcrPluginProtocol};
+    use cbx_domain::{OcrPluginManifest, OcrPluginProtocol};
 
     static REGISTRY_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 

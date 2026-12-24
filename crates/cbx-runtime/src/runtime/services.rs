@@ -12,14 +12,12 @@ use cbx_config::{
     AppPaths, DataDirSource, MigrationNoticeKind, PlannedStorageSwitch,
     stage_pending_storage_switch, take_last_migration_notice,
 };
+use cbx_domain::{CbxExportStats, CbxImportStats, DittoImportStats, VaultFailureKind};
 use cbx_domain::{
     ClipboardPayload, ClipboardWriteBatch, ClipboardXError, PlatformCapabilities, PlatformError,
     PortablePreferences, SelfUpdateStrategy, StorageError, UpdateReleaseInfo, VaultUnlockPolicy,
 };
-use cbx_engine::{
-    CbxExportStats, CbxImportStats, CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP, DittoImportStats,
-    VaultFailureKind, merge_imported_preferences_for_os,
-};
+use cbx_engine::{CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP, merge_imported_preferences_for_os};
 use cbx_updater::{UpdateApplyOutcome, detect_self_update_strategy};
 use zeroize::Zeroizing;
 
@@ -27,7 +25,7 @@ use crate::host::storage_worker::SyncCredentialsStore;
 
 use super::update_worker::{spawn_manual_update_check, spawn_update_download};
 use super::{
-    AppRuntime, PendingToastSlot, StorageBreakdown, UiEvent, UiWakeupSlot, UpdateStatus, dir_size,
+    AppRuntime, PendingToastSlot, StorageBreakdown, UiEvent, UiWakeupSlot, UpdateState, dir_size,
     file_len, trigger_ui_wakeup,
 };
 
@@ -504,7 +502,7 @@ impl AppRuntime {
         detect_self_update_strategy()
     }
 
-    pub fn update_status(&self) -> UpdateStatus {
+    pub fn update_status(&self) -> UpdateState {
         self.update_status
             .lock()
             .map(|s| s.clone())
@@ -512,7 +510,7 @@ impl AppRuntime {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn test_set_update_status(&self, status: UpdateStatus) {
+    pub fn test_set_update_status(&self, status: UpdateState) {
         if let Ok(mut guard) = self.update_status.lock() {
             *guard = status;
         }
@@ -855,7 +853,7 @@ impl AppRuntime {
             });
         }
         if let Ok(mut s) = self.update_status.lock() {
-            *s = UpdateStatus::Idle;
+            *s = UpdateState::Idle;
         }
         cbx_updater::clear_staged_update_protection(&self.paths.updates_dir);
         self.update_banner_dismissed.store(true, Ordering::Release);
@@ -864,10 +862,10 @@ impl AppRuntime {
 
     pub fn check_updates_manual(&self) {
         if let Ok(mut s) = self.update_status.lock() {
-            if matches!(*s, UpdateStatus::Checking | UpdateStatus::Downloading(_)) {
+            if matches!(*s, UpdateState::Checking | UpdateState::Downloading(_)) {
                 return;
             }
-            *s = UpdateStatus::Checking;
+            *s = UpdateState::Checking;
         }
         self.update_banner_dismissed.store(false, Ordering::Release);
         self.notify_ui(UiEvent::UpdateStateChanged);
@@ -909,7 +907,7 @@ impl AppRuntime {
             );
             super::save_or_clear_pending_update(&self.paths.data_dir, None);
             if let Ok(mut s) = self.update_status.lock() {
-                *s = UpdateStatus::UpToDate;
+                *s = UpdateState::UpToDate;
             }
             self.notify_ui(UiEvent::UpdateStateChanged);
             return;
@@ -922,10 +920,10 @@ impl AppRuntime {
             return;
         }
         if let Ok(mut s) = self.update_status.lock() {
-            if matches!(*s, UpdateStatus::Downloading(_)) {
+            if matches!(*s, UpdateState::Downloading(_)) {
                 return;
             }
-            *s = UpdateStatus::Downloading(info.clone());
+            *s = UpdateState::Downloading(info.clone());
         }
         self.update_banner_dismissed.store(false, Ordering::Release);
         self.notify_ui(UiEvent::UpdateStateChanged);
@@ -941,14 +939,14 @@ impl AppRuntime {
 
     pub fn apply_staged_update(&self) -> Result<UpdateApplyOutcome, ClipboardXError> {
         let (version, staged) = match self.update_status() {
-            UpdateStatus::ReadyToRestart { info, staged } => (info.version, staged),
+            UpdateState::ReadyToRestart { info, staged } => (info.version, staged),
             _ => return Ok(UpdateApplyOutcome::NoStagedUpdateReady),
         };
         if !cbx_updater::is_newer_semver(env!("CARGO_PKG_VERSION"), &version) {
             super::save_or_clear_pending_update(&self.paths.data_dir, None);
             cbx_updater::clear_staged_update_protection(&self.paths.updates_dir);
             if let Ok(mut s) = self.update_status.lock() {
-                *s = UpdateStatus::UpToDate;
+                *s = UpdateState::UpToDate;
             }
             self.notify_ui(UiEvent::UpdateStateChanged);
             return Ok(UpdateApplyOutcome::NoStagedUpdateReady);
@@ -970,14 +968,14 @@ impl AppRuntime {
                         | UpdateApplyOutcome::HandoffToHelper
                 ) && let Ok(mut s) = self.update_status.lock()
                 {
-                    *s = UpdateStatus::AppliedPendingRelaunch(version);
+                    *s = UpdateState::AppliedPendingRelaunch(version);
                 }
                 self.notify_ui(UiEvent::UpdateStateChanged);
                 Ok(outcome)
             }
             Err(err) => {
                 if let Ok(mut s) = self.update_status.lock() {
-                    *s = UpdateStatus::Error(err.to_string());
+                    *s = UpdateState::Error(err.to_string());
                 }
                 self.notify_ui(UiEvent::UpdateStateChanged);
                 Err(ClipboardXError::Updater(err))
@@ -1022,7 +1020,7 @@ impl AppRuntime {
                         };
                         tracing::error!(error = %err, "update installed, but daemon relaunch handoff failed");
                         if let Ok(mut s) = self.update_status.lock() {
-                            *s = UpdateStatus::Error(msg.clone());
+                            *s = UpdateState::Error(msg.clone());
                         }
                         self.push_toast(msg.clone());
                         self.notify_ui(UiEvent::UpdateStateChanged);
@@ -1044,7 +1042,7 @@ impl AppRuntime {
                     .into_owned();
                     tracing::error!(error = %err, "update helper handoff failed to notify daemon");
                     if let Ok(mut s) = self.update_status.lock() {
-                        *s = UpdateStatus::Error(msg.clone());
+                        *s = UpdateState::Error(msg.clone());
                     }
                     self.push_toast(msg.clone());
                     self.notify_ui(UiEvent::UpdateStateChanged);

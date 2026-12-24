@@ -20,7 +20,8 @@ use cbx_domain::{
     ClipboardXError, FilterTab, GroupId, PinMoveDirection, SmartSubtype, StorageError,
     VaultEntryDraft,
 };
-use cbx_engine::{CoreEngine, CoreEngineActor, HotIndex, UndoCaptureBudget, ViewFilterState};
+use cbx_domain::{UndoCaptureBudget, ViewFilterState};
+use cbx_engine::{CoreEngine, CoreEngineActor, HotIndex};
 use cbx_storage::SearchCandidate;
 use proptest::collection::vec as prop_vec;
 use proptest::prelude::any;
@@ -798,7 +799,7 @@ fn property_undo_capture_budget_enforces_item_and_aggregate_byte_ceilings() -> T
                 source_app_id: None,
                 byte_size: payload.len() as u64,
                 timestamp_ms: 10_000 + i as i64,
-                formats: vec![cbx_storage::NewFormatRecord::canonical_blob(
+                formats: vec![cbx_domain::NewFormatRecord::canonical_blob(
                     cbx_domain::CANONICAL_MIME_IMAGE_PNG,
                     blob_hash,
                     payload.len() as u64,

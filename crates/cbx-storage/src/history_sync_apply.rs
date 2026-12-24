@@ -1,6 +1,7 @@
 //! Echo-free causal HLC Last-Write-Wins remote synchronization replay for [`HistoryStore`],
 //! enforcing strict tombstone anti-resurrection and atomic orphaned CAS blob garbage collection.
 
+use cbx_domain::NewFormatRecord;
 use std::collections::BTreeSet;
 
 use cbx_domain::{
@@ -12,8 +13,8 @@ use serde_json::json;
 
 use crate::history_eviction_pool::{normalize_tag_input, resolve_or_insert_tag_tx};
 use crate::history_formats::{
-    NewFormatRecord, append_sync_oplog_tx, collect_item_format_blob_hashes_tx,
-    merge_missing_item_formats_tx, replace_item_formats_tx,
+    append_sync_oplog_tx, collect_item_format_blob_hashes_tx, merge_missing_item_formats_tx,
+    replace_item_formats_tx,
 };
 use crate::history_maintenance::{shift_pin_neighbors, validate_group_name};
 use crate::history_repo::SyncOplogRepo;

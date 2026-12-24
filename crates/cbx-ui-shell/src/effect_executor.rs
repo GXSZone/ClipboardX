@@ -366,11 +366,11 @@ pub(super) fn can_exit_ephemeral_ui_worker(shell: &ShellController, cx: &App) ->
             .as_ref()
             .is_some_and(|(_, view)| view.read(cx).is_capsule_standby_for_reclaim());
     let has_active_download = matches!(
-        shell.runtime.update_status(),
-        cbx_runtime::runtime::UpdateStatus::Downloading(_)
+        shell.runtime.updates().update_status(),
+        cbx_ipc::host::UpdateStatus::Downloading(_)
     ) || matches!(
-        shell.runtime.ocr_download_status(),
-        cbx_runtime::runtime::OcrDownloadStatus::Downloading { .. }
+        shell.runtime.ocr().ocr_download_status(),
+        cbx_ipc::host::OcrDownloadStatus::Downloading { .. }
     );
     let quiet_idle_secs = shell
         .quiet_idle_since
@@ -394,10 +394,10 @@ pub(super) fn can_exit_ephemeral_ui_worker(shell: &ShellController, cx: &App) ->
             has_color_loupe: shell.color_loupe_window.is_some() || shell.color_loupe_opening,
             has_active_modal_dialog: shell.runtime.has_active_modal_dialog(),
             has_active_download,
-            has_in_flight_ocr: shell.runtime.has_in_flight_ocr(),
+            has_in_flight_ocr: shell.runtime.ocr().has_in_flight_ocr(),
             has_in_flight_sync: shell.runtime.has_in_flight_sync(),
             has_native_drag: cbx_platform::is_native_drag_active(),
-            has_ready_update: shell.runtime.has_ready_update(),
+            has_ready_update: shell.runtime.updates().has_ready_update(),
             has_active_paste_queue,
             has_active_external_editor: shell.runtime.has_active_external_editor(),
         },

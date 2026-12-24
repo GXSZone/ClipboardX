@@ -5,6 +5,7 @@
 mod mutations;
 mod vault;
 
+use cbx_domain::{DeletedClipSnapshot, RenderSnapshot, ViewFilterState};
 use std::ops::BitOr;
 use std::sync::Arc;
 
@@ -16,41 +17,16 @@ use cbx_domain::{
 };
 use cbx_storage::HistoryStore;
 
-use crate::clip_ops::{self, DeletedClipSnapshot, current_unix_ms};
+use crate::clip_ops::{self, current_unix_ms};
 use crate::cold_query::query_summaries_with_search_context;
 use crate::hot_index::{DEFAULT_HOT_INDEX_MAX_BYTES, DEFAULT_HOT_INDEX_SOFT_CAP, HotIndex};
 use crate::ingest_coalesce::TransientBorrowTracker;
 use crate::search::{SearchContext, parse_query};
-use crate::snapshot::{RenderSnapshot, SnapshotReadHandle};
+use crate::snapshot::SnapshotReadHandle;
 use crate::vault_service::VaultService;
-
-/// Default maximum number of clip rows materialized per [`RenderSnapshot`].
-pub const DEFAULT_SNAPSHOT_QUERY_LIMIT: usize = 500;
 
 /// Optional callback invoked with the newly published snapshot `revision` after each state update.
 pub type EngineWakeup = Arc<dyn Fn(u64) + Send + Sync>;
-
-/// Active UI filter criteria driving [`CoreEngine`] snapshot materialization.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ViewFilterState {
-    pub active_tab: FilterTab,
-    pub active_group_id: Option<GroupId>,
-    pub search_query: String,
-    pub active_app: Option<String>,
-    pub limit: usize,
-}
-
-impl Default for ViewFilterState {
-    fn default() -> Self {
-        Self {
-            active_tab: FilterTab::All,
-            active_group_id: None,
-            search_query: String::new(),
-            active_app: None,
-            limit: DEFAULT_SNAPSHOT_QUERY_LIMIT,
-        }
-    }
-}
 
 /// Declarative cache-invalidation and snapshot-publication bitmask applied after every mutation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

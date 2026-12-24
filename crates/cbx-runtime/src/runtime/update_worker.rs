@@ -13,7 +13,7 @@ use cbx_updater::{GitHubUpdateClient, download_and_verify_release};
 use serde::{Deserialize, Serialize};
 
 use super::worker_supervisor::{spawn_named_worker, spawn_tracked_task, spawn_tracked_task_with};
-use super::{UiEvent, UiWakeupSlot, UpdateStatus, trigger_ui_wakeup};
+use super::{UiEvent, UiWakeupSlot, UpdateState, trigger_ui_wakeup};
 
 const PENDING_UPDATE_CACHE_FILE: &str = "pending_update.json";
 const PENDING_UPDATE_MAX_AGE_SECS: u64 = 24 * 60 * 60;
@@ -91,7 +91,7 @@ pub(super) fn next_periodic_update_delay(is_first_attempt: bool, failed: bool) -
 pub(super) fn trigger_periodic_update_check_once<F>(
     platform: Arc<PlatformBundle>,
     config: Arc<ArcSwap<AppConfig>>,
-    status_arc: Arc<Mutex<UpdateStatus>>,
+    status_arc: Arc<Mutex<UpdateState>>,
     ui_tx: Sender<UiEvent>,
     ui_wakeup: UiWakeupSlot,
     on_done: F,
@@ -109,10 +109,10 @@ where
     let already_actionable = status_arc.lock().is_ok_and(|s| {
         matches!(
             *s,
-            UpdateStatus::Checking
-                | UpdateStatus::Available(_)
-                | UpdateStatus::Downloading(_)
-                | UpdateStatus::ReadyToRestart { .. }
+            UpdateState::Checking
+                | UpdateState::Available(_)
+                | UpdateState::Downloading(_)
+                | UpdateState::ReadyToRestart { .. }
         )
     });
 
@@ -122,7 +122,7 @@ where
     }
 
     if let Ok(mut s) = status_arc.lock() {
-        *s = UpdateStatus::Checking;
+        *s = UpdateState::Checking;
     }
     let _ = ui_tx.send(UiEvent::UpdateStateChanged);
     trigger_ui_wakeup(&ui_wakeup);
@@ -142,18 +142,18 @@ where
                     });
                     if !is_ignored {
                         if let Ok(mut s) = status_arc.lock() {
-                            *s = UpdateStatus::Available(info);
+                            *s = UpdateState::Available(info);
                         }
                         let _ = ui_tx.send(UiEvent::UpdateStateChanged);
                         trigger_ui_wakeup(&ui_wakeup);
                     } else if let Ok(mut s) = status_arc.lock() {
-                        *s = UpdateStatus::UpToDate;
+                        *s = UpdateState::UpToDate;
                     }
                     false
                 }
                 Ok(None) => {
                     if let Ok(mut s) = status_arc.lock() {
-                        *s = UpdateStatus::UpToDate;
+                        *s = UpdateState::UpToDate;
                     }
                     let _ = ui_tx.send(UiEvent::UpdateStateChanged);
                     trigger_ui_wakeup(&ui_wakeup);
@@ -162,7 +162,7 @@ where
                 Err(err) => {
                     tracing::debug!(error = %err, "background update check skipped");
                     if let Ok(mut s) = status_arc.lock() {
-                        *s = UpdateStatus::Error(err.to_string());
+                        *s = UpdateState::Error(err.to_string());
                     }
                     let _ = ui_tx.send(UiEvent::UpdateStateChanged);
                     trigger_ui_wakeup(&ui_wakeup);
@@ -192,7 +192,7 @@ where
 
 pub(super) fn spawn_manual_update_check(
     channel: UpdateChannel,
-    status_arc: Arc<Mutex<UpdateStatus>>,
+    status_arc: Arc<Mutex<UpdateState>>,
     ui_tx: Sender<UiEvent>,
     ui_wakeup: UiWakeupSlot,
 ) {
@@ -203,7 +203,7 @@ pub(super) fn spawn_manual_update_check(
 
 fn spawn_manual_update_check_with<F>(
     channel: UpdateChannel,
-    status_arc: Arc<Mutex<UpdateStatus>>,
+    status_arc: Arc<Mutex<UpdateState>>,
     ui_tx: Sender<UiEvent>,
     ui_wakeup: UiWakeupSlot,
     spawn_worker: F,
@@ -218,9 +218,9 @@ fn spawn_manual_update_check_with<F>(
         move || {
             let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
             let next = match client.check_latest(channel) {
-                Ok(Some(info)) => UpdateStatus::Available(info),
-                Ok(None) => UpdateStatus::UpToDate,
-                Err(err) => UpdateStatus::Error(err.to_string()),
+                Ok(Some(info)) => UpdateState::Available(info),
+                Ok(None) => UpdateState::UpToDate,
+                Err(err) => UpdateState::Error(err.to_string()),
             };
             if let Ok(mut s) = status_arc.lock() {
                 *s = next;
@@ -231,7 +231,7 @@ fn spawn_manual_update_check_with<F>(
         spawn_worker,
         move |err| {
             if let Ok(mut s) = status_on_err.lock() {
-                *s = UpdateStatus::Error(format!("failed to start update check worker: {err}"));
+                *s = UpdateState::Error(format!("failed to start update check worker: {err}"));
             }
             let _ = ui_tx_on_err.send(UiEvent::UpdateStateChanged);
             trigger_ui_wakeup(&ui_wakeup_on_err);
@@ -242,7 +242,7 @@ fn spawn_manual_update_check_with<F>(
 pub(super) fn spawn_update_download(
     info: UpdateReleaseInfo,
     staging_dir: PathBuf,
-    status_arc: Arc<Mutex<UpdateStatus>>,
+    status_arc: Arc<Mutex<UpdateState>>,
     ui_tx: Sender<UiEvent>,
     ui_wakeup: UiWakeupSlot,
 ) {
@@ -254,7 +254,7 @@ pub(super) fn spawn_update_download(
 fn spawn_update_download_with<F>(
     info: UpdateReleaseInfo,
     staging_dir: PathBuf,
-    status_arc: Arc<Mutex<UpdateStatus>>,
+    status_arc: Arc<Mutex<UpdateState>>,
     ui_tx: Sender<UiEvent>,
     ui_wakeup: UiWakeupSlot,
     spawn_worker: F,
@@ -280,8 +280,8 @@ fn spawn_update_download_with<F>(
                     )
                 });
             let next = match staged {
-                Ok(staged) => UpdateStatus::ReadyToRestart { info, staged },
-                Err(err) => UpdateStatus::Error(err.to_string()),
+                Ok(staged) => UpdateState::ReadyToRestart { info, staged },
+                Err(err) => UpdateState::Error(err.to_string()),
             };
             if let Ok(mut s) = status_arc.lock() {
                 *s = next;
@@ -292,7 +292,7 @@ fn spawn_update_download_with<F>(
         spawn_worker,
         move |err| {
             if let Ok(mut s) = status_on_err.lock() {
-                *s = UpdateStatus::Error(format!("failed to start update download worker: {err}"));
+                *s = UpdateState::Error(format!("failed to start update download worker: {err}"));
             }
             let _ = ui_tx_on_err.send(UiEvent::UpdateStateChanged);
             trigger_ui_wakeup(&ui_wakeup_on_err);
@@ -328,11 +328,11 @@ mod tests {
 
     #[test]
     fn update_status_helpers_reflect_actionable_release_states() {
-        assert_eq!(UpdateStatus::Idle.release_info(), None);
-        assert!(!UpdateStatus::Idle.has_actionable_update());
-        assert!(!UpdateStatus::Checking.has_actionable_update());
-        assert!(!UpdateStatus::UpToDate.has_actionable_update());
-        assert!(!UpdateStatus::Error("net".into()).has_actionable_update());
+        assert_eq!(UpdateState::Idle.release_info(), None);
+        assert!(!UpdateState::Idle.has_actionable_update());
+        assert!(!UpdateState::Checking.has_actionable_update());
+        assert!(!UpdateState::UpToDate.has_actionable_update());
+        assert!(!UpdateState::Error("net".into()).has_actionable_update());
 
         let sample = UpdateReleaseInfo {
             version: "0.8.0".into(),
@@ -343,7 +343,7 @@ mod tests {
             sha256_hex: "00".repeat(32),
             signature_hex: "11".repeat(64),
         };
-        let avail = UpdateStatus::Available(sample);
+        let avail = UpdateState::Available(sample);
         assert!(avail.has_actionable_update());
         assert_eq!(
             avail.release_info().map(|i| i.version.as_str()),
@@ -440,7 +440,7 @@ mod tests {
 
     #[test]
     fn counterexample_manual_update_check_spawn_failure_exits_checking_state() {
-        let status_arc = Arc::new(Mutex::new(UpdateStatus::Checking));
+        let status_arc = Arc::new(Mutex::new(UpdateState::Checking));
         let (ui_tx, ui_rx) = std::sync::mpsc::channel();
         let ui_wakeup: UiWakeupSlot = Arc::new(Mutex::new(None));
 
@@ -459,7 +459,7 @@ mod tests {
 
         let after = status_arc.lock().ok().map(|s| s.clone());
         assert!(
-            matches!(after, Some(UpdateStatus::Error(ref msg)) if msg.contains("EAGAIN")),
+            matches!(after, Some(UpdateState::Error(ref msg)) if msg.contains("EAGAIN")),
             "manual update check spawn failure must exit Checking state, got: {after:?}"
         );
         assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::UpdateStateChanged)));
@@ -476,7 +476,7 @@ mod tests {
             sha256_hex: "00".repeat(32),
             signature_hex: "11".repeat(64),
         };
-        let status_arc = Arc::new(Mutex::new(UpdateStatus::Downloading(info.clone())));
+        let status_arc = Arc::new(Mutex::new(UpdateState::Downloading(info.clone())));
         let (ui_tx, ui_rx) = std::sync::mpsc::channel();
         let ui_wakeup: UiWakeupSlot = Arc::new(Mutex::new(None));
 
@@ -496,7 +496,7 @@ mod tests {
 
         let after = status_arc.lock().ok().map(|s| s.clone());
         assert!(
-            matches!(after, Some(UpdateStatus::Error(ref msg)) if msg.contains("EAGAIN")),
+            matches!(after, Some(UpdateState::Error(ref msg)) if msg.contains("EAGAIN")),
             "update download spawn failure must exit Downloading state, got: {after:?}"
         );
         assert!(matches!(ui_rx.try_recv(), Ok(UiEvent::UpdateStateChanged)));

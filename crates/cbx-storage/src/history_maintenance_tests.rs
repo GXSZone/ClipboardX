@@ -45,12 +45,12 @@ fn sample_rec(
     meta_json: &str,
 ) -> NewClipRecord {
     let formats = match blob_ref {
-        Some(blob_hash) => vec![crate::history_formats::NewFormatRecord::canonical_blob(
+        Some(blob_hash) => vec![cbx_domain::NewFormatRecord::canonical_blob(
             cbx_domain::CANONICAL_MIME_TEXT_PLAIN,
             blob_hash,
             text.len() as u64,
         )],
-        None => vec![crate::history_formats::NewFormatRecord::canonical_inline(
+        None => vec![cbx_domain::NewFormatRecord::canonical_inline(
             cbx_domain::CANONICAL_MIME_TEXT_PLAIN,
             text.as_bytes().to_vec(),
         )],

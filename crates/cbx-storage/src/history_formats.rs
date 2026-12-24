@@ -2,6 +2,7 @@
 //! (`sync_oplog`), lossless derived-text overrides, item tagging, and `ClipboardWriteBatch`
 //! assembly for [`HistoryStore`].
 
+use cbx_domain::NewFormatRecord;
 use std::collections::{HashMap, HashSet};
 
 use cbx_domain::{
@@ -15,17 +16,6 @@ use serde_json::json;
 
 use crate::history_eviction_pool::{normalize_tag_input, resolve_or_insert_tag_tx};
 use crate::history_repo::{ClipRepo, NewClipRecord, SyncOplogRepo, TaxonomyRepo};
-
-/// Input representation row persisted inside `item_formats` (`1:N` per logical clip item).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewFormatRecord {
-    pub tier: FormatTier,
-    pub os_kind: Option<OsKind>,
-    pub format_name: String,
-    pub inline_data: Option<Vec<u8>>,
-    pub blob_hash: Option<String>,
-    pub byte_size: u64,
-}
 
 /// Incremental synchronization oplog record persisted atomically alongside `clip_items` mutations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,67 +32,6 @@ struct WriteBatchItemRow {
     derived_text: Option<String>,
     meta_json: String,
     search_text: String,
-}
-
-impl NewFormatRecord {
-    /// Constructs an inline canonical MIME representation.
-    pub fn canonical_inline(format_name: impl Into<String>, bytes: Vec<u8>) -> Self {
-        let byte_size = bytes.len() as u64;
-        Self {
-            tier: FormatTier::Canonical,
-            os_kind: None,
-            format_name: format_name.into(),
-            inline_data: Some(bytes),
-            blob_hash: None,
-            byte_size,
-        }
-    }
-
-    /// Constructs a CAS-blob-backed canonical MIME representation.
-    pub fn canonical_blob(
-        format_name: impl Into<String>,
-        blob_hash: String,
-        byte_size: u64,
-    ) -> Self {
-        Self {
-            tier: FormatTier::Canonical,
-            os_kind: None,
-            format_name: format_name.into(),
-            inline_data: None,
-            blob_hash: Some(blob_hash),
-            byte_size,
-        }
-    }
-
-    /// Constructs an inline OS-specific raw clipboard representation.
-    pub fn native_inline(os_kind: OsKind, format_name: impl Into<String>, bytes: Vec<u8>) -> Self {
-        let byte_size = bytes.len() as u64;
-        Self {
-            tier: FormatTier::NativeRaw,
-            os_kind: Some(os_kind),
-            format_name: format_name.into(),
-            inline_data: Some(bytes),
-            blob_hash: None,
-            byte_size,
-        }
-    }
-
-    /// Constructs a CAS-blob-backed OS-specific raw clipboard representation.
-    pub fn native_blob(
-        os_kind: OsKind,
-        format_name: impl Into<String>,
-        blob_hash: String,
-        byte_size: u64,
-    ) -> Self {
-        Self {
-            tier: FormatTier::NativeRaw,
-            os_kind: Some(os_kind),
-            format_name: format_name.into(),
-            inline_data: None,
-            blob_hash: Some(blob_hash),
-            byte_size,
-        }
-    }
 }
 
 #[derive(Debug)]

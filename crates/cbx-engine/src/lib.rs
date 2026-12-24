@@ -28,7 +28,7 @@ pub mod snapshot;
 pub mod vault_service;
 
 pub use actor::{CoreEngineActor, EngineCommand};
-pub use archive::{CbxArchive, CbxExportStats, CbxImportStats, merge_imported_preferences_for_os};
+pub use archive::{CbxArchive, merge_imported_preferences_for_os};
 pub use cbx_storage::detect_default_ditto_db_path;
 #[cfg(feature = "sync")]
 pub use cbx_sync::{
@@ -37,16 +37,16 @@ pub use cbx_sync::{
     SyncTransport, WebDavTransport, encode_qr_code,
 };
 pub use clip_ops::{
-    DeletedClipSnapshot, UndoCaptureBudget, capture_item_for_undo, capture_items_for_undo_bounded,
-    create_text_item, ingest_event, ingest_event_detailed, load_merged_plain_text,
-    purge_expired_otp_at, restore_deleted_item, update_item_text,
+    capture_item_for_undo, capture_items_for_undo_bounded, create_text_item, ingest_event,
+    ingest_event_detailed, load_merged_plain_text, purge_expired_otp_at, restore_deleted_item,
+    update_item_text,
 };
 pub use coalescer::{ClipboardCoalescer, CoalesceDecision};
 pub use cold_query::{query_summaries, query_summaries_with_search_context};
-pub use ditto::{DittoImportStats, convert_dib_to_png_isolated, import_ditto_database};
+pub use ditto::{convert_dib_to_png_isolated, import_ditto_database};
 pub use engine::{
-    CoreEngine, DEFAULT_SNAPSHOT_QUERY_LIMIT, EngineWakeup, ViewFilterState,
-    should_prune_retention_on_config_change, should_purge_otp_on_config_change,
+    CoreEngine, EngineWakeup, should_prune_retention_on_config_change,
+    should_purge_otp_on_config_change,
 };
 pub use hot_index::{
     DEFAULT_HOT_INDEX_MAX_BYTES, DEFAULT_HOT_INDEX_SOFT_CAP, HotIndex, compute_haystack_char_mask,
@@ -69,5 +69,5 @@ pub use search::{
 pub use service_sync::LAN_QUICK_DROP_SOURCE_APP;
 #[cfg(feature = "sync")]
 pub use service_sync::{WebDavSyncExecutionResult, WebDavSyncOptions};
-pub use snapshot::{RenderSnapshot, SnapshotReadHandle};
-pub use vault_service::{VaultFailureKind, VaultService, VaultSyncHooks};
+pub use snapshot::SnapshotReadHandle;
+pub use vault_service::{VaultService, VaultSyncHooks};

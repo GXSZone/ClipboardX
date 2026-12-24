@@ -51,7 +51,7 @@ fn sample_text_rec(hash: &str, text: &str, ts: i64) -> NewClipRecord {
         source_app_id: None,
         byte_size: text.len() as u64,
         timestamp_ms: ts,
-        formats: vec![crate::history_formats::NewFormatRecord::canonical_inline(
+        formats: vec![cbx_domain::NewFormatRecord::canonical_inline(
             cbx_domain::CANONICAL_MIME_TEXT_PLAIN,
             text.as_bytes().to_vec(),
         )],

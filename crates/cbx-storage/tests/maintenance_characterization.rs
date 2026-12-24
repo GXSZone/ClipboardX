@@ -6,11 +6,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use cbx_domain::NewFormatRecord;
 use cbx_domain::{
     BlobStorePort, CANONICAL_MIME_TEXT_PLAIN, ClipKind, FilterTab, GroupId, RetentionPolicy,
     SmartSubtype, StorageError, SyncOpKind,
 };
-use cbx_storage::{BlobStore, HistoryStore, NewClipRecord, NewFormatRecord, sha256_hex};
+use cbx_storage::{BlobStore, HistoryStore, NewClipRecord, sha256_hex};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 

@@ -110,7 +110,7 @@ impl CoreEngine {
     }
 
     /// Executes one bidirectional E2EE synchronization cycle against an abstract [`SyncTransport`],
-    /// automatically rehydrating [`crate::HotIndex`] and publishing a fresh [`crate::RenderSnapshot`]
+    /// automatically rehydrating [`crate::HotIndex`] and publishing a fresh [`cbx_domain::RenderSnapshot`]
     /// whenever `pulled_events > 0`.
     pub fn sync_with_transport(
         &mut self,
@@ -146,7 +146,7 @@ impl CoreEngine {
     }
 
     /// Ingests a mobile text or PNG image delivered by [`cbx_sync::LanDropServer`] under
-    /// `source_app_name = Some("LAN Quick Drop")` and publishes an updated [`crate::RenderSnapshot`].
+    /// `source_app_name = Some("LAN Quick Drop")` and publishes an updated [`cbx_domain::RenderSnapshot`].
     ///
     /// Returns a strongly typed [`LanDropIngestError`] whenever the item is empty, exceeds the
     /// configured single-item byte cap, is skipped by desktop capture policies, or fails storage

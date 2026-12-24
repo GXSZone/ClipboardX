@@ -4,14 +4,15 @@
 //! integrity verification, air-gapped archive import, and cross-platform strategy summary.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
+use cbx_domain::InstalledOcrPlugin;
 use cbx_domain::{AppConfig, LayoutSpec, OcrLanguageStrategy};
-use cbx_ocr::{InstalledOcrPlugin, verify_installed_plugin_integrity};
 use cbx_ui_primitives::{ThemePalette, inter_font_family};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, FontWeight, SharedString, div, px};
 
-use cbx_runtime::runtime::OcrDownloadStatus;
+use cbx_ipc::host::OcrDownloadStatus;
 use cbx_ui_core::platform_bridge::ui_weight_bold;
 
 use super::SettingsView;
@@ -28,17 +29,13 @@ impl SettingsView {
             cbx_config::t!("settings.ocr.choose_zip_prompt").into_owned(),
             cx,
             |view, path, cx| {
-                view.runtime.begin_ocr_plugin_change();
-                let plugins = view.runtime.ocr_plugins.clone();
+                view.runtime.ocr().begin_ocr_plugin_change();
+                let plugins = view.runtime.ocr().ocr_plugin_installer();
                 view.run_settings_background_job(
                     cx,
-                    move || {
-                        plugins
-                            .install_from_local_zip(&path, None)
-                            .map_err(cbx_domain::ClipboardXError::from)
-                    },
+                    move || plugins.install_from_local_zip(&path),
                     |view, install_res, cx| {
-                        match view.runtime.finish_ocr_plugin_install(install_res) {
+                        match view.runtime.ocr().finish_ocr_plugin_install(install_res) {
                             Ok(p) => {
                                 let msg = cbx_config::t!(
                                     "settings.ocr.installed_ok",
@@ -47,7 +44,7 @@ impl SettingsView {
                                 )
                                 .into_owned();
                                 view.ocr_status = Some(msg.clone());
-                                view.cached_ocr_plugins = view.runtime.list_ocr_plugins();
+                                view.cached_ocr_plugins = view.runtime.ocr().list_ocr_plugins();
                                 view.show_feedback_toast(msg, false, cx);
                             }
                             Err(err) => {
@@ -75,7 +72,7 @@ impl SettingsView {
 
         let native_section = self.render_native_ocr_cards(cfg, s, bold, palette, cx);
         let plugins = self.cached_ocr_plugins.clone();
-        let dl_status = self.runtime.ocr_download_status();
+        let dl_status = self.runtime.ocr().ocr_download_status();
 
         let plugin_cards: AnyElement = if plugins.is_empty() {
             self.render_rapid_download_card(&dl_status, s, bold, palette, cx)
@@ -151,8 +148,8 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let s = ui_scale;
-        let native_badge_name = self.runtime.native_ocr_short_name();
-        let (pill_bg, pill_fg, pill_text) = if self.runtime.native_ocr_available() {
+        let native_badge_name = self.runtime.ocr().native_ocr_short_name();
+        let (pill_bg, pill_fg, pill_text) = if self.runtime.ocr().native_ocr_available() {
             (
                 palette.accent_green_soft,
                 palette.accent_green_ink,
@@ -290,7 +287,7 @@ impl SettingsView {
             ),
         };
 
-        let auto_download_supported = self.runtime.supports_automatic_rapidocr_download();
+        let auto_download_supported = self.runtime.ocr().supports_automatic_rapidocr_download();
         let rapid_subtitle = if auto_download_supported {
             format!(
                 "{} · {}",
@@ -339,7 +336,7 @@ impl SettingsView {
                         s,
                         cx.listener(move |this, _, _, cx| {
                             this.ocr_status = None;
-                            rt_dl.download_rapidocr_async();
+                            rt_dl.ocr().download_rapidocr_async();
                             cx.notify();
                         }),
                     )
@@ -456,6 +453,7 @@ impl SettingsView {
         };
 
         let plugin_for_verify = plugin.clone();
+        let verifier = self.runtime.ocr().ocr_plugin_installer();
         let rt_rem = Rc::clone(&self.runtime);
         let id_remove = plugin_id;
 
@@ -536,10 +534,11 @@ impl SettingsView {
                     s,
                     cx.listener(move |_, _, _, cx| {
                         let path = plugin_for_verify.clone();
+                        let verifier = Arc::clone(&verifier);
                         cx.spawn(async move |this, cx| {
                             let result = cx
                                 .background_executor()
-                                .spawn(async move { verify_installed_plugin_sha256(&path) })
+                                .spawn(async move { verifier.verify_integrity(&path) })
                                 .await;
                             let _ = this.update(cx, |this, cx| match result {
                                 Ok(digest) => {
@@ -574,12 +573,13 @@ impl SettingsView {
                     false,
                     s,
                     cx.listener(move |this, _, _, cx| {
-                        rt_rem.clear_ocr_download_error();
+                        rt_rem.ocr().clear_ocr_download_error();
                         this.ocr_status = rt_rem
+                            .ocr()
                             .uninstall_ocr_plugin(&id_remove)
                             .err()
                             .map(|e| e.to_string());
-                        this.cached_ocr_plugins = rt_rem.list_ocr_plugins();
+                        this.cached_ocr_plugins = rt_rem.ocr().list_ocr_plugins();
                         cx.notify();
                     }),
                 )),
@@ -708,12 +708,6 @@ fn ocr_download_bar_ratio(downloaded_bytes: u64, total_bytes: Option<u64>) -> f3
         .unwrap_or(0.18)
 }
 
-/// Validates sandbox confinement of an installed OCR plugin executable and verifies its current
-/// SHA-256 digest against the installation baseline recorded in `executable.sha256`.
-fn verify_installed_plugin_sha256(plugin: &InstalledOcrPlugin) -> Result<String, String> {
-    verify_installed_plugin_integrity(plugin).map_err(|err| err.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -729,40 +723,5 @@ mod tests {
         assert_eq!(ocr_download_bar_ratio(50, Some(100)), 0.5);
         assert_eq!(ocr_download_bar_ratio(200, Some(100)), 1.0);
         assert_eq!(ocr_download_bar_ratio(50, None), 0.18);
-    }
-
-    #[test]
-    fn file_sha256_matches_rfc6234_test_vectors() {
-        let dir = std::env::temp_dir().join(format!("cbx_ocr_sha256_vec_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(std::fs::create_dir_all(&dir).is_ok());
-
-        let vectors: &[(&str, &[u8], &str)] = &[
-            (
-                "empty.bin",
-                b"",
-                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            ),
-            (
-                "abc.bin",
-                b"abc",
-                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-            ),
-            (
-                "multi.bin",
-                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
-                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
-            ),
-        ];
-        for (name, bytes, expected) in vectors {
-            let p = dir.join(name);
-            assert!(std::fs::write(&p, bytes).is_ok());
-            assert_eq!(
-                cbx_ocr::compute_file_sha256_hex(&p).ok().as_deref(),
-                Some(*expected)
-            );
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

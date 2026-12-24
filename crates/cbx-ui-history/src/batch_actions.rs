@@ -11,7 +11,7 @@ use cbx_content::apply_text_transform;
 use cbx_domain::{
     ClipItemId, ClipKind, ClipboardPayload, FilterTab, GroupId, PinMoveDirection, TextTransformKind,
 };
-use cbx_engine::{UndoCaptureBudget, ViewFilterState};
+use cbx_domain::{UndoCaptureBudget, ViewFilterState};
 use gpui_kit::Window;
 use gpui_kit::prelude::*;
 

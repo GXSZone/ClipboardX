@@ -754,7 +754,7 @@ impl ClipRepo<'_> {
     /// (inline payloads and CAS blob references) for lossless `.cbx` v2 archiving.
     pub fn export_all_items_with_formats(
         &self,
-    ) -> Result<Vec<(ClipItem, Vec<crate::history_formats::NewFormatRecord>)>, StorageError> {
+    ) -> Result<Vec<(ClipItem, Vec<cbx_domain::NewFormatRecord>)>, StorageError> {
         let conn = self.lock_conn()?;
         let sql = format!(
             "SELECT {SUMMARY_SELECT_COLUMNS},

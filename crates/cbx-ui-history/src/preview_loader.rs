@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(any(test, feature = "test-support"))]
 use cbx_domain::GroupId;
+use cbx_domain::ViewFilterState;
 use cbx_domain::{ClipItem, ClipItemId, ClipKind, FilterTab, SmartSubtype};
-use cbx_engine::ViewFilterState;
 use cbx_ui_primitives::sync_readonly_textarea;
 use gpui_kit::{Context, ListOffset, Window, px};
 

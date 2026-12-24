@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use cbx_engine::DeletedClipSnapshot;
+use cbx_domain::DeletedClipSnapshot;
 
 /// Maximum number of delete batches retained in the in-memory undo stack.
 pub(crate) const UNDO_MAX_BATCHES: usize = 10;

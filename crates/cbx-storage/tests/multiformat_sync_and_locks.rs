@@ -7,13 +7,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use cbx_domain::NewFormatRecord;
 use cbx_domain::{
     BlobStorePort, CANONICAL_MIME_IMAGE_PNG, CANONICAL_MIME_TEXT_HTML, CANONICAL_MIME_TEXT_PLAIN,
     CANONICAL_MIME_TEXT_RTF, CANONICAL_MIME_URI_LIST, CapturedNativeFormat, ClipKind,
     ClipboardPayload, FilterTab, FormatTier, HlcTimestamp, OsKind, RetentionPolicy, SmartSubtype,
     SyncOpKind, UuidV7,
 };
-use cbx_storage::{BlobStore, HistoryStore, NewClipRecord, NewFormatRecord, sha256_hex};
+use cbx_storage::{BlobStore, HistoryStore, NewClipRecord, sha256_hex};
 use rusqlite::{Connection, params};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;

@@ -4,12 +4,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 
+use cbx_domain::NewFormatRecord;
 use cbx_domain::{
     AppConfig, ArchiveError, CANONICAL_MIME_IMAGE_PNG, CANONICAL_MIME_TEXT_HTML,
     CANONICAL_MIME_TEXT_PLAIN, CANONICAL_MIME_TEXT_RTF, CANONICAL_MIME_URI_LIST, ClipItem,
     ClipKind, ClipboardXError, FormatTier, Group, OsKind, PortablePreferences, VaultEntry,
 };
-use cbx_storage::{AEAD_NONCE_LEN, AeadEnvelopeKey, NewFormatRecord};
+use cbx_storage::{AEAD_NONCE_LEN, AeadEnvelopeKey};
 use serde::{Deserialize, Serialize};
 
 use crate::record_builder::stage_canonical_bytes;

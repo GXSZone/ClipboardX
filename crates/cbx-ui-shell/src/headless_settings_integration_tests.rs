@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use cbx_domain::{Locale, SettingsTab, UpdateReleaseInfo, WindowPopupPosition};
-use cbx_runtime::runtime::UpdateStatus;
+use cbx_runtime::runtime::UpdateState;
 use cbx_runtime::test_support::{
     IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime,
 };
@@ -31,7 +31,7 @@ fn headless_release_notes_summary_and_full_island_render_structured_markdown(
         c.portable.smooth_collapse_animation = false;
         c.portable.locale = Locale::ZhCn;
     });
-    runtime.test_set_update_status(UpdateStatus::Available(UpdateReleaseInfo {
+    runtime.test_set_update_status(UpdateState::Available(UpdateReleaseInfo {
         version: "0.8.17".to_owned(),
         published_at: "2026-12-18T00:00:00Z".to_owned(),
         release_url: "https://github.com/GXSZone/ClipboardX/releases/tag/v0.8.17".to_owned(),

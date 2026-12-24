@@ -82,22 +82,22 @@ impl SettingsView {
                     }
                     Err(kind) => {
                         let msg = match kind {
-                            cbx_engine::VaultFailureKind::PassphraseTooShort => {
+                            cbx_domain::VaultFailureKind::PassphraseTooShort => {
                                 cbx_config::t!("vault.passphrase_too_short").into_owned()
                             }
-                            cbx_engine::VaultFailureKind::KeyMismatch => {
+                            cbx_domain::VaultFailureKind::KeyMismatch => {
                                 cbx_config::t!("vault.key_mismatch").into_owned()
                             }
-                            cbx_engine::VaultFailureKind::Locked => {
+                            cbx_domain::VaultFailureKind::Locked => {
                                 cbx_config::t!("vault.status_locked_pill").into_owned()
                             }
-                            cbx_engine::VaultFailureKind::WrongPassphrase
-                            | cbx_engine::VaultFailureKind::Other(_) => {
+                            cbx_domain::VaultFailureKind::WrongPassphrase
+                            | cbx_domain::VaultFailureKind::Other(_) => {
                                 cbx_config::t!("vault.wrong_passphrase").into_owned()
                             }
                         };
                         view.vault.pass_status = Some((msg.clone(), false));
-                        if kind != cbx_engine::VaultFailureKind::PassphraseTooShort {
+                        if kind != cbx_domain::VaultFailureKind::PassphraseTooShort {
                             view.show_feedback_toast(msg, true, cx);
                         }
                     }

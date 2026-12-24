@@ -2,6 +2,7 @@
 //! items (`PendingEviction`, ephemeral `Otp` codes, and machine-local `Files` paths) and
 //! stripping OS-specific `NativeRaw` formats.
 
+use cbx_domain::NewFormatRecord;
 use std::collections::BTreeMap;
 
 use cbx_domain::{
@@ -12,7 +13,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use serde_json::Value;
 
-use crate::history_formats::NewFormatRecord;
 use crate::history_repo::SyncOplogRepo;
 use crate::history_sync::{
     GROUP_SYNC_OP_UUID_PREFIX, SYNC_INLINE_FORMAT_MAX_BYTES, SyncBatchEvent, SyncClipEnvelope,

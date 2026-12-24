@@ -5,10 +5,11 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use cbx_domain::NewFormatRecord;
 use cbx_domain::{CANONICAL_MIME_TEXT_PLAIN, ClipKind, FilterTab, SmartSubtype};
 use cbx_storage::{
-    BlobStore, HistoryStore, ImportClipOptions, NewClipRecord, NewFormatRecord,
-    SQLITE_JOURNAL_SIZE_LIMIT_BYTES, compress_lz77, decompress_lz77, sha256_hex,
+    BlobStore, HistoryStore, ImportClipOptions, NewClipRecord, SQLITE_JOURNAL_SIZE_LIMIT_BYTES,
+    compress_lz77, decompress_lz77, sha256_hex,
 };
 use proptest::prelude::*;
 

@@ -6,13 +6,12 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use cbx_domain::NewFormatRecord;
 use cbx_domain::{
     BlobStorePort, CANONICAL_MIME_TEXT_PLAIN, ClipKind, FilterTab, GroupId, MAX_GROUP_NAME_CHARS,
     PinMoveDirection, RetentionPolicy, SmartSubtype, StorageError,
 };
-use cbx_storage::{
-    BlobStore, HistoryStore, NewClipRecord, NewFormatRecord, sha256_hex, validate_group_name,
-};
+use cbx_storage::{BlobStore, HistoryStore, NewClipRecord, sha256_hex, validate_group_name};
 use rusqlite::Connection;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;

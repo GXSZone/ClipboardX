@@ -1,5 +1,6 @@
 //! OCR plugin installation lifecycle, bounded ZIP extraction, and Ed25519 manifest updates.
 
+use cbx_domain::{InstalledOcrPlugin, OcrPluginManifest, OcrPluginProtocol};
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File};
@@ -34,10 +35,7 @@ use crate::catalog::{
     resolve_rapidocr_manifest_override, stream_download_to_file, validate_https_url,
     validate_sha256_hex, verify_archive_magic_or_remove,
 };
-use crate::plugin::{
-    ChildCommandConfigurator, JsonRpcOcrProvider, OcrPluginManifest, OcrPluginProtocol,
-    validate_plugin_executable,
-};
+use crate::plugin::{ChildCommandConfigurator, JsonRpcOcrProvider, validate_plugin_executable};
 
 const MAX_ZIP_ENTRIES: usize = 2048;
 const MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
@@ -120,13 +118,6 @@ pub fn supports_automatic_rapidocr_download_for(os: OsKind, manifest_url: Option
 pub fn supports_automatic_rapidocr_download() -> bool {
     let manifest_url = std::env::var("CLIPBOARDX_RAPIDOCR_MANIFEST_URL").ok();
     supports_automatic_rapidocr_download_for(OsKind::from_std_env(), manifest_url.as_deref())
-}
-
-/// Locally installed OCR plugin metadata resolved from `<plugins_dir>/<id>/plugin.json`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InstalledOcrPlugin {
-    pub manifest: OcrPluginManifest,
-    pub install_dir: PathBuf,
 }
 
 /// Verifies that an installed OCR plugin's executable stays confined inside `install_dir`,

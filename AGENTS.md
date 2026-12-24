@@ -63,9 +63,9 @@ crates/
 - `cbx-engine`：仅依赖 `cbx-domain`、`cbx-config`、`cbx-content`、`cbx-storage`（及可选 `cbx-sync`）。
 - `cbx-ui-core`：依赖 `cbx-domain`、`cbx-config`、`cbx-platform-shared`、`cbx-runtime`、`cbx-shell-fsm`、`cbx-sync`、`cbx-ui-primitives`。
 - `cbx-ui-vault`：依赖 `cbx-domain`、`cbx-config`、`cbx-runtime`、`cbx-storage`、`cbx-ui-core`、`cbx-ui-primitives`。
-- `cbx-ui-history`：依赖 `cbx-config`、`cbx-content`、`cbx-engine`、`cbx-domain`、`cbx-platform`、`cbx-platform-shared`、`cbx-runtime`、`cbx-shell-fsm`、`cbx-storage`、`cbx-ui-core`、`cbx-ui-primitives`、`cbx-ui-vault`。
-- `cbx-ui-settings`：依赖 `cbx-config`、`cbx-content`、`cbx-engine`、`cbx-domain`、`cbx-ocr`、`cbx-platform`、`cbx-platform-shared`、`cbx-runtime`、`cbx-storage`、`cbx-sync`、`cbx-ui-core`、`cbx-ui-primitives`。
-- `cbx-ui-shell`：依赖 `cbx-config`、`cbx-content`、`cbx-daemon`、`cbx-engine`、`cbx-domain`、`cbx-platform`、`cbx-platform-shared`、`cbx-runtime`、`cbx-shell-fsm`、`cbx-storage`、`cbx-sync`、`cbx-ui-core`、`cbx-ui-history`、`cbx-ui-primitives`、`cbx-ui-settings`、`cbx-ui-vault`、`cbx-updater`。
+- `cbx-ui-history`：依赖 `cbx-config`、`cbx-content`、`cbx-ipc`、`cbx-engine`、`cbx-domain`、`cbx-platform`、`cbx-platform-shared`、`cbx-runtime`、`cbx-shell-fsm`、`cbx-storage`、`cbx-ui-core`、`cbx-ui-primitives`、`cbx-ui-vault`。
+- `cbx-ui-settings`：依赖 `cbx-config`、`cbx-content`、`cbx-ipc`、`cbx-engine`、`cbx-domain`、`cbx-ocr`、`cbx-platform`、`cbx-platform-shared`、`cbx-runtime`、`cbx-storage`、`cbx-sync`、`cbx-ui-core`、`cbx-ui-primitives`。
+- `cbx-ui-shell`：依赖 `cbx-config`、`cbx-content`、`cbx-ipc`、`cbx-daemon`、`cbx-engine`、`cbx-domain`、`cbx-platform`、`cbx-platform-shared`、`cbx-runtime`、`cbx-shell-fsm`、`cbx-storage`、`cbx-sync`、`cbx-ui-core`、`cbx-ui-history`、`cbx-ui-primitives`、`cbx-ui-settings`、`cbx-ui-vault`、`cbx-updater`。
 - `cbx-runtime`：依赖 `cbx-domain`、`cbx-config`、`cbx-content`、`cbx-platform`、`cbx-platform-shared`、`cbx-storage`、`cbx-ocr`、`cbx-updater`、`cbx-sync`（可选）、`cbx-engine`、`cbx-shell-fsm`、`cbx-ipc`、`cbx-ui-primitives`（可选）；GPUI/UI/sync/image 依赖全部锁在可选 `gui` feature 之后。
 - `cbx-daemon`：依赖 `cbx-domain`、`cbx-config`、`cbx-platform`、`cbx-platform-shared`、`cbx-ocr`、`cbx-updater`、`cbx-engine`、`cbx-shell-fsm`、`cbx-ipc`、`cbx-runtime`；严禁依赖 `gpui-kit`、任何 UI crate、`cbx-sync`、`raw-window-handle` 或 `mimalloc`。
 - `cbx-app`：仅依赖 `cbx-platform`、`cbx-daemon` 与 `gui` feature 门控的可选 `cbx-ui-shell`；严禁直接依赖 `gpui-kit`、其他 UI crate、`cbx-runtime`、`rusqlite` 或任何 OS 实现包；`clipboardx-daemon` 以 `--no-default-features` 编译时闭包零 GPUI/UI/GPU 依赖。

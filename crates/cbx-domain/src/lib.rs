@@ -17,8 +17,11 @@ pub mod error;
 pub mod events;
 pub mod html_text;
 pub mod interaction;
+pub mod ocr_plugin;
+pub mod operations;
 pub mod quick_paste;
 pub mod redaction;
+pub mod render_snapshot;
 pub mod settings;
 pub mod shortcuts;
 pub mod sync_primitives;
@@ -76,6 +79,12 @@ pub use interaction::{
     BlindDragOrigin, HotkeyKeyDecision, WindowInputArbiter, WindowInputPhase,
     blind_drag_threshold_sq_phys, extract_hotkey_main_key_lower, is_modifier_key_token,
 };
+pub use ocr_plugin::{InstalledOcrPlugin, OcrPluginManifest, OcrPluginProtocol};
+pub use operations::{
+    BatchDeleteOutcome, BatchRestoreOutcome, CbxExportStats, CbxImportStats,
+    DEFAULT_SNAPSHOT_QUERY_LIMIT, DeletedClipSnapshot, DittoImportStats, NewFormatRecord,
+    UndoCaptureBudget, VaultFailureKind, ViewFilterState,
+};
 pub use quick_paste::{
     QUICK_PASTE_SLOT_COUNT, QUICK_PASTE_SLOT_MAX, QUICK_PASTE_SLOT_MIN, QuickPasteHotkeyPrefix,
     is_valid_quick_paste_slot, parse_quick_paste_slot,
@@ -83,6 +92,7 @@ pub use quick_paste::{
 pub use redaction::{
     PreviewRedaction, RedactionLayer, RedactionSpan, SensitiveKind, detect_otp_code,
 };
+pub use render_snapshot::RenderSnapshot;
 pub use settings::{
     AppConfig, CapsuleExpandTrigger, HotkeyTriggerMode, ListItemStyle, LocalMachineConfig, Locale,
     OcrLanguageStrategy, PasteActionMode, PortablePreferences, RetentionPolicy, SettingsTab,

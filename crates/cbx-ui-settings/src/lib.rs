@@ -25,11 +25,11 @@ mod window_sticker;
 use std::rc::Rc;
 use std::time::Duration;
 
+use cbx_domain::InstalledOcrPlugin;
 use cbx_domain::{
     AppConfig, LayoutSpec, Locale, PlatformCapabilities, SelfUpdateStrategy, SettingsTab,
 };
 use cbx_engine::detect_default_ditto_db_path;
-use cbx_ocr::InstalledOcrPlugin;
 use cbx_platform::{CapturedHotkeyEvent, is_reserved_system_hotkey, parse_hotkey};
 use cbx_ui_primitives::{
     AppIcon, KitIcon, SettingsTypography, ThemePalette, app_icon, brand_app_icon,
@@ -293,7 +293,7 @@ impl SettingsView {
             });
 
         let cached_capabilities = runtime.capabilities();
-        let cached_update_strategy = runtime.self_update_strategy();
+        let cached_update_strategy = runtime.updates().self_update_strategy();
         let running_apps = runtime.platform.window_focus.list_running_desktop_apps();
 
         let cached_last_sync_status = runtime.load_last_webdav_sync_status();
@@ -477,10 +477,10 @@ impl SettingsView {
                 self.sync.cached_last_status = self.runtime.load_last_webdav_sync_status();
             }
             SettingsTab::OcrPlugins => {
-                self.cached_ocr_plugins = self.runtime.list_ocr_plugins();
+                self.cached_ocr_plugins = self.runtime.ocr().list_ocr_plugins();
             }
             SettingsTab::AboutUpdates => {
-                self.cached_update_strategy = self.runtime.self_update_strategy();
+                self.cached_update_strategy = self.runtime.updates().self_update_strategy();
             }
             SettingsTab::GeneralPaste | SettingsTab::PrivacyFilter => {
                 self.privacy.running_apps = self
@@ -802,7 +802,11 @@ impl SettingsView {
     ) -> AnyElement {
         let s = cfg.ui_scale_factor();
         let nav_width = cfg.scaled_settings_nav_width();
-        let has_update_dot = self.runtime.update_status().has_actionable_update();
+        let has_update_dot = self
+            .runtime
+            .updates()
+            .update_status()
+            .has_actionable_update();
 
         div()
             .id("settings-sidebar")

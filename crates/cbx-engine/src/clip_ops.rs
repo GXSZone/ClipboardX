@@ -2,16 +2,17 @@
 //! lossless restoration, OTP expiry purge, and ordered multi-clip plain-text merging backed
 //! directly by [`HistoryStore`].
 
+use cbx_domain::{DeletedClipSnapshot, UndoCaptureBudget};
 use std::collections::{BTreeSet, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use cbx_domain::NewFormatRecord;
 use cbx_domain::{
     AppConfig, CANONICAL_MIME_TEXT_PLAIN, CapturedClipboardEvent, ClipItem, ClipItemId, ClipKind,
     ClipboardPayload, ClipboardXError, GroupId, StorageError,
 };
 use cbx_storage::{
-    HistoryStore, ImportClipOptions, NewClipRecord, NewFormatRecord, SAME_PLAIN_MERGE_WINDOW_MS,
-    sha256_hex,
+    HistoryStore, ImportClipOptions, NewClipRecord, SAME_PLAIN_MERGE_WINDOW_MS, sha256_hex,
 };
 
 use crate::ingest_coalesce::IngestEventOutcome;
@@ -22,25 +23,6 @@ use cbx_content::text_hygiene::{
 };
 
 pub(crate) const INLINE_TEXT_LIMIT_BYTES: usize = 64 * 1024;
-
-/// Lossless in-memory snapshot captured immediately before deleting a clip item so
-/// short-lived undo can restore metadata, tags, `derived_text`, `1:N` formats, pin/group state,
-/// and bounded CAS blob payloads.
-#[derive(Debug, Clone)]
-pub struct DeletedClipSnapshot {
-    pub item: ClipItem,
-    pub formats: Vec<NewFormatRecord>,
-    pub format_blobs: Vec<(String, Vec<u8>)>,
-    pub thumb_bytes: Option<Vec<u8>>,
-}
-
-/// Memory and item-count budget bounding in-memory undo snapshot capture during bulk deletions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UndoCaptureBudget {
-    pub max_items: usize,
-    pub max_single_blob_bytes: usize,
-    pub max_total_blob_bytes: usize,
-}
 
 pub(crate) fn current_unix_ms() -> i64 {
     SystemTime::now()

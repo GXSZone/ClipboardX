@@ -8,6 +8,7 @@
 //! (`is_pinned`, `pin_order`, `group_id`, `alias`, `ocr_text`, `derived_text`, or `item_tags`)
 //! and without trimming leading or trailing code indentation whitespace.
 
+use cbx_domain::NewFormatRecord;
 use std::collections::BTreeSet;
 
 use cbx_domain::{
@@ -18,9 +19,8 @@ use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 
 use crate::history_formats::{
-    NewFormatRecord, append_sync_oplog_tx, collect_item_format_blob_hashes_tx,
-    insert_new_item_formats_tx, merge_missing_item_formats_tx, replace_item_formats_tx,
-    resolve_effective_formats,
+    append_sync_oplog_tx, collect_item_format_blob_hashes_tx, insert_new_item_formats_tx,
+    merge_missing_item_formats_tx, replace_item_formats_tx, resolve_effective_formats,
 };
 use crate::history_queries::{SUMMARY_SELECT_COLUMNS, SearchCandidate, map_summary_row};
 use crate::history_repo::{ClipRepo, NewClipRecord, tombstone_item_tx};

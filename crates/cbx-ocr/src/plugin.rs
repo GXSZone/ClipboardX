@@ -1,5 +1,6 @@
 //! External OCR plugin manifest validation and warm JSON-RPC worker pool management.
 
+use cbx_domain::{OcrPluginManifest, OcrPluginProtocol};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -12,7 +13,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cbx_domain::{OcrError, OcrOutput, OcrProvider};
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 const DEFAULT_IDLE_RECLAIM: Duration = Duration::from_secs(60);
@@ -32,32 +32,6 @@ pub type ChildCommandConfigurator = Arc<dyn Fn(&mut Command) + Send + Sync>;
 
 /// Alias for [`ChildCommandConfigurator`] used by cross-crate child process hooks.
 pub type ChildCommandHook = ChildCommandConfigurator;
-
-/// Wire protocol used to communicate with an external OCR child process over stdio.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OcrPluginProtocol {
-    #[default]
-    JsonRpc,
-    RapidOcrJson,
-}
-
-/// Metadata descriptor (`plugin.json`) placed at the root of each installed OCR plugin folder.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OcrPluginManifest {
-    pub id: String,
-    pub name: String,
-    pub version: String,
-    #[serde(default)]
-    pub description: String,
-    pub executable: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-    #[serde(default)]
-    pub languages: Vec<String>,
-    #[serde(default)]
-    pub protocol: OcrPluginProtocol,
-}
 
 /// Validates that `manifest.executable` is a strict relative path confined inside `install_dir`,
 /// blocking empty paths, absolute paths, drive prefixes, `.` / `..` traversal, control characters,

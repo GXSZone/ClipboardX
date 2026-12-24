@@ -10,7 +10,7 @@ use cbx_ui_primitives::{
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, FontWeight, Hsla, div, px};
 
-use cbx_runtime::runtime::UpdateStatus;
+use cbx_ipc::host::UpdateStatus;
 
 use super::super::SettingsView;
 use super::super::shared::{
@@ -243,7 +243,7 @@ impl SettingsView {
                 false,
                 s,
                 cx.listener(move |_, _, _, cx| {
-                    rt_check.check_updates_manual();
+                    rt_check.updates().check_updates_manual();
                     cx.notify();
                 }),
             ))
@@ -473,9 +473,11 @@ impl SettingsView {
                 s,
                 cx.listener(move |this, _, _, cx| {
                     if is_external_manual {
-                        let _ = rt_dl.open_external_release_page(&dl_info.release_url);
+                        let _ = rt_dl
+                            .updates()
+                            .open_external_release_page(&dl_info.release_url);
                     } else if is_ready {
-                        match rt_apply.apply_staged_update_and_handoff() {
+                        match rt_apply.updates().apply_staged_update_and_handoff() {
                             Ok(true) => cx.quit(),
                             Ok(false) => {
                                 this.show_feedback_toast(
@@ -501,7 +503,7 @@ impl SettingsView {
                             }
                         }
                     } else {
-                        rt_dl.download_update_async(dl_info.clone());
+                        rt_dl.updates().download_update_async(dl_info.clone());
                     }
                     cx.notify();
                 }),
@@ -539,7 +541,7 @@ impl SettingsView {
                     false,
                     s,
                     cx.listener(move |this, _, _, cx| {
-                        rt_ig.ignore_update_version(&ver_for_ignore);
+                        rt_ig.updates().ignore_update_version(&ver_for_ignore);
                         this.release_notes_expanded = false;
                         cx.notify();
                     }),
@@ -559,7 +561,7 @@ impl SettingsView {
                 false,
                 s,
                 cx.listener(move |_, _, _, cx| {
-                    rt_recheck.check_updates_manual();
+                    rt_recheck.updates().check_updates_manual();
                     cx.notify();
                 }),
             ))

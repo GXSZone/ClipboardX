@@ -622,7 +622,7 @@ fn counterexample_import_missing_blob_leaves_zero_orphan_groups()
         source_app_id: None,
         byte_size: png_bytes.len() as u64,
         timestamp_ms: 1_700_000_001_000,
-        formats: vec![cbx_storage::NewFormatRecord {
+        formats: vec![cbx_domain::NewFormatRecord {
             tier: cbx_domain::FormatTier::Canonical,
             os_kind: None,
             format_name: cbx_domain::CANONICAL_MIME_IMAGE_PNG.to_owned(),
@@ -704,7 +704,7 @@ fn counterexample_import_clears_dangling_thumb_and_format_blob_refs_absent_from_
         source_app_id: None,
         byte_size: 8,
         timestamp_ms: 1_700_000_002_000,
-        formats: vec![cbx_storage::NewFormatRecord {
+        formats: vec![cbx_domain::NewFormatRecord {
             tier: cbx_domain::FormatTier::Canonical,
             os_kind: None,
             format_name: "application/x-custom-blob".to_owned(),
@@ -764,7 +764,7 @@ fn counterexample_import_clears_dangling_thumb_and_format_blob_refs_absent_from_
         source_app_id: None,
         byte_size: payload.len() as u64,
         timestamp_ms: 1_700_000_003_000,
-        formats: vec![cbx_storage::NewFormatRecord::canonical_blob(
+        formats: vec![cbx_domain::NewFormatRecord::canonical_blob(
             cbx_domain::CANONICAL_MIME_TEXT_PLAIN,
             real_hash.clone(),
             payload.len() as u64,

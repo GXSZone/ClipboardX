@@ -57,7 +57,7 @@ fn insert_text(store: &HistoryStore, text: &str, app: &str, ts: i64) -> cbx_doma
         source_app_id: None,
         byte_size: text.len() as u64,
         timestamp_ms: ts,
-        formats: vec![cbx_storage::NewFormatRecord::canonical_inline(
+        formats: vec![cbx_domain::NewFormatRecord::canonical_inline(
             cbx_domain::CANONICAL_MIME_TEXT_PLAIN,
             text.as_bytes().to_vec(),
         )],

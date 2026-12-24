@@ -5,6 +5,7 @@
 //! restoring legacy masked previews before dropping the obsolete `payload_inline` and
 //! `blob_ref` columns from `clip_items`.
 
+use cbx_domain::NewFormatRecord;
 use std::collections::BTreeSet;
 
 use cbx_domain::{
@@ -13,8 +14,6 @@ use cbx_domain::{
     UuidV7,
 };
 use rusqlite::{Connection, OptionalExtension, params};
-
-use crate::history_formats::NewFormatRecord;
 
 const LEGACY_INLINE_FORMAT_LIMIT_BYTES: usize = 64 * 1024;
 const MIGRATION_PREVIEW_MAX_CHARS: usize = 240;

@@ -26,7 +26,7 @@ use crate::runtime::update_worker::{
     next_periodic_update_delay, trigger_periodic_update_check_once,
 };
 use crate::runtime::worker_supervisor::{ActorWeakSender, SelfHealingActor};
-use crate::runtime::{UiEvent, UiWakeupSlot, UpdateStatus, trigger_ui_wakeup};
+use crate::runtime::{UiEvent, UiWakeupSlot, UpdateState, trigger_ui_wakeup};
 
 const WAKEUP_SIGNAL_FALLBACK_POLL: Duration = Duration::from_millis(280);
 const VAULT_TIMEOUT_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
@@ -79,7 +79,7 @@ pub struct MaintenanceDeps {
     pub engine: CoreEngineActor,
     pub config: Arc<ArcSwap<AppConfig>>,
     pub confidential_scrubber: ConfidentialClipboardScrubber,
-    pub update_status: Arc<Mutex<UpdateStatus>>,
+    pub update_status: Arc<Mutex<UpdateState>>,
     pub data_dir: PathBuf,
     pub has_native_wakeup_listener: bool,
     pub writes_since_prune: Arc<AtomicUsize>,
@@ -469,7 +469,7 @@ mod tests {
             engine: rt.engine.clone(),
             config: Arc::clone(&rt.config),
             confidential_scrubber: scrubber.clone(),
-            update_status: Arc::new(Mutex::new(UpdateStatus::Idle)),
+            update_status: Arc::new(Mutex::new(UpdateState::Idle)),
             data_dir: rt.paths.data_dir.clone(),
             has_native_wakeup_listener: true,
             writes_since_prune: Arc::new(AtomicUsize::new(0)),
@@ -534,7 +534,7 @@ mod tests {
             engine: rt.engine.clone(),
             config: Arc::clone(&rt.config),
             confidential_scrubber: scrubber,
-            update_status: Arc::new(Mutex::new(UpdateStatus::Idle)),
+            update_status: Arc::new(Mutex::new(UpdateState::Idle)),
             data_dir: rt.paths.data_dir.clone(),
             has_native_wakeup_listener: true,
             writes_since_prune: Arc::new(AtomicUsize::new(0)),
@@ -596,7 +596,7 @@ mod tests {
             engine: rt.engine.clone(),
             config: Arc::clone(&rt.config),
             confidential_scrubber: scrubber,
-            update_status: Arc::new(Mutex::new(UpdateStatus::Idle)),
+            update_status: Arc::new(Mutex::new(UpdateState::Idle)),
             data_dir: rt.paths.data_dir.clone(),
             has_native_wakeup_listener: true,
             writes_since_prune: Arc::new(AtomicUsize::new(0)),

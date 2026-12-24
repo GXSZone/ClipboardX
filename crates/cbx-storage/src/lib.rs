@@ -56,7 +56,7 @@ pub use history_eviction_pool::{
     MAX_PENDING_EVICTION_POOL_BYTES, MAX_PENDING_EVICTION_POOL_ITEMS, PENDING_EVICTION_GRACE_MS,
     PRUNE_RETENTION_STAGE1_BATCH_LIMIT, PruneRetentionOutcome, normalize_tag_input,
 };
-pub use history_formats::{NewFormatRecord, SyncOplogRecord};
+pub use history_formats::SyncOplogRecord;
 pub use history_maintenance::validate_group_name;
 pub use history_merge::{IngestWriteOutcome, SAME_PLAIN_MERGE_WINDOW_MS, source_apps_compatible};
 pub use history_queries::{ColdSearchQuery, SearchCandidate, estimate_search_candidate_bytes};

@@ -5,11 +5,14 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use cbx_domain::InstalledOcrPlugin;
 use cbx_domain::{ClipItemId, ClipboardXError};
-use cbx_ocr::{InstalledOcrPlugin, supports_automatic_rapidocr_download};
+use cbx_ocr::supports_automatic_rapidocr_download;
 
 use super::ocr_download_worker::{RapidOcrDownloadDeps, spawn_rapidocr_download};
-use super::{AppRuntime, OcrDownloadStatus, UiEvent};
+use cbx_ipc::host::OcrDownloadStatus;
+
+use super::{AppRuntime, UiEvent};
 
 impl AppRuntime {
     pub fn trigger_ocr_now(&self, id: ClipItemId) {

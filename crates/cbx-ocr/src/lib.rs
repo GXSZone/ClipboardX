@@ -19,15 +19,13 @@ use cbx_domain::{OcrError, OcrOutput, OcrProvider};
 
 pub use catalog::compute_file_sha256_hex;
 pub use installer::{
-    DEFAULT_OCR_MANIFEST_PUBLIC_KEY_HEX, InstalledOcrPlugin, OcrPluginManager,
-    canonical_ocr_plugin_signing_bytes, supports_automatic_rapidocr_download,
-    supports_automatic_rapidocr_download_for, verify_installed_plugin_integrity,
-    verify_ocr_manifest_ed25519_hex,
+    DEFAULT_OCR_MANIFEST_PUBLIC_KEY_HEX, OcrPluginManager, canonical_ocr_plugin_signing_bytes,
+    supports_automatic_rapidocr_download, supports_automatic_rapidocr_download_for,
+    verify_installed_plugin_integrity, verify_ocr_manifest_ed25519_hex,
 };
 pub use plugin::{
-    ChildCommandConfigurator, ChildCommandHook, JsonRpcOcrProvider, OcrPluginManifest,
-    OcrPluginProtocol, cleanup_stale_ocr_temp_pngs, cleanup_stale_ocr_temp_pngs_in,
-    validate_plugin_executable,
+    ChildCommandConfigurator, ChildCommandHook, JsonRpcOcrProvider, cleanup_stale_ocr_temp_pngs,
+    cleanup_stale_ocr_temp_pngs_in, validate_plugin_executable,
 };
 pub use registry::OcrRuntimeRegistry;
 
@@ -92,6 +90,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
+    use cbx_domain::{OcrPluginManifest, OcrPluginProtocol};
 
     static LIB_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 

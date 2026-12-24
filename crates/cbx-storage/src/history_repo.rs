@@ -15,7 +15,6 @@ use cbx_domain::{
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
-pub use crate::history_formats::NewFormatRecord;
 use crate::history_formats::{
     append_sync_oplog_tx, collect_item_format_blob_hashes_tx, merge_missing_item_formats_tx,
     replace_item_formats_tx, resolve_effective_formats,
@@ -23,6 +22,7 @@ use crate::history_formats::{
 use crate::history_maintenance::shift_pin_neighbors;
 use crate::history_queries::{SUMMARY_SELECT_COLUMNS, map_summary_row};
 use crate::migrations::migrate_history_db;
+pub use cbx_domain::NewFormatRecord;
 
 /// Standard 16-byte header magic present at offset 0 of every plaintext SQLite 3 database file.
 pub const SQLITE3_PLAINTEXT_HEADER: &[u8; 16] = b"SQLite format 3\0";

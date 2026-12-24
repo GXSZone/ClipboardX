@@ -6,15 +6,18 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use cbx_domain::AppConfig;
+use cbx_domain::InstalledOcrPlugin;
 use cbx_engine::CoreEngineActor;
-use cbx_ocr::{InstalledOcrPlugin, OcrPluginManager, OcrRuntimeRegistry};
+use cbx_ocr::{OcrPluginManager, OcrRuntimeRegistry};
 
 use super::host_client::HostClient;
 use crate::host::background_workers::LazyOcrWorker;
 
 use super::config_persister::ConfigPersister;
 use super::worker_supervisor::{spawn_named_worker, spawn_tracked_task_with};
-use super::{OcrDownloadStatus, UiEvent, UiWakeupSlot, trigger_ui_wakeup};
+use cbx_ipc::host::OcrDownloadStatus;
+
+use super::{UiEvent, UiWakeupSlot, trigger_ui_wakeup};
 
 pub(super) struct RapidOcrDownloadDeps {
     pub(super) manager: OcrPluginManager,

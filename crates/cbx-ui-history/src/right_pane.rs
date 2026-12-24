@@ -270,16 +270,16 @@ impl HistoryPanel {
             }
             Err(kind) => {
                 let (is_mismatch, message) = match kind {
-                    cbx_engine::VaultFailureKind::PassphraseTooShort => (
+                    cbx_domain::VaultFailureKind::PassphraseTooShort => (
                         false,
                         cbx_config::t!("vault.passphrase_too_short").to_string(),
                     ),
-                    cbx_engine::VaultFailureKind::KeyMismatch => {
+                    cbx_domain::VaultFailureKind::KeyMismatch => {
                         (true, cbx_config::t!("vault.key_mismatch").to_string())
                     }
-                    cbx_engine::VaultFailureKind::WrongPassphrase
-                    | cbx_engine::VaultFailureKind::Locked
-                    | cbx_engine::VaultFailureKind::Other(_) => {
+                    cbx_domain::VaultFailureKind::WrongPassphrase
+                    | cbx_domain::VaultFailureKind::Locked
+                    | cbx_domain::VaultFailureKind::Other(_) => {
                         (false, cbx_config::t!("vault.wrong_passphrase").to_string())
                     }
                 };
@@ -368,11 +368,11 @@ impl HistoryPanel {
             })
         });
 
-        let active_ocr_tag = self.runtime.active_ocr_short_name();
+        let active_ocr_tag = self.runtime.ocr().active_ocr_short_name();
         let ocr_running = self
             .selected_item
             .as_ref()
-            .is_some_and(|it| self.runtime.is_ocr_running(it.summary.id));
+            .is_some_and(|it| self.runtime.ocr().is_ocr_running(it.summary.id));
 
         let selected_snippet = selected_textarea_snippet(&self.preview_textarea, cx);
         let reveal_sensitive = self
@@ -398,7 +398,7 @@ impl HistoryPanel {
                 group_name,
                 copied_badge,
                 native_ocr_tag: &active_ocr_tag,
-                ocr_engine_available: self.runtime.has_available_ocr_engine(),
+                ocr_engine_available: self.runtime.ocr().has_available_ocr_engine(),
                 ocr_running,
                 search_query: &self.search_query,
                 ui_scale: cfg.ui_scale_factor(),
@@ -673,7 +673,7 @@ impl HistoryPanel {
                 if was_blind_drag_consumed() {
                     return;
                 }
-                runtime_ocr.trigger_ocr_now(id);
+                runtime_ocr.ocr().trigger_ocr_now(id);
             }),
             on_toggle_pin: Rc::new({
                 let filtered_when_favorited = self.active_tab == cbx_domain::FilterTab::All

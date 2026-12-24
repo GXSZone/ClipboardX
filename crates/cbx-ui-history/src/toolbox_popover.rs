@@ -177,7 +177,11 @@ impl HistoryPanel {
         let is_accounts = self.active_tab == FilterTab::Accounts;
         let batch_active = self.is_dual_batch_mode();
         let group_active = self.active_group.is_some();
-        let has_update = self.runtime.update_status().has_actionable_update();
+        let has_update = self
+            .runtime
+            .updates()
+            .update_status()
+            .has_actionable_update();
 
         let pause_badge = format_compact_hotkey_badge(&cfg.portable.pause_hotkey, primary_is_cmd);
         let queue_badge =
@@ -571,7 +575,12 @@ impl HistoryPanel {
             palette,
             cx.listener(|this, _, _, cx| {
                 this.toolbox_popover_open = false;
-                if this.runtime.update_status().has_actionable_update() {
+                if this
+                    .runtime
+                    .updates()
+                    .update_status()
+                    .has_actionable_update()
+                {
                     (this.on_request)(PanelRequest::OpenSettingsAbout);
                 } else {
                     (this.on_request)(PanelRequest::OpenSettings);

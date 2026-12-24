@@ -1,6 +1,10 @@
 //! Background single-writer engine actor ([`CoreEngineActor`]) decoupling UI threads from
 //! SQLite locks via a compact closure command channel ([`EngineCommand`]).
 
+use cbx_domain::{
+    BatchDeleteOutcome, BatchRestoreOutcome, CbxExportStats, CbxImportStats, DeletedClipSnapshot,
+    DittoImportStats, RenderSnapshot, UndoCaptureBudget, ViewFilterState,
+};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -15,15 +19,10 @@ use cbx_domain::{
 use crossbeam_channel::{Receiver, Sender};
 use zeroize::Zeroizing;
 
-use crate::archive::{CbxExportStats, CbxImportStats};
-use crate::clip_ops::{DeletedClipSnapshot, UndoCaptureBudget, load_merged_plain_text};
-use crate::ditto::DittoImportStats;
-pub use crate::engine::{CoreEngine, DEFAULT_SNAPSHOT_QUERY_LIMIT, EngineWakeup, ViewFilterState};
-use crate::snapshot::{RenderSnapshot, SnapshotReadHandle};
+use crate::clip_ops::load_merged_plain_text;
+pub use crate::engine::{CoreEngine, EngineWakeup};
+use crate::snapshot::SnapshotReadHandle;
 use crate::vault_service::VaultSyncHooks;
-
-pub type BatchDeleteOutcome = (usize, Vec<DeletedClipSnapshot>);
-pub type BatchRestoreOutcome = (usize, Option<ClipItemId>);
 
 type BoxedEngineTask = Box<dyn FnOnce(&mut CoreEngine) + Send + 'static>;
 

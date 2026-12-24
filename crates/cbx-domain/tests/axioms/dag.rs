@@ -196,6 +196,7 @@ fn strict_crate_dag_and_zero_cross_os_platform_dependencies() {
                 "cbx-ui-history" => BTreeSet::from([
                     "cbx-config",
                     "cbx-content",
+                    "cbx-ipc",
                     "cbx-engine",
                     "cbx-domain",
                     "cbx-platform",
@@ -210,6 +211,7 @@ fn strict_crate_dag_and_zero_cross_os_platform_dependencies() {
                 "cbx-ui-settings" => BTreeSet::from([
                     "cbx-config",
                     "cbx-content",
+                    "cbx-ipc",
                     "cbx-engine",
                     "cbx-domain",
                     "cbx-ocr",
@@ -224,6 +226,7 @@ fn strict_crate_dag_and_zero_cross_os_platform_dependencies() {
                 "cbx-ui-shell" => BTreeSet::from([
                     "cbx-config",
                     "cbx-content",
+                    "cbx-ipc",
                     "cbx-daemon",
                     "cbx-engine",
                     "cbx-domain",

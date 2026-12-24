@@ -20,7 +20,7 @@ use gpui_kit::{
     px, relative,
 };
 
-use cbx_runtime::runtime::UpdateStatus;
+use cbx_ipc::host::UpdateStatus;
 use cbx_ui_core::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
 
 use super::topbar_tooltips::{TopbarTooltipContext, TopbarTooltipSpec, attach_topbar_tooltip};
@@ -419,12 +419,12 @@ impl HistoryPanel {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> Option<AnyElement> {
-        let update_state = self.runtime.update_status();
-        if self.runtime.is_update_banner_dismissed() {
+        let update_state = self.runtime.updates().update_status();
+        if self.runtime.updates().is_update_banner_dismissed() {
             return None;
         }
         let info = update_state.release_info()?.clone();
-        let update_strategy = self.runtime.self_update_strategy();
+        let update_strategy = self.runtime.updates().self_update_strategy();
         let is_external_manual = matches!(
             update_strategy,
             cbx_domain::SelfUpdateStrategy::ExternalManual
@@ -511,10 +511,11 @@ impl HistoryPanel {
                             cx.stop_propagation();
                             if !was_blind_drag_consumed() {
                                 if is_external_manual {
-                                    let _ =
-                                        rt_apply.open_external_release_page(&manual_release_url);
+                                    let _ = rt_apply
+                                        .updates()
+                                        .open_external_release_page(&manual_release_url);
                                 } else if update_is_ready {
-                                    match rt_apply.apply_staged_update_and_handoff() {
+                                    match rt_apply.updates().apply_staged_update_and_handoff() {
                                         Ok(true) => cx.quit(),
                                         Ok(false) => {
                                             let _ = weak_update_toast.update(cx, |this, cx| {

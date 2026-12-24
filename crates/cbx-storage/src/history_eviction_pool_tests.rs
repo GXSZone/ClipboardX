@@ -1,3 +1,4 @@
+use cbx_domain::NewFormatRecord;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,7 +11,6 @@ use rusqlite::Connection;
 
 use super::*;
 use crate::crypto::{BlobStore, sha256_hex};
-use crate::history_formats::NewFormatRecord;
 use crate::history_merge::SAME_PLAIN_MERGE_WINDOW_MS;
 use crate::history_repo::{HistoryStore, NewClipRecord};
 

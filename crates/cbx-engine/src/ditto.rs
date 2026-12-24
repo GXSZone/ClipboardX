@@ -1,5 +1,6 @@
 //! Streaming read-only Ditto SQLite database importer into encrypted [`HistoryStore`].
 
+use cbx_domain::DittoImportStats;
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,15 +13,6 @@ use cbx_storage::{
 use crate::record_builder::{ClipBuildRequest, build_clip_record};
 use cbx_content::isolation_bulkhead::run_isolated_parser;
 use cbx_content::text_hygiene::sanitize_preview_text;
-
-/// Summary statistics returned after importing a Ditto SQLite database.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DittoImportStats {
-    pub imported_items: usize,
-    pub skipped_duplicates: usize,
-    pub groups_created: usize,
-    pub skipped_unsupported: usize,
-}
 
 /// Imports groups, history entries, images, favorites, and aliases from a `Ditto.db` file
 /// into ClipboardX's encrypted [`HistoryStore`] idempotently by SHA-256 content hash, streaming

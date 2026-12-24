@@ -17,12 +17,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use cbx_domain::NewFormatRecord;
 use cbx_domain::{
     AppConfig, BlobStorePort, CANONICAL_MIME_IMAGE_PNG, CANONICAL_MIME_TEXT_HTML,
     CANONICAL_MIME_TEXT_PLAIN, CANONICAL_MIME_TEXT_RTF, ClipKind, ClipboardPayload, FilterTab,
     OsKind, SmartSubtype,
 };
-use cbx_storage::{BlobStore, HistoryStore, NewClipRecord, NewFormatRecord, sha256_hex};
+use cbx_storage::{BlobStore, HistoryStore, NewClipRecord, sha256_hex};
 use cbx_sync::{
     E2EE_ENVELOPE_MAGIC, E2eeMasterKey, E2eeSyncCoordinator, InMemorySyncTransport, SyncDirection,
     SyncError, SyncRunReport, SyncRuntimeCache, SyncTransport, WebDavTransport,

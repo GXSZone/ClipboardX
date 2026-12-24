@@ -9,6 +9,7 @@ mod codec;
 #[cfg(test)]
 mod tests;
 
+use cbx_domain::{CbxExportStats, CbxImportStats};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
@@ -41,35 +42,6 @@ use cbx_content::pinyin_index::build_pinyin_index;
 use cbx_content::text_hygiene::{
     SEARCH_TEXT_INDEX_LIMIT_BYTES, sanitize_preview_text, truncate_utf8_bytes,
 };
-
-/// Summary counts returned after exporting a `.cbx` migration package.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CbxExportStats {
-    pub history_exported: usize,
-    pub groups_exported: usize,
-    pub vault_exported: usize,
-    pub vault_skipped_unencrypted: bool,
-    pub vault_skipped_locked: bool,
-    pub blobs_exported: usize,
-    pub encrypted: bool,
-    pub config_exported: bool,
-}
-
-/// Summary counts returned after importing a `.cbx` migration package.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CbxImportStats {
-    pub history_imported: usize,
-    pub history_skipped_duplicates: usize,
-    pub groups_created: usize,
-    pub vault_imported: usize,
-    pub vault_skipped_duplicates: usize,
-    pub encrypted: bool,
-    pub config_imported: bool,
-    pub source_os: Option<OsKind>,
-    /// Count of `thumb_ref`/format `blob_hash` references that pointed at blobs absent from both
-    /// the archive and the local CAS and were therefore cleared during import.
-    pub dangling_blob_refs_cleared: usize,
-}
 
 /// Computes a length-prefixed SHA-256 fingerprint over all semantic fields of a vault entry so
 /// duplicate detection never conflates distinct logins sharing a title and username and never

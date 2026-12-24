@@ -14,31 +14,6 @@ use zeroize::Zeroizing;
 
 use cbx_content::pinyin_index::build_pinyin_index;
 
-/// Structured classification for vault unlock, initialization, and passphrase-rotation failures.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VaultFailureKind {
-    PassphraseTooShort,
-    WrongPassphrase,
-    KeyMismatch,
-    Locked,
-    Other(String),
-}
-
-impl VaultFailureKind {
-    /// Classifies a [`ClipboardXError`] returned by [`VaultService`] without substring matching.
-    pub fn classify(err: &ClipboardXError) -> Self {
-        match err {
-            ClipboardXError::Storage(StorageError::VaultPassphraseTooShort) => {
-                Self::PassphraseTooShort
-            }
-            ClipboardXError::Storage(StorageError::InvalidMasterPassword) => Self::WrongPassphrase,
-            ClipboardXError::Storage(StorageError::VaultKeyMismatch(_)) => Self::KeyMismatch,
-            ClipboardXError::Storage(StorageError::VaultLocked) => Self::Locked,
-            other => Self::Other(other.to_string()),
-        }
-    }
-}
-
 /// Callback invoked with the freshly unlocked 256-bit vault DEK for cross-process mirroring.
 pub type VaultUnlockHook = Arc<dyn Fn(&[u8; 32]) + Send + Sync>;
 
@@ -313,6 +288,7 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use cbx_domain::VaultFailureKind;
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

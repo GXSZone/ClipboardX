@@ -5,13 +5,12 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use cbx_domain::NewFormatRecord;
 use cbx_domain::{
     CANONICAL_MIME_TEXT_PLAIN, ClipKind, RetentionPolicy, SmartSubtype, StorageError,
     VaultCategory, VaultEntryDraft, VaultUnlockPolicy,
 };
-use cbx_storage::{
-    BlobStore, HistoryStore, NewClipRecord, NewFormatRecord, VaultStore, sha256_hex,
-};
+use cbx_storage::{BlobStore, HistoryStore, NewClipRecord, VaultStore, sha256_hex};
 
 fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
     let nanos = SystemTime::now()

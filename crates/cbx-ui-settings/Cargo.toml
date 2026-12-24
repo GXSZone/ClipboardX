@@ -17,6 +17,7 @@ workspace = true
 [dependencies]
 cbx-engine.workspace = true
 cbx-domain.workspace = true
+cbx-ipc.workspace = true
 cbx-config.workspace = true
 cbx-content.workspace = true
 cbx-ocr.workspace = true

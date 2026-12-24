@@ -16,7 +16,7 @@ use gpui_kit::{
     StyledText, Window, div, px,
 };
 
-use cbx_runtime::runtime::UpdateStatus;
+use cbx_ipc::host::UpdateStatus;
 use cbx_ui_core::platform_bridge::ui_weight_bold;
 
 use super::SettingsView;
@@ -42,7 +42,7 @@ impl SettingsView {
     ) -> AnyElement {
         let s = cfg.ui_scale_factor();
         let bold = ui_weight_bold();
-        let update_state = self.runtime.update_status();
+        let update_state = self.runtime.updates().update_status();
         let info_opt = update_state.release_info().cloned();
 
         let (target_ver, date_str, release_url, parsed) = match &info_opt {
@@ -250,7 +250,7 @@ impl SettingsView {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let update_state = self.runtime.update_status();
+        let update_state = self.runtime.updates().update_status();
         let is_downloading = matches!(update_state, UpdateStatus::Downloading(_));
         let is_ready = matches!(update_state, UpdateStatus::ReadyToRestart { .. });
         let info_opt = update_state.release_info().cloned();
@@ -259,7 +259,7 @@ impl SettingsView {
         let rt_ignore = Rc::clone(&self.runtime);
 
         if let Some(info) = info_opt {
-            let update_strategy = self.runtime.self_update_strategy();
+            let update_strategy = self.runtime.updates().self_update_strategy();
             let is_external_manual = matches!(
                 update_strategy,
                 cbx_domain::SelfUpdateStrategy::ExternalManual
@@ -289,9 +289,11 @@ impl SettingsView {
                     s,
                     cx.listener(move |this, _, _, cx| {
                         if is_external_manual {
-                            let _ = rt_dl.open_external_release_page(&info.release_url);
+                            let _ = rt_dl
+                                .updates()
+                                .open_external_release_page(&info.release_url);
                         } else if is_ready {
-                            match rt_apply.apply_staged_update_and_handoff() {
+                            match rt_apply.updates().apply_staged_update_and_handoff() {
                                 Ok(true) => cx.quit(),
                                 Ok(false) => {
                                     this.show_feedback_toast(
@@ -317,7 +319,7 @@ impl SettingsView {
                                 }
                             }
                         } else {
-                            rt_dl.download_update_async(info.clone());
+                            rt_dl.updates().download_update_async(info.clone());
                         }
                         cx.notify();
                     }),
@@ -352,7 +354,7 @@ impl SettingsView {
                         false,
                         s,
                         cx.listener(move |this, _, _, cx| {
-                            rt_ignore.ignore_update_version(&ignore_ver);
+                            rt_ignore.updates().ignore_update_version(&ignore_ver);
                             this.release_notes_expanded = false;
                             cx.notify();
                         }),

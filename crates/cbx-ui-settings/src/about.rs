@@ -17,7 +17,7 @@ use cbx_ui_primitives::{
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, FontWeight, Hsla, MouseButton, div, px};
 
-use cbx_runtime::runtime::UpdateStatus;
+use cbx_ipc::host::UpdateStatus;
 use cbx_ui_core::platform_bridge::ui_weight_bold;
 
 use super::SettingsView;
@@ -45,7 +45,7 @@ impl SettingsView {
     ) -> AnyElement {
         let s = cfg.ui_scale_factor();
         let bold = ui_weight_bold();
-        let update_state = self.runtime.update_status();
+        let update_state = self.runtime.updates().update_status();
         let env_warning = resolve_environment_capability_hint(
             &self.cached_capabilities,
             self.cached_update_strategy,
@@ -175,7 +175,7 @@ impl SettingsView {
         let is_downloading = matches!(update_state, UpdateStatus::Downloading(_));
         let is_ready = matches!(update_state, UpdateStatus::ReadyToRestart { .. });
         let compact_brand_bar = self.render_about_update_brand_bar(cfg, s, palette, cx);
-        let update_strategy = self.runtime.self_update_strategy();
+        let update_strategy = self.runtime.updates().self_update_strategy();
         let is_external_manual = matches!(update_strategy, SelfUpdateStrategy::ExternalManual);
         let status_pill_label = super::shared::update_status_pill_label(
             update_strategy,

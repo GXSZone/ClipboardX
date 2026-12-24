@@ -285,6 +285,7 @@ impl SyncOplogRepo<'_> {
 #[cfg(test)]
 mod tests {
     use crate::history_repo::HistoryStore;
+    use cbx_domain::NewFormatRecord;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -296,7 +297,6 @@ mod tests {
 
     use super::*;
     use crate::crypto::BlobStore;
-    use crate::history_formats::NewFormatRecord;
     use crate::history_repo::NewClipRecord;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;

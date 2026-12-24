@@ -7,6 +7,7 @@ mod config_methods;
 pub mod config_persister;
 pub mod external_editor;
 pub mod host_client;
+mod host_ports;
 mod maintenance_worker;
 mod ocr_download_worker;
 mod ocr_methods;
@@ -19,6 +20,7 @@ mod ui_event_routes;
 mod update_worker;
 mod worker_supervisor;
 
+use cbx_ipc::host::OcrDownloadStatus;
 use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
@@ -29,14 +31,14 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use cbx_config::{AppPaths, ConfigStore};
+use cbx_domain::RenderSnapshot;
 use cbx_domain::{
     AppConfig, ClipItemId, ClipboardXError, ForegroundWindowToken, HotkeyEventKind,
     PlatformCapabilities, QuickPasteHotkeyPrefix, SettingsTab, SingleInstanceWakeup,
     UpdateReleaseInfo,
 };
 use cbx_engine::{
-    CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP, EngineCommand, EngineWakeup, RenderSnapshot,
-    SnapshotReadHandle,
+    CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP, EngineCommand, EngineWakeup, SnapshotReadHandle,
 };
 use cbx_ocr::{ChildCommandConfigurator, OcrPluginManager, OcrRuntimeRegistry};
 use cbx_platform::{
@@ -120,7 +122,7 @@ pub enum HotkeySlot {
 
 /// Runtime state machine for zero-telemetry background and manual software updates.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum UpdateStatus {
+pub enum UpdateState {
     #[default]
     Idle,
     Checking,
@@ -135,7 +137,7 @@ pub enum UpdateStatus {
     Error(String),
 }
 
-impl UpdateStatus {
+impl UpdateState {
     /// Returns the active release metadata across `Available`, `Downloading`, and `ReadyToRestart`.
     pub fn release_info(&self) -> Option<&UpdateReleaseInfo> {
         match self {
@@ -153,19 +155,24 @@ impl UpdateStatus {
             Self::Available(_) | Self::Downloading(_) | Self::ReadyToRestart { .. }
         )
     }
-}
 
-/// Download and SHA-256 verification state machine for the optional RapidOCR ONNX plugin.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum OcrDownloadStatus {
-    #[default]
-    Idle,
-    Downloading {
-        stage: String,
-        downloaded_bytes: u64,
-        total_bytes: Option<u64>,
-    },
-    Error(String),
+    /// Projects the internal state, which also carries the staged package, onto the UI-facing
+    /// [`cbx_ipc::host::UpdateStatus`].
+    pub fn to_public(&self) -> cbx_ipc::host::UpdateStatus {
+        use cbx_ipc::host::UpdateStatus as Public;
+        match self {
+            Self::Idle => Public::Idle,
+            Self::Checking => Public::Checking,
+            Self::UpToDate => Public::UpToDate,
+            Self::Available(info) => Public::Available(info.clone()),
+            Self::Downloading(info) => Public::Downloading(info.clone()),
+            Self::ReadyToRestart { info, .. } => Public::ReadyToRestart { info: info.clone() },
+            Self::AppliedPendingRelaunch(version) => {
+                Public::AppliedPendingRelaunch(version.clone())
+            }
+            Self::Error(err) => Public::Error(err.clone()),
+        }
+    }
 }
 
 /// Breakdown of local encrypted storage disk usage in bytes.
@@ -228,7 +235,7 @@ pub struct AppRuntime {
     pub(super) ocr_worker: LazyOcrWorker,
     ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
     ocr_download_status: Arc<Mutex<OcrDownloadStatus>>,
-    update_status: Arc<Mutex<UpdateStatus>>,
+    update_status: Arc<Mutex<UpdateState>>,
     update_banner_dismissed: AtomicBool,
     modal_dialog_depth: Arc<AtomicUsize>,
     pub(super) external_editor_depth: Arc<AtomicUsize>,
@@ -667,7 +674,7 @@ impl AppRuntime {
 
     /// Returns `true` while a verified staged update is awaiting user restart confirmation.
     pub fn has_ready_update(&self) -> bool {
-        matches!(self.update_status(), UpdateStatus::ReadyToRestart { .. })
+        matches!(self.update_status(), UpdateState::ReadyToRestart { .. })
     }
 
     pub fn remember_foreground_window(&self) {
@@ -1162,7 +1169,7 @@ fn load_initial_update_status(
     ephemeral_ui_worker: bool,
     paths: &AppPaths,
     shared_config: &Arc<ArcSwap<AppConfig>>,
-) -> UpdateStatus {
+) -> UpdateState {
     if ephemeral_ui_worker {
         let cfg_now = shared_config.load();
         load_fresh_pending_update(
@@ -1170,9 +1177,9 @@ fn load_initial_update_status(
             env!("CARGO_PKG_VERSION"),
             cfg_now.local.ignored_update_version.as_deref(),
         )
-        .map_or(UpdateStatus::Idle, UpdateStatus::Available)
+        .map_or(UpdateState::Idle, UpdateState::Available)
     } else {
-        UpdateStatus::Idle
+        UpdateState::Idle
     }
 }
 
@@ -1185,7 +1192,7 @@ struct BootstrapWorkersCtx<'a> {
     auto_sync_worker: &'a Option<AutoSyncWorkerHandle>,
     maintenance_worker: &'a Option<MaintenanceWorkerHandle>,
     confidential_scrubber: &'a ConfidentialClipboardScrubber,
-    update_status: &'a Arc<Mutex<UpdateStatus>>,
+    update_status: &'a Arc<Mutex<UpdateState>>,
     writes_since_prune: Arc<AtomicUsize>,
     sync_in_flight_depth: &'a Arc<AtomicUsize>,
     last_webdav_sync_status: &'a Arc<Mutex<Option<cbx_sync::WebDavSyncStatusRecord>>>,

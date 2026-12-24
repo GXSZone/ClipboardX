@@ -7,13 +7,14 @@
 
 use std::path::Path;
 
+use cbx_domain::NewFormatRecord;
 use cbx_domain::{
     BlobStorePort, CANONICAL_MIME_IMAGE_PNG, CANONICAL_MIME_TEXT_HTML, CANONICAL_MIME_TEXT_PLAIN,
     CANONICAL_MIME_TEXT_RTF, CANONICAL_MIME_URI_LIST, CapturedNativeFormat, ClipKind,
     ClipboardPayload, ClipboardXError, MAX_SINGLE_NATIVE_FORMAT_BYTES,
     MAX_TOTAL_NATIVE_BATCH_BYTES, SemanticInsights, SmartSubtype, extract_visible_text_from_html,
 };
-use cbx_storage::{NewClipRecord, NewFormatRecord, sha256_hex};
+use cbx_storage::{NewClipRecord, sha256_hex};
 use serde_json::{Map, Value, json};
 
 use crate::clip_ops::INLINE_TEXT_LIMIT_BYTES;
