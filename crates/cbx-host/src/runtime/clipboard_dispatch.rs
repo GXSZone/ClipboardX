@@ -73,11 +73,17 @@ impl ClipboardDispatch {
         Ok(())
     }
 
-    pub fn dispatch_auto_paste(&self, target: Option<ForegroundWindowToken>, label: &'static str) {
+    pub fn dispatch_auto_paste(
+        &self,
+        target: Option<ForegroundWindowToken>,
+        label: &'static str,
+        guard: super::paste_executor::PasteSessionGuard,
+    ) {
         self.paste_executor.enqueue_verify_and_paste(
             Arc::clone(&self.platform),
             target,
             label,
+            guard,
             Arc::clone(&self.pending_toast),
             self.ui_tx.clone(),
             Arc::clone(&self.ui_wakeup),

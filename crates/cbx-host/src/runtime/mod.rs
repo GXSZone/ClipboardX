@@ -419,6 +419,7 @@ impl AppRuntime {
                 ui_wakeup,
                 pending_toast: ocr_bundle.pending_toast,
                 pending_auto_paste: Mutex::new(None),
+                input_session: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             },
             paste_queue: ocr_bundle.paste_queue,
             dispatch,

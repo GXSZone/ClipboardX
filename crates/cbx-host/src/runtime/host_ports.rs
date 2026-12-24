@@ -539,8 +539,14 @@ impl PastePort for AppRuntime {
     ) {
         AppRuntime::execute_quick_paste_slot(self, slot, target_override);
     }
-    fn dispatch_pending_auto_paste(&self) {
-        AppRuntime::dispatch_pending_auto_paste(self);
+    fn dispatch_pending_auto_paste(&self, session: u64) {
+        AppRuntime::dispatch_pending_auto_paste(self, session);
+    }
+    fn discard_pending_auto_paste(&self) {
+        AppRuntime::discard_pending_auto_paste(self);
+    }
+    fn publish_input_session(&self, session: u64) {
+        AppRuntime::publish_input_session(self, session);
     }
     fn restore_foreground_now(&self) {
         AppRuntime::restore_foreground_now(self);

@@ -109,6 +109,7 @@ impl ShellController {
                     .supports_passive_overlay_key_hook(),
             }),
             passive_epoch: 0,
+            paste_decision: None,
             panel_opened_at: None,
             blur_started_at: None,
             suppress_focus_expand_until: None,

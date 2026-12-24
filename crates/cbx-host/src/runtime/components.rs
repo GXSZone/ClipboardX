@@ -2,9 +2,11 @@
 //! list. Each component owns one responsibility so the runtime acts as a composition root and
 //! narrow ports can expose just the capabilities a view needs.
 
+use std::sync::atomic::AtomicU64;
+
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
 
 use cbx_config::DataDirSource;
 use cbx_domain::ForegroundWindowToken;
@@ -49,4 +51,6 @@ pub struct RuntimeUiBridge {
     pub ui_wakeup: UiWakeupSlot,
     pub pending_toast: PendingToastSlot,
     pub pending_auto_paste: Mutex<Option<(Option<ForegroundWindowToken>, &'static str)>>,
+    /// Input session the shell currently runs; a queued paste checks it before injecting.
+    pub input_session: Arc<AtomicU64>,
 }

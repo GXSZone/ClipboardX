@@ -405,6 +405,15 @@ impl HistoryPanel {
         pass_focus.is_focused(window)
     }
 
+    /// Reports IME composition edges in the panel's text inputs to the shell's input session.
+    pub(super) fn sync_ime_composition(&mut self, cx: &App) {
+        let composing = self.has_active_ime_composition(cx);
+        if composing != self.ime_composing {
+            self.ime_composing = composing;
+            (self.on_request)(PanelRequest::ImeComposition(composing));
+        }
+    }
+
     pub(super) fn has_active_ime_composition(&self, cx: &App) -> bool {
         if [
             &self.search_input,

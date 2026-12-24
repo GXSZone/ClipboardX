@@ -3,6 +3,7 @@
 
 use cbx_domain::QuickPasteTargetOverride;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 
 use cbx_domain::AutofillAction;
@@ -64,13 +65,39 @@ pub const fn resolve_auto_paste_route(
     }
 }
 
+/// Input session that asked for a paste. The injection is dropped when the shell has moved on to
+/// another session (the panel was summoned again) before the serial paste worker reached it.
+#[derive(Debug, Clone)]
+pub struct PasteSessionGuard {
+    current: Arc<AtomicU64>,
+    requested: u64,
+}
+
+impl PasteSessionGuard {
+    pub(super) fn still_current(&self, label: &'static str) -> bool {
+        let current = self.current.load(Ordering::Acquire) == self.requested;
+        if !current {
+            tracing::info!(
+                action = label,
+                "auto-paste dropped: a newer panel session started"
+            );
+        }
+        current
+    }
+}
+
 impl PasteExecutor {
     /// Enqueues a Stage-2 foreground focus verification and native paste shortcut emission.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the queued paste carries its target, session guard and toast delivery channel"
+    )]
     pub(super) fn enqueue_verify_and_paste(
         &self,
         platform: Arc<PlatformBundle>,
         token: Option<ForegroundWindowToken>,
         label: &'static str,
+        guard: PasteSessionGuard,
         toast_slot: PendingToastSlot,
         ui_tx: Sender<UiEvent>,
         ui_wakeup: UiWakeupSlot,
@@ -79,6 +106,9 @@ impl PasteExecutor {
         match resolve_auto_paste_route(&caps, token) {
             AutoPasteRoute::Targeted(target) => {
                 if let Err(err) = self.enqueue(move || {
+                    if !guard.still_current(label) {
+                        return;
+                    }
                     if let Err(err) = platform.verify_and_paste(target) {
                         tracing::warn!(
                             action = label,
@@ -99,6 +129,9 @@ impl PasteExecutor {
             }
             AutoPasteRoute::TokenlessDirect => {
                 if let Err(err) = self.enqueue(move || {
+                    if !guard.still_current(label) {
+                        return;
+                    }
                     if let Err(err) = platform
                         .simulate_paste_with_shortcut(cbx_platform::PasteShortcut::PrimaryV)
                     {
@@ -216,9 +249,22 @@ impl AppRuntime {
         }
     }
 
+    /// Records the input session the shell is running so queued pastes can tell whether the
+    /// panel was summoned again before they inject.
+    pub fn publish_input_session(&self, session: u64) {
+        self.ui.input_session.store(session, Ordering::Release);
+    }
+
+    /// Drops the queued paste: the input session decided not to paste.
+    pub fn discard_pending_auto_paste(&self) {
+        if let Ok(mut guard) = self.ui.pending_auto_paste.lock() {
+            guard.take();
+        }
+    }
+
     /// Enqueues Stage-2 background foreground verification and native paste injection onto the
-    /// serial [`PasteExecutor`] after the UI thread has hidden the panel and restored focus.
-    pub fn dispatch_pending_auto_paste(&self) {
+    /// serial [`PasteExecutor`] after the UI thread restored focus for input `session`.
+    pub fn dispatch_pending_auto_paste(&self, session: u64) {
         let pending = self
             .ui
             .pending_auto_paste
@@ -226,7 +272,11 @@ impl AppRuntime {
             .ok()
             .and_then(|mut guard| guard.take());
         if let Some((token, label)) = pending {
-            self.dispatch.dispatch_auto_paste(token, label);
+            let guard = PasteSessionGuard {
+                current: Arc::clone(&self.ui.input_session),
+                requested: session,
+            };
+            self.dispatch.dispatch_auto_paste(token, label, guard);
         }
     }
 
@@ -768,6 +818,24 @@ mod tests {
         assert_eq!(
             resolve_auto_paste_route(&restricted, None),
             AutoPasteRoute::SkipNoTarget
+        );
+    }
+
+    #[test]
+    fn counterexample_queued_paste_is_dropped_once_a_newer_session_starts() {
+        let current = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(7));
+        let guard = super::PasteSessionGuard {
+            current: std::sync::Arc::clone(&current),
+            requested: 7,
+        };
+        assert!(
+            guard.still_current("test"),
+            "the requesting session may paste"
+        );
+        current.store(8, Ordering::Release);
+        assert!(
+            !guard.still_current("test"),
+            "a re-summon before the worker runs must cancel the paste"
         );
     }
 }

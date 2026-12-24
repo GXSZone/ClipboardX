@@ -444,15 +444,26 @@ fn cbx_app_enforces_single_focus_driver_single_storage_boundary_and_binary_name(
         "effect_executor.rs must hide the resident main window via `set_main_window_visible(false)`"
     );
 
-    let focus_ctrl = fs::read_to_string(root.join("crates/cbx-ui-shell/src/focus_controller.rs"))
+    // Focus goes back to the paste target while ClipboardX still holds foreground permission:
+    // the paste hand-off steps the input session (whose `ReleaseFocus` precedes `Hide`) before it
+    // dismisses the panel, and `ReleaseFocus` restores the foreground window.
+    let input_exec = fs::read_to_string(root.join("crates/cbx-ui-shell/src/input_executor.rs"))
         .unwrap_or_default();
-    let after_paste_start = focus_ctrl.find("fn handle_after_paste").unwrap_or(0);
-    let after_paste_body = &focus_ctrl[after_paste_start..];
-    let restore_pos = after_paste_body.find("restore_foreground_now()");
-    let hide_pos = after_paste_body.find("hide_panel(");
+    let hand_off_start = input_exec.find("fn hand_off_paste").unwrap_or(0);
+    let hand_off_body = &input_exec[hand_off_start..];
+    let paste_pos = hand_off_body.find("InputEvent::Paste");
+    let hide_pos = hand_off_body.find("dismiss_panel_explicitly(");
     assert!(
-        matches!((restore_pos, hide_pos), (Some(r), Some(h)) if r < h),
-        "handle_after_paste must call `restore_foreground_now()` before `hide_panel()` while ClipboardX still holds foreground permission"
+        matches!((paste_pos, hide_pos), (Some(p), Some(h)) if p < h),
+        "hand_off_paste must step the input session with `InputEvent::Paste` before `dismiss_panel_explicitly()`"
+    );
+    let release_arm = input_exec
+        .find("InputEffect::ReleaseFocus")
+        .map(|start| &input_exec[start..])
+        .and_then(|arm| arm.get(..arm[1..].find("InputEffect::").map_or(arm.len(), |e| e + 1)));
+    assert!(
+        release_arm.is_some_and(|arm| arm.contains("restore_foreground_now()")),
+        "the `ReleaseFocus` effect must restore the foreground window via `restore_foreground_now()`"
     );
 
     let history_actions =

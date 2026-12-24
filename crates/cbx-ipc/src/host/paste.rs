@@ -36,8 +36,13 @@ pub trait PastePort {
     fn execute_vault_autofill(&self, id: VaultEntryId, action: AutofillAction);
     /// Pastes history slot `slot` (1..=9) without opening the panel.
     fn execute_quick_paste_slot(&self, slot: u8, target_override: Option<QuickPasteTargetOverride>);
-    /// Sends the paste keystroke queued while the panel was hiding.
-    fn dispatch_pending_auto_paste(&self);
+    /// Sends the paste keystroke queued for input `session`; it is dropped if the shell has
+    /// started another session by the time the paste worker reaches it.
+    fn dispatch_pending_auto_paste(&self, session: u64);
+    /// Drops the queued paste keystroke.
+    fn discard_pending_auto_paste(&self);
+    /// Records the input session the shell currently runs.
+    fn publish_input_session(&self, session: u64);
     /// Gives focus back to the remembered target immediately.
     fn restore_foreground_now(&self);
     /// Plays the paste sound when enabled.

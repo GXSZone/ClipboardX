@@ -415,21 +415,12 @@ impl ShellController {
 
     pub(super) fn handle_after_paste(&mut self, cx: &mut App) {
         self.close_hover_preview(cx);
-        // Stage 1: Restore OS foreground focus to the last captured external target on the UI
-        // thread BEFORE hiding the resident panel so ClipboardX still holds Win32 foreground rights.
-        self.runtime.paste().restore_foreground_now();
         let is_favorite = !self.main_window_hidden
             && self
                 .active_window
                 .as_ref()
                 .is_some_and(|(_, view)| view.read(cx).is_window_pinned());
-        if !is_favorite {
-            self.dismiss_panel_explicitly(420, cx);
-        } else {
-            self.enter_pinned_bystander(cx);
-        }
-        // Stage 2: Launch background foreground verification and synthetic paste injection if queued.
-        self.runtime.paste().dispatch_pending_auto_paste();
+        self.hand_off_paste(is_favorite, cx);
     }
 
     /// Keeps an explicitly pinned panel visible while every keystroke goes to the external

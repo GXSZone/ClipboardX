@@ -182,6 +182,8 @@ pub struct ShellController {
     pub(crate) input: InputSession,
     /// Platform passive-capture epoch of the session currently armed (`0` = none).
     pub(crate) passive_epoch: u64,
+    /// Paste decision taken by the input session during the current paste hand-off.
+    pub(crate) paste_decision: Option<input_executor::PasteDecision>,
     pub(crate) panel_opened_at: Option<Instant>,
     pub(crate) blur_started_at: Option<Instant>,
     pub(crate) suppress_focus_expand_until: Option<Instant>,
@@ -459,6 +461,14 @@ impl ShellController {
                 }
                 ShellAction::Panel(PanelRequest::StartScreenColorPick) => {
                     self.start_color_loupe_picker(cx);
+                }
+                ShellAction::Panel(PanelRequest::ImeComposition(composing)) => {
+                    let event = if composing {
+                        InputEvent::ImeStarted
+                    } else {
+                        InputEvent::ImeEnded
+                    };
+                    self.run_input(event, cx);
                 }
                 ShellAction::ContextPopupAction(ctx_act) => {
                     self.close_external_context_menu(cx);

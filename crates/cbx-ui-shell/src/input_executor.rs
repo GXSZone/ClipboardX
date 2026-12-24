@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use cbx_domain::{ForegroundWindowToken, HotkeyKeyDecision, PassivePanelKeyEvent, ShortcutAction};
 use cbx_shell_fsm::{
     ACTIVE_INPUT_PROMOTION_BLUR_SUPPRESS_MS, InputEffect, InputEvent, InputPhase, KeyStroke,
-    PanelFocusMode, SessionId, SummonKind, resolve_visible_panel_topmost,
+    PanelFocusMode, PasteKind, SessionId, SummonKind, resolve_visible_panel_topmost,
 };
 use cbx_ui_history::HistoryPanel;
 use cbx_ui_primitives::{handle_hotkey_key_down, take_active_input_promotion_request};
@@ -21,6 +21,13 @@ use crate::effect_executor::{
     sync_passive_overlay_for_summon,
 };
 use crate::{ShellAction, ShellController};
+
+/// What the input session decided for a paste hand-off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PasteDecision {
+    Paste(SessionId),
+    Abort,
+}
 
 impl ShellController {
     /// Focus mode the window chrome and dismissal policies apply right now.
@@ -53,6 +60,41 @@ impl ShellController {
                     pending.push_back(fact);
                 }
             }
+        }
+        self.runtime
+            .paste()
+            .publish_input_session(self.input.current_session());
+    }
+
+    /// Hands the selected entry over to the external target after a paste request: focus goes
+    /// back to the target first, the panel hides (or stays pinned), then the queued paste runs
+    /// if the session confirmed it.
+    pub(crate) fn hand_off_paste(&mut self, keep_visible: bool, cx: &mut App) {
+        self.paste_decision = None;
+        let composing = matches!(self.input.phase(), InputPhase::Composing { .. });
+        self.run_input(
+            InputEvent::Paste {
+                kind: PasteKind::Regular,
+                keep_visible,
+            },
+            cx,
+        );
+        if self.paste_decision.is_none() && !composing {
+            // The session was not tracking a visible panel (for example a pinned panel that
+            // never took input); return focus and paste for the current session directly.
+            self.runtime.paste().restore_foreground_now();
+            self.paste_decision = Some(PasteDecision::Paste(self.input.current_session()));
+        }
+        if keep_visible {
+            self.enter_pinned_bystander(cx);
+        } else {
+            self.dismiss_panel_explicitly(420, cx);
+        }
+        match self.paste_decision.take() {
+            Some(PasteDecision::Paste(session)) => {
+                self.runtime.paste().dispatch_pending_auto_paste(session);
+            }
+            Some(PasteDecision::Abort) | None => self.runtime.paste().discard_pending_auto_paste(),
         }
     }
 
@@ -185,13 +227,20 @@ impl ShellController {
                 }
                 None
             }
-            InputEffect::ReleaseFocus { .. } => {
+            InputEffect::ReleaseFocus { session, target } => {
                 self.runtime.paste().restore_foreground_now();
+                let confirmed = target
+                    .is_some_and(|tok| platform.window_focus.is_anchor_context_foreground(tok));
+                Some(InputEvent::ForegroundRestored { session, confirmed })
+            }
+            InputEffect::RequestPaste { session, .. } => {
+                self.paste_decision = Some(PasteDecision::Paste(session));
                 None
             }
-            // Pastes run through the host paste executor, which performs its own foreground
-            // hand-off; the shell never sends `InputEvent::Paste`.
-            InputEffect::RequestPaste { .. } | InputEffect::AbortPaste { .. } => None,
+            InputEffect::AbortPaste { .. } => {
+                self.paste_decision = Some(PasteDecision::Abort);
+                None
+            }
         }
     }
 

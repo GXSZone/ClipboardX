@@ -275,6 +275,8 @@ pub struct HistoryPanel {
     pub(crate) image_viewport: ImageViewportState,
     pub(crate) vault_ui: VaultUiState,
     _subscriptions: Vec<Subscription>,
+    /// Last IME composition state reported to the shell.
+    ime_composing: bool,
     pub(crate) list_state: ListState,
 
     pub(crate) palette: ThemePalette,
@@ -386,6 +388,14 @@ impl HistoryPanel {
             },
         );
 
+        let ime_subs = vec![
+            cx.observe(&search_input, |this, _, cx| this.sync_ime_composition(cx)),
+            cx.observe(&alias_input, |this, _, cx| this.sync_ime_composition(cx)),
+            cx.observe(&group_input, |this, _, cx| this.sync_ime_composition(cx)),
+            cx.observe(&tag_input, |this, _, cx| this.sync_ime_composition(cx)),
+            cx.observe(&content_input, |this, _, cx| this.sync_ime_composition(cx)),
+        ];
+
         let search_sub = cx.subscribe_in(&search_input, window, |this, state, ev, _window, cx| {
             if matches!(ev, InputEvent::Change) {
                 let text = state.read(cx).value().to_string();
@@ -456,7 +466,11 @@ impl HistoryPanel {
             scoped_clear_ids: None,
             image_viewport: ImageViewportState::new(),
             vault_ui,
-            _subscriptions: vec![search_sub, alias_sub, group_sub, tag_sub],
+            _subscriptions: ime_subs
+                .into_iter()
+                .chain([search_sub, alias_sub, group_sub, tag_sub])
+                .collect(),
+            ime_composing: false,
             list_state: ListState::new(0, ListAlignment::Top, px(240.0))
                 .with_uniform_item_height(px(initial_stride)),
             palette,

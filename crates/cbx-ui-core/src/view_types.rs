@@ -40,4 +40,6 @@ pub enum PanelRequest {
     },
     CloseExternalContextMenu,
     StartScreenColorPick,
+    /// An IME composition opened (`true`) or ended (`false`) in one of the panel's text inputs.
+    ImeComposition(bool),
 }
