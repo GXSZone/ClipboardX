@@ -116,7 +116,7 @@ The examples below use the stable cask. For beta, replace `clipboardx` with `cli
 
 ## Architecture
 
-ClipboardX uses a **22-crate three-tier isolated architecture** with a strict DAG. Nineteen crates enforce `#![forbid(unsafe_code)]`; all OS FFI lives strictly inside three mutually independent platform crates (`cbx-platform-{win,macos,linux}`) with shared per-OS `src/ffi/` foundations, zero lateral sibling imports, and **zero `enigo` or `clipboard-rs` dependencies** (native Win32 single-lock clipboard & `SendInput`, macOS `NSPasteboard` & `CGEvent`, and Linux `dlopen` `libX11`/`libXtst` + pure-Rust `zbus` Wayland integration), backed by a single-writer `CoreEngineActor` publishing wait-free `ArcSwap` snapshots to `gpui-kit 0.13`.
+ClipboardX uses a **24-crate layered architecture** with a strict DAG. Twenty-one crates enforce `#![forbid(unsafe_code)]`; all OS FFI lives strictly inside three mutually independent platform crates (`cbx-platform-{win,macos,linux}`) with shared per-OS `src/ffi/` foundations, zero lateral imports between fault-domain modules, and **zero `enigo` or `clipboard-rs` dependencies** (native Win32 single-lock clipboard & `SendInput`, macOS `NSPasteboard` & `CGEvent`, and Linux `dlopen` `libX11`/`libXtst` + pure-Rust `zbus` Wayland integration), backed by a single-writer `CoreEngineActor` publishing wait-free `ArcSwap` snapshots to `gpui-kit 0.13`.
 
 | Crate | Responsibility |
 | :--- | :--- |

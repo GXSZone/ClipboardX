@@ -1,4 +1,4 @@
-# 22-Crate 平台隔离与单点排障契约 (`docs/subsystems/platform-isolation.md`)
+# 平台隔离与单点排障契约 (`docs/subsystems/platform-isolation.md`)
 
 > 适用范围：`crates/platform/**`、跨端剪贴板/隐私/热键/窗口/托盘/拖拽及平台排障。
 > 变更本页描述的 Trait 边界、DAG 规则或门面接口时，须在同一提交同步更新本文档与 `crates/cbx-domain/tests/architecture_axioms.rs`。
@@ -17,7 +17,7 @@
    - 托盘资源由 `BRAND_TRAY_ICON_PNG`（彩色）与 `BRAND_TRAY_TEMPLATE_PNG`（模板）统一提供：macOS 菜单栏用模板图标，Windows/Linux 托盘与 macOS 小胶囊用彩色图标。
 3. **三端物理隔离单包层（`crates/platform/cbx-platform-{win,macos,linux}`）**
    - 全仓唯一允许 `unsafe_code` 的区域，每块 `unsafe` 必附 `// SAFETY:`；三端互不依赖。
-   - 同端共享 FFI 仅放在唯一的 `src/ffi/`；各故障域能力单文件仅允许依赖 `crate::ffi`、`cbx_platform_shared` 与 `cbx_domain`，**严禁兄弟能力文件横向互引**（Linux 同时禁止 `common`/`x11`/`wayland` 跨组互引），`src/ffi/` 严禁反向引用能力文件。
+   - 同端共享 FFI 仅放在唯一的 `src/ffi/`；各故障域模块（单文件或同名目录）仅允许依赖 `crate::ffi`、`cbx_platform_shared` 与 `cbx_domain`，**严禁兄弟故障域横向互引**（Linux 同时禁止 `common`/`x11`/`wayland` 跨组互引），`src/ffi/` 严禁反向引用能力文件。
 4. **纯安全门面层（`crates/platform/cbx-platform`）**
    - 全仓唯一通过 `[target.'cfg(target_os = "...")'.dependencies]` 条件链接对应 OS 包并编排跨能力协同（`PlatformBundle`）的模块。
 

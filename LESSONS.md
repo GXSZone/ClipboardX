@@ -14,7 +14,7 @@
 | 约束领域 | 核心红线 | 机器门禁锚点 |
 | :--- | :--- | :--- |
 | **依赖与平台隔离** | 严禁 `enigo`/`clipboard-rs`/`tokio`/`syntect`/`libappindicator`、UI 零 `rusqlite`；非平台层零 `target_os` / `cfg(unix\|windows)` / `.is_wayland()` / `OsKind::` 分支；`unsafe` 仅限三端 OS crate | 已固化为 `lean_dependencies_and_app_zero_rusqlite`、`non_platform_crates_contain_zero_target_os_conditionals`、`business_and_ui_crates_forbid_os_family_cfg_and_implicit_platform_branching`、`unsafe_code_strictly_quarantined_to_three_os_platform_crates` |
-| **Lint 与高内聚** | 全仓零 `#[allow(clippy::*)]`、禁用常量 `chunks_exact(N)`（统一 `as_chunks::<N>()`）、单文件 `<= 1,500` 行、中英文键与占位符对称 | 已固化为 `zero_clippy_allows_zero_const_chunks_exact_and_high_cohesion_line_budget`、`bilingual_locale_files_maintain_strict_key_and_placeholder_symmetry` |
+| **Lint 与高内聚** | 全仓零 `#[allow(clippy::*)]`、禁用常量 `chunks_exact(N)`（统一 `as_chunks::<N>()`）、单文件 1,500 行棘轮（超限须登记 `LINE_BUDGET_EXCEPTIONS` 上限且只降不升）、中英文键与占位符对称 | 已固化为 `zero_clippy_allows_zero_const_chunks_exact_and_line_budget_ratchet`、`bilingual_locale_files_maintain_strict_key_and_placeholder_symmetry` |
 | **Vault 与机密剪贴板** | 保险箱会话仅经私有 `VaultSessionGate`（严分主动续期与被动读取），移除遗留明文 API；密码/TOTP 写入统一走静默机密通道与 30s 自毁 | 已固化为 `vault_session_gate_is_sole_accessor_and_legacy_plaintext_apis_are_removed`、`vault_secret_clipboard_writes_and_totp_renders_use_guarded_channels` |
 | **磁盘预算与伪屏障** | 日志统一 `DiskBoundedRollingLog`（单日 8 MiB / 目录 32 MiB）、迁移排除 `logs`/`updates`、SQLite WAL 封顶 16 MiB；同步屏障用 `engine.sync_barrier()` 禁调 `cas_thumb_bytes()` | 已固化为 `disk_budget_log_cap_migration_exclusions_and_sqlite_wal_limit_enforced`、`production_app_forbids_cas_thumb_bytes_as_sync_barrier` |
 | **IPC 帧、归档与重启** | 双进程管道禁调 `read_line(&mut String)` 须走 `read_next_ipc_frame`；`.7z`/macOS ZIP 解包前置清单审计、`0o0777` 权限掩码；自更新锁释放后 Clean-Room 重启；Mutter `transfer_async` 限流；`--check-update-once` 只读 Fail-Closed | 已固化为 `destructive_audit_invariants_lock_ipc_framing_archive_gates_relaunch_and_compositor_caps` |
@@ -66,7 +66,7 @@
 - **Seen**：1（2026-12-09）
 
 ### 7. 内存回收只释放空闲页；分配器保留策略须三端实测
-- **规则**：回收只能丢弃缓存与渲染资源，并让分配器归还已释放的页；禁止强制换出活跃页（门禁见速查表）。内存验收使用不受工作集缩减影响的口径：Windows 提交内存（Private Bytes）、Linux 匿名 PSS 加 `VmSwap`、macOS physical footprint。引入、保留或调整分配器及其选项，须附三端对比数据。
+- **规则**：回收只能丢弃缓存与渲染资源，并让分配器归还已释放的页；禁止强制换出活跃页（门禁见速查表）。内存验收使用不受工作集缩减影响的口径：Windows 提交内存（Private Bytes）、Linux 匿名 PSS 加 `VmSwap`、macOS physical footprint。引入、保留或调整分配器及其选项，须附三端对比数据；内存与延迟必须在同一构建、同一配置、同一场景下同时验收，不得只报其中一项。
 - **原因**：强制缩减工作集只是把活跃页推进页面文件或 swap，任务管理器数字变小，提交内存不变，再次唤出时要从磁盘读回；分配器默认的保留策略会白占数十 MiB。
 - **铁证**：2026-12-24 三端实测：Windows 工作集缩到 9 MiB 时提交内存仍为 110 MiB，闲置后唤出慢约 37 ms、约 1.2 万次缺页；Linux `mimalloc` arena 提前提交叠加透明大页占用 45 MiB `AnonHugePages`，单进程 swap 2.9 MiB；macOS `mimalloc` 滞留 30–45 MiB 后改用系统分配器（v0.8.10）。
 - **Seen**：3（2026-12-14, 2026-12-24, 2026-12-24）

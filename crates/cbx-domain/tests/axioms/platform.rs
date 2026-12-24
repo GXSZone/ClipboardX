@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::{
     collect_rs_files, extract_referenced_segments_after_prefix, is_axioms_test_file,
@@ -56,8 +56,21 @@ fn is_unsafe_keyword_followed_by(code: &str, predicate: impl Fn(&str) -> bool) -
     false
 }
 
+/// Collects every source file of the fault-domain module `name` under `parent`: the single
+/// file `name.rs` and/or every file below the directory `name/`. A domain may grow from a
+/// single file into a directory module without changing its isolation rules.
+fn fault_domain_module_files(parent: &Path, name: &str) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let single = parent.join(format!("{name}.rs"));
+    if single.is_file() {
+        files.push(single);
+    }
+    collect_rs_files(&parent.join(name), &mut files);
+    files
+}
+
 #[test]
-fn platform_fault_domain_files_have_zero_lateral_sibling_references() {
+fn platform_fault_domain_modules_have_zero_lateral_sibling_references() {
     let root = workspace_root();
     let eight_domains = [
         "clipboard",
@@ -77,21 +90,23 @@ fn platform_fault_domain_files_have_zero_lateral_sibling_references() {
     ] {
         let src_dir = root.join(os_crate).join("src");
         for domain in eight_domains {
-            let file = src_dir.join(format!("{domain}.rs"));
+            let files = fault_domain_module_files(&src_dir, domain);
             assert!(
-                file.is_file(),
-                "expected fault-domain file missing: {:?}",
-                file
+                !files.is_empty(),
+                "expected fault-domain module `{domain}` missing under {:?}",
+                src_dir
             );
-            let code =
-                strip_rust_comments_and_strings(&fs::read_to_string(&file).unwrap_or_default());
-            for prefix in ["crate::", "super::", self_crate_prefix] {
-                for seg in extract_referenced_segments_after_prefix(&code, prefix) {
-                    if seg.as_str() != domain && domain_set.contains(seg.as_str()) {
-                        panic!(
-                            "lateral sibling reference forbidden: {:?} references sibling capability `{seg}` via `{prefix}`",
-                            file
-                        );
+            for file in files {
+                let code =
+                    strip_rust_comments_and_strings(&fs::read_to_string(&file).unwrap_or_default());
+                for prefix in ["crate::", "super::", self_crate_prefix] {
+                    for seg in extract_referenced_segments_after_prefix(&code, prefix) {
+                        if seg.as_str() != domain && domain_set.contains(seg.as_str()) {
+                            panic!(
+                                "lateral sibling reference forbidden: {:?} references sibling capability `{seg}` via `{prefix}`",
+                                file
+                            );
+                        }
                     }
                 }
             }
@@ -138,37 +153,38 @@ fn platform_fault_domain_files_have_zero_lateral_sibling_references() {
     for &(group_name, members, forbidden_top_groups) in linux_groups {
         let member_set: BTreeSet<&str> = members.iter().copied().collect();
         for &module_name in members {
-            let file = linux_src.join(group_name).join(format!("{module_name}.rs"));
+            let files = fault_domain_module_files(&linux_src.join(group_name), module_name);
             assert!(
-                file.is_file(),
-                "expected Linux fault-domain file missing: {:?}",
-                file
+                !files.is_empty(),
+                "expected Linux fault-domain module `{group_name}::{module_name}` missing"
             );
-            let code =
-                strip_rust_comments_and_strings(&fs::read_to_string(&file).unwrap_or_default());
+            for file in files {
+                let code =
+                    strip_rust_comments_and_strings(&fs::read_to_string(&file).unwrap_or_default());
 
-            for forbidden_group in forbidden_top_groups {
-                for prefix in ["crate::", "cbx_platform_linux::"] {
-                    for seg in extract_referenced_segments_after_prefix(&code, prefix) {
-                        assert_ne!(
-                            seg.as_str(),
-                            *forbidden_group,
-                            "cross-layer Linux reference forbidden: {:?} must not reference `{prefix}{forbidden_group}`",
-                            file
-                        );
+                for forbidden_group in forbidden_top_groups {
+                    for prefix in ["crate::", "cbx_platform_linux::"] {
+                        for seg in extract_referenced_segments_after_prefix(&code, prefix) {
+                            assert_ne!(
+                                seg.as_str(),
+                                *forbidden_group,
+                                "cross-layer Linux reference forbidden: {:?} must not reference `{prefix}{forbidden_group}`",
+                                file
+                            );
+                        }
                     }
                 }
-            }
 
-            let group_prefix = format!("crate::{group_name}::");
-            let ext_group_prefix = format!("cbx_platform_linux::{group_name}::");
-            for prefix in [group_prefix.as_str(), ext_group_prefix.as_str(), "super::"] {
-                for seg in extract_referenced_segments_after_prefix(&code, prefix) {
-                    if seg.as_str() != module_name && member_set.contains(seg.as_str()) {
-                        panic!(
-                            "lateral Linux sibling reference forbidden: {:?} references sibling `{seg}` via `{prefix}`",
-                            file
-                        );
+                let group_prefix = format!("crate::{group_name}::");
+                let ext_group_prefix = format!("cbx_platform_linux::{group_name}::");
+                for prefix in [group_prefix.as_str(), ext_group_prefix.as_str(), "super::"] {
+                    for seg in extract_referenced_segments_after_prefix(&code, prefix) {
+                        if seg.as_str() != module_name && member_set.contains(seg.as_str()) {
+                            panic!(
+                                "lateral Linux sibling reference forbidden: {:?} references sibling `{seg}` via `{prefix}`",
+                                file
+                            );
+                        }
                     }
                 }
             }
@@ -192,6 +208,39 @@ fn platform_fault_domain_files_have_zero_lateral_sibling_references() {
             );
         }
     }
+}
+
+#[test]
+fn counterexample_fault_domain_collector_covers_single_file_and_directory_modules() {
+    let base = std::env::temp_dir().join(format!("cbx-fault-domain-{}", std::process::id()));
+    let nested = base.join("focus").join("hooks");
+    assert!(fs::create_dir_all(&nested).is_ok());
+    for (rel, body) in [
+        ("clipboard.rs", "pub fn read() {}"),
+        ("focus.rs", "mod hooks;"),
+        ("focus/hooks/mod.rs", "use crate::clipboard::read;"),
+    ] {
+        assert!(fs::write(base.join(rel), body).is_ok());
+    }
+
+    let clipboard = fault_domain_module_files(&base, "clipboard");
+    assert_eq!(clipboard, vec![base.join("clipboard.rs")]);
+    let focus = fault_domain_module_files(&base, "focus");
+    assert_eq!(
+        focus.len(),
+        2,
+        "single file plus nested directory files: {focus:?}"
+    );
+    let lateral = focus.iter().any(|file| {
+        let code = strip_rust_comments_and_strings(&fs::read_to_string(file).unwrap_or_default());
+        extract_referenced_segments_after_prefix(&code, "crate::").contains("clipboard")
+    });
+    assert!(
+        lateral,
+        "a lateral reference inside a nested domain file must be visible"
+    );
+    assert!(fault_domain_module_files(&base, "window").is_empty());
+    assert!(fs::remove_dir_all(&base).is_ok());
 }
 
 #[test]

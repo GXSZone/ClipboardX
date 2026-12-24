@@ -1,30 +1,47 @@
-//! Code hygiene, high-cohesion file line budget, governance/brand assets, bilingual locale
+//! Code hygiene, the file line-budget ratchet, governance/brand assets, bilingual locale
 //! symmetry, and lexical comment/string stripping self-checks.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use crate::{
-    MAX_SOURCE_FILE_LINES, collect_rs_files, extract_balanced_fn_body, is_axioms_test_file,
-    parse_crate_manifest_str, strip_production_code, strip_rust_comments_and_strings,
-    strip_rust_comments_for_scan, workspace_root,
+    LINE_BUDGET_EXCEPTIONS, MAX_SOURCE_FILE_LINES, collect_rs_files, extract_balanced_fn_body,
+    is_axioms_test_file, parse_crate_manifest_str, strip_production_code,
+    strip_rust_comments_and_strings, strip_rust_comments_for_scan, workspace_root,
 };
 
 #[test]
-fn zero_clippy_allows_zero_const_chunks_exact_and_high_cohesion_line_budget() {
+fn zero_clippy_allows_zero_const_chunks_exact_and_line_budget_ratchet() {
     let root = workspace_root();
     let mut files = Vec::new();
     collect_rs_files(&root.join("crates"), &mut files);
     let forbidden_allow = concat!("#[allow(", "clippy::");
     let forbidden_inner_allow = concat!("#![allow(", "clippy::");
 
+    for (rel, ceiling) in LINE_BUDGET_EXCEPTIONS {
+        let lines = fs::read_to_string(root.join(rel))
+            .map(|content| content.lines().count())
+            .unwrap_or(0);
+        assert!(
+            lines > MAX_SOURCE_FILE_LINES,
+            "stale line-budget exception `{rel}` ({lines} lines, ceiling {ceiling}): remove it once the file is within {MAX_SOURCE_FILE_LINES} lines"
+        );
+    }
+
     for file in files {
         let content = fs::read_to_string(&file).unwrap_or_default();
         let line_count = content.lines().count();
+        let rel = file
+            .strip_prefix(&root)
+            .map(|path| path.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        let ceiling = LINE_BUDGET_EXCEPTIONS
+            .iter()
+            .find(|(path, _)| *path == rel)
+            .map_or(MAX_SOURCE_FILE_LINES, |(_, ceiling)| *ceiling);
         assert!(
-            line_count <= MAX_SOURCE_FILE_LINES,
-            "file {:?} has {line_count} lines (exceeds high-cohesion ceiling of {MAX_SOURCE_FILE_LINES} lines)",
-            file
+            line_count <= ceiling,
+            "file {rel} has {line_count} lines (line-budget ratchet ceiling {ceiling}); split it or register a justified ceiling in LINE_BUDGET_EXCEPTIONS"
         );
 
         if is_axioms_test_file(&file) {

@@ -10,7 +10,13 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Default line ceiling for one source file. It is a ratchet against accidental sprawl, not a
+/// design rule: a cohesive file may exceed it only when registered in
+/// [`LINE_BUDGET_EXCEPTIONS`].
 pub(crate) const MAX_SOURCE_FILE_LINES: usize = 1_500;
+/// Registered files allowed above [`MAX_SOURCE_FILE_LINES`], each with its own ceiling. A
+/// ceiling may only go down; an entry must be removed once its file is back under the default.
+pub(crate) const LINE_BUDGET_EXCEPTIONS: &[(&str, usize)] = &[];
 
 pub(crate) fn workspace_root() -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
