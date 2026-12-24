@@ -38,3 +38,17 @@ pub(crate) fn send_search_char_tap(ch: char) -> Option<Result<(), PlatformError>
     }
     Some(Ok(()))
 }
+
+/// Unassigned virtual key (`0xE8`) used to make ClipboardX the source of the latest input event.
+const VK_FOREGROUND_UNLOCK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+
+/// Injects a press and release of an unassigned virtual key. Windows lets the process that
+/// produced the latest input event take the foreground, and applications ignore this key; our own
+/// hook passes it because it carries the ClipboardX marker.
+pub(crate) fn send_foreground_unlock_key() -> bool {
+    let inputs = [
+        make_keyboard_input(VK_FOREGROUND_UNLOCK, false),
+        make_keyboard_input(VK_FOREGROUND_UNLOCK, true),
+    ];
+    send_batch_recovering_on_partial(&inputs).is_ok()
+}

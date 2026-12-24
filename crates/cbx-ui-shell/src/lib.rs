@@ -119,6 +119,8 @@ pub(crate) enum ShellAction {
     WindowShown,
     /// The main window gained or lost OS keyboard focus.
     OwnFocusChanged(bool),
+    /// The activation requested for this session has run.
+    ActivationSettled(cbx_shell_fsm::SessionId),
 }
 
 /// Coordinates the single resident borderless floating window, custom shadow hit-test passthrough,
@@ -508,6 +510,7 @@ impl ShellController {
                 ShellAction::Input(event) => self.run_input(event, cx),
                 ShellAction::WindowShown => self.on_main_window_shown(cx),
                 ShellAction::OwnFocusChanged(gained) => self.on_own_focus_changed(gained, cx),
+                ShellAction::ActivationSettled(session) => self.on_activation_settled(session, cx),
             }
         }
         self.drain_passive_overlay_keys(cx);

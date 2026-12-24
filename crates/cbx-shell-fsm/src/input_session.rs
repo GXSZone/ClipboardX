@@ -342,7 +342,10 @@ impl InputSession {
             InputEvent::ActivationFailed { session } if self.admits(session) => {
                 if matches!(self.phase, InputPhase::Activating { .. }) {
                     self.replay.clear();
-                    if self.policy.passive_capture {
+                    if self.capture_armed {
+                        fx.push(InputEffect::ClickActivation { activates: false });
+                        self.phase = InputPhase::Passive { session };
+                    } else if self.policy.passive_capture {
                         self.enter_passive(&mut fx);
                     } else {
                         self.enter_bystander(&mut fx);
@@ -466,12 +469,15 @@ impl InputSession {
         match (self.phase, gained) {
             (InputPhase::Activating { .. }, true) => {
                 self.phase = InputPhase::Editing { session };
+                // Replay before capture stops: replayed keys enter the window's input queue ahead
+                // of anything typed after the hook lets keys through again.
                 if !self.replay.is_empty() {
                     fx.push(InputEffect::ReplayKeys {
                         session,
                         strokes: std::mem::take(&mut self.replay),
                     });
                 }
+                self.disarm(fx);
             }
             (InputPhase::Summoning { .. } | InputPhase::Passive { .. }, true)
                 if self.capture_armed =>
@@ -539,9 +545,11 @@ impl InputSession {
         }
     }
 
+    /// Requests activation. Passive capture stays armed until the window reports focus, so keys
+    /// typed while the OS is still switching windows are queued instead of reaching the external
+    /// app.
     fn begin_activation(&mut self, fx: &mut Vec<InputEffect>) {
         let session = self.session;
-        self.disarm(fx);
         fx.push(InputEffect::ClickActivation { activates: true });
         fx.push(InputEffect::RequestActivation { session });
         self.phase = InputPhase::Activating { session };

@@ -98,19 +98,19 @@ mod frame {
         ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED,
         LoadImageW, MA_NOACTIVATE, MINMAXINFO, PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOW,
         SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER,
-        SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
-        WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_MOUSEACTIVATE,
-        WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETICON,
+        SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowPos, ShowWindow, WM_ENTERSIZEMOVE,
+        WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_MOUSEACTIVATE, WM_NCDESTROY,
+        WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETICON,
     };
     use windows::core::PCWSTR;
 
     use crate::ffi::layered_curtain;
     use crate::ffi::win32_hwnd::{
         apply_capture_protection_to_hwnd, bind_main_hwnd, compute_visual_rect_for_main_hwnd,
-        corner_radius_for_hwnd, forward_to_original_wndproc, install_wndproc_subclass,
-        is_hwnd_live, is_no_activate_click_mode, monitor_work_area_at_point,
-        monitor_work_area_for_window, non_client_size_delta, query_window_dpi,
-        resize_hit_slop_for_hwnd, resolve_main_hwnd, set_no_activate_click_mode,
+        corner_radius_for_hwnd, force_foreground_window, forward_to_original_wndproc,
+        install_wndproc_subclass, is_hwnd_live, is_no_activate_click_mode,
+        monitor_work_area_at_point, monitor_work_area_for_window, non_client_size_delta,
+        query_window_dpi, resize_hit_slop_for_hwnd, resolve_main_hwnd, set_no_activate_click_mode,
         shadow_margin_for_hwnd, suppress_dwm_frame_and_shadow,
     };
 
@@ -725,8 +725,10 @@ mod frame {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
                 );
             }
-            let _ = SetForegroundWindow(hwnd);
         }
+        // Passive capture swallowed the key that asked for activation, so the foreground lock
+        // treats ClipboardX as a background process; fall back to the shared-input request.
+        let _ = force_foreground_window(hwnd);
     }
 
     pub(super) fn show_main_window_no_activate(keep_topmost: bool) {

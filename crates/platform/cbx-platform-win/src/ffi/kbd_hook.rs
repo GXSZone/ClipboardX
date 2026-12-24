@@ -1274,7 +1274,7 @@ pub(crate) fn send_native_key_tap(key: SimulatedKey) -> Result<(), PlatformError
 mod replay;
 #[cfg(test)]
 pub(crate) use replay::build_search_char_inputs;
-pub(crate) use replay::send_search_char_tap;
+pub(crate) use replay::{send_foreground_unlock_key, send_search_char_tap};
 
 #[path = "kbd_hook_keymap.rs"]
 mod kbd_hook_keymap;

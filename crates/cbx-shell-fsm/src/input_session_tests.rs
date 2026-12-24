@@ -42,7 +42,11 @@ fn replayed_chars(fx: &[InputEffect]) -> Vec<PassivePanelKeyEvent> {
 fn counterexample_every_key_typed_before_activation_is_replayed_in_order() {
     let mut s = shown_passive();
     let first = key(&mut s, PassivePanelKeyEvent::TypeToSearch('a'));
-    assert!(first.contains(&InputEffect::DisarmPassiveCapture));
+    assert!(
+        !first.contains(&InputEffect::DisarmPassiveCapture),
+        "capture stays armed until the window reports focus, or keys leak to the external app"
+    );
+    assert!(s.is_capture_armed());
     assert!(first.contains(&InputEffect::RequestActivation {
         session: s.current_session()
     }));
@@ -57,6 +61,12 @@ fn counterexample_every_key_typed_before_activation_is_replayed_in_order() {
         session,
         gained: true,
     });
+    assert_eq!(
+        fx.last(),
+        Some(&InputEffect::DisarmPassiveCapture),
+        "replay must be issued before capture stops so later keys queue behind it"
+    );
+    assert!(!s.is_capture_armed());
     assert_eq!(
         replayed_chars(&fx),
         vec![
@@ -152,7 +162,11 @@ fn counterexample_activation_failure_drops_the_whole_replay_queue() {
     let _ = key(&mut s, PassivePanelKeyEvent::TypeToSearch('y'));
     let session = s.current_session();
     let fx = s.step(InputEvent::ActivationFailed { session });
-    assert!(fx.contains(&InputEffect::ArmPassiveCapture { session }));
+    assert!(fx.contains(&InputEffect::ClickActivation { activates: false }));
+    assert!(
+        s.is_capture_armed(),
+        "capture never dropped while activation was pending"
+    );
     assert_eq!(s.phase(), InputPhase::Passive { session });
     let later = s.step(InputEvent::OwnFocus {
         session,

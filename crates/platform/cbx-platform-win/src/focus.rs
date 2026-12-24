@@ -180,23 +180,24 @@ mod foreground {
         GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
     };
     use windows::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenProcessToken,
-        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
     use windows::Win32::UI::Shell::{
         QUERY_USER_NOTIFICATION_STATE, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
         SHQueryUserNotificationState,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, EnumWindows, GA_ROOTOWNER, GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE,
-        GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW,
-        GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-        IsWindow, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow, WS_CAPTION,
-        WS_MAXIMIZE,
+        EnumWindows, GA_ROOTOWNER, GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
+        GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW, GetWindowRect,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+        IsWindowVisible, SW_RESTORE, ShowWindow, WS_CAPTION, WS_MAXIMIZE,
     };
     use windows::core::{BOOL, PWSTR};
 
-    use crate::ffi::win32_hwnd::{OwnedHandle, ThreadInputAttachGuard, set_no_activate_click_mode};
+    use crate::ffi::win32_hwnd::{
+        OwnedHandle, force_foreground_window, set_no_activate_click_mode,
+    };
 
     fn read_window_title(hwnd: HWND) -> Option<String> {
         const MAX_TITLE_UNITS: usize = 512;
@@ -413,26 +414,13 @@ mod foreground {
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
-            if SetForegroundWindow(hwnd).as_bool() || GetForegroundWindow() == hwnd {
-                return Ok(());
-            }
-
-            let cur_tid = GetCurrentThreadId();
-            let fg = GetForegroundWindow();
-            let fg_tid = if fg.0.is_null() {
-                0
-            } else {
-                GetWindowThreadProcessId(fg, None)
-            };
-            let _fg_attach = ThreadInputAttachGuard::try_attach(cur_tid, fg_tid);
-            let _ = BringWindowToTop(hwnd);
-            if SetForegroundWindow(hwnd).as_bool() || GetForegroundWindow() == hwnd {
-                Ok(())
-            } else {
-                Err(PlatformError::window(
-                    "SetForegroundWindow returned false".to_owned(),
-                ))
-            }
+        }
+        if force_foreground_window(hwnd) {
+            Ok(())
+        } else {
+            Err(PlatformError::window(
+                "SetForegroundWindow returned false".to_owned(),
+            ))
         }
     }
 

@@ -22,10 +22,10 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, Lo
 use windows::Win32::System::Threading::AttachThreadInput;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, GWL_EXSTYLE, GWLP_WNDPROC, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WINDOW_DISPLAY_AFFINITY, WM_NCDESTROY, WNDPROC, WS_EX_NOACTIVATE,
+    BringWindowToTop, CallWindowProcW, DefWindowProcW, GWL_EXSTYLE, GWLP_WNDPROC, GetClientRect,
+    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, WDA_EXCLUDEFROMCAPTURE,
+    WDA_NONE, WINDOW_DISPLAY_AFFINITY, WM_NCDESTROY, WNDPROC, WS_EX_NOACTIVATE,
 };
 use windows::core::{PCSTR, PCWSTR};
 
@@ -106,6 +106,28 @@ impl Drop for ThreadInputAttachGuard {
                 let _ = AttachThreadInput(self.from_tid, self.to_tid, false);
             }
         }
+    }
+}
+
+/// Makes `hwnd` the foreground window: a direct `SetForegroundWindow` first; when the foreground
+/// lock refuses it, ClipboardX first becomes the source of the latest input event and asks again.
+/// Returns whether `hwnd` ended up in front.
+///
+/// Sharing input state with the foreground thread (`AttachThreadInput`) is deliberately not used:
+/// while attached, the low-level keyboard hook stopped receiving keys for the rest of the session.
+pub(crate) fn force_foreground_window(hwnd: HWND) -> bool {
+    // SAFETY: `hwnd` is a caller-validated top-level window; these calls only request a focus
+    // change and read the current foreground window.
+    unsafe {
+        if SetForegroundWindow(hwnd).as_bool() || GetForegroundWindow() == hwnd {
+            return true;
+        }
+    }
+    let _ = crate::ffi::kbd_hook::send_foreground_unlock_key();
+    // SAFETY: As above.
+    unsafe {
+        let _ = BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd).as_bool() || GetForegroundWindow() == hwnd
     }
 }
 

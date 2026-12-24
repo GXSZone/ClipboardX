@@ -111,10 +111,45 @@ impl ShellController {
         self.run_input(InputEvent::Shown { session }, cx);
     }
 
-    /// The main window gained or lost OS keyboard focus.
-    pub(crate) fn on_own_focus_changed(&mut self, gained: bool, cx: &mut App) {
+    /// The main window was activated or deactivated. Activation counts as focus only once the
+    /// OS also puts this process in front: a window can be active inside its own thread while the
+    /// foreground lock keeps keyboard input with another app.
+    pub(crate) fn on_own_focus_changed(&mut self, activated: bool, cx: &mut App) {
+        // Keys the hook captured before focus arrived must reach the session before focus
+        // disarms capture, or the platform drops them with its queue.
+        self.drain_passive_overlay_keys(cx);
+        let gained = activated
+            && self
+                .runtime
+                .platform
+                .window_focus
+                .is_own_process_foreground();
         let session = self.input.current_session();
         self.run_input(InputEvent::OwnFocus { session, gained }, cx);
+    }
+
+    /// The activation request ran: report focus or a refused activation to the session.
+    pub(crate) fn on_activation_settled(&mut self, session: SessionId, cx: &mut App) {
+        self.drain_passive_overlay_keys(cx);
+        if !self.input.admits(session)
+            || !matches!(self.input.phase(), InputPhase::Activating { .. })
+        {
+            return;
+        }
+        let event = if self
+            .runtime
+            .platform
+            .window_focus
+            .is_own_process_foreground()
+        {
+            InputEvent::OwnFocus {
+                session,
+                gained: true,
+            }
+        } else {
+            InputEvent::ActivationFailed { session }
+        };
+        self.run_input(event, cx);
     }
 
     /// Schedules placement and show of the main window and reports back once it ran.
@@ -323,15 +358,27 @@ impl ShellController {
             is_favorite,
         );
         self.last_applied_topmost = Some(keep_topmost);
+        let tx = self.action_tx.clone();
+        let wake = Rc::clone(&self.wake_drain);
         schedule_main_window_placement(
             &self.window_bounds_gen,
             &self.window_focus_gen,
             None,
             Some(MainWindowShowAction::Activate { keep_topmost }),
-            None,
+            Some(Box::new(move |_| {
+                if tx.send(ShellAction::ActivationSettled(session)).is_ok() {
+                    wake();
+                }
+            })),
             cx,
         );
-        already_active.then_some(InputEvent::OwnFocus {
+        (already_active
+            && self
+                .runtime
+                .platform
+                .window_focus
+                .is_own_process_foreground())
+        .then_some(InputEvent::OwnFocus {
             session,
             gained: true,
         })
