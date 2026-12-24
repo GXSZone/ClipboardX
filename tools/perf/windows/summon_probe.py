@@ -16,8 +16,9 @@ What it measures (all wall-clock, microsecond resolution, aligned with the app's
 Safety for the user's own running ClipboardX:
 - the test instance gets its own --data-dir, its own config (Ctrl+Alt+Shift+F9..F12 hotkeys,
   launch_at_startup off) and its own single-instance key;
-- if --pause-chord is given, the user's capture is paused first and verified with a sentinel
-  copy against --user-db (row count must not change), then resumed at the end;
+- the probe refuses to start while any other clipboardx.exe is running: injected copies and
+  hotkeys would otherwise reach the user's own instance (pause hotkeys toggle, so their state
+  cannot be verified safely);
 - the clipboard text and the autostart / Win+V registry values are restored afterwards.
 """
 import argparse
@@ -242,7 +243,7 @@ class Target:
             self.root.configure(bg="#7f7f7f")
             self.root.bind("<Key>", lambda e: self.arrivals.append((now_us(), e.char)))
             self.root.update()
-            self.hwnd = u32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            self.hwnd = int(self.root.wm_frame(), 16)
             self.ready.set()
             self.root.mainloop()
 
@@ -255,9 +256,12 @@ class Target:
         time.sleep(0.15)
         return u32.GetForegroundWindow() == self.hwnd
 
+    def is_foreground(self):
+        return u32.GetForegroundWindow() == self.hwnd
+
     def close(self):
         try:
-            self.root.after(0, self.root.destroy)
+            self.root.after(0, self.root.quit)
         except Exception:
             pass
 
@@ -328,60 +332,86 @@ class Probe:
 
     def calibrate(self, target):
         target.focus()
-        send_chord(TEST_HOTKEYS["toggle_hotkey"])
-        deadline = time.time() + 5
         rect = None
-        while time.time() < deadline and rect is None:
-            rect = self.panel_rect()
-            time.sleep(0.01)
+        for attempt in range(3):
+            send_chord(TEST_HOTKEYS["toggle_hotkey"])
+            deadline = time.time() + 3
+            while time.time() < deadline and rect is None:
+                rect = self.panel_rect()
+                time.sleep(0.01)
+            self.log("calibrate", f"attempt{attempt + 1}", "shown" if rect else "not-shown")
+            if rect:
+                break
         if rect is None:
             return None
         time.sleep(0.8)
+        # Sample a 5x5 grid inside the panel rect while shown, then hidden, and keep the cell that
+        # changes most: transparent shadow margins and the capsule do not change between states.
+        w, h = rect[2] - rect[0], rect[3] - rect[1]
+        cells = [(rect[0] + w * (i + 1) // 6 - 24, rect[1] + h * (j + 1) // 6 - 24)
+                 for i in range(5) for j in range(5)]
+        grabbers = [Grabber(x, y) for x, y in cells]
+        shown = [g.grab() for g in grabbers]
         send_chord(TEST_HOTKEYS["toggle_hotkey"])
-        time.sleep(1.5)
-        cx, cy = (rect[0] + rect[2]) // 2, rect[1] + 60
-        return Grabber(cx - 24, cy - 24)
+        deadline = time.time() + 3
+        while time.time() < deadline and self.is_shown():
+            time.sleep(0.01)
+        time.sleep(1.0)
+        diffs = [frame_diff(a, g.grab()) for a, g in zip(shown, grabbers)]
+        best = max(range(len(diffs)), key=lambda k: diffs[k])
+        self.log("calibrate", "rect", rect, "best_cell", cells[best], f"diff={diffs[best]:.1f}")
+        for k, g in enumerate(grabbers):
+            if k != best:
+                g.close()
+        return grabbers[best] if diffs[best] > 6 else None
+
+    def is_shown(self):
+        return bool(visible_rects(self.proc.pid))
 
     def summon(self, label, target, grab):
+        """Hotkey -> window mapped and -> panel pixels on screen; retries if the toggle is lost."""
         target.focus()
         time.sleep(0.2)
         before = grab.grab()
         self.page_reads.start()
         t_send = now_us()
+        t_map = t_pix = None
+        retries = 0
         send_chord(TEST_HOTKEYS["toggle_hotkey"])
-        presented = None
-        while now_us() - t_send < 3_000_000:
-            if frame_diff(before, grab.grab()) > 6:
-                presented = now_us()
-                break
-        time.sleep(0.4)
+        last_send = t_send
+        while now_us() - t_send < 6_000_000 and (t_map is None or t_pix is None):
+            if t_map is None and self.is_shown():
+                t_map = now_us()
+            if t_pix is None and frame_diff(before, grab.grab()) > 6:
+                t_pix = now_us()
+            if t_map is None and t_pix is None and now_us() - last_send > 1_500_000 and retries < 2:
+                retries += 1
+                last_send = now_us()
+                send_chord(TEST_HOTKEYS["toggle_hotkey"])
+        time.sleep(0.3)
         reads = self.page_reads.stop()
-        self.log("summon", label, t_send, presented or "", (presented - t_send) / 1000 if presented else "timeout",
-                 f"page_reads={reads}")
-        return before
+        ms = lambda t: round((t - last_send) / 1000, 1) if t else "timeout"
+        self.log("summon", label, f"map_ms={ms(t_map)}", f"pixels_ms={ms(t_pix)}",
+                 f"lost_toggles={retries}", f"page_reads={reads}")
 
     def hide(self, label, target, grab, background):
-        shown = grab.grab()
-        target.arrivals.clear()
+        """Hotkey -> foreground back on the target window, window unmapped, pixels restored."""
+        if not self.is_shown():
+            self.log("hide", label, "skipped-not-shown")
+            return
         t_send = now_us()
+        t_fg = t_unmap = t_pix = None
         send_chord(TEST_HOTKEYS["toggle_hotkey"])
-        input_back = None
-        visual_restored = None
-        next_key = t_send + 16_000
-        keys_sent = 0
-        while now_us() - t_send < 3_000_000 and (input_back is None or visual_restored is None):
-            if input_back is None and now_us() >= next_key:
-                send_chord("x")
-                keys_sent += 1
-                next_key = now_us() + 16_000
-            if input_back is None and target.arrivals:
-                input_back = target.arrivals[0][0]
-            if visual_restored is None and frame_diff(background, grab.grab()) < 3:
-                visual_restored = now_us()
-        self.log("hide", label, t_send,
-                 (input_back - t_send) / 1000 if input_back else "timeout",
-                 (visual_restored - t_send) / 1000 if visual_restored else "timeout",
-                 f"probe_keys={keys_sent}", f"shown_diff={frame_diff(background, shown):.1f}")
+        while now_us() - t_send < 3_000_000 and (t_fg is None or t_unmap is None or t_pix is None):
+            if t_fg is None and target.is_foreground():
+                t_fg = now_us()
+            if t_unmap is None and not self.is_shown():
+                t_unmap = now_us()
+            if t_pix is None and frame_diff(background, grab.grab()) < 3:
+                t_pix = now_us()
+        ms = lambda t: round((t - t_send) / 1000, 1) if t else "timeout"
+        self.log("hide", label, f"foreground_back_ms={ms(t_fg)}", f"unmap_ms={ms(t_unmap)}",
+                 f"pixels_restored_ms={ms(t_pix)}")
 
     def stop(self):
         if self.proc:
@@ -411,30 +441,22 @@ def main():
     ap.add_argument("--mode", choices=["capsule", "autohide"], default="capsule")
     ap.add_argument("--cycles", type=int, default=20)
     ap.add_argument("--idle", type=int, default=300, help="seconds of idle before the last summon")
-    ap.add_argument("--pause-chord", help="hotkey that pauses the user's own instance")
     ap.add_argument("--user-db", default=os.path.expandvars(r"%LOCALAPPDATA%\ClipboardX\history.db"))
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
 
+    others = [p.info["pid"] for p in psutil.process_iter(["pid", "name"])
+              if (p.info["name"] or "").lower() == "clipboardx.exe"]
+    if others:
+        print(f"ABORT: other ClipboardX instances are running (pids {others}); quit them first")
+        return
     reg_before = read_reg()
     saved_clip = get_clip_text()
     rows0 = user_rows(args.user_db) if os.path.exists(args.user_db) else None
-    paused = False
     probe = Probe(args)
     probe.log("start", args.mode, "user_rows", rows0)
     target = None
     try:
-        if args.pause_chord and rows0:
-            send_chord(args.pause_chord)
-            time.sleep(0.8)
-            set_clip_text("cbx-probe-sentinel")
-            time.sleep(2.0)
-            paused = user_rows(args.user_db)[0] == rows0[0]
-            probe.log("user_capture_paused", paused)
-            if not paused:
-                send_chord(args.pause_chord)
-                probe.log("ABORT", "could not verify that the user's capture is paused")
-                return
         probe.launch()
         time.sleep(10)
         probe.sample("boot+10s")
@@ -471,9 +493,6 @@ def main():
         probe.stop()
         if target:
             target.close()
-        if paused:
-            send_chord(args.pause_chord)
-            time.sleep(1.0)
         if saved_clip is not None:
             set_clip_text(saved_clip)
         if read_reg() != reg_before:
