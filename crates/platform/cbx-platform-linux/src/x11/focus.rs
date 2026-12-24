@@ -780,8 +780,15 @@ mod tests {
         );
     }
 
+    /// Serializes tests that write the process-wide window chrome (tray shadow margin).
+    fn window_chrome_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn focus_backend_resets_popup_roles_and_degrades_safely() {
+        let _chrome = window_chrome_test_lock();
         let backend = LinuxX11WindowFocusBackend::new();
         assert_eq!(backend.foreground_caret_screen_rect(), None);
         assert!(!backend.is_foreground_target_elevated(ForegroundWindowToken(42)));
@@ -851,6 +858,7 @@ mod tests {
 
     #[test]
     fn counterexample_x11_transient_popup_outer_frame_expands_shadow_margin_and_clamps() {
+        let _chrome = window_chrome_test_lock();
         // Matches Windows/macOS transient popup outer bounds so GPUI custom shadow margins are
         // never clipped and `is_cursor_over_tray_menu` subtracts the exact same margin cleanly.
         assert_eq!(
