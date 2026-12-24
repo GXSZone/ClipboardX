@@ -356,7 +356,7 @@ pub enum SelfUpdateStrategy {
     AtomicBinarySwap,
     MacOsAppBundleTransaction,
     LinuxAppImageSwap,
-    LinuxDualBinaryTarSwap,
+    LinuxTarballSwap,
     ExternalManual,
 }
 

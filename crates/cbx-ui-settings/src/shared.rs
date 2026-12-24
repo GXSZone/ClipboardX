@@ -650,7 +650,7 @@ mod tests {
             SelfUpdateStrategy::AtomicBinarySwap,
             SelfUpdateStrategy::MacOsAppBundleTransaction,
             SelfUpdateStrategy::LinuxAppImageSwap,
-            SelfUpdateStrategy::LinuxDualBinaryTarSwap,
+            SelfUpdateStrategy::LinuxTarballSwap,
             SelfUpdateStrategy::ExternalManual,
         ];
         let manual_primary = cbx_config::t!("settings.about.open_download_page").into_owned();

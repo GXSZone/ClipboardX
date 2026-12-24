@@ -12,10 +12,10 @@ use cbx_domain::{
 use cbx_platform_shared::SystemBackend;
 use cbx_updater::{
     SignedUpdateManifest, StagedUpdate, UpdateApplyOutcome, UpdateStartupGuard,
-    apply_atomic_binary_replacement, apply_atomic_dual_binary_replacement, begin_startup_session,
-    canonical_asset_signing_bytes, canonical_manifest_signing_bytes, cleanup_stale_backup,
-    clear_staged_update_protection, handle_updater_cli_args, installer::is_windows_msi_artifact,
-    mark_staged_update_protected, prune_stale_updates_dir, verify_ed25519_hex, verify_staged_file,
+    apply_atomic_binary_replacement, begin_startup_session, canonical_asset_signing_bytes,
+    canonical_manifest_signing_bytes, cleanup_stale_backup, clear_staged_update_protection,
+    handle_updater_cli_args, installer::is_windows_msi_artifact, mark_staged_update_protected,
+    prune_stale_updates_dir, verify_ed25519_hex, verify_staged_file,
 };
 use ed25519_dalek::{Signer, SigningKey};
 
@@ -272,61 +272,6 @@ fn characterization_atomic_binary_replacement_rejects_empty_staged_and_missing_t
     let msi_backup = apply_atomic_binary_replacement(&msi_staged, &msi_target)?;
     assert_eq!(fs::read(&msi_target)?, msi_bytes);
     assert_eq!(fs::read(&msi_backup)?, b"old-msi");
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// dual-binary paired replacement
-// ---------------------------------------------------------------------------
-
-#[test]
-fn characterization_dual_binary_replacement_swaps_pair_and_keeps_both_backups() -> TestResult {
-    let dir = TempDirGuard::new("dual");
-    let live_ui = dir.path().join("clipboardx");
-    let live_daemon = dir.path().join("clipboardx-daemon");
-    let staged_ui = dir.path().join("new-ui");
-    let staged_daemon = dir.path().join("new-daemon");
-    fs::write(&live_ui, b"ui-v1")?;
-    fs::write(&live_daemon, b"daemon-v1")?;
-    fs::write(&staged_ui, b"ui-v2")?;
-    fs::write(&staged_daemon, b"daemon-v2")?;
-    let (ui_backup, daemon_backup) =
-        apply_atomic_dual_binary_replacement(&staged_ui, &staged_daemon, &live_ui, &live_daemon)?;
-    assert_eq!(ui_backup, dir.path().join("clipboardx.old"));
-    assert_eq!(daemon_backup, dir.path().join("clipboardx-daemon.old"));
-    assert_eq!(fs::read(&live_ui)?, b"ui-v2");
-    assert_eq!(fs::read(&live_daemon)?, b"daemon-v2");
-    assert_eq!(fs::read(&ui_backup)?, b"ui-v1");
-    assert_eq!(fs::read(&daemon_backup)?, b"daemon-v1");
-    cleanup_stale_backup(&live_ui);
-    cleanup_stale_backup(&live_daemon);
-    assert!(!ui_backup.exists());
-    assert!(!daemon_backup.exists());
-    Ok(())
-}
-
-#[test]
-fn characterization_dual_binary_replacement_rejects_empty_daemon_before_touching_ui() -> TestResult
-{
-    let dir = TempDirGuard::new("dual_empty");
-    let live_ui = dir.path().join("clipboardx");
-    let live_daemon = dir.path().join("clipboardx-daemon");
-    let staged_ui = dir.path().join("new-ui");
-    let staged_daemon = dir.path().join("new-daemon");
-    fs::write(&live_ui, b"ui-v1")?;
-    fs::write(&live_daemon, b"daemon-v1")?;
-    fs::write(&staged_ui, b"ui-v2")?;
-    fs::write(&staged_daemon, b"")?;
-    let res =
-        apply_atomic_dual_binary_replacement(&staged_ui, &staged_daemon, &live_ui, &live_daemon);
-    assert!(matches!(res, Err(UpdaterError::Install(_))));
-    assert_eq!(
-        fs::read(&live_ui)?,
-        b"ui-v1",
-        "primary live binary untouched"
-    );
-    assert_eq!(fs::read(&live_daemon)?, b"daemon-v1");
-    assert!(!dir.path().join("clipboardx.old").exists());
     Ok(())
 }
 

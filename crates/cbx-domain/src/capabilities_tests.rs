@@ -63,7 +63,7 @@ fn os_kind_and_watch_and_update_helpers_are_consistent() {
     assert!(SelfUpdateStrategy::AtomicBinarySwap.supports_in_app_update());
     assert!(SelfUpdateStrategy::MacOsAppBundleTransaction.supports_in_app_update());
     assert!(SelfUpdateStrategy::LinuxAppImageSwap.supports_in_app_update());
-    assert!(SelfUpdateStrategy::LinuxDualBinaryTarSwap.supports_in_app_update());
+    assert!(SelfUpdateStrategy::LinuxTarballSwap.supports_in_app_update());
     assert!(!SelfUpdateStrategy::ExternalManual.supports_in_app_update());
 
     assert!(SecretStorePolicy::OsKeyring.supports_trusted_vault_keyring());

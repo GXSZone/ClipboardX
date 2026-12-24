@@ -145,7 +145,7 @@ fn update_banner_cta_label_equivalence_and_unicode_arrow() {
     for strategy in [
         SelfUpdateStrategy::MacOsAppBundleTransaction,
         SelfUpdateStrategy::LinuxAppImageSwap,
-        SelfUpdateStrategy::LinuxDualBinaryTarSwap,
+        SelfUpdateStrategy::LinuxTarballSwap,
     ] {
         assert_eq!(
             update_banner_cta_label(strategy, false),
@@ -308,7 +308,7 @@ proptest! {
             SelfUpdateStrategy::AtomicBinarySwap,
             SelfUpdateStrategy::MacOsAppBundleTransaction,
             SelfUpdateStrategy::LinuxAppImageSwap,
-            SelfUpdateStrategy::LinuxDualBinaryTarSwap,
+            SelfUpdateStrategy::LinuxTarballSwap,
             SelfUpdateStrategy::ExternalManual,
         ];
         let label = update_banner_cta_label(strategies[strategy_idx], is_ready);

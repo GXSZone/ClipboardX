@@ -43,7 +43,7 @@
 
 - **自更新与 Clean-Room 重启**：
   - [github.rs](../../crates/cbx-updater/src/github.rs) 拒绝缺顶层 `manifest_signature_hex` 的 schema v1 manifest；
-  - [dual_tar.rs](../../crates/cbx-updater/src/dual_tar.rs) 支持 Linux `.tar.gz` 双二进制成对校验与累计提取预算，按**先守护进程后 UI** 顺序原子覆盖，`.old` 备份延后至同版本/同协议 `Ready` 握手后清理；
+  - [tarball.rs](../../crates/cbx-updater/src/tarball.rs) 从 Linux `.tar.gz` 只提取正在运行的 `clipboardx`（校验和、路径穿越、链接与解压炸弹防护，其余条目跳过），再经原子替换与 `.old` 备份更新，备份在启动确认后清理；
   - [installer.rs](../../crates/cbx-updater/src/installer.rs) 快照优先 `hard_link`、回退复制时 `remove_source = false` 绝不删活二进制；原地替换统一返回 `UpdateApplyOutcome::SwappedPendingExitRelaunch`，依次释放 `startup_guard`、`log_guard`、`instance_guard` 后经 [launch.rs](../../crates/cbx-daemon/src/daemon/launch.rs) 剥离 `.cbx-prev` 并 Clean-Room 重启。
 - **OCR 插件与归档闸门**：
   - [validate_plugin_id](../../crates/cbx-ocr/src/catalog.rs) 仅允许单个 `Component::Normal` 且不含路径分隔符或保留设备名；

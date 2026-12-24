@@ -128,10 +128,7 @@ pub fn release_asset_platform_key(
     base_key: &'static str,
     strategy: cbx_domain::SelfUpdateStrategy,
 ) -> &'static str {
-    if matches!(
-        strategy,
-        cbx_domain::SelfUpdateStrategy::LinuxDualBinaryTarSwap
-    ) {
+    if matches!(strategy, cbx_domain::SelfUpdateStrategy::LinuxTarballSwap) {
         match base_key {
             "linux-x86_64" => "linux-x86_64-tarball",
             "linux-aarch64" => "linux-aarch64-tarball",

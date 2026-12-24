@@ -6,7 +6,6 @@
 //! verification, cross-platform installation strategy detection, unconditional macOS `.app`
 //! bundle transaction coordination, and atomic executable / AppImage replacement with rollback.
 
-pub mod dual_tar;
 mod fault_log;
 #[cfg(feature = "network")]
 pub mod github;
@@ -18,9 +17,9 @@ pub mod macos_bundle;
 mod macos_stage;
 pub mod macos_verify;
 pub mod manifest;
+mod tarball;
 
 pub use cbx_domain::SelfUpdateStrategy;
-pub use dual_tar::apply_atomic_dual_binary_replacement;
 #[cfg(feature = "network")]
 pub use github::GitHubUpdateClient;
 pub use installer::{
@@ -47,7 +46,7 @@ pub use lifecycle::{
     STARTUP_HEALTH_TIMEOUT, UpdateApplyOutcome, UpdateRecoveryNotice, UpdateStartupGuard,
     apply_staged_update, begin_startup_session, detect_self_update_strategy,
     detect_self_update_strategy_for, detect_self_update_strategy_for_os, handle_updater_cli_args,
-    handle_updater_cli_args_with_lock, sibling_dual_binary_pair,
+    handle_updater_cli_args_with_lock,
 };
 pub use manifest::{
     DEFAULT_RELEASE_PUBLIC_KEY_HEX, ManifestAsset, RELEASE_MANIFEST_ASSET_NAME,

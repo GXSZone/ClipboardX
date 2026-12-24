@@ -26,10 +26,9 @@ pub const MAX_EXTRACTED_BINARY_BYTES: u64 = 256 * 1024 * 1024;
 enum StagedPayload {
     Executable(PathBuf),
     MacAppBundle(Arc<StagedBundle>),
-    LinuxDualBinaryPair {
+    LinuxTarball {
         staging_root: PathBuf,
-        primary_binary: PathBuf,
-        daemon_binary: PathBuf,
+        binary: PathBuf,
     },
 }
 
@@ -54,13 +53,13 @@ impl StagedUpdate {
         &self.release_url
     }
 
-    /// Returns the on-disk path of the staged artifact (executable, AppImage, dual-binary staging
+    /// Returns the on-disk path of the staged artifact (executable, AppImage, tarball staging
     /// root directory, or `.app` bundle).
     pub fn staged_path(&self) -> &Path {
         match &self.payload {
             StagedPayload::Executable(path) => path.as_path(),
             StagedPayload::MacAppBundle(bundle) => bundle.path(),
-            StagedPayload::LinuxDualBinaryPair { staging_root, .. } => staging_root.as_path(),
+            StagedPayload::LinuxTarball { staging_root, .. } => staging_root.as_path(),
         }
     }
 
@@ -81,26 +80,17 @@ impl StagedUpdate {
 
     pub(crate) fn executable_path(&self) -> Option<&Path> {
         match &self.payload {
-            StagedPayload::Executable(path) => Some(path.as_path()),
-            StagedPayload::MacAppBundle(_) | StagedPayload::LinuxDualBinaryPair { .. } => None,
+            StagedPayload::Executable(path) | StagedPayload::LinuxTarball { binary: path, .. } => {
+                Some(path.as_path())
+            }
+            StagedPayload::MacAppBundle(_) => None,
         }
     }
 
     pub(crate) fn macos_bundle(&self) -> Option<Arc<StagedBundle>> {
         match &self.payload {
             StagedPayload::MacAppBundle(bundle) => Some(Arc::clone(bundle)),
-            StagedPayload::Executable(_) | StagedPayload::LinuxDualBinaryPair { .. } => None,
-        }
-    }
-
-    pub(crate) fn dual_binary_pair(&self) -> Option<(&Path, &Path)> {
-        match &self.payload {
-            StagedPayload::LinuxDualBinaryPair {
-                primary_binary,
-                daemon_binary,
-                ..
-            } => Some((primary_binary.as_path(), daemon_binary.as_path())),
-            StagedPayload::Executable(_) | StagedPayload::MacAppBundle(_) => None,
+            StagedPayload::Executable(_) | StagedPayload::LinuxTarball { .. } => None,
         }
     }
 
@@ -119,21 +109,19 @@ impl StagedUpdate {
     }
 
     #[cfg(test)]
-    pub(crate) fn from_dual_pair_for_test(
+    pub(crate) fn from_tarball_for_test(
         version: impl Into<String>,
         release_url: impl Into<String>,
         staging_root: PathBuf,
-        primary_binary: PathBuf,
-        daemon_binary: PathBuf,
+        binary: PathBuf,
     ) -> Self {
         Self {
             version: version.into(),
             release_url: release_url.into(),
             locale: None,
-            payload: StagedPayload::LinuxDualBinaryPair {
+            payload: StagedPayload::LinuxTarball {
                 staging_root,
-                primary_binary,
-                daemon_binary,
+                binary,
             },
         }
     }
@@ -294,36 +282,23 @@ fn stage_verified_artifact(
     }
 
     if platform_key.ends_with("-tarball") {
-        let (primary_target, daemon_target) =
-            crate::lifecycle::sibling_dual_binary_pair(current_exe).ok_or_else(|| {
-                UpdaterError::install(
-                    "cannot derive dual-binary filenames from current executable path".to_owned(),
-                )
-            })?;
-        let primary_name = primary_target
+        let binary_name = current_exe
             .file_name()
             .and_then(|n| n.to_str())
-            .ok_or_else(|| UpdaterError::install("missing primary binary name".to_owned()))?;
-        let daemon_name = daemon_target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| UpdaterError::install("missing daemon binary name".to_owned()))?;
-        let (staging_root, primary_binary, daemon_binary) =
-            crate::dual_tar::stage_dual_binary_tarball(
-                artifact_path,
-                staging_dir,
-                &info.version,
-                primary_name,
-                daemon_name,
-            )?;
+            .ok_or_else(|| UpdaterError::install("missing current executable name".to_owned()))?;
+        let (staging_root, binary) = crate::tarball::stage_tarball_binary(
+            artifact_path,
+            staging_dir,
+            &info.version,
+            binary_name,
+        )?;
         let staged = StagedUpdate {
             version: info.version.clone(),
             release_url: info.release_url.clone(),
             locale: None,
-            payload: StagedPayload::LinuxDualBinaryPair {
+            payload: StagedPayload::LinuxTarball {
                 staging_root,
-                primary_binary,
-                daemon_binary,
+                binary,
             },
         };
         mark_staged_update_protected(staging_dir, &staged);

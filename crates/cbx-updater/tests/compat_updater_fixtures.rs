@@ -247,7 +247,7 @@ fn counterexample_manifests_fail_closed_with_verification_or_parse_errors() -> T
 }
 
 #[test]
-fn valid_manifest_stages_windows_linux_and_dual_tarball_archive_fixtures() -> TestResult {
+fn valid_manifest_stages_windows_linux_and_tarball_archive_fixtures() -> TestResult {
     let raw = fs::read_to_string(fixture_path("manifest/clipboardx-manifest.json"))?;
 
     // Windows ZIP archive referenced by the valid manifest stages the expected executable.
@@ -295,12 +295,12 @@ fn valid_manifest_stages_windows_linux_and_dual_tarball_archive_fixtures() -> Te
     assert_eq!(staged.version(), "0.9.0");
     assert_eq!(fs::read(staged.staged_path())?, b"COMPAT-LINUX-APPIMAGE-V1");
 
-    // Linux dual-binary tar.gz stages both executables under one staged directory.
-    let dir = TempDirGuard::new("stage_dual")?;
+    // Linux tar.gz stages only the running executable; an extra legacy entry is skipped.
+    let dir = TempDirGuard::new("stage_tarball")?;
     let client = client_with_platform("linux-x86_64-tarball");
     let info = client
         .evaluate_manifest_json(&raw, UpdateChannel::Stable)?
-        .ok_or("dual tarball manifest must evaluate")?;
+        .ok_or("tarball manifest must evaluate")?;
     let artifact = fixture_copy(&dir, "archives/archive_dual_ok.tar.gz", "release.tar.gz")?;
     let current_exe = dir.path().join("clipboardx");
     let staging = dir.path().join("updates");
@@ -315,10 +315,7 @@ fn valid_manifest_stages_windows_linux_and_dual_tarball_archive_fixtures() -> Te
     assert_eq!(staged.version(), "0.9.0");
     let staged_root = staged.staged_path();
     assert_eq!(fs::read(staged_root.join("clipboardx"))?, b"COMPAT-UI-V2");
-    assert_eq!(
-        fs::read(staged_root.join("clipboardx-daemon"))?,
-        b"COMPAT-DAEMON-V2"
-    );
+    assert!(!staged_root.join("clipboardx-daemon").exists());
     Ok(())
 }
 

@@ -101,18 +101,15 @@ jobs:
         run: |
           bash ./tools/linux-build/build-in-container.sh release
           python3 ./tools/linux-build/verify-glibc-ceiling.py --max 2.35 \
-            ./target/release/${{ matrix.bin }} \
-            ./target/release/clipboardx-daemon
+            ./target/release/${{ matrix.bin }}
 
-      - name: Build macOS release binaries (aarch64 + x86_64 dual-process on single runner)
+      - name: Build macOS release binaries (aarch64 + x86_64 on single runner)
         if: runner.os == 'macOS'
         run: |
           set -euo pipefail
           rustup target add x86_64-apple-darwin
           cargo build --release -p cbx-app --bin clipboardx
-          cargo build --release -p cbx-app --bin clipboardx-daemon --no-default-features
           cargo build --release --target x86_64-apple-darwin -p cbx-app --bin clipboardx
-          cargo build --release --target x86_64-apple-darwin -p cbx-app --bin clipboardx-daemon --no-default-features
 
       - name: Package Windows Portable ZIP & NSIS Setup Installer
         if: runner.os == 'Windows'
@@ -258,14 +255,12 @@ jobs:
 
           package_macos_arch() {
             local arch_tag="$1"
-            local daemon_bin="$2"
-            local ui_bin="$3"
+            local app_bin="$2"
             local plist_version="${GITHUB_REF_NAME#v}"
             rm -rf ClipboardX.app dmg_root
             mkdir -p ClipboardX.app/Contents/MacOS ClipboardX.app/Contents/Resources dmg_root
-            cp "$daemon_bin" ClipboardX.app/Contents/MacOS/ClipboardX
-            cp "$ui_bin" ClipboardX.app/Contents/MacOS/ClipboardX-ui
-            chmod +x ClipboardX.app/Contents/MacOS/ClipboardX ClipboardX.app/Contents/MacOS/ClipboardX-ui
+            cp "$app_bin" ClipboardX.app/Contents/MacOS/ClipboardX
+            chmod +x ClipboardX.app/Contents/MacOS/ClipboardX
             cp AppIcon.icns ClipboardX.app/Contents/Resources/AppIcon.icns
 
             cat <<EOF > ClipboardX.app/Contents/Info.plist
@@ -300,7 +295,6 @@ jobs:
           </dict>
           </plist>
           EOF
-            codesign --force --sign - ClipboardX.app/Contents/MacOS/ClipboardX-ui
             codesign --force --sign - ClipboardX.app/Contents/MacOS/ClipboardX
             codesign --force --sign - ClipboardX.app
             codesign --verify --deep --strict ClipboardX.app
@@ -310,27 +304,26 @@ jobs:
             hdiutil create -volname "ClipboardX" -srcfolder dmg_root -ov -format UDZO "dist/clipboardx-${arch_tag}.dmg"
           }
 
-          package_macos_arch "macos-aarch64" "target/release/clipboardx-daemon" "target/release/${{ matrix.bin }}"
-          package_macos_arch "macos-x86_64" "target/x86_64-apple-darwin/release/clipboardx-daemon" "target/x86_64-apple-darwin/release/${{ matrix.bin }}"
+          package_macos_arch "macos-aarch64" "target/release/${{ matrix.bin }}"
+          package_macos_arch "macos-x86_64" "target/x86_64-apple-darwin/release/${{ matrix.bin }}"
 
-      - name: Verify Linux Release thin daemon standby RSS <= 10 MiB & zero GPU mapping
+      - name: Verify Linux release X11 and Wayland startup sessions
         if: runner.os == 'Linux'
         run: |
-          CBX_MAX_ANON_KB=4096 CBX_MAX_SWAP_KB=0 bash tools/linux-sandbox/verify-linux-sessions.sh ./target/release/${{ matrix.bin }}
+          bash tools/linux-sandbox/verify-linux-sessions.sh ./target/release/${{ matrix.bin }}
 
       - name: Package Linux Tarball & AppImage
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           mkdir -p dist AppDir/usr/bin AppDir/usr/lib AppDir/usr/share/icons/hicolor/256x256/apps AppDir/usr/share/icons/hicolor/scalable/apps
-          tar -C target/release -czf dist/clipboardx-linux-x86_64.tar.gz ${{ matrix.bin }} clipboardx-daemon
+          tar -C target/release -czf dist/clipboardx-linux-x86_64.tar.gz ${{ matrix.bin }}
           cp target/release/${{ matrix.bin }} AppDir/usr/bin/clipboardx
-          cp target/release/clipboardx-daemon AppDir/usr/bin/clipboardx-daemon
-          chmod +x AppDir/usr/bin/clipboardx AppDir/usr/bin/clipboardx-daemon
+          chmod +x AppDir/usr/bin/clipboardx
 
           # Bundle non-core XKB/XCB shared libraries into AppDir/usr/lib as fallback runtime dependencies
           # so minimal distros without preinstalled libxkbcommon/libxcb-xkb still launch cleanly.
-          for bin_path in AppDir/usr/bin/clipboardx AppDir/usr/bin/clipboardx-daemon; do
+          for bin_path in AppDir/usr/bin/clipboardx; do
             ldd "$bin_path" | awk '/=> \// { print $3 }' | while read -r lib_path; do
               base_name="$(basename "$lib_path")"
               case "$base_name" in
@@ -385,7 +378,7 @@ jobs:
               export LD_LIBRARY_PATH="$HERE/usr/lib"
             fi
           fi
-          exec "$HERE/usr/bin/clipboardx-daemon" "$@"
+          exec "$HERE/usr/bin/clipboardx" "$@"
           EOF
           chmod +x AppDir/AppRun
 

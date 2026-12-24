@@ -327,7 +327,7 @@ const DISCARD_BASELINE: &[(&str, usize, usize)] = &[
     ("crates/cbx-sync/src/qr.rs", 1, 0),
     ("crates/cbx-sync/src/status.rs", 1, 0),
     ("crates/cbx-sync/src/webdav.rs", 4, 0),
-    ("crates/cbx-updater/src/dual_tar.rs", 11, 0),
+    ("crates/cbx-updater/src/tarball.rs", 3, 0),
     ("crates/cbx-updater/src/installer.rs", 2, 0),
     ("crates/cbx-updater/src/lifecycle.rs", 0, 1),
     ("crates/cbx-updater/src/macos_bundle.rs", 4, 1),
