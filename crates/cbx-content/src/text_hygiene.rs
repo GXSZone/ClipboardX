@@ -6,9 +6,12 @@ use cbx_domain::{META_KEY_SOURCE_WINDOW_TITLE, normalize_source_window_title};
 use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value};
 
-use crate::search::MAX_REGEX_PATTERN_BYTES;
+/// Maximum UTF-8 byte length permitted for user-supplied regex patterns (`/regex/` search
+/// queries and capture ignore rules).
+pub const MAX_REGEX_PATTERN_BYTES: usize = 512;
 
-pub(crate) const SEARCH_TEXT_INDEX_LIMIT_BYTES: usize = 64 * 1024;
+/// Maximum UTF-8 byte length of item text kept in the search index.
+pub const SEARCH_TEXT_INDEX_LIMIT_BYTES: usize = 64 * 1024;
 pub(crate) const PREVIEW_TRUNCATE_CHARS: usize = 240;
 const MAX_REGEX_SIZE_LIMIT: usize = 256 * 1024;
 const STREAMING_PREVIEW_SCAN_CAP_BYTES: usize = 16 * 1024;
@@ -316,7 +319,7 @@ pub fn merge_plain_texts_in_order(segments: &[String], separator: &str) -> Strin
 }
 
 /// Truncates `s` to at most `max_bytes` along a valid UTF-8 character boundary.
-pub(crate) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }
@@ -329,7 +332,7 @@ pub(crate) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
 
 /// Sanitizes and truncates `s` to [`PREVIEW_TRUNCATE_CHARS`] along a grapheme-cluster-safe
 /// boundary in bounded `O(1)` time even on multi-megabyte inputs.
-pub(crate) fn truncate_preview(s: &str) -> String {
+pub fn truncate_preview(s: &str) -> String {
     if s.len() <= STREAMING_PREVIEW_SCAN_CAP_BYTES {
         let sanitized = sanitize_preview_text(s);
         return truncate_sanitized_grapheme_safe(&sanitized, PREVIEW_TRUNCATE_CHARS);
@@ -367,7 +370,7 @@ pub fn sanitize_captured_source_window_title(
 }
 
 /// Inserts a cleaned `source_window_title` field into `meta` when present and safe.
-pub(crate) fn attach_source_window_title_meta(
+pub fn attach_source_window_title_meta(
     meta: &mut Map<String, Value>,
     raw_title: Option<&str>,
     source_app_name: Option<&str>,

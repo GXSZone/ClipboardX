@@ -4,6 +4,7 @@
 use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use cbx_content::MAX_REGEX_PATTERN_BYTES;
 use cbx_domain::{ClipKind, ClipSummary, FilterTab, SmartSubtype};
 use cbx_storage::SearchCandidate;
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
@@ -15,8 +16,6 @@ use crate::search_match::{
     exact_or_prefix_bonus_ci,
 };
 
-/// Maximum UTF-8 byte length permitted for user-supplied `/regex/` search patterns.
-pub const MAX_REGEX_PATTERN_BYTES: usize = 512;
 const MAX_REGEX_SIZE_LIMIT: usize = 256 * 1024;
 /// Maximum number of highlight ranges emitted for a single text entry to prevent UI layout stalls.
 pub const MAX_HIGHLIGHT_RANGES: usize = 256;

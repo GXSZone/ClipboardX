@@ -5,6 +5,8 @@ members = [
     "crates/cbx-domain",
     # Process configuration: CLI specs, paths, config store, atomic file writes, and i18n
     "crates/cbx-config",
+    # Pure content analysis: parsers, semantic detectors, redaction, text hygiene, segmentation
+    "crates/cbx-content",
 
     # Three-layer OS platform subsystem: shared contracts/algorithms, per-OS isolated crates, and safe facade
     "crates/platform/cbx-platform-shared",
@@ -59,6 +61,7 @@ dbg_macro = "deny"
 [workspace.dependencies]
 cbx-domain = { path = "crates/cbx-domain" }
 cbx-config = { path = "crates/cbx-config" }
+cbx-content = { path = "crates/cbx-content" }
 cbx-platform-shared = { path = "crates/platform/cbx-platform-shared" }
 cbx-platform-win = { path = "crates/platform/cbx-platform-win" }
 cbx-platform-macos = { path = "crates/platform/cbx-platform-macos" }

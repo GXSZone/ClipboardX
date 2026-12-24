@@ -9,9 +9,9 @@ use cbx_storage::{
     DittoStreamItem, HistoryStore, ImportClipOptions, NewClipRecord, stream_ditto_database,
 };
 
-use crate::isolation_bulkhead::run_isolated_parser;
 use crate::record_builder::{ClipBuildRequest, build_clip_record};
-use crate::text_hygiene::sanitize_preview_text;
+use cbx_content::isolation_bulkhead::run_isolated_parser;
+use cbx_content::text_hygiene::sanitize_preview_text;
 
 /// Summary statistics returned after importing a Ditto SQLite database.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

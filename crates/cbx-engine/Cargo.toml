@@ -15,12 +15,12 @@ workspace = true
 [dependencies]
 cbx-domain.workspace = true
 cbx-config.workspace = true
+cbx-content.workspace = true
 cbx-storage.workspace = true
 cbx-sync = { workspace = true, optional = true }
 arc-swap.workspace = true
 crossbeam-channel.workspace = true
 nucleo-matcher.workspace = true
-pinyin.workspace = true
 regex.workspace = true
 sha2.workspace = true
 hex.workspace = true

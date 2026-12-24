@@ -3,8 +3,8 @@
 
 use std::rc::Rc;
 
+use cbx_content::{ColorFormats, UrlParts, compute_color_formats, parse_url_parts};
 use cbx_domain::{ClipItem, ClipItemId, DsRadius, DsType};
-use cbx_engine::{ColorFormats, UrlParts, compute_color_formats, parse_url_parts};
 use cbx_ui_primitives::{
     ThemePalette, bento_subcard, contrasting_fg_for_hex, inter_font_family, mono_font_family,
     parse_hex_str_hsla, reset_blind_drag_click_guard, spx, was_blind_drag_consumed,
@@ -450,7 +450,7 @@ fn build_url_query_list(
         let row_key = SharedString::from(format!("url-param-{idx}"));
         let row_key_click = row_key.clone();
         let show_copied = copied_badge == Some(row_key.as_ref());
-        let is_tracking = cbx_engine::is_tracking_query_key(k);
+        let is_tracking = cbx_content::is_tracking_query_key(k);
 
         query_list = query_list.child(
             div()

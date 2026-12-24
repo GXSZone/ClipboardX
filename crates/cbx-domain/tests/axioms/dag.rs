@@ -17,6 +17,7 @@ fn workspace_converges_to_declared_crate_set_with_zero_legacy_crates() {
     let expected: BTreeSet<&str> = BTreeSet::from([
         "crates/cbx-domain",
         "crates/cbx-config",
+        "crates/cbx-content",
         "crates/platform/cbx-platform-shared",
         "crates/platform/cbx-platform-win",
         "crates/platform/cbx-platform-macos",
@@ -163,15 +164,18 @@ fn strict_crate_dag_and_zero_cross_os_platform_dependencies() {
                 );
             }
             let allowed: BTreeSet<&str> = match name.as_str() {
-                "cbx-config" | "cbx-ocr" | "cbx-shell-fsm" | "cbx-ipc" | "cbx-ui-primitives" => {
-                    BTreeSet::from(["cbx-domain"])
-                }
+                "cbx-config" | "cbx-content" | "cbx-ocr" | "cbx-shell-fsm" | "cbx-ipc"
+                | "cbx-ui-primitives" => BTreeSet::from(["cbx-domain"]),
                 "cbx-storage" => BTreeSet::from(["cbx-domain", "cbx-config"]),
                 "cbx-updater" => BTreeSet::from(["cbx-domain", "cbx-platform-shared"]),
                 "cbx-sync" => BTreeSet::from(["cbx-domain", "cbx-config", "cbx-storage"]),
-                "cbx-engine" => {
-                    BTreeSet::from(["cbx-domain", "cbx-config", "cbx-storage", "cbx-sync"])
-                }
+                "cbx-engine" => BTreeSet::from([
+                    "cbx-domain",
+                    "cbx-config",
+                    "cbx-content",
+                    "cbx-storage",
+                    "cbx-sync",
+                ]),
                 "cbx-ui-core" => BTreeSet::from([
                     "cbx-config",
                     "cbx-domain",
@@ -191,6 +195,7 @@ fn strict_crate_dag_and_zero_cross_os_platform_dependencies() {
                 ]),
                 "cbx-ui-history" => BTreeSet::from([
                     "cbx-config",
+                    "cbx-content",
                     "cbx-engine",
                     "cbx-domain",
                     "cbx-platform",
@@ -204,6 +209,7 @@ fn strict_crate_dag_and_zero_cross_os_platform_dependencies() {
                 ]),
                 "cbx-ui-settings" => BTreeSet::from([
                     "cbx-config",
+                    "cbx-content",
                     "cbx-engine",
                     "cbx-domain",
                     "cbx-ocr",
@@ -217,6 +223,7 @@ fn strict_crate_dag_and_zero_cross_os_platform_dependencies() {
                 ]),
                 "cbx-ui-shell" => BTreeSet::from([
                     "cbx-config",
+                    "cbx-content",
                     "cbx-daemon",
                     "cbx-engine",
                     "cbx-domain",
@@ -235,6 +242,7 @@ fn strict_crate_dag_and_zero_cross_os_platform_dependencies() {
                 ]),
                 "cbx-runtime" => BTreeSet::from([
                     "cbx-config",
+                    "cbx-content",
                     "cbx-domain",
                     "cbx-platform",
                     "cbx-platform-shared",
@@ -608,6 +616,7 @@ fn thin_daemon_host_forbids_gpu_and_ui_toolkit_imports() {
         "cbx-runtime",
         "cbx-domain",
         "cbx-config",
+        "cbx-content",
         "cbx-ipc",
         "cbx-shell-fsm",
         "mimalloc",

@@ -36,11 +36,11 @@ use self::codec::{
     parse_archived_preferences_tolerant, read_zip_entry_bounded, reconstruct_archived_formats,
     resolve_archived_blob_ref,
 };
-use crate::pinyin_index::build_pinyin_index;
-use crate::text_hygiene::{
+use crate::vault_service::VaultService;
+use cbx_content::pinyin_index::build_pinyin_index;
+use cbx_content::text_hygiene::{
     SEARCH_TEXT_INDEX_LIMIT_BYTES, sanitize_preview_text, truncate_utf8_bytes,
 };
-use crate::vault_service::VaultService;
 
 /// Summary counts returned after exporting a `.cbx` migration package.
 #[derive(Debug, Clone, PartialEq, Eq)]

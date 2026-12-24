@@ -12,14 +12,14 @@ use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 
-use cbx_domain::{ClipItem, ClipItemId, ClipKind, LayoutSpec, SemanticInsights, SmartSubtype};
-pub use cbx_engine::format_bytes;
-pub use cbx_engine::parsers::{
+pub use cbx_content::format_bytes;
+pub use cbx_content::parsers::{
     ColorFormats, JwtParts, SyntaxTokenKind, TimestampFormats, UrlParts, compute_color_formats,
     decode_base64_bytes, decode_base64_utf8, decode_jwt, format_unix_timestamp_with_offset,
     parse_url_parts, tokenize_syntax,
 };
-use cbx_engine::{analyze_semantics, strip_tracking_params};
+use cbx_content::{analyze_semantics, strip_tracking_params};
+use cbx_domain::{ClipItem, ClipItemId, ClipKind, LayoutSpec, SemanticInsights, SmartSubtype};
 use cbx_platform_shared::{PreviewableImageFile, probe_previewable_image_file};
 use cbx_ui_primitives::{ThemePalette, mono_font_family, spx};
 use gpui_kit::component::input::TextareaState;
@@ -172,7 +172,7 @@ impl PreparedPreview {
             meta["width"].as_u64().unwrap_or(0),
             meta["height"].as_u64().unwrap_or(0),
         );
-        let source_window_title = cbx_engine::extract_source_window_title_from_meta(
+        let source_window_title = cbx_content::extract_source_window_title_from_meta(
             &item.summary.meta_json,
             item.summary.source_app_name.as_deref(),
         );

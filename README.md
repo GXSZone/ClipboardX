@@ -122,6 +122,7 @@ ClipboardX uses a **22-crate three-tier isolated architecture** with a strict DA
 | :--- | :--- |
 | `cbx-domain` | Single source of truth (SSOT) for portable domain models, `PlatformCapabilities`, themes, geometry, window roles, shortcuts, `AppConfig`, and error contracts |
 | `cbx-config` | Declarative CLI specs, `AppPaths` directory resolution and storage-location migration, atomic TOML `ConfigStore`, crash-safe atomic file writes, and bilingual i18n (`t!`) |
+| `cbx-content` | Pure content analysis: streaming subtype inspection, color/URL/timestamp/JWT/Base64/syntax parsers, semantic and sensitive-data detection, layered preview redaction, text hygiene and transforms, word segmentation, pinyin, and the unwind parser bulkhead |
 | `cbx-platform-shared` | Pure-safe platform foundation defining 8 orthogonal OS backend traits plus window identity types, shared anti-loopback, corruption healing, multi-DPI math, hotkey FSM, quirks, drag codecs, and privacy marker rules |
 | `cbx-platform-win` | Isolated Windows native backend (`unsafe` boundary): Win32/DWM/OLE, non-null `HWND_MESSAGE` single-lock clipboard, `WH_KEYBOARD_LL`, `SendInput`, layered freeze-curtain transitions, and OLE drag-out |
 | `cbx-platform-macos` | Isolated macOS native backend (`unsafe` boundary): AppKit/CoreGraphics/AX, `NSPasteboard`, `CGEvent` atomic paste, heterogeneous Retina scaling, full-screen Spaces overlay, and `NSDraggingSession` |
@@ -131,7 +132,7 @@ ClipboardX uses a **22-crate three-tier isolated architecture** with a strict DA
 | `cbx-ocr` | Pure-safe asynchronous OCR dispatcher (WinRT / macOS Vision + Ed25519/SHA-256 verified isolated child-process plugin pool) |
 | `cbx-updater` | Cross-platform self-updater: Ed25519 manifest verification, bounded streaming SHA-256 download, SemVer 2.0 ordering, and atomic swap/rollback (`renamex_np` on macOS) |
 | `cbx-sync` | On-demand zero-resident-port LAN QR instant drop and client-side `Argon2id + XChaCha20-Poly1305` E2EE WebDAV incremental `sync_oplog` synchronization |
-| `cbx-engine` | SoA `HotIndex`, 5-dimensional hybrid search (FTS5, Pinyin, fuzzy, regex, tags), word splitter, `.cbx` archives, unwind parser bulkhead, and single-writer `CoreEngineActor` |
+| `cbx-engine` | SoA `HotIndex`, 5-dimensional hybrid search (FTS5, Pinyin, fuzzy, regex, tags), `.cbx` archives, and single-writer `CoreEngineActor` |
 | `cbx-shell-fsm` | Pure functional window-shell state machine, focus arbitration, hover-triangle geometry, and sequential paste queue (zero UI dependency) |
 | `cbx-ipc` | Pure-safe dual-process IPC v2 message schema, bounded byte-frame reader (32 MiB), version handshake, and golden wire fixtures |
 | `cbx-ui-primitives` | Lean `gpui-kit` visual primitives, cached tonal palettes, local SVG icons, spring motion tokens, and proportional `UiScale` |

@@ -283,6 +283,7 @@ fn business_and_ui_crates_forbid_os_family_cfg_and_implicit_platform_branching()
     //    `#[cfg(windows)]` conditionals inside `src/`.
     for crate_dir in [
         "crates/cbx-domain",
+        "crates/cbx-content",
         "crates/cbx-engine",
         "crates/cbx-sync",
         "crates/cbx-shell-fsm",

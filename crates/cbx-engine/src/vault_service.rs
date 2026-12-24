@@ -12,7 +12,7 @@ use cbx_domain::{
 use cbx_storage::VaultStore;
 use zeroize::Zeroizing;
 
-use crate::pinyin_index::build_pinyin_index;
+use cbx_content::pinyin_index::build_pinyin_index;
 
 /// Structured classification for vault unlock, initialization, and passphrase-rotation failures.
 #[derive(Debug, Clone, PartialEq, Eq)]

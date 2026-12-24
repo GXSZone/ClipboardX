@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use cbx_config::AppPaths;
+use cbx_content::{is_high_confidence_secret_text, matches_any_ignore_regex};
 use cbx_domain::{AppConfig, ClipboardPayload, ClipboardXError};
-use cbx_engine::{is_high_confidence_secret_text, matches_any_ignore_regex};
 
 static INITIAL_LAUNCH_EXE: OnceLock<PathBuf> = OnceLock::new();
 static PENDING_RELAUNCH_TARGET: Mutex<Option<Option<PathBuf>>> = Mutex::new(None);

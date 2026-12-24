@@ -262,6 +262,7 @@ fn helper() { let _ = 1; }
 /// Crates whose production code must not add new `let _ = ` / `.ok();` discards.
 const SWALLOW_GUARDED_CRATES: &[&str] = &[
     "cbx-config",
+    "cbx-content",
     "cbx-storage",
     "cbx-sync",
     "cbx-updater",
@@ -339,6 +340,8 @@ const DISCARD_BASELINE: &[(&str, usize, usize)] = &[
     ("crates/cbx-config/src/config.rs", 1, 0),
     ("crates/cbx-config/src/paths.rs", 0, 2),
     ("crates/cbx-config/src/storage_migration.rs", 14, 0),
+    ("crates/cbx-content/src/inspector.rs", 2, 0),
+    ("crates/cbx-content/src/semantic.rs", 1, 0),
     ("crates/cbx-engine/src/actor.rs", 9, 0),
     ("crates/cbx-engine/src/archive.rs", 2, 0),
     ("crates/cbx-engine/src/coalescer.rs", 2, 0),
@@ -347,8 +350,6 @@ const DISCARD_BASELINE: &[(&str, usize, usize)] = &[
     ("crates/cbx-engine/src/engine/vault.rs", 1, 0),
     ("crates/cbx-engine/src/hot_index.rs", 8, 0),
     ("crates/cbx-engine/src/image_staging.rs", 2, 0),
-    ("crates/cbx-engine/src/inspector.rs", 2, 0),
-    ("crates/cbx-engine/src/semantic.rs", 1, 0),
     ("crates/cbx-engine/src/service_sync.rs", 2, 0),
 ];
 

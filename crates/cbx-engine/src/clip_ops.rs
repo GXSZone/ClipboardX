@@ -15,9 +15,9 @@ use cbx_storage::{
 };
 
 use crate::ingest_coalesce::IngestEventOutcome;
-use crate::pinyin_index::build_pinyin_index;
 use crate::record_builder::{ClipBuildRequest, build_clip_record, build_plain_text_record};
-use crate::text_hygiene::{
+use cbx_content::pinyin_index::build_pinyin_index;
+use cbx_content::text_hygiene::{
     SEARCH_TEXT_INDEX_LIMIT_BYTES, merge_plain_texts_in_order, truncate_utf8_bytes,
 };
 
@@ -457,7 +457,7 @@ mod tests {
 
     use super::*;
     use crate::cold_query::query_summaries;
-    use crate::text_hygiene::sanitize_preview_text;
+    use cbx_content::text_hygiene::sanitize_preview_text;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -538,7 +538,7 @@ mod tests {
             }
         );
         assert!(!created.summary.meta_json.contains("masked_preview"));
-        let redacted = crate::redact_preview_text(&created.summary.preview_text)
+        let redacted = cbx_content::redact_preview_text(&created.summary.preview_text)
             .ok_or("display-time redactor must mask persisted secret summary")?;
         assert!(redacted.masked_text.contains("••••"));
         assert!(!redacted.masked_text.contains("IjKlMn"));

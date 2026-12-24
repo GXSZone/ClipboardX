@@ -17,10 +17,10 @@ use cbx_storage::{NewClipRecord, NewFormatRecord, sha256_hex};
 use serde_json::{Map, Value, json};
 
 use crate::clip_ops::INLINE_TEXT_LIMIT_BYTES;
-use crate::inspector::inspect_text;
-use crate::isolation_bulkhead::run_isolated_parser;
-use crate::pinyin_index::build_pinyin_index;
-use crate::text_hygiene::{
+use cbx_content::inspector::inspect_text;
+use cbx_content::isolation_bulkhead::run_isolated_parser;
+use cbx_content::pinyin_index::build_pinyin_index;
+use cbx_content::text_hygiene::{
     SEARCH_TEXT_INDEX_LIMIT_BYTES, attach_source_window_title_meta, format_bytes,
     sanitize_preview_text, truncate_preview, truncate_utf8_bytes,
 };

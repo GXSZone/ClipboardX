@@ -5,8 +5,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use cbx_content::{decode_base64_bytes, parse_data_image_uri};
 use cbx_domain::{ClipItem, ClipItemId, ClipKind, ClipboardPayload, LayoutSpec, SmartSubtype};
-use cbx_engine::{decode_base64_bytes, parse_data_image_uri};
 use cbx_ui_primitives::{
     ThemePalette, mono_font_family, selected_textarea_snippet, sync_readonly_textarea,
 };

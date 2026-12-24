@@ -18,13 +18,12 @@ use common::TempDirGuard;
 use services::open_services;
 use std::time::{Duration, Instant};
 
+use cbx_content::build_pinyin_index;
 use cbx_domain::{
     AppConfig, CANONICAL_MIME_TEXT_HTML, CANONICAL_MIME_TEXT_PLAIN, ClipItemId, ClipKind,
     FilterTab, FormatTier, HlcTimestamp, OsKind, RetentionPolicy, SmartSubtype, UuidV7,
 };
-use cbx_engine::{
-    CoreEngine, DEFAULT_HOT_INDEX_SOFT_CAP, HotIndex, SearchContext, build_pinyin_index,
-};
+use cbx_engine::{CoreEngine, DEFAULT_HOT_INDEX_SOFT_CAP, HotIndex, SearchContext};
 use cbx_storage::MAX_PENDING_EVICTION_POOL_ITEMS;
 use rusqlite::{Connection, TransactionBehavior, params};
 

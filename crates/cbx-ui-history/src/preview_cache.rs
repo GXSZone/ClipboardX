@@ -4,11 +4,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
+use cbx_content::parse_data_image_uri;
 use cbx_domain::{
     ClipItem, ClipItemId, ClipKind, ClipSummary, FilterTab, GroupId, SmartSubtype, VaultFilterTab,
     VaultRowMeta,
 };
-use cbx_engine::{parse_data_image_uri, parse_query};
+use cbx_engine::parse_query;
 use cbx_storage::{decode_image_to_bgra_for_gpu, downscale_image_for_gpu_budget};
 use gpui_kit::{Image, ImageFormat, Pixels, Point};
 
@@ -114,7 +115,7 @@ impl ImageViewportState {
 fn clean_summary_text(summary: &ClipSummary) -> String {
     if let Some(dt) = summary.derived_text.as_deref().filter(|s| !s.is_empty()) {
         let (window, _) = slice_utf8_preview_window(dt, 1024);
-        let sanitized = cbx_engine::sanitize_preview_text(window);
+        let sanitized = cbx_content::sanitize_preview_text(window);
         if !sanitized.is_empty() {
             if sanitized.chars().count() > 180 {
                 let mut truncated: String = sanitized.chars().take(180).collect();
@@ -132,7 +133,7 @@ fn clean_summary_text(summary: &ClipSummary) -> String {
 pub fn resolve_display_preview(summary: &ClipSummary, mask_sensitive: bool) -> (String, bool) {
     let raw = clean_summary_text(summary);
     let redaction = if matches!(summary.kind, ClipKind::Text | ClipKind::RichText) {
-        cbx_engine::redact_preview_text(&raw)
+        cbx_content::redact_preview_text(&raw)
     } else {
         None
     };
@@ -216,7 +217,7 @@ pub fn build_two_line_meta_parts(
         if !mask_sensitive {
             return (format!("{source} · {snippet}"), rel_time, true);
         }
-        if let Some(redacted) = cbx_engine::redact_preview_text(snippet) {
+        if let Some(redacted) = cbx_content::redact_preview_text(snippet) {
             return (
                 format!("{source} · {}", redacted.masked_text),
                 rel_time,

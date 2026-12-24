@@ -202,7 +202,7 @@ fn ingestion_enriches_semantics_masks_secrets_and_auto_expires_otps() -> TestRes
     let secret_item = svc.clips().get_item(secret_id)?;
     assert_eq!(secret_item.summary.preview_text, secret_token);
     assert_eq!(secret_item.full_text, secret_token);
-    let secret_redaction = cbx_engine::redact_preview_text(&secret_item.summary.preview_text)
+    let secret_redaction = cbx_content::redact_preview_text(&secret_item.summary.preview_text)
         .ok_or("display-time redactor must mask secret token")?;
     assert!(secret_redaction.masked_text.contains("••••"));
     assert!(!secret_redaction.masked_text.contains("IjKlMn"));

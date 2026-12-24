@@ -6,13 +6,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use cbx_content::apply_text_transform;
 use cbx_domain::{
     AppPasteFormatMode, AppPasteShortcutMode, CapturedClipboardEvent, CapturedNativeFormat,
     ClipboardPayload, DEFAULT_COLOR_PICKER_GRID_RADIUS, FilterTab, ListItemStyle,
     MouseTriggerButton, OsKind, PasteActionMode, RgbColor, ScreenPixelGrid, SettingsTab,
     SmartSubtype, TextTransformKind, TrayAction, VaultCategory, VaultEntryDraft,
 };
-use cbx_engine::apply_text_transform;
 use cbx_runtime::runtime::AppRuntime;
 use cbx_runtime::test_support::{
     IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime, ingest_text,

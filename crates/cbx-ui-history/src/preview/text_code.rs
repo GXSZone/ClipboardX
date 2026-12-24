@@ -4,8 +4,9 @@
 use std::ops::Range;
 use std::rc::Rc;
 
+use cbx_content::SyntaxTokenKind;
 use cbx_domain::{ClipItem, ClipKind};
-use cbx_engine::{SyntaxTokenKind, highlight_match_ranges};
+use cbx_engine::highlight_match_ranges;
 use cbx_ui_primitives::{
     SelectableTextSpec, ThemePalette, mono_font_family, render_selectable_text_box, spx,
     ui_font_family,
@@ -301,8 +302,8 @@ pub fn tokens_to_highlights(
 
 #[cfg(test)]
 mod tests {
+    use cbx_content::tokenize_syntax;
     use cbx_domain::ThemeId;
-    use cbx_engine::tokenize_syntax;
 
     use super::*;
 

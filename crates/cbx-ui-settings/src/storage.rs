@@ -1260,7 +1260,7 @@ pub(super) fn format_storage_bytes(bytes: u64) -> String {
     if bytes >= GB_BYTES {
         format!("{:.1} GB", bytes as f64 / GB_BYTES as f64)
     } else {
-        cbx_engine::format_bytes(bytes)
+        cbx_content::format_bytes(bytes)
     }
 }
 

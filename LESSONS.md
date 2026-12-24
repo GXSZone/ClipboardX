@@ -62,7 +62,7 @@
 ### 6. Release 必须保持 `panic = "unwind"`；设计软件格式过滤不得误杀纯选区图片
 - **规则**：根 `Cargo.toml` 的 `[profile.release]` 必须保持 `panic = "unwind"` 以保障 `catch_unwind` 解析隔离舱有效；`is_heavy_deferred_design_format` 仅在已有实质文本且无现成 `PNG` 时跳过慢速回退光栅化，无文本的 Photoshop/Illustrator 选区图片必须保留捕获。
 - **原因**：`panic = "abort"` 会剥离栈展开表使 `catch_unwind` 失效；一刀切禁用图片读取会误丢设计软件选区复制。
-- **铁证**：2026-12-09 全仓审计、`crates/cbx-engine/src/isolation_bulkhead.rs`。
+- **铁证**：2026-12-09 全仓审计、`crates/cbx-content/src/isolation_bulkhead.rs`。
 - **Seen**：1（2026-12-09）
 
 ### 7. 内存回收只释放空闲页；分配器保留策略须三端实测

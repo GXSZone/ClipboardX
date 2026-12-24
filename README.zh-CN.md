@@ -122,6 +122,7 @@ ClipboardX 采用 **22-Crate 三层同异分离架构**与严格 DAG 依赖：19
 | :--- | :--- |
 | `cbx-domain` | 唯一事实来源（SSOT）：便携领域模型、`PlatformCapabilities`、主题色表、多屏几何、窗口角色、快捷键、`AppConfig` 与错误契约 |
 | `cbx-config` | 进程配置：声明式 CLI 规格、`AppPaths` 目录解析与存储位置迁移、原子 TOML `ConfigStore`、崩溃安全原子写入与中英文 i18n（`t!`） |
+| `cbx-content` | 纯函数内容分析：流式子类型探测、颜色/URL/时间戳/JWT/Base64/语法解析、语义与敏感识别、分层预览脱敏、文本清洗与变换、分词、拼音与解析防崩隔离舱 |
 | `cbx-platform-shared` | 纯安全跨平台基座：8 大正交 OS 后端 Trait 及窗口标识类型、防自回环、错位乱码自愈、多屏 DPI 几何、热键状态机、`QuirkEngine`、拖放编解码与隐私标记规则 |
 | `cbx-platform-win` | Windows 物理隔离后端（`unsafe` 边界）：Win32/DWM/OLE、非空 `HWND_MESSAGE` 单锁剪贴板、`WH_KEYBOARD_LL`、`SendInput`、分层冻帧幕布过渡与 OLE 原生拖出 |
 | `cbx-platform-macos` | macOS 物理隔离后端（`unsafe` 边界）：AppKit/CoreGraphics/AX、`NSPasteboard`、`CGEvent` 原子粘贴、异构 Retina 独立缩放、全屏 Spaces 浮层与 `NSDraggingSession` |
@@ -131,7 +132,7 @@ ClipboardX 采用 **22-Crate 三层同异分离架构**与严格 DAG 依赖：19
 | `cbx-ocr` | 纯安全异步 OCR 调度：系统原生识别（WinRT / macOS Vision）与 Ed25519/SHA-256 验签有界解压子进程插件池 |
 | `cbx-updater` | 三端自更新器：Ed25519 清单验签、256 MiB 流式 SHA-256 校验、SemVer 2.0 排序与原子交换/事务回滚（macOS `renamex_np`） |
 | `cbx-sync` | 按需零常驻端口局域网扫码秒传 + 客户端 `Argon2id + XChaCha20-Poly1305` 端到端加密 WebDAV 增量 `sync_oplog` 同步 |
-| `cbx-engine` | SoA `HotIndex` 热索引、五维混合检索（FTS5/拼音/模糊/正则/标签）、离线分词、`.cbx` 归档、解析防崩隔离舱与单写者 `CoreEngineActor` |
+| `cbx-engine` | SoA `HotIndex` 热索引、五维混合检索（FTS5/拼音/模糊/正则/标签）、`.cbx` 归档与单写者 `CoreEngineActor` |
 | `cbx-shell-fsm` | 纯函数窗口外壳状态机、焦点仲裁、安全悬停三角走廊与顺序粘贴队列（零 UI 依赖） |
 | `cbx-ipc` | 纯安全双进程 IPC v2 消息模式、32 MiB 有界字节帧读取、版本握手与金样线帧夹具 |
 | `cbx-ui-primitives` | 瘦身 `gpui-kit` 视觉原语、色阶缓存、精选本地 SVG、弹簧动效参数与全局等比 `UiScale` |

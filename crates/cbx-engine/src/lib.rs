@@ -19,22 +19,13 @@ pub mod engine;
 pub mod hot_index;
 pub mod image_staging;
 pub mod ingest_coalesce;
-pub mod inspector;
-pub mod isolation_bulkhead;
-pub mod parsers;
-pub mod pinyin_index;
 pub mod record_builder;
-pub mod redaction;
 pub mod search;
 mod search_match;
-pub mod semantic;
 #[cfg(feature = "sync")]
 pub mod service_sync;
 pub mod snapshot;
-pub mod text_hygiene;
-pub mod text_transforms;
 pub mod vault_service;
-pub mod word_segmenter;
 
 pub use actor::{CoreEngineActor, EngineCommand};
 pub use archive::{CbxArchive, CbxExportStats, CbxImportStats, merge_imported_preferences_for_os};
@@ -69,48 +60,14 @@ pub use ingest_coalesce::{
     IngestEventOutcome, TRANSIENT_BORROW_MAX_MS, TransientBorrowTracker,
     is_safe_to_retract_transient,
 };
-pub use inspector::{
-    INSPECT_PREFIX_WINDOW_BYTES, InspectionResult, inspect_text, parse_data_image_uri,
-    parse_hex_color_normalized, strip_tracking_params,
-};
-pub use isolation_bulkhead::run_isolated_parser;
-pub use parsers::{
-    ColorFormats, JwtParts, SyntaxTokenKind, TimestampFormats, UrlParts, compute_color_formats,
-    decode_base64_bytes, decode_base64_utf8, decode_jwt, format_unix_timestamp,
-    format_unix_timestamp_with_offset, parse_url_parts, tokenize_syntax,
-};
-pub use pinyin_index::build_pinyin_index;
-pub use redaction::{
-    DeterministicSpanDetector, LayeredPreviewRedactor, MAX_REDACTION_SCAN_BYTES, RedactionPolicy,
-    SensitiveDetector, build_preview_redaction, has_high_confidence_secret,
-    is_plausible_payment_card, is_valid_cn_national_id, mask_span_slice, redact_preview_text,
-};
 pub use search::{
-    MAX_HIGHLIGHT_RANGES, MAX_REGEX_PATTERN_BYTES, ParsedQuery, SearchContext,
-    columns_match_filter_tab, filter_and_rank_candidates, filter_and_rank_candidates_with_context,
-    highlight_match_ranges, matches_filter_tab, parse_query, tags_match_filter_groups,
-};
-pub use semantic::{
-    analyze_semantics, clean_url_tracking, detect_otp_code, detect_sensitive_credential, is_cidr,
-    is_curl_command, is_email, is_ip_address, is_sql_statement, is_tracking_query_key,
-    mask_sensitive_text, parse_cron_expression, shannon_entropy,
+    MAX_HIGHLIGHT_RANGES, ParsedQuery, SearchContext, columns_match_filter_tab,
+    filter_and_rank_candidates, filter_and_rank_candidates_with_context, highlight_match_ranges,
+    matches_filter_tab, parse_query, tags_match_filter_groups,
 };
 #[cfg(feature = "sync")]
 pub use service_sync::LAN_QUICK_DROP_SOURCE_APP;
 #[cfg(feature = "sync")]
 pub use service_sync::{WebDavSyncExecutionResult, WebDavSyncOptions};
 pub use snapshot::{RenderSnapshot, SnapshotReadHandle};
-pub use text_hygiene::{
-    extract_source_window_title_from_meta, format_bytes, is_high_confidence_secret_text,
-    matches_any_ignore_regex, merge_plain_texts_in_order, sanitize_captured_source_window_title,
-    sanitize_preview_text, validate_ignore_regex,
-};
-pub use text_transforms::{
-    apply_text_transform, deduplicate_and_sort_lines, escape_string_quotes,
-    merge_pdf_hard_wrapped_lines, split_identifier_words, unescape_string_quotes,
-};
 pub use vault_service::{VaultFailureKind, VaultService, VaultSyncHooks};
-pub use word_segmenter::{
-    MAX_WORD_EXPLODE_BYTES, MAX_WORD_EXPLODE_TOKENS, explode_text_tokens, join_exploded_tokens,
-    join_selected_token_indices,
-};

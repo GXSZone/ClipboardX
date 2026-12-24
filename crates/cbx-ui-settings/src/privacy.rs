@@ -768,7 +768,7 @@ fn validate_and_push_ignore_regex(
     if rules.iter().any(|existing| existing == trimmed) {
         return Err(IgnoreRegexValidationError::Duplicate);
     }
-    cbx_engine::validate_ignore_regex(trimmed)
+    cbx_content::validate_ignore_regex(trimmed)
         .map_err(IgnoreRegexValidationError::InvalidSyntax)?;
     let owned = trimmed.to_owned();
     rules.push(owned.clone());
