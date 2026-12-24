@@ -3,7 +3,7 @@
 //! Performs live session protocol classification (`LinuxX11`, `LinuxWaylandWithXWayland`,
 //! `LinuxWaylandPure`), pure-Rust `zbus` fail-closed D-Bus Secret Service
 //! (`org.freedesktop.secrets`) availability and unlock probing, Portal `GlobalShortcuts` version
-//! probing, `mi_collect` / glibc `malloc_trim(0)` allocator release, atomic directory exchange, native
+//! probing, glibc `malloc_trim(0)` allocator release, atomic directory exchange, native
 //! `zenity`/`kdialog` confirmation alerts, `xdg-open` URL launching, and pure-Rust `zbus`
 //! `org.freedesktop.FileManager1.ShowItems` file reveal with `xdg-open` parent-directory fallback.
 

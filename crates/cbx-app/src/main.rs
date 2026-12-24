@@ -6,9 +6,7 @@
 
 use std::process::ExitCode;
 
-#[global_allocator]
-static GLOBAL_ALLOCATOR: cbx_platform::PlatformAllocator = cbx_platform::platform_allocator();
-
 fn main() -> ExitCode {
+    cbx_platform::configure_process_allocator();
     cbx_ui_shell::startup::run_ui_binary(env!("CARGO_BIN_NAME"))
 }

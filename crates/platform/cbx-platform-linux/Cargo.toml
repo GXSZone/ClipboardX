@@ -8,8 +8,6 @@ license.workspace = true
 [lints]
 workspace = true
 
-[features]
-gui-allocator = ["dep:mimalloc"]
 
 [dependencies]
 cbx-model.workspace = true
@@ -20,7 +18,6 @@ image.workspace = true
 crossbeam-channel.workspace = true
 global-hotkey.workspace = true
 ksni.workspace = true
-mimalloc = { workspace = true, optional = true }
 tracing.workspace = true
 zbus.workspace = true
 

@@ -185,23 +185,26 @@ pub(crate) fn install_sigterm_flush_watcher(on_sigterm: fn()) {
     });
 }
 
-/// Releases unused heap arenas from `mimalloc` (when statically linked for GUI builds) and GNU
-/// `libc` (`malloc_trim(0)`). Live pages stay resident; nothing is pushed to swap.
+/// glibc `mallopt` parameter selecting the maximum number of malloc arenas.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const GLIBC_M_ARENA_MAX: c_int = -8;
+
+/// Caps glibc malloc arenas. Must run before the process starts additional threads, because
+/// arenas are created lazily on first allocation per thread.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn limit_malloc_arenas(max_arenas: c_int) -> bool {
+    unsafe extern "C" {
+        fn mallopt(param: c_int, value: c_int) -> c_int;
+    }
+    // SAFETY: `mallopt(M_ARENA_MAX, n)` only updates a glibc malloc tunable and takes no pointers;
+    // it is called from `main` before any other thread exists.
+    unsafe { mallopt(GLIBC_M_ARENA_MAX, max_arenas) == 1 }
+}
+
+/// Releases unused heap pages held by glibc malloc (`malloc_trim(0)`). Live pages stay resident;
+/// nothing is pushed to swap.
 #[cfg(target_os = "linux")]
 pub(crate) fn trim_allocator_only() {
-    #[cfg(feature = "gui-allocator")]
-    {
-        unsafe extern "C" {
-            fn mi_collect(force: bool);
-        }
-        // SAFETY: `mi_collect(true)` is statically linked via `mimalloc` when `gui-allocator` is
-        // enabled and is thread-safe, instructing mimalloc to return abandoned and unused (already
-        // freed) segment pages to the OS kernel even when release builds strip dynamic symbols.
-        unsafe {
-            mi_collect(true);
-        }
-    }
-
     #[cfg(target_env = "gnu")]
     {
         unsafe extern "C" {
@@ -272,26 +275,10 @@ pub(crate) fn try_renameat2_exchange(a: &Path, b: &Path) -> io::Result<bool> {
 mod tests {
     use super::*;
 
-    /// Position of `mi_option_arena_eager_commit` in the mimalloc v3 `mi_option_e` enum.
-    #[cfg(all(target_os = "linux", feature = "gui-allocator"))]
-    const MI_OPTION_ARENA_EAGER_COMMIT: c_int = 4;
-
-    /// mimalloc defaults to committing whole arenas on overcommit kernels; combined with
-    /// transparent huge pages this kept ~45 MiB of unused anonymous memory resident. The default
-    /// is overridden at compile time in `.cargo/config.toml` because Rust allocates before `main`.
-    #[cfg(all(target_os = "linux", feature = "gui-allocator"))]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
-    fn mimalloc_does_not_eagerly_commit_arenas() {
-        unsafe extern "C" {
-            fn mi_option_get(option: c_int) -> c_long;
-        }
-        // SAFETY: `mi_option_get` is a thread-safe read of a statically linked mimalloc option and
-        // takes no pointers.
-        let value = unsafe { mi_option_get(MI_OPTION_ARENA_EAGER_COMMIT) };
-        assert_eq!(
-            value, 0,
-            "mimalloc arena_eager_commit must be 0 (see `.cargo/config.toml` CFLAGS)"
-        );
+    fn malloc_arena_limit_is_accepted_by_glibc() {
+        assert!(limit_malloc_arenas(crate::MALLOC_ARENA_LIMIT));
     }
 
     #[test]

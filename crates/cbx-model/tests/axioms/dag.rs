@@ -574,11 +574,10 @@ fn thin_daemon_host_forbids_gpu_and_ui_toolkit_imports() {
     assert!(
         app_cargo.contains("default = [\"gui\"]")
             && app_cargo.contains("\"dep:cbx-ui-shell\"")
-            && app_cargo.contains("\"cbx-platform/gui-allocator\"")
             && app_cargo.contains("cbx-ui-shell = { workspace = true, optional = true }")
             && app_cargo.contains("cbx-platform.workspace = true")
             && app_cargo.contains("cbx-daemon.workspace = true"),
-        "cbx-app must keep the GUI closure behind the default `gui` feature (optional cbx-ui-shell + platform gui-allocator) with only cbx-platform/cbx-daemon unconditional"
+        "cbx-app must keep the GUI closure behind the default `gui` feature (optional cbx-ui-shell) with only cbx-platform/cbx-daemon unconditional"
     );
     let app_manifest = parse_crate_manifest(&root.join("crates/cbx-app"));
     for forbidden in [
@@ -744,8 +743,9 @@ fn cbx_app_stays_thin_two_binary_composition_root_with_moved_flows_in_sublayers(
     assert!(
         main_prod.contains("fn main() -> ExitCode")
             && main_prod.contains("cbx_ui_shell::startup::run_ui_binary(")
-            && main_prod.contains("cbx_platform::PlatformAllocator"),
-        "cbx-app/src/main.rs must stay a minimal allocator + `run_ui_binary` entry"
+            && main_prod.contains("cbx_platform::configure_process_allocator()")
+            && !main_prod.contains("global_allocator"),
+        "cbx-app/src/main.rs must stay a minimal allocator setup + `run_ui_binary` entry on the system allocator"
     );
     for moved in [
         "run_smoke_test(",

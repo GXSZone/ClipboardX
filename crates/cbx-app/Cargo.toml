@@ -11,7 +11,6 @@ repository.workspace = true
 default = ["gui"]
 gui = [
     "dep:cbx-ui-shell",
-    "cbx-platform/gui-allocator",
 ]
 
 [[bin]]

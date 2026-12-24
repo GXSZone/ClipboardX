@@ -85,7 +85,6 @@ crossbeam-channel = "0.5"
 gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "component", "x11"] }
 
 # Storage, Allocator & Crypto
-mimalloc = { version = "0.1", default-features = false }
 winresource = "0.1"
 rusqlite = { version = "0.43.0", default-features = false, features = [
     "cache",

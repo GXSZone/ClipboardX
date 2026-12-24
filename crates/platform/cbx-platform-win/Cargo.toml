@@ -8,8 +8,6 @@ license.workspace = true
 [lints]
 workspace = true
 
-[features]
-gui-allocator = ["dep:mimalloc"]
 
 [dependencies]
 cbx-model.workspace = true
@@ -18,7 +16,6 @@ cbx-platform-shared.workspace = true
 [target.'cfg(target_os = "windows")'.dependencies]
 global-hotkey.workspace = true
 image.workspace = true
-mimalloc = { workspace = true, optional = true }
 tracing.workspace = true
 tray-icon.workspace = true
 windows.workspace = true

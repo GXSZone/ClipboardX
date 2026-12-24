@@ -618,7 +618,7 @@ fn counterexample_platform_gate_scanners_see_whitespace_split_cfg_and_inline_uns
 }
 
 /// OS APIs that evict live pages to the page file, swap, or compressor instead of freeing them.
-/// Memory reclamation may only return already-freed allocator pages (`mi_collect`, `malloc_trim`,
+/// Memory reclamation may only return already-freed allocator pages (`malloc_trim`,
 /// `malloc_zone_pressure_relief`); live pages must stay resident.
 const FORCED_EVICTION_APIS: &[&str] = &[
     concat!("Empty", "WorkingSet"),
@@ -686,5 +686,5 @@ fn counterexample_forced_eviction_detector_flags_api_calls_and_ignores_comments(
         concat!("MADV_", "COLD")
     );
     assert!(forced_eviction_api_hits(&strip_production_code(&test_only)).is_empty());
-    assert!(forced_eviction_api_hits(&strip_production_code("mi_collect(true);")).is_empty());
+    assert!(forced_eviction_api_hits(&strip_production_code("malloc_trim(0);")).is_empty());
 }

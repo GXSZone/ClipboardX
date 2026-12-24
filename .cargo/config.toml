@@ -4,12 +4,3 @@
 rustflags = ["-C", "target-feature=+crt-static"]
 [target.aarch64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
-
-# mimalloc commits whole arenas up front on overcommit kernels (Linux). Together with transparent
-# huge pages this kept ~45 MiB of unused anonymous memory resident in the GUI process. The default
-# must change at compile time because Rust allocates before `main`, so a runtime `mi_option_set`
-# would miss the first arena. `cc` appends these to any other CFLAGS. Verified by
-# `mimalloc_does_not_eagerly_commit_arenas` in `cbx-platform-linux`.
-[env]
-CFLAGS_x86_64_unknown_linux_gnu = "-DMI_DEFAULT_ARENA_EAGER_COMMIT=0"
-CFLAGS_aarch64_unknown_linux_gnu = "-DMI_DEFAULT_ARENA_EAGER_COMMIT=0"

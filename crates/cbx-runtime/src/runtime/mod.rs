@@ -598,7 +598,7 @@ impl AppRuntime {
     }
 
     /// Asks the single-writer engine actor to shrink non-essential hot-index and SQLite heap
-    /// caches, then purges the engine thread's own allocator caches (`mi_collect` / Apple zones).
+    /// caches, then purges the engine thread's own allocator caches (`malloc_trim` / Apple zones).
     pub fn reclaim_storage_memory(&self) {
         let system = Arc::clone(&self.platform.system);
         let _ = self.engine.send(EngineCommand::Task(Box::new(move |e| {

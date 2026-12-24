@@ -53,7 +53,7 @@ pub trait SystemBackend: Send + Sync {
     /// Returns the local timezone offset relative to UTC in seconds (e.g. `+28800` for `UTC+08:00`).
     fn local_utc_offset_seconds(&self) -> i32;
 
-    /// Returns already-freed allocator pages to the OS (`mi_collect`, `malloc_trim`,
+    /// Returns already-freed allocator pages to the OS (`malloc_trim`,
     /// `malloc_zone_pressure_relief`).
     ///
     /// Live pages are never evicted to the page file, swap, or compressor: memory still in use stays

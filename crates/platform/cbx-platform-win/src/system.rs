@@ -222,11 +222,6 @@ mod win_impl {
         ) -> isize;
     }
 
-    #[cfg(feature = "gui-allocator")]
-    unsafe extern "C" {
-        fn mi_collect(force: bool);
-    }
-
     pub(super) fn local_utc_offset_seconds() -> i32 {
         let mut tzi = TIME_ZONE_INFORMATION::default();
         // SAFETY: `GetTimeZoneInformation` writes into a valid stack `TIME_ZONE_INFORMATION`.
@@ -242,17 +237,8 @@ mod win_impl {
         -bias_minutes.saturating_mul(60)
     }
 
-    pub(super) fn trim_allocator_caches() {
-        #[cfg(feature = "gui-allocator")]
-        {
-            // SAFETY: `mi_collect(true)` is statically linked via `mimalloc` when `gui-allocator`
-            // is enabled and is thread-safe, purging freed segments on the calling thread directly
-            // without relying on dynamic EXE symbol exports that release stripping omits.
-            unsafe {
-                mi_collect(true);
-            }
-        }
-    }
+    /// The system heap returns freed pages on its own; there is no allocator cache to purge.
+    pub(super) fn trim_allocator_caches() {}
 
     pub(super) fn show_native_confirm_dialog(
         title: &str,

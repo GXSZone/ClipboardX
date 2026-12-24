@@ -8,8 +8,6 @@ license.workspace = true
 [lints]
 workspace = true
 
-[features]
-gui-allocator = []
 
 [dependencies]
 cbx-model.workspace = true

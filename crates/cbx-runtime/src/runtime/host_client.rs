@@ -2,7 +2,7 @@
 //! clipboard, paste, capture-gate, and lifecycle operations execute in-process
 //! ([`DirectHostClient`]) or over the anonymous stdio pipe RPC channel ([`PipeRpcHostClient`]).
 //!
-//! Strictly excludes `gpui_kit`, `cbx_ui_primitives`, and `mimalloc`.
+//! Strictly excludes `gpui_kit` and `cbx_ui_primitives`.
 
 use std::sync::Arc;
 use std::sync::mpsc::Sender;

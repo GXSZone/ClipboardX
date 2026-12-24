@@ -76,7 +76,7 @@ crates/
 1. **SSOT 唯一定义**：`FilterTab`、`SmartSubtype`、`SettingsTab`、`ShortcutAction`、`ThemeTokens`、`AppConfig`、`PlatformCapabilities`、多屏几何与窗口角色唯一定义在 `cbx-model`。
 2. **三层同异分离与高内聚**：跨端共性算法沉入 `cbx-platform-shared`；同端共享底层 FFI 沉入唯一的 `src/ffi/`；各故障域能力物理隔离在独立单文件且禁止横向互调；源码注释统一使用简洁英文描述职责与设计意图，严禁出现过程性阶段或方案代号。
 3. **一步到位重构**：破坏式替换旧类型与旧字段，严禁保留过渡 shim、废弃别名或死代码。
-4. **务实瘦身依赖**：瘦身使用 `gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "component", "x11"] }`，D-Bus 栈（`ksni` / `zbus`）强制 `default-features = false` + `async-io`（零 `tokio`、零外部 `dbus-send` 子进程），保留 `regex`；全局分配器按平台由内存与吞吐对比测试决定（当前 Windows/Linux GUI 用 `mimalloc` 且 Linux 关闭 arena 提前提交，macOS 与守护进程用系统分配器），严禁引入 `enigo` / `syntect` / `gpui-kit-assets` / `tracing-appender` / `reqwest` / `tokio` / `clipboard-rs` / `clipboard-win` / `arboard`。
+4. **务实瘦身依赖**：瘦身使用 `gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "component", "x11"] }`，D-Bus 栈（`ksni` / `zbus`）强制 `default-features = false` + `async-io`（零 `tokio`、零外部 `dbus-send` 子进程），保留 `regex`；全局分配器按平台由内存与吞吐对比测试决定（当前三端均为系统分配器，Linux 在 `main` 中经 `configure_process_allocator` 设置 `M_ARENA_MAX=2`），严禁引入 `enigo` / `syntect` / `gpui-kit-assets` / `tracing-appender` / `reqwest` / `tokio` / `clipboard-rs` / `clipboard-win` / `arboard`。
 5. **文档边界**：仓库仅保留 `README.md`、`README.zh-CN.md`、`CHANGELOG.md`、`LICENSE-MIT`、`AGENTS.md`、`CLAUDE.md`、`LESSONS.md` 及 `docs/subsystems/` 下 3 份子系统契约；严禁提交过程草稿、一次性测试报告或冗余文档。
 
 ---
