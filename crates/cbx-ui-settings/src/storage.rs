@@ -3,7 +3,6 @@
 //! inspection, Argon2id `.cbx` encrypted archive export/import, and streaming `Ditto.db` migration.
 
 use std::path::PathBuf;
-use std::rc::Rc;
 
 use cbx_domain::{AppConfig, LayoutSpec, Locale, SettingsTab};
 use cbx_ui_primitives::{
@@ -44,8 +43,8 @@ impl SettingsView {
     }
 
     pub(super) fn open_cbx_export_picker(&mut self, cx: &mut Context<'_, Self>) {
-        let backup_dir = self.runtime.data().backup_dir();
-        let modal_guard = self.runtime.shell().enter_modal_dialog();
+        let backup_dir = self.host.data().backup_dir();
+        let modal_guard = self.host.shell().enter_modal_dialog();
         let rx = cx.prompt_for_new_path(&backup_dir, Some("clipboardx-backup.cbx"));
         cx.spawn(async move |this, cx| {
             let _modal_guard = modal_guard;
@@ -53,7 +52,7 @@ impl SettingsView {
                 let _ = this.update(cx, |view, cx| {
                     let pass_str =
                         zeroize::Zeroizing::new(view.storage.cbx_pass_input.read(cx).value().to_string());
-                    let engine = view.runtime.history();
+                    let engine = view.host.history();
                     view.run_settings_background_job(
                         cx,
                         move || {
@@ -114,7 +113,7 @@ impl SettingsView {
                 let pass_str = zeroize::Zeroizing::new(
                     view.storage.cbx_pass_input.read(cx).value().to_string(),
                 );
-                let engine = view.runtime.history();
+                let engine = view.host.history();
                 view.run_settings_background_job(
                     cx,
                     move || {
@@ -123,7 +122,7 @@ impl SettingsView {
                     },
                     |view, result, cx| match result {
                         Ok((stats, restored_cfg_opt)) => {
-                            view.runtime
+                            view.host
                                 .data()
                                 .apply_imported_cbx_preferences(stats.source_os, restored_cfg_opt);
                             let msg = if stats.vault_skipped_duplicates > 0 {
@@ -172,7 +171,7 @@ impl SettingsView {
         self.storage.status = Some((t!("settings.storage.ditto_importing").into_owned(), false));
         cx.notify();
 
-        let rt_engine = self.runtime.history();
+        let rt_engine = self.host.history();
         self.run_settings_background_job(
             cx,
             move || rt_engine.import_ditto(&path),
@@ -181,7 +180,7 @@ impl SettingsView {
                 // Always refresh metrics and history UI even on mid-stream errors because earlier
                 // groups or records may already have been committed into SQLite.
                 view.refresh_tab_metrics(SettingsTab::StorageBackup);
-                view.runtime.shell().notify_ui(UiEvent::HistoryUpdated);
+                view.host.shell().notify_ui(UiEvent::HistoryUpdated);
                 match result {
                     Ok(stats) => {
                         let msg = if stats.skipped_unsupported > 0 {
@@ -377,9 +376,9 @@ impl SettingsView {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let rt_days = Rc::clone(&self.runtime);
-        let rt_items = Rc::clone(&self.runtime);
-        let rt_mb = Rc::clone(&self.runtime);
+        let rt_days = self.host.clone();
+        let rt_items = self.host.clone();
+        let rt_mb = self.host.clone();
         let current_mb = (cfg.portable.retention.max_item_bytes / (1024 * 1024)).max(1);
 
         let days_value = if cfg.portable.retention.max_days == 0 {
@@ -471,7 +470,7 @@ impl SettingsView {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let rt_prune = Rc::clone(&self.runtime);
+        let rt_prune = self.host.clone();
         card_action_btn(
             "settings-prune-now",
             &t!("settings.storage.prune_now"),
@@ -485,7 +484,7 @@ impl SettingsView {
             false,
             s,
             cx.listener(move |this, _, _, cx| {
-                let rt_bg = Rc::clone(&rt_prune);
+                let rt_bg = rt_prune.clone();
                 let engine = rt_bg.history();
                 let prune_caches = rt_bg.data().transient_cache_pruner();
                 this.run_settings_background_job(
@@ -538,7 +537,7 @@ impl SettingsView {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let rt_reclaim = Rc::clone(&self.runtime);
+        let rt_reclaim = self.host.clone();
         card_action_btn(
             "settings-reclaim-disk-space",
             &t!("settings.storage.reclaim_space"),
@@ -603,7 +602,7 @@ impl SettingsView {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let rt_clear = Rc::clone(&self.runtime);
+        let rt_clear = self.host.clone();
         card_action_btn(
             "settings-clear-unpinned",
             &t!("settings.storage.clear_unpinned_btn"),
@@ -617,7 +616,7 @@ impl SettingsView {
             false,
             s,
             cx.listener(move |_, _, _, cx| {
-                let rt_bg = Rc::clone(&rt_clear);
+                let rt_bg = rt_clear.clone();
                 let engine = rt_bg.history();
                 let modal_guard = rt_bg.shell().enter_modal_dialog();
                 cx.spawn(async move |this, cx| {
@@ -658,7 +657,7 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let s = ui_scale;
-        let pending = self.runtime.history().render_snapshot().pending_eviction;
+        let pending = self.host.history().render_snapshot().pending_eviction;
         let has_staged = pending.item_count > 0;
 
         let (badge_text, badge_bg, badge_fg) = if has_staged {
@@ -680,8 +679,8 @@ impl SettingsView {
             )
         };
 
-        let rt_restore = Rc::clone(&self.runtime);
-        let rt_purge = Rc::clone(&self.runtime);
+        let rt_restore = self.host.clone();
+        let rt_purge = self.host.clone();
 
         bento_subcard(
             10.0,
@@ -746,7 +745,7 @@ impl SettingsView {
                     s,
                     cx.listener(move |this, _, _, cx| {
                         let engine = rt_restore.history();
-                        let rt_done = Rc::clone(&rt_restore);
+                        let rt_done = rt_restore.clone();
                         this.run_settings_background_job(
                             cx,
                             move || {
@@ -777,7 +776,7 @@ impl SettingsView {
                     s,
                     cx.listener(move |this, _, _, cx| {
                         let engine = rt_purge.history();
-                        let rt_done = Rc::clone(&rt_purge);
+                        let rt_done = rt_purge.clone();
                         this.run_settings_background_job(
                             cx,
                             move || {

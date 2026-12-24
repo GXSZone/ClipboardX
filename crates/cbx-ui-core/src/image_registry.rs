@@ -8,16 +8,16 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use cbx_content::{decode_image_to_bgra_for_gpu, downscale_image_for_gpu_budget};
 use cbx_domain::{ClipItem, ClipItemId, ClipKind, ClipSummary};
 use cbx_platform_shared::{
     EncodedImageFormat, PreviewableImageFile, dimensions_within_decode_budget,
     read_bounded_image_file_bytes,
 };
-use cbx_storage::{decode_image_to_bgra_for_gpu, downscale_image_for_gpu_budget};
 use gpui_kit::{Image, ImageFormat, ImageSource, RenderImage};
 use image::{Frame, RgbaImage};
 
-use crate::runtime::AppRuntime;
+use cbx_ipc::host::{DesktopPort, HistoryService};
 
 /// Maximum longest-edge pixel bound for shared thumbnail cache textures (`256px` matches the
 /// stored `thumb_ref` thumbnail size 1:1 with zero CPU downscaling and `<= 256 KiB` RGBA).
@@ -345,7 +345,7 @@ fn probe_encoded_image_header(bytes: &[u8]) -> Option<(EncodedImageFormat, u32, 
     dimensions_within_decode_budget(width, height).then_some((format, width, height))
 }
 
-/// UI-thread image cache component owned by [`AppRuntime`]: two byte-bounded LRU tiers plus the
+/// UI-thread image cache component owned by [`ImageRegistry`]: two byte-bounded LRU tiers plus the
 /// pending GPU sprite-atlas eviction queue and the coalesced post-render allocator trim flag.
 pub struct ImageCacheState {
     pub image_cache: RefCell<BoundedImageLruCache>,
@@ -377,54 +377,71 @@ impl Default for ImageCacheState {
     }
 }
 
-impl AppRuntime {
+/// UI-thread image caches for list thumbnails, the main preview and stickers, loading through
+/// the history service and returning freed allocator pages through the desktop port.
+pub struct ImageRegistry {
+    state: ImageCacheState,
+    history: Arc<dyn HistoryService>,
+    desktop: Arc<dyn DesktopPort>,
+}
+
+impl ImageRegistry {
+    /// Creates empty caches backed by history and desktop.
+    pub fn new(history: Arc<dyn HistoryService>, desktop: Arc<dyn DesktopPort>) -> Self {
+        Self {
+            state: ImageCacheState::default(),
+            history,
+            desktop,
+        }
+    }
+
     /// Returns an already warmed image thumbnail from the shared UI-thread LRU cache.
     pub fn cached_image_thumb(&self, id: ClipItemId) -> Option<CachedImageThumb> {
-        self.images.image_cache.borrow_mut().get(id)
+        self.state.image_cache.borrow_mut().get(id)
     }
 
     /// Returns an already loaded full-resolution preview image from the dedicated preview LRU.
     pub fn cached_image_full(&self, id: ClipItemId) -> Option<CachedImageThumb> {
-        self.images.full_image_cache.borrow_mut().get(id)
+        self.state.full_image_cache.borrow_mut().get(id)
     }
 
     fn insert_image_cache(&self, id: ClipItemId, entry: CachedImageThumb) {
-        let evicted = self.images.image_cache.borrow_mut().insert(id, entry);
+        let evicted = self.state.image_cache.borrow_mut().insert(id, entry);
         if !evicted.is_empty() {
-            self.images.evicted_gpu_images.borrow_mut().extend(evicted);
+            self.state.evicted_gpu_images.borrow_mut().extend(evicted);
         }
     }
 
     fn insert_full_image_cache(&self, id: ClipItemId, entry: CachedImageThumb) {
-        let evicted = self.images.full_image_cache.borrow_mut().insert(id, entry);
+        let evicted = self.state.full_image_cache.borrow_mut().insert(id, entry);
         if !evicted.is_empty() {
-            self.images.evicted_gpu_images.borrow_mut().extend(evicted);
+            self.state.evicted_gpu_images.borrow_mut().extend(evicted);
         }
     }
 
     /// Takes any [`CachedGpuImage`] handles evicted by the byte-bounded LRU so the UI thread can
     /// drop their GPU textures explicitly via `cx.drop_image`.
     pub fn take_evicted_gpu_images(&self) -> Vec<CachedGpuImage> {
-        let mut pending = self.images.evicted_gpu_images.borrow_mut();
+        let mut pending = self.state.evicted_gpu_images.borrow_mut();
         std::mem::take(&mut *pending)
     }
 
     /// Enqueues a detached [`CachedGpuImage`] (such as a replaced Data URI or switched preview
     /// bitmap) for explicit GPU sprite atlas eviction on the next UI render frame.
     pub fn enqueue_evicted_gpu_image(&self, image: CachedGpuImage) {
-        self.images.evicted_gpu_images.borrow_mut().push(image);
+        self.state.evicted_gpu_images.borrow_mut().push(image);
     }
 
     /// Requests a coalesced post-render allocator trim once GPUI finishes background PNG decoding.
     pub fn mark_deferred_allocator_trim(&self) {
-        self.images
+        self.state
             .deferred_allocator_trim_needed
             .store(true, Ordering::Release);
     }
 
     /// Consumes a pending post-render allocator trim request.
     pub fn take_deferred_allocator_trim(&self) -> bool {
-        self.images
+        self.state
             .deferred_allocator_trim_needed
             .swap(false, Ordering::AcqRel)
     }
@@ -456,7 +473,7 @@ impl AppRuntime {
             let estimated_bytes = bounded.bgra.len();
             if let Some(image) = CachedGpuImage::from_bgra_image(out_w, out_h, bounded.bgra) {
                 if should_trim_allocator_after_image_decode(raw_len, orig_w, orig_h, was_resized) {
-                    self.platform.system.trim_allocator_caches();
+                    self.desktop.trim_allocator_caches();
                 }
                 if estimated_bytes >= DEFERRED_RENDER_TRIM_THRESHOLD_BYTES {
                     self.mark_deferred_allocator_trim();
@@ -508,7 +525,7 @@ impl AppRuntime {
                 (raw_bytes, ow, oh, pw, ph, false)
             };
         if should_trim_allocator_after_image_decode(raw_len, orig_w, orig_h, was_resized) {
-            self.platform.system.trim_allocator_caches();
+            self.desktop.trim_allocator_caches();
         }
         let estimated_bytes = estimate_image_memory_bytes(&final_bytes, out_w, out_h);
         if estimated_bytes >= DEFERRED_RENDER_TRIM_THRESHOLD_BYTES {
@@ -540,21 +557,21 @@ impl AppRuntime {
         for image in evicted {
             release_gpu_image(image, window.as_deref_mut(), cx);
         }
-        self.platform.system.trim_allocator_caches();
+        self.desktop.trim_allocator_caches();
     }
 
     /// Evicts all cached full-resolution preview handles (e.g. when hiding the panel or entering
     /// standby) so large decoded bitmaps never stay resident in RAM/VRAM.
     pub fn drain_full_image_cache(&self) -> Vec<CachedGpuImage> {
-        self.images.full_image_cache.borrow_mut().drain()
+        self.state.full_image_cache.borrow_mut().drain()
     }
 
     /// Evicts all cached thumbnail and full-preview handles (plus any pending evicted handles)
     /// during idle standby and shrinks backing storage.
     pub fn drain_image_cache(&self) -> Vec<CachedGpuImage> {
-        let mut drained = self.images.image_cache.borrow_mut().drain();
-        drained.extend(self.images.full_image_cache.borrow_mut().drain());
-        let mut pending = self.images.evicted_gpu_images.borrow_mut();
+        let mut drained = self.state.image_cache.borrow_mut().drain();
+        drained.extend(self.state.full_image_cache.borrow_mut().drain());
+        let mut pending = self.state.evicted_gpu_images.borrow_mut();
         drained.append(&mut pending);
         pending.shrink_to_fit();
         drained
@@ -581,13 +598,13 @@ impl AppRuntime {
         let bytes = summary
             .thumb_ref
             .as_deref()
-            .and_then(|r| self.engine.load_blob_png(r).ok())
+            .and_then(|r| self.history.load_blob_png(r.to_owned()).ok())
             .or_else(|| {
-                self.engine
+                self.history
                     .load_cold_clip(summary.id)
                     .ok()
                     .and_then(|it| it.primary_blob_ref().map(str::to_owned))
-                    .and_then(|r| self.engine.load_blob_png(r).ok())
+                    .and_then(|r| self.history.load_blob_png(r.to_owned()).ok())
             })?;
         let entry = self.prepare_gpu_bounded_png(bytes, orig_w, orig_h, THUMB_GPU_MAX_EDGE, false);
         self.insert_image_cache(summary.id, entry.clone());
@@ -614,10 +631,10 @@ impl AppRuntime {
             .summary
             .thumb_ref
             .as_deref()
-            .and_then(|r| self.engine.load_blob_png(r).ok())
+            .and_then(|r| self.history.load_blob_png(r.to_owned()).ok())
             .or_else(|| {
                 item.primary_blob_ref()
-                    .and_then(|r| self.engine.load_blob_png(r).ok())
+                    .and_then(|r| self.history.load_blob_png(r.to_owned()).ok())
             })?;
         let entry = self.prepare_gpu_bounded_png(bytes, orig_w, orig_h, THUMB_GPU_MAX_EDGE, false);
         self.insert_image_cache(id, entry.clone());
@@ -629,7 +646,7 @@ impl AppRuntime {
         if let Some(hit) = self.cached_image_thumb(id) {
             return Some(hit);
         }
-        let item = self.engine.load_cold_clip(id).ok()?;
+        let item = self.history.load_cold_clip(id).ok()?;
         self.warm_image_thumb_from_item(&item)
     }
 
@@ -653,7 +670,7 @@ impl AppRuntime {
         let resolved = resolve_full_image_bytes(
             item.primary_blob_ref(),
             item.summary.thumb_ref.as_deref(),
-            |hash| self.engine.load_blob_png(hash).ok(),
+            |hash| self.history.load_blob_png(hash.to_owned()).ok(),
         )?;
         let max_edge = if resolved.is_full_res {
             FULL_GPU_MAX_EDGE
@@ -682,7 +699,7 @@ impl AppRuntime {
         {
             return Some(hit);
         }
-        let item = self.engine.load_cold_clip(id).ok()?;
+        let item = self.history.load_cold_clip(id).ok()?;
         self.get_or_load_image_full_from_item(&item)
     }
 
@@ -758,7 +775,7 @@ impl AppRuntime {
                 orig_h,
                 bounded.was_resized,
             ) {
-                self.platform.system.trim_allocator_caches();
+                self.desktop.trim_allocator_caches();
             }
             if estimated_bytes >= DEFERRED_RENDER_TRIM_THRESHOLD_BYTES {
                 self.mark_deferred_allocator_trim();
@@ -778,7 +795,7 @@ impl AppRuntime {
                 bounded.orig_h,
                 bounded.was_resized,
             ) {
-                self.platform.system.trim_allocator_caches();
+                self.desktop.trim_allocator_caches();
             }
             let estimated_bytes =
                 estimate_image_memory_bytes(&bounded.bytes, bounded.out_w, bounded.out_h);
@@ -1074,10 +1091,11 @@ mod tests {
 
     #[test]
     fn file_image_follows_preview_load_tiers_and_shares_cache_budgets() {
-        let dir = crate::test_support::IsolatedTestDir::new("file_image_tier_cache");
-        let Some(runtime) = crate::test_support::build_test_runtime(&dir) else {
+        let dir = cbx_runtime::test_support::IsolatedTestDir::new("file_image_tier_cache");
+        let Some(runtime) = cbx_runtime::test_support::build_test_runtime(&dir) else {
             return;
         };
+        let images = ImageRegistry::new(runtime.history(), runtime.desktop());
 
         let large_path = dir.path().join("wide-shot.png");
         let large_img = RgbaImage::from_pixel(2400, 1200, image::Rgba([30, 80, 160, 255]));
@@ -1092,7 +1110,7 @@ mod tests {
         assert_eq!((probed.width, probed.height), (2400, 1200));
 
         let file_clip_id = ClipItemId(7001);
-        let Some(thumb_tier) = runtime.get_or_load_file_image_for_tier(
+        let Some(thumb_tier) = images.get_or_load_file_image_for_tier(
             file_clip_id,
             &probed,
             ImagePreviewLoadTier::ThumbnailCacheOnly,
@@ -1106,11 +1124,11 @@ mod tests {
                 <= (THUMB_GPU_MAX_EDGE as usize) * (THUMB_GPU_MAX_EDGE as usize) * 4,
             "thumbnail-tier file image must be downscaled to THUMB_GPU_MAX_EDGE budget"
         );
-        assert!(runtime.cached_image_thumb(file_clip_id).is_some());
-        assert!(runtime.cached_image_full(file_clip_id).is_none());
+        assert!(images.cached_image_thumb(file_clip_id).is_some());
+        assert!(images.cached_image_full(file_clip_id).is_none());
 
         // Re-requesting thumbnail tier hits the shared thumbnail LRU without re-decoding.
-        let Some(thumb_hit) = runtime.get_or_load_file_image_for_tier(
+        let Some(thumb_hit) = images.get_or_load_file_image_for_tier(
             file_clip_id,
             &probed,
             ImagePreviewLoadTier::ThumbnailCacheOnly,
@@ -1121,7 +1139,7 @@ mod tests {
 
         // Promoting to `FullResolutionOnDemand` populates the shared single-slot full cache
         // bounded by `FULL_GPU_MAX_EDGE` (2048x1024 BGRA = 8 MiB max, vs 2400x1200).
-        let Some(full_res) = runtime.get_or_load_file_image_for_tier(
+        let Some(full_res) = images.get_or_load_file_image_for_tier(
             file_clip_id,
             &probed,
             ImagePreviewLoadTier::FullResolutionOnDemand,
@@ -1133,7 +1151,7 @@ mod tests {
             full_res.estimated_bytes
                 <= (FULL_GPU_MAX_EDGE as usize) * (FULL_GPU_MAX_EDGE as usize) * 4
         );
-        assert!(runtime.cached_image_full(file_clip_id).is_some());
+        assert!(images.cached_image_full(file_clip_id).is_some());
 
         // Loading a normal `ClipKind::Image` at full resolution shares `full_image_cache` (cap = 1)
         // and evicts the file-image handle through the exact same eviction queue.
@@ -1152,14 +1170,14 @@ mod tests {
         let Some(img_id) = runtime.engine.ingest_event(event).ok().flatten() else {
             panic!("expected normal image clip ingest to succeed");
         };
-        let Some(normal_img) = runtime.get_or_load_image_full(img_id) else {
+        let Some(normal_img) = images.get_or_load_image_full(img_id) else {
             panic!("expected normal image full load to succeed");
         };
-        let evicted_file = runtime.take_evicted_gpu_images();
+        let evicted_file = images.take_evicted_gpu_images();
         assert_eq!(evicted_file.len(), 1);
         assert!(evicted_file[0].ptr_eq(&full_res.image));
-        assert!(runtime.cached_image_full(file_clip_id).is_none());
-        let drained = runtime.drain_full_image_cache();
+        assert!(images.cached_image_full(file_clip_id).is_none());
+        let drained = images.drain_full_image_cache();
         assert_eq!(drained.len(), 1);
         assert!(drained[0].ptr_eq(&normal_img.image));
 
@@ -1169,10 +1187,11 @@ mod tests {
 
     #[test]
     fn counterexample_file_image_revalidates_format_and_dimensions_after_probe_toctou() {
-        let dir = crate::test_support::IsolatedTestDir::new("file_image_toctou");
-        let Some(runtime) = crate::test_support::build_test_runtime(&dir) else {
+        let dir = cbx_runtime::test_support::IsolatedTestDir::new("file_image_toctou");
+        let Some(runtime) = cbx_runtime::test_support::build_test_runtime(&dir) else {
             return;
         };
+        let images = ImageRegistry::new(runtime.history(), runtime.desktop());
 
         let target_path = dir.path().join("mutable-shot.png");
         let small_png = RgbaImage::from_pixel(64, 64, image::Rgba([10, 20, 30, 255]));
@@ -1191,7 +1210,7 @@ mod tests {
         // Counterexample 1: file is overwritten with non-image text after probing -> reject cleanly.
         assert!(std::fs::write(&target_path, b"not an image anymore").is_ok());
         assert!(
-            runtime
+            images
                 .get_or_load_file_image_for_tier(
                     ClipItemId(7101),
                     &stale_probe,
@@ -1199,7 +1218,7 @@ mod tests {
                 )
                 .is_none()
         );
-        assert!(runtime.cached_image_thumb(ClipItemId(7101)).is_none());
+        assert!(images.cached_image_thumb(ClipItemId(7101)).is_none());
 
         // Counterexample 2: file is overwritten with a 1024x1024 JPEG (different format and larger
         // than THUMB_GPU_MAX_EDGE) -> must downscale instead of passing raw bytes with stale PNG tag.
@@ -1209,7 +1228,7 @@ mod tests {
                 .save_with_format(&target_path, image::ImageFormat::Jpeg)
                 .is_ok()
         );
-        let Some(downscaled) = runtime.get_or_load_file_image_for_tier(
+        let Some(downscaled) = images.get_or_load_file_image_for_tier(
             ClipItemId(7102),
             &stale_probe,
             ImagePreviewLoadTier::ThumbnailCacheOnly,
@@ -1231,7 +1250,7 @@ mod tests {
                 .save_with_format(&target_path, image::ImageFormat::Jpeg)
                 .is_ok()
         );
-        let Some(retagged) = runtime.get_or_load_file_image_for_tier(
+        let Some(retagged) = images.get_or_load_file_image_for_tier(
             ClipItemId(7103),
             &stale_probe,
             ImagePreviewLoadTier::ThumbnailCacheOnly,

@@ -41,10 +41,7 @@ pub use aead_envelope::{
     generate_aead_nonce, generate_aead_salt, validate_aead_passphrase,
 };
 pub use compress::{compress_lz77, decompress_lz77, is_likely_precompressed};
-pub use crypto::{
-    BlobStore, BoundedBgraImage, BoundedPreviewImage, compute_downscaled_dimensions,
-    decode_image_to_bgra_for_gpu, downscale_image_for_gpu_budget, sha256_hex,
-};
+pub use crypto::{BlobStore, sha256_hex};
 pub use ditto::{
     DittoClip, DittoDatabaseExport, DittoGroup, DittoStreamItem, convert_dib_to_png,
     detect_default_ditto_db_path, export_ditto_database, read_ditto_database,

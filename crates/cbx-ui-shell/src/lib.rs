@@ -17,6 +17,8 @@ mod headless_context_menu_tests;
 #[cfg(test)]
 mod headless_focus_tests;
 #[cfg(test)]
+mod headless_harness_tests;
+#[cfg(test)]
 mod headless_passive_overlay_tests;
 #[cfg(test)]
 mod headless_preview_and_batch_tests;
@@ -79,8 +81,8 @@ use crate::hover_preview::HoverPreviewPopupView;
 use crate::pin_sticker::PinStickerView;
 use crate::tray_menu::TrayMenuCommand;
 use cbx_ipc::host::UiEvent;
-use cbx_runtime::image_registry::release_gpu_image;
 use cbx_runtime::runtime::AppRuntime;
+use cbx_ui_core::image_registry::release_gpu_image;
 use cbx_ui_history::{HoverPreviewRequest, HoverPreviewTarget, PanelRequest};
 
 pub(crate) use effect_executor::{
@@ -116,6 +118,7 @@ pub(crate) enum ShellAction {
 pub struct ShellController {
     pub(crate) weak_self: Weak<RefCell<Self>>,
     pub(crate) runtime: Rc<AppRuntime>,
+    pub(crate) images: Rc<cbx_ui_core::image_registry::ImageRegistry>,
     machine: ShellMachine,
     pub(crate) active_window: Option<(AnyWindowHandle, Entity<AppWorkspaceView>)>,
     pub(crate) main_native_handle: Option<NativeWindowHandle>,
@@ -283,8 +286,8 @@ impl ShellController {
         {
             self.runtime.paste().restore_foreground_now();
         }
-        let mut full_images = self.runtime.drain_full_image_cache();
-        full_images.extend(self.runtime.take_evicted_gpu_images());
+        let mut full_images = self.images.drain_full_image_cache();
+        full_images.extend(self.images.take_evicted_gpu_images());
         let mut fallback_handle = None;
         if let Some((handle, view)) = self.active_window.as_ref().cloned() {
             let alive = handle

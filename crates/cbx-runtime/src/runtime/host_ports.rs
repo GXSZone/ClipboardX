@@ -25,11 +25,11 @@ use zeroize::Zeroizing;
 
 use super::SyncCredentialsStore;
 use cbx_ipc::host::{
-    CapturePort, ConfigPort, DataPort, DesktopPort, HistoryService, HotkeyPort, HotkeySlot,
-    LanDropSession, LoadedSyncCredentials, ModalDialogGuard, OcrDownloadStatus, OcrPluginInstaller,
-    OcrPort, PastePort, ShellPort, StorageBreakdown, SyncPort, SyncRunFailure, SyncService,
-    UiEvent as HostUiEvent, UpdatePort, UpdateStatus, VaultSessionPort, WebDavSyncRequest,
-    WebDavSyncUiSnapshot,
+    CapturePort, ConfigPort, DataPort, DesktopPort, HistoryService, HostPorts, HotkeyPort,
+    HotkeySlot, LanDropSession, LoadedSyncCredentials, ModalDialogGuard, OcrDownloadStatus,
+    OcrPluginInstaller, OcrPort, PastePort, ShellPort, StorageBreakdown, SyncPort, SyncRunFailure,
+    SyncService, UiEvent as HostUiEvent, UpdatePort, UpdateStatus, VaultSessionPort,
+    WebDavSyncRequest, WebDavSyncUiSnapshot,
 };
 use cbx_ocr::OcrPluginManager;
 use cbx_platform::PlatformBundle;
@@ -988,5 +988,44 @@ impl DesktopPort for PlatformDesktop {
     }
     fn is_native_drag_active(&self) -> bool {
         cbx_platform::is_native_drag_active()
+    }
+}
+
+impl HostPorts for AppRuntime {
+    fn updates(&self) -> &dyn UpdatePort {
+        AppRuntime::updates(self)
+    }
+    fn ocr(&self) -> &dyn OcrPort {
+        AppRuntime::ocr(self)
+    }
+    fn config(&self) -> &dyn ConfigPort {
+        AppRuntime::config(self)
+    }
+    fn capture(&self) -> &dyn CapturePort {
+        AppRuntime::capture(self)
+    }
+    fn paste(&self) -> &dyn PastePort {
+        AppRuntime::paste(self)
+    }
+    fn sync(&self) -> &dyn SyncPort {
+        AppRuntime::sync(self)
+    }
+    fn hotkeys(&self) -> &dyn HotkeyPort {
+        AppRuntime::hotkeys(self)
+    }
+    fn data(&self) -> &dyn DataPort {
+        AppRuntime::data(self)
+    }
+    fn vault(&self) -> &dyn VaultSessionPort {
+        AppRuntime::vault(self)
+    }
+    fn shell(&self) -> &dyn ShellPort {
+        AppRuntime::shell(self)
+    }
+    fn history(&self) -> Arc<dyn HistoryService> {
+        AppRuntime::history(self)
+    }
+    fn desktop(&self) -> Arc<dyn DesktopPort> {
+        AppRuntime::desktop(self)
     }
 }

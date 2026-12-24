@@ -497,7 +497,7 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
         mutate: impl Fn(&mut AppConfig) + 'static,
     ) -> AnyElement {
-        let rt = Rc::clone(&self.runtime);
+        let rt = self.host.clone();
         div()
             .w_full()
             .debug_selector(move || id.to_owned())
@@ -538,7 +538,7 @@ impl SettingsView {
         let items: Vec<(String, bool, SegmentClickHandler)> = options
             .into_iter()
             .map(|(label, val)| {
-                let rt = Rc::clone(&self.runtime);
+                let rt = self.host.clone();
                 let handler: SegmentClickHandler = Rc::new(cx.listener(move |_, _, _, cx| {
                     rt.config().update_config(|c| setter(c, val));
                     cx.notify();
@@ -558,7 +558,7 @@ impl SettingsView {
         work: impl FnOnce() -> T + Send + 'static,
         on_done: impl FnOnce(&mut Self, T, &mut Context<'_, Self>) + 'static,
     ) {
-        let modal_guard = self.runtime.shell().enter_modal_dialog();
+        let modal_guard = self.host.shell().enter_modal_dialog();
         cx.spawn(async move |this, cx| {
             let _modal_guard = modal_guard;
             let result = cx.background_executor().spawn(async move { work() }).await;
@@ -578,7 +578,7 @@ impl SettingsView {
         work: impl FnOnce() -> T + Send + 'static,
         on_done: impl FnOnce(&mut Self, T, &mut Window, &mut Context<'_, Self>) + 'static,
     ) {
-        let modal_guard = self.runtime.shell().enter_modal_dialog();
+        let modal_guard = self.host.shell().enter_modal_dialog();
         cx.spawn_in(window, async move |this, cx| {
             let _modal_guard = modal_guard;
             let result = cx.background_executor().spawn(async move { work() }).await;
@@ -598,7 +598,7 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
         on_selected: impl FnOnce(&mut Self, PathBuf, &mut Context<'_, Self>) + 'static,
     ) {
-        let modal_guard = self.runtime.shell().enter_modal_dialog();
+        let modal_guard = self.host.shell().enter_modal_dialog();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files,
             directories,

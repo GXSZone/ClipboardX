@@ -6,18 +6,18 @@ use std::sync::Arc;
 
 use cbx_content::parse_data_image_uri;
 use cbx_content::parse_query;
+use cbx_content::{decode_image_to_bgra_for_gpu, downscale_image_for_gpu_budget};
 use cbx_domain::{
     ClipItem, ClipItemId, ClipKind, ClipSummary, FilterTab, GroupId, SmartSubtype, VaultFilterTab,
     VaultRowMeta,
 };
-use cbx_storage::{decode_image_to_bgra_for_gpu, downscale_image_for_gpu_budget};
 use gpui_kit::{Image, ImageFormat, Pixels, Point};
 
 use crate::preview::{
     PreparedPreview, decode_base64_bytes, format_bytes, slice_utf8_preview_window,
 };
-use cbx_runtime::image_registry::CachedGpuImage;
 use cbx_ui_core::formatting::format_relative_time;
+use cbx_ui_core::image_registry::CachedGpuImage;
 
 use super::{INITIAL_FETCH_LIMIT, MAX_FETCH_LIMIT, RowEntry};
 

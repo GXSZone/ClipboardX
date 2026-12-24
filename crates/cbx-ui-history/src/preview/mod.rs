@@ -26,7 +26,7 @@ use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Entity, FontWeight, Pixels, Point, SharedString, Window, div, px};
 
-use cbx_runtime::image_registry::CachedGpuImage;
+use cbx_ui_core::image_registry::CachedGpuImage;
 use cbx_ui_core::platform_bridge::ui_weight_bold;
 
 pub(crate) use self::action_dock::estimate_text_action_dock_height_unscaled;

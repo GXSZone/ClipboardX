@@ -41,6 +41,7 @@ crates/
 ├── cbx-engine/                   # [forbid(unsafe)] SoA 热索引 + 多维检索 + 单写者 CoreEngineActor 发布 ArcSwap 快照
 ├── cbx-shell-fsm/                # [forbid(unsafe)] 纯函数窗口外壳状态机与确定性键盘焦点栈（零 UI 依赖）
 ├── cbx-ipc/                      # [forbid(unsafe)] 双进程 IPC v2 线协议、帧编解码与 32 MiB 有界抗非 UTF-8 帧读取
+├── cbx-client/                   # [forbid(unsafe)] UI 侧宿主句柄 `Host`：按能力分组访问 `cbx-ipc::host` 端口（视图唯一的宿主入口）
 ├── cbx-ui-primitives/            # [forbid(unsafe)] 瘦身 gpui-kit 视觉原语、色阶缓存、精选本地 SVG、物理弹簧与统一 UiScale
 ├── cbx-ui-core/                  # [forbid(unsafe)] 跨视图契约、能力端口、单 FocusDriver、GPUI 平台桥与共享格式化
 ├── cbx-ui-vault/                 # [forbid(unsafe)] 保险箱视图状态与凭据面板
@@ -56,17 +57,16 @@ crates/
 - `cbx-domain`：零内部依赖。
 - `cbx-config`、`cbx-content`、`cbx-platform-shared`、`cbx-ocr`、`cbx-shell-fsm`、`cbx-ui-primitives`：仅依赖 `cbx-domain`。
 - `cbx-ipc`：仅依赖 `cbx-domain`、`cbx-config`、`cbx-shell-fsm`（宿主端口与跨边界数据类型）。
+- `cbx-client`：仅依赖 `cbx-ipc`。
 - `cbx-storage`：仅依赖 `cbx-domain` + `cbx-config`。
 - `cbx-platform-{win,macos,linux}`：仅依赖 `cbx-domain` + `cbx-platform-shared`，**三端互不依赖**；包内各故障域模块仅允许依赖本包 `ffi/` 与 `cbx-platform-shared`，**严禁兄弟故障域横向互相 `use`**。
 - `cbx-platform`：全仓唯一按 `[target.'cfg(target_os = "...")'.dependencies]` 条件链接对应 OS 包的纯安全门面。
 - `cbx-updater`：仅依赖 `cbx-domain` + `cbx-platform-shared`。
 - `cbx-sync`：仅依赖 `cbx-domain`、`cbx-config`、`cbx-storage`。
 - `cbx-engine`：仅依赖 `cbx-domain`、`cbx-config`、`cbx-content`、`cbx-storage`（及可选 `cbx-sync`）。
-- `cbx-ui-core`：依赖 `cbx-domain`、`cbx-config`、`cbx-platform-shared`、`cbx-runtime`、`cbx-shell-fsm`、`cbx-sync`、`cbx-ui-primitives`。
-- `cbx-ui-vault`：依赖 `cbx-domain`、`cbx-config`、`cbx-runtime`、`cbx-storage`、`cbx-ui-core`、`cbx-ui-primitives`。
-- `cbx-ui-history`：依赖 `cbx-config`、`cbx-content`、`cbx-ipc`、`cbx-engine`、`cbx-domain`、`cbx-platform`、`cbx-platform-shared`、`cbx-runtime`、`cbx-shell-fsm`、`cbx-storage`、`cbx-ui-core`、`cbx-ui-primitives`、`cbx-ui-vault`。
-- `cbx-ui-settings`：依赖 `cbx-config`、`cbx-content`、`cbx-ipc`、`cbx-engine`、`cbx-domain`、`cbx-ocr`、`cbx-platform`、`cbx-platform-shared`、`cbx-runtime`、`cbx-storage`、`cbx-sync`、`cbx-ui-core`、`cbx-ui-primitives`。
-- `cbx-ui-shell`：依赖 `cbx-config`、`cbx-content`、`cbx-ipc`、`cbx-daemon`、`cbx-engine`、`cbx-domain`、`cbx-platform`、`cbx-platform-shared`、`cbx-runtime`、`cbx-shell-fsm`、`cbx-storage`、`cbx-sync`、`cbx-ui-core`、`cbx-ui-history`、`cbx-ui-primitives`、`cbx-ui-settings`、`cbx-ui-vault`、`cbx-updater`。
+- `cbx-ui-core`：依赖 `cbx-config`、`cbx-content`、`cbx-domain`、`cbx-ipc`、`cbx-platform-shared`、`cbx-runtime`（平台桥，P5 移除）、`cbx-shell-fsm`、`cbx-ui-primitives`；持有 UI 侧图片缓存 `ImageRegistry`。
+- `cbx-ui-vault`、`cbx-ui-settings`：仅依赖 `cbx-client`、`cbx-config`、`cbx-content`、`cbx-domain`、`cbx-ipc`、`cbx-shell-fsm`、`cbx-ui-core`、`cbx-ui-primitives`（视图白名单）；`cbx-ui-history` 另可依赖 `cbx-ui-vault` 与 `cbx-platform-shared`（路径与图片探测）。视图经 `cbx_client::Host` 访问宿主，严禁依赖 runtime/engine/storage/sync/ocr/updater/daemon/OS 平台 crate。
+- `cbx-ui-shell`：依赖 `cbx-client`、`cbx-config`、`cbx-content`、`cbx-ipc`、`cbx-daemon`、`cbx-engine`、`cbx-domain`、`cbx-platform`、`cbx-platform-shared`、`cbx-runtime`、`cbx-shell-fsm`、`cbx-storage`、`cbx-sync`、`cbx-ui-core`、`cbx-ui-history`、`cbx-ui-primitives`、`cbx-ui-settings`、`cbx-ui-vault`、`cbx-updater`。
 - `cbx-runtime`：依赖 `cbx-domain`、`cbx-config`、`cbx-content`、`cbx-platform`、`cbx-platform-shared`、`cbx-storage`、`cbx-ocr`、`cbx-updater`、`cbx-sync`（可选）、`cbx-engine`、`cbx-shell-fsm`、`cbx-ipc`、`cbx-ui-primitives`（可选）；GPUI/UI/sync/image 依赖全部锁在可选 `gui` feature 之后。
 - `cbx-daemon`：依赖 `cbx-domain`、`cbx-config`、`cbx-platform`、`cbx-platform-shared`、`cbx-ocr`、`cbx-updater`、`cbx-engine`、`cbx-shell-fsm`、`cbx-ipc`、`cbx-runtime`；严禁依赖 `gpui-kit`、任何 UI crate、`cbx-sync`、`raw-window-handle` 或 `mimalloc`。
 - `cbx-app`：仅依赖 `cbx-platform`、`cbx-daemon` 与 `gui` feature 门控的可选 `cbx-ui-shell`；严禁直接依赖 `gpui-kit`、其他 UI crate、`cbx-runtime`、`rusqlite` 或任何 OS 实现包；`clipboardx-daemon` 以 `--no-default-features` 编译时闭包零 GPUI/UI/GPU 依赖。
@@ -88,7 +88,7 @@ crates/
 ## 4. 代码质量门禁（Rust 2024）
 
 - **工具链与 Lint**：`edition = "2024"`、`rust-version = "1.94"`；生产代码严禁 `unwrap` / `expect` / `panic` / `todo` / `unimplemented` 与任何 `#[allow(clippy::*)]`。
-- **内存与隐私安全**：全仓仅 `crates/platform/cbx-platform-{win,macos,linux}` 允许 `unsafe` 且每块必附 `// SAFETY:`，其余 21 个 Crate 强制 `#![forbid(unsafe_code)]`；密钥字节统一用 `zeroize::Zeroizing<...>`，剪贴板写回/还原用 RAII Guard；`tracing` 日志严禁输出剪贴板明文、账号、密码或窗口标题。
+- **内存与隐私安全**：全仓仅 `crates/platform/cbx-platform-{win,macos,linux}` 允许 `unsafe` 且每块必附 `// SAFETY:`，其余 22 个 Crate 强制 `#![forbid(unsafe_code)]`；密钥字节统一用 `zeroize::Zeroizing<...>`，剪贴板写回/还原用 RAII Guard；`tracing` 日志严禁输出剪贴板明文、账号、密码或窗口标题。
 - **提交前强门禁**：
   ```powershell
   cargo fmt --all -- --check

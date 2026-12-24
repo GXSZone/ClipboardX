@@ -116,7 +116,7 @@ brew tap gxszone/clipboardx https://github.com/GXSZone/ClipboardX.git
 
 ## 仓库架构
 
-ClipboardX 采用 **24-Crate 分层架构**与严格 DAG 依赖：21 个上层与核心 crate 全部强制 `#![forbid(unsafe_code)]`，所有 OS 原生 FFI 物理隔离在三个互不依赖的平台 crate（`cbx-platform-{win,macos,linux}`，同端共享唯一 `src/ffi/`、兄弟故障域模块零横向互引）中并按目标平台条件链接；全平台实现 **零 `enigo`、零 `clipboard-rs` 依赖**（Windows 单锁原生剪贴板与 `SendInput`、macOS `NSPasteboard` 与 `CGEvent`、Linux 动态 `dlopen` `libX11`/`libXtst` + 纯 Rust `zbus` Wayland 原生协议接入），配合单写者 `CoreEngineActor` 无锁 `ArcSwap` 快照与瘦身 `gpui-kit 0.13` 驱动三端一致体验。
+ClipboardX 采用 **25-Crate 分层架构**与严格 DAG 依赖：22 个上层与核心 crate 全部强制 `#![forbid(unsafe_code)]`，所有 OS 原生 FFI 物理隔离在三个互不依赖的平台 crate（`cbx-platform-{win,macos,linux}`，同端共享唯一 `src/ffi/`、兄弟故障域模块零横向互引）中并按目标平台条件链接；全平台实现 **零 `enigo`、零 `clipboard-rs` 依赖**（Windows 单锁原生剪贴板与 `SendInput`、macOS `NSPasteboard` 与 `CGEvent`、Linux 动态 `dlopen` `libX11`/`libXtst` + 纯 Rust `zbus` Wayland 原生协议接入），配合单写者 `CoreEngineActor` 无锁 `ArcSwap` 快照与瘦身 `gpui-kit 0.13` 驱动三端一致体验。
 
 | Crate | 职责 |
 | :--- | :--- |
@@ -135,6 +135,7 @@ ClipboardX 采用 **24-Crate 分层架构**与严格 DAG 依赖：21 个上层�
 | `cbx-engine` | SoA `HotIndex` 热索引、五维混合检索（FTS5/拼音/模糊/正则/标签）、`.cbx` 归档与单写者 `CoreEngineActor` |
 | `cbx-shell-fsm` | 纯函数窗口外壳状态机、焦点仲裁、安全悬停三角走廊与顺序粘贴队列（零 UI 依赖） |
 | `cbx-ipc` | 纯安全双进程 IPC v2 消息模式、32 MiB 有界字节帧读取、版本握手与金样线帧夹具 |
+| `cbx-client` | UI 侧 `Host` 句柄：视图经 `cbx-ipc::host` 的类型化能力端口访问宿主 |
 | `cbx-ui-primitives` | 瘦身 `gpui-kit` 视觉原语、色阶缓存、精选本地 SVG、弹簧动效参数与全局等比 `UiScale` |
 | `cbx-runtime` | 无 UI 运行时服务、配置持久化、后台受管 worker、主机/客户端编排，以及 `gui` feature 门控的 `AppRuntime`/GPU 图像缓存/CLI 操作 |
 | `cbx-daemon` | 零 GPU 守护宿主循环、IPC 分发、配置热重载、胶囊宿主、worker 监管与原子更新 Clean-Room 重启 |

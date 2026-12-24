@@ -192,8 +192,8 @@ fn counterexample_headless_slim_mode_right_click_keeps_external_popup_routing_wi
             cx,
         );
         let view = cx.new(|cx| {
-            let p = cbx_ui_history::HistoryPanel::new(
-                rt,
+            let p = crate::headless_harness_tests::test_history_panel(
+                &rt,
                 Rc::new(move |req| req_sink.borrow_mut().push(req)),
                 window,
                 cx,
@@ -511,7 +511,9 @@ fn counterexample_headless_slim_mode_context_menu_jump_to_timeline_and_filter_vi
             Some(window),
             cx,
         );
-        let view = cx.new(|cx| cbx_ui_history::HistoryPanel::new(rt, Rc::new(|_| {}), window, cx));
+        let view = cx.new(|cx| {
+            crate::headless_harness_tests::test_history_panel(&rt, Rc::new(|_| {}), window, cx)
+        });
         *panel_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
@@ -1082,7 +1084,9 @@ fn counterexample_headless_group_popover_supports_inline_create_rename_conflict_
             Some(window),
             cx,
         );
-        let view = cx.new(|cx| cbx_ui_history::HistoryPanel::new(rt, Rc::new(|_| {}), window, cx));
+        let view = cx.new(|cx| {
+            crate::headless_harness_tests::test_history_panel(&rt, Rc::new(|_| {}), window, cx)
+        });
         *panel_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });

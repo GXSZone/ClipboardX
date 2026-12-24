@@ -28,9 +28,9 @@ use crate::effect_executor::{
     schedule_hover_popup_activate, schedule_hover_popup_position,
     schedule_hover_popup_restore_main_focus,
 };
-use cbx_runtime::image_registry::CachedGpuImage;
 use cbx_runtime::runtime::AppRuntime;
 use cbx_ui_core::focus_driver::focus_raw_handle;
+use cbx_ui_core::image_registry::CachedGpuImage;
 use cbx_ui_core::platform_bridge::{
     hover_popup_canvas_size, hover_popup_shadow_margin, uses_custom_hover_popup_shadow,
     uses_fixed_hover_popup_canvas,

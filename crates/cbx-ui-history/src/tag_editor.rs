@@ -246,7 +246,7 @@ impl HistoryPanel {
         {
             return sel.summary.tags.clone();
         }
-        self.runtime
+        self.host
             .history()
             .render_snapshot()
             .clips
@@ -266,7 +266,7 @@ impl HistoryPanel {
         if batch.is_empty() {
             return false;
         }
-        match self.runtime.history().add_item_tags(item_id, batch) {
+        match self.host.history().add_item_tags(item_id, batch) {
             Ok(_) => {
                 self.item_cache.remove(&item_id);
                 self.refresh_items(cx);
@@ -289,11 +289,7 @@ impl HistoryPanel {
         tag: &str,
         cx: &mut Context<'_, Self>,
     ) {
-        if let Err(err) = self
-            .runtime
-            .history()
-            .remove_item_tag(item_id, tag.to_owned())
-        {
+        if let Err(err) = self.host.history().remove_item_tag(item_id, tag.to_owned()) {
             tracing::warn!(error = %err, item_id = item_id.0, "remove item tag failed");
             self.show_toast(
                 cbx_config::t!("tags.remove_failed_toast", error = err.to_string()).into_owned(),
@@ -346,7 +342,7 @@ impl HistoryPanel {
         if is_accounts || slim_visual {
             return None;
         }
-        let snap = self.runtime.history().render_snapshot();
+        let snap = self.host.history().render_snapshot();
         if snap.all_tags.is_empty() {
             return None;
         }
@@ -539,7 +535,7 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let assigned_tags = self.current_tags_for_item(target_item_id);
-        let all_tags = self.runtime.history().render_snapshot().all_tags.clone();
+        let all_tags = self.host.history().render_snapshot().all_tags.clone();
 
         let assigned_row: AnyElement = if assigned_tags.is_empty() {
             div()

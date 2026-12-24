@@ -255,7 +255,7 @@ impl HistoryPanel {
             }
         };
 
-        match self.runtime.history().create_group(name.clone()) {
+        match self.host.history().create_group(name.clone()) {
             Ok(_) => {
                 self.group_popover.mode = GroupPopoverMode::Browse;
                 self.group_popover.error_message = None;
@@ -310,7 +310,7 @@ impl HistoryPanel {
             return;
         }
 
-        match self.runtime.history().rename_group(gid, new_name) {
+        match self.host.history().rename_group(gid, new_name) {
             Ok(renamed) => {
                 self.group_popover.mode = GroupPopoverMode::Browse;
                 self.group_popover.error_message = None;
@@ -398,7 +398,7 @@ impl HistoryPanel {
             return None;
         }
 
-        let snap = self.runtime.history().render_snapshot();
+        let snap = self.host.history().render_snapshot();
         let all_clip_count = snap.clips.len();
 
         let dot_colors = [

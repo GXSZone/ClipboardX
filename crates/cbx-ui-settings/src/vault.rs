@@ -50,8 +50,8 @@ impl SettingsView {
         self.vault.pass_status = None;
         cx.notify();
 
-        let engine = self.runtime.history();
-        let plan = self.runtime.vault().prepare_vault_passphrase_change();
+        let engine = self.host.history();
+        let plan = self.host.vault().prepare_vault_passphrase_change();
         self.run_settings_background_job_in(
             window,
             cx,
@@ -111,11 +111,7 @@ impl SettingsView {
     ) -> AnyElement {
         let s = cfg.ui_scale_factor();
         let bold = ui_weight_bold();
-        let has_envelope = self
-            .runtime
-            .history()
-            .render_snapshot()
-            .vault_has_passphrase;
+        let has_envelope = self.host.history().render_snapshot().vault_has_passphrase;
         let status_card = self.render_vault_status_card(cfg, palette, cx);
         let policy = self.build_vault_policy_segments(cfg, cx);
         let pol_spec = SegmentedTrackSpec {
@@ -197,7 +193,7 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let s = cfg.ui_scale_factor();
-        let snap = self.runtime.history().render_snapshot();
+        let snap = self.host.history().render_snapshot();
         let unlocked = snap.vault_unlocked;
         let has_envelope = snap.vault_has_passphrase;
         let entry_count = snap.vault_rows.len();
@@ -224,7 +220,7 @@ impl SettingsView {
             cbx_config::t!("settings.vault_privacy.set_pass").into_owned()
         };
 
-        let rt_lock = Rc::clone(&self.runtime);
+        let rt_lock = self.host.clone();
         div()
             .w_full()
             .min_h(px(spx(s, 54.0)))
@@ -337,14 +333,14 @@ impl SettingsView {
             Locale::ZhCn => format!("超时 {} 分", cfg.local.vault_timeout_minutes),
             Locale::EnUs => format!("{}m Timeout", cfg.local.vault_timeout_minutes),
         };
-        let rt_pol = Rc::clone(&self.runtime);
+        let rt_pol = self.host.clone();
         let items: Vec<(String, bool, SegmentClickHandler)> = vec![
             (
                 cbx_config::t!("settings.vault_privacy.policy_trusted_short").into_owned(),
                 supports_trusted
                     && cfg.local.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt,
                 Rc::new(cx.listener({
-                    let rt = Rc::clone(&rt_pol);
+                    let rt = rt_pol.clone();
                     move |this, _, _, cx| {
                         if !supports_trusted {
                             return;
@@ -391,7 +387,7 @@ impl SettingsView {
                 timeout_seg_label,
                 cfg.local.vault_unlock_policy == VaultUnlockPolicy::PromptWithTimeout,
                 Rc::new(cx.listener({
-                    let rt = Rc::clone(&rt_pol);
+                    let rt = rt_pol.clone();
                     move |this, _, _, cx| {
                         let cur_snap = rt.history().render_snapshot();
                         let res = apply_trusted_policy_transition(

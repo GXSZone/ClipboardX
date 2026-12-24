@@ -3,8 +3,6 @@
 //! list item density style (`DefaultTwoLine` / `CompactSingleLine`), proportional global
 //! `UiScale`, and window motion toggles.
 
-use std::rc::Rc;
-
 use cbx_domain::{AppConfig, LayoutSpec, ListItemStyle, RgbColor, ThemeId, ThemeMode};
 use cbx_ui_primitives::{
     ThemePalette, hex_to_hsla, inter_font_family, mono_font_family, parse_hex_str_hsla,
@@ -71,7 +69,7 @@ impl SettingsView {
             &self.appearance.accent_hex_input
         };
         input.update(cx, |s, cx| s.set_value(display, window, cx));
-        self.runtime.config().update_config(|c| {
+        self.host.config().update_config(|c| {
             if is_surface {
                 c.portable.custom_surface_hex = hex;
             } else {
@@ -95,7 +93,7 @@ impl SettingsView {
         match parse_custom_hex_input(&raw) {
             ParsedCustomHex::Clear => {
                 self.appearance.custom_color_error = None;
-                self.runtime.config().update_config(|c| {
+                self.host.config().update_config(|c| {
                     if is_surface {
                         c.portable.custom_surface_hex = None;
                     } else {
@@ -414,7 +412,7 @@ impl SettingsView {
                 } else {
                     cfg.portable.light_theme == theme_id
                 };
-                let rt = Rc::clone(&self.runtime);
+                let rt = self.host.clone();
                 miniature_theme_card(
                     theme_id,
                     &name,
@@ -601,8 +599,8 @@ impl SettingsView {
             ..SegmentedTrackSpec::settings_compact(ui_scale)
         };
         let is_custom_pct = !AppConfig::UI_SCALE_PRESETS.contains(&cur_pct);
-        let rt_dec = Rc::clone(&self.runtime);
-        let rt_inc = Rc::clone(&self.runtime);
+        let rt_dec = self.host.clone();
+        let rt_inc = self.host.clone();
 
         let controls = div()
             .flex()

@@ -87,7 +87,7 @@ impl HistoryPanel {
             .color_picker
             .as_ref()
             .map_or(DEFAULT_COLOR_PICKER_GRID_RADIUS, |s| s.grid.radius);
-        if let Some(sampled) = self.runtime.desktop().sample_cursor_pixel_grid(radius)
+        if let Some(sampled) = self.host.desktop().sample_cursor_pixel_grid(radius)
             && let Some(st) = self.color_picker.as_mut()
         {
             st.grid = sampled;
@@ -108,7 +108,7 @@ impl HistoryPanel {
         let next_y = cur_grid.center_y.saturating_add(dy);
         let next_grid = if live
             && let Some(sampled) =
-                self.runtime
+                self.host
                     .desktop()
                     .sample_screen_pixel_grid(next_x, next_y, cur_grid.radius)
         {
@@ -160,14 +160,14 @@ impl HistoryPanel {
         self.color_picker = None;
         let hex = color.to_hex_uppercase();
         let clipboard_res = self
-            .runtime
+            .host
             .paste()
             .write_clipboard_with_copy_cue(&ClipboardPayload::Text { plain: hex.clone() });
         if let Err(ref err) = clipboard_res {
             tracing::warn!(error = %err, "failed to write sampled screen color to clipboard");
         }
         let history_res =
-            self.runtime
+            self.host
                 .history()
                 .create_text_item(hex.clone(), String::new(), self.active_group);
         if let Err(ref err) = history_res {

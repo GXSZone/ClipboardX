@@ -32,7 +32,7 @@ use crate::focus_poll::{
     ActiveWindowPollWindow, PanelPollFrame, PointerPollRequest, UnfocusedPollFlags,
 };
 use crate::{FloatingStage, ShellController};
-use cbx_runtime::image_registry::release_gpu_image;
+use cbx_ui_core::image_registry::release_gpu_image;
 use cbx_ui_core::platform_bridge::{
     effective_blur_behavior, static_capabilities, uses_strict_os_foreground_focus,
 };
@@ -180,8 +180,8 @@ impl ShellController {
         match effective_blur_behavior(&cfg) {
             WindowBlurBehavior::DockRightCapsule => {
                 self.main_window_hidden = false;
-                let mut full_images = self.runtime.drain_full_image_cache();
-                full_images.extend(self.runtime.take_evicted_gpu_images());
+                let mut full_images = self.images.drain_full_image_cache();
+                full_images.extend(self.images.take_evicted_gpu_images());
                 if let Some((handle, view)) = &self.active_window {
                     let view = view.clone();
                     let _ = handle.update(cx, |_, window, cx| {
@@ -254,8 +254,8 @@ impl ShellController {
         if !self.hover_preview_visible {
             self.scrub_pooled_hover_preview_for_standby_or_lock(cx);
         }
-        let mut full_images = self.runtime.drain_full_image_cache();
-        full_images.extend(self.runtime.take_evicted_gpu_images());
+        let mut full_images = self.images.drain_full_image_cache();
+        full_images.extend(self.images.take_evicted_gpu_images());
         if let Some((handle, view)) = &self.active_window {
             let view = view.clone();
             let _ = handle.update(cx, |_, window, cx| {
@@ -267,13 +267,13 @@ impl ShellController {
                 for image in full_images.drain(..) {
                     release_gpu_image(image, Some(window), cx);
                 }
-                self.runtime.flush_evicted_gpu_images(Some(window), cx);
+                self.images.flush_evicted_gpu_images(Some(window), cx);
             });
         } else {
             for image in full_images.drain(..) {
                 release_gpu_image(image, None, cx);
             }
-            self.runtime.flush_evicted_gpu_images(None, cx);
+            self.images.flush_evicted_gpu_images(None, cx);
         }
         for image in full_images {
             release_gpu_image(image, None, cx);
@@ -297,7 +297,7 @@ impl ShellController {
         }
         self.destroy_hover_preview(cx);
 
-        let mut images = self.runtime.drain_image_cache();
+        let mut images = self.images.drain_image_cache();
         if let Some((handle, view)) = &self.active_window {
             let view = view.clone();
             let _ = handle.update(cx, |_, window, cx| {

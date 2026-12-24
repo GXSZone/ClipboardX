@@ -237,7 +237,7 @@ impl SettingsView {
         };
         let capsule_supported = self.cached_capabilities.edge_capsule_docking;
         let effective_blur = cfg.effective_blur_behavior(&self.cached_capabilities);
-        let rt_blur = Rc::clone(&self.runtime);
+        let rt_blur = self.host.clone();
         let blur_title = if capsule_supported {
             cbx_config::t!("settings.general.blur_behavior").into_owned()
         } else {
@@ -258,7 +258,7 @@ impl SettingsView {
                         cbx_config::t!("settings.general.blur_capsule_short").into_owned(),
                         effective_blur == WindowBlurBehavior::DockRightCapsule,
                         Rc::new(cx.listener({
-                            let rt = Rc::clone(&rt_blur);
+                            let rt = rt_blur.clone();
                             move |_, _, _, cx| {
                                 if capsule_supported {
                                     rt.config().update_config(|c| {

@@ -2,8 +2,6 @@
 //! and private-window filtering (enabled out of the box), sensitive credential masking,
 //! OTP auto-expiration, bounded ignore-regex chips, and application blacklist management.
 
-use std::rc::Rc;
-
 use cbx_domain::{AppConfig, LayoutSpec};
 use cbx_ui_primitives::{ThemePalette, reset_blind_drag_click_guard, was_blind_drag_consumed};
 use gpui_kit::prelude::*;
@@ -46,7 +44,7 @@ impl SettingsView {
     ) {
         let raw = self.privacy.ignore_regex_input.read(cx).value().to_string();
         let mut candidate_list = self
-            .runtime
+            .host
             .config()
             .snapshot_config()
             .portable
@@ -54,7 +52,7 @@ impl SettingsView {
             .clone();
         match validate_and_push_ignore_regex(&mut candidate_list, &raw) {
             Ok(added) => {
-                self.runtime.config().update_config(|cfg| {
+                self.host.config().update_config(|cfg| {
                     let _ = validate_and_push_ignore_regex(
                         &mut cfg.portable.ignore_regex_rules,
                         &added,
@@ -81,7 +79,7 @@ impl SettingsView {
         let raw = self.privacy.ignore_title_input.read(cx).value().to_string();
         let trimmed = raw.trim().to_owned();
         if !trimmed.is_empty() {
-            self.runtime.config().update_config(|cfg| {
+            self.host.config().update_config(|cfg| {
                 push_unique_ignored_window_title(&mut cfg.portable.ignored_window_titles, trimmed);
             });
             self.privacy
@@ -102,7 +100,7 @@ impl SettingsView {
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                     let name = stem.trim().to_owned();
                     if !name.is_empty() {
-                        view.runtime.config().update_config(|cfg| {
+                        view.host.config().update_config(|cfg| {
                             push_unique_blacklist_app(&mut cfg.portable.app_blacklist, name);
                         });
                         view.privacy.blacklist_adding = false;
@@ -130,7 +128,7 @@ impl SettingsView {
                 cbx_config::t!("settings.vault_privacy.screen_capture_short_sub").into_owned()
             });
 
-        let rt_capture = Rc::clone(&self.runtime);
+        let rt_capture = self.host.clone();
         let sw_row_1 = two_col_row(
             bento_switch_card(
                 "toggle-hide-screen-capture",
@@ -216,7 +214,7 @@ impl SettingsView {
             s,
         );
 
-        let rt_mask = Rc::clone(&self.runtime);
+        let rt_mask = self.host.clone();
         let sw_row_3 = two_col_row(
             bento_switch_card(
                 "toggle-mask-sensitive-preview",
@@ -362,7 +360,7 @@ impl SettingsView {
                     .children(cfg.portable.ignore_regex_rules.iter().enumerate().map(
                         |(idx, pat)| {
                             let pat_cmp = pat.clone();
-                            let rt_rm = Rc::clone(&self.runtime);
+                            let rt_rm = self.host.clone();
                             colored_removable_chip(
                                 SharedString::from(format!("regex-chip-{idx}")),
                                 format!("{pat}  ×"),
@@ -450,7 +448,7 @@ impl SettingsView {
                     .children(cfg.portable.ignored_window_titles.iter().enumerate().map(
                         |(idx, kw)| {
                             let kw_cmp = kw.clone();
-                            let rt_rm = Rc::clone(&self.runtime);
+                            let rt_rm = self.host.clone();
                             colored_removable_chip(
                                 SharedString::from(format!("title-chip-{idx}")),
                                 format!("{kw}  ×"),
@@ -485,7 +483,7 @@ impl SettingsView {
         let s = cfg.ui_scale_factor();
         let bold = ui_weight_bold();
 
-        let rt_preset = Rc::clone(&self.runtime);
+        let rt_preset = self.host.clone();
         let blacklist_actions = div()
             .flex()
             .items_center()
@@ -550,7 +548,7 @@ impl SettingsView {
                             .enumerate()
                             .map(|(idx, app)| {
                                 let app_cmp = app.clone();
-                                let rt_rm = Rc::clone(&self.runtime);
+                                let rt_rm = self.host.clone();
                                 colored_removable_chip(
                                     SharedString::from(format!("bl-chip-{idx}")),
                                     format!("{app} ×"),
@@ -581,7 +579,7 @@ impl SettingsView {
                             this.privacy.blacklist_adding = !this.privacy.blacklist_adding;
                             if this.privacy.blacklist_adding {
                                 this.privacy.running_apps =
-                                    this.runtime.desktop().list_running_desktop_apps();
+                                    this.host.desktop().list_running_desktop_apps();
                                 focus_text_input(&this.privacy.blacklist_input, None, window, cx);
                             }
                             cx.notify();
@@ -589,7 +587,7 @@ impl SettingsView {
                     )),
             )
             .when(self.privacy.blacklist_adding, |el| {
-                let rt_submit = Rc::clone(&self.runtime);
+                let rt_submit = self.host.clone();
                 el.child(
                     div()
                         .w_full()
@@ -651,7 +649,7 @@ impl SettingsView {
                             .gap(px(spx(s, 5.0)))
                             .children(available_apps.into_iter().take(12).enumerate().map(
                                 |(idx, app)| {
-                                    let rt_add = Rc::clone(&self.runtime);
+                                    let rt_add = self.host.clone();
                                     let chip_label = format!("+ {app}");
                                     div()
                                         .id(SharedString::from(format!("bl-pick-{idx}")))

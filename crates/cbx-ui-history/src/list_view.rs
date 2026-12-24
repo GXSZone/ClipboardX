@@ -8,6 +8,7 @@ mod list_row_widgets;
 #[path = "list_view_rows.rs"]
 mod list_view_rows;
 use self::list_view_rows::{render_clip_row, render_list_empty_state};
+use cbx_client::Host;
 
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -22,7 +23,7 @@ use gpui_kit::{AnyElement, App, Context, ListOffset, Pixels, Point, WeakEntity, 
 use crate::chrome::PanelChromeCtx;
 use crate::drag_paste::should_activate_pressed_clip;
 use crate::preview::format_bytes;
-use cbx_runtime::image_registry::CachedGpuImage;
+use cbx_ui_core::image_registry::CachedGpuImage;
 use cbx_ui_core::platform_bridge::primary_modifier_is_command;
 use cbx_ui_vault::{
     VaultRowActions, VaultRowRenderSpec, render_vault_category_tabs, render_vault_list_row,
@@ -245,7 +246,7 @@ fn build_clip_row_actions(
 
 fn build_vault_row_actions(
     list_weak: &WeakEntity<HistoryPanel>,
-    runtime: &Rc<cbx_runtime::runtime::AppRuntime>,
+    runtime: &Host,
     on_request: &Rc<dyn Fn(PanelRequest)>,
     on_hover: RowHoverCb,
     on_context_menu: RowContextMenuCb,
@@ -258,7 +259,7 @@ fn build_vault_row_actions(
         });
     });
 
-    let rt_af = Rc::clone(runtime);
+    let rt_af = runtime.clone();
     let req_af = Rc::clone(on_request);
     let on_autofill_inline: Rc<dyn Fn(cbx_domain::VaultEntryId, AutofillAction)> =
         Rc::new(move |id, action| {
@@ -293,7 +294,7 @@ fn build_vault_row_actions(
 impl HistoryPanel {
     pub(super) fn arm_hover_selection_deadzone(&mut self, now: Instant) {
         self.pointer_hovered_index = None;
-        let cursor = self.runtime.desktop().cursor_screen_pos();
+        let cursor = self.host.desktop().cursor_screen_pos();
         self.hover_deadzone.arm(cursor, now);
     }
 
@@ -324,7 +325,7 @@ impl HistoryPanel {
         now: Instant,
         cx: &mut Context<'_, Self>,
     ) {
-        let screen_cursor = self.runtime.desktop().cursor_screen_pos();
+        let screen_cursor = self.host.desktop().cursor_screen_pos();
         self.handle_row_hover_at(idx, entered, now, screen_cursor, cx);
     }
 
@@ -417,7 +418,7 @@ impl HistoryPanel {
         ctx: &PanelChromeCtx<'_>,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let cfg = self.runtime.config().snapshot_config();
+        let cfg = self.host.config().snapshot_config();
         let list_item_style = cfg.portable.list_item_style;
         let ui_scale = ctx.ui_scale;
         let slim_visual = ctx.slim_visual;
@@ -452,7 +453,7 @@ impl HistoryPanel {
 
         let active_index = self.active_index;
         let pointer_hovered_index = self.pointer_hovered_index;
-        let runtime_for_list = Rc::clone(&self.runtime);
+        let images_for_list = Rc::clone(&self.images);
         let groups_for_list = self.groups.clone();
         let search_query_for_list = self.search_query.clone();
         let mask_sensitive_for_list = ctx.mask_sensitive;
@@ -471,7 +472,7 @@ impl HistoryPanel {
             build_clip_row_actions(&list_weak, Rc::clone(&shared_hover), Rc::clone(&shared_ctx));
         let vault_actions_proto = build_vault_row_actions(
             &list_weak,
-            &self.runtime,
+            &self.host,
             &self.on_request,
             shared_hover,
             shared_ctx,
@@ -502,7 +503,7 @@ impl HistoryPanel {
             match entry {
                 RowEntry::Clip(summary) => {
                     let thumb = if summary.kind == ClipKind::Image {
-                        runtime_for_list
+                        images_for_list
                             .cached_image_thumb(summary.id)
                             .map(|cached| cached.image)
                     } else {

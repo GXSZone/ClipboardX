@@ -2,7 +2,6 @@
 //! pre-flight validation, confirmation dialogs, and restore-default actions for `SettingsView`.
 
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use cbx_config::{
@@ -129,7 +128,7 @@ pub(super) fn format_switch_confirmation_dialog(
 
 impl SettingsView {
     pub(super) fn open_storage_dir_picker(&mut self, cx: &mut Context<'_, Self>) {
-        let modal_guard = self.runtime.shell().enter_modal_dialog();
+        let modal_guard = self.host.shell().enter_modal_dialog();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -138,8 +137,8 @@ impl SettingsView {
                 cbx_config::t!("settings.storage.choose_data_dir_prompt").into_owned(),
             )),
         });
-        let paths_snapshot = self.runtime.data().app_paths_snapshot();
-        let system = self.runtime.desktop();
+        let paths_snapshot = self.host.data().app_paths_snapshot();
+        let system = self.host.desktop();
 
         cx.spawn(async move |this, cx| {
             let _modal_guard = modal_guard;
@@ -163,10 +162,10 @@ impl SettingsView {
     }
 
     pub(super) fn trigger_restore_default_storage_dir(&mut self, cx: &mut Context<'_, Self>) {
-        let modal_guard = self.runtime.shell().enter_modal_dialog();
-        let paths_snapshot = self.runtime.data().app_paths_snapshot();
+        let modal_guard = self.host.shell().enter_modal_dialog();
+        let paths_snapshot = self.host.data().app_paths_snapshot();
         let target_default = paths_snapshot.bootstrap_dir.clone();
-        let system = self.runtime.desktop();
+        let system = self.host.desktop();
 
         cx.spawn(async move |this, cx| {
             let _modal_guard = modal_guard;
@@ -224,7 +223,7 @@ impl SettingsView {
         match confirmed {
             Ok(true) => {
                 let _ = this.update(cx, |view, cx| {
-                    if let Err(err) = view.runtime.data().stage_storage_switch_and_relaunch(&plan) {
+                    if let Err(err) = view.host.data().stage_storage_switch_and_relaunch(&plan) {
                         view.set_storage_feedback(err.to_string(), true, false, cx);
                     }
                 });
@@ -246,17 +245,12 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let s = ui_scale;
-        let source = self.runtime.data().data_dir_source();
-        let data_dir_str = self
-            .runtime
-            .data()
-            .data_dir()
-            .to_string_lossy()
-            .into_owned();
+        let source = self.host.data().data_dir_source();
+        let data_dir_str = self.host.data().data_dir().to_string_lossy().into_owned();
         let dir_for_copy = data_dir_str.clone();
         let dir_for_open = data_dir_str.clone();
-        let rt_copy = Rc::clone(&self.runtime);
-        let rt_open = Rc::clone(&self.runtime);
+        let rt_copy = self.host.clone();
+        let rt_open = self.host.clone();
 
         let can_customize = !source.is_externally_locked();
         let can_restore_default = source.is_custom_pointer();
@@ -457,6 +451,7 @@ impl SettingsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::rc::Rc;
 
     #[test]
     fn confirmation_dialogs_cover_migrate_attach_and_restore_modes() {
@@ -559,10 +554,15 @@ mod tests {
             let view_slot: Rc<RefCell<Option<gpui_kit::Entity<SettingsView>>>> =
                 Rc::new(RefCell::new(None));
             let view_capture = Rc::clone(&view_slot);
-            let rt = Rc::clone(&runtime);
+            let rt = runtime.clone();
             let handle = cx.open_window(size(px(860.0), px(640.0)), move |window, cx| {
                 let view = cx.new(|cx| {
-                    let mut v = SettingsView::new(rt, Rc::new(|_, _| {}), window, cx);
+                    let mut v = SettingsView::new(
+                        cbx_client::Host::new(rt.clone()),
+                        Rc::new(|_, _| {}),
+                        window,
+                        cx,
+                    );
                     v.select_tab(SettingsTab::StorageBackup, cx);
                     v
                 });

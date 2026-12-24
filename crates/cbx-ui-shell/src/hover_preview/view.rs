@@ -22,8 +22,8 @@ use crate::hover_preview::spec::{
 };
 use cbx_config::i18n::current_locale;
 use cbx_config::t;
-use cbx_runtime::image_registry::CachedGpuImage;
 use cbx_ui_core::formatting::format_relative_time;
+use cbx_ui_core::image_registry::CachedGpuImage;
 use cbx_ui_core::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
 use cbx_ui_history::HoverPreviewContent;
 use cbx_ui_history::preview::{MAX_PREVIEW_TEXT_BYTES, PreparedPreview};

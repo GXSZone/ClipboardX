@@ -10,7 +10,6 @@ repository.workspace = true
 [features]
 default = []
 test-support = [
-    "cbx-runtime/test-support",
     "cbx-ui-core/test-support",
     "cbx-ui-vault/test-support",
 ]
@@ -21,12 +20,11 @@ workspace = true
 [dependencies]
 cbx-domain.workspace = true
 cbx-ipc.workspace = true
+cbx-client.workspace = true
 cbx-config.workspace = true
 cbx-content.workspace = true
 cbx-platform-shared.workspace = true
-cbx-runtime.workspace = true
 cbx-shell-fsm.workspace = true
-cbx-storage.workspace = true
 cbx-ui-core.workspace = true
 cbx-ui-primitives.workspace = true
 cbx-ui-vault.workspace = true

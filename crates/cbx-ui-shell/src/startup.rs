@@ -48,9 +48,14 @@ impl ShellController {
         let (tray_menu_tx, tray_menu_rx) = mpsc::channel();
         let (pin_close_tx, pin_close_rx) = mpsc::channel();
         let runtime_for_wake = Rc::clone(&runtime);
+        let images = Rc::new(cbx_ui_core::image_registry::ImageRegistry::new(
+            runtime.history(),
+            runtime.desktop(),
+        ));
         let controller = Rc::new(RefCell::new(Self {
             weak_self: Weak::new(),
             runtime,
+            images,
             active_window: None,
             main_native_handle: None,
             main_window_hidden: false,

@@ -16,14 +16,7 @@ use std::path::{Path, PathBuf};
 pub(crate) const MAX_SOURCE_FILE_LINES: usize = 1_500;
 /// Registered files allowed above [`MAX_SOURCE_FILE_LINES`], each with its own ceiling. A
 /// ceiling may only go down; an entry must be removed once its file is back under the default.
-pub(crate) const LINE_BUDGET_EXCEPTIONS: &[(&str, usize)] = &[
-    // Runtime-backed headless preview scenarios; routing through host ports wrapped call chains.
-    // Shrinks when these tests move onto the client fake host.
-    (
-        "crates/cbx-ui-shell/src/headless_preview_loader_tests.rs",
-        1_505,
-    ),
-];
+pub(crate) const LINE_BUDGET_EXCEPTIONS: &[(&str, usize)] = &[];
 
 pub(crate) fn workspace_root() -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

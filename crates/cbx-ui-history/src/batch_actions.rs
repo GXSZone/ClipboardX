@@ -88,12 +88,12 @@ impl HistoryPanel {
         let mut parts = Vec::with_capacity(ids.len());
         let mut used_ids = Vec::with_capacity(ids.len());
         for id in ids {
-            let Ok(item) = self.runtime.history().load_cold_clip(id) else {
+            let Ok(item) = self.host.history().load_cold_clip(id) else {
                 continue;
             };
             let text = match item.summary.kind {
                 ClipKind::Text | ClipKind::RichText => {
-                    match self.runtime.history().load_paste_payload(id, true) {
+                    match self.host.history().load_paste_payload(id, true) {
                         Ok(ClipboardPayload::Text { plain }) => plain,
                         _ => item.full_text,
                     }
@@ -128,7 +128,7 @@ impl HistoryPanel {
             self.show_toast(cbx_config::t!("toast.merge_paste_empty").to_string(), cx);
             return;
         }
-        if let Err(err) = self.runtime.paste().execute_raw_text_paste(merged) {
+        if let Err(err) = self.host.paste().execute_raw_text_paste(merged) {
             tracing::warn!(error = %err, "multi-select merge paste failed");
             self.show_toast(
                 cbx_config::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
@@ -137,7 +137,7 @@ impl HistoryPanel {
             return;
         }
         for id in used_ids {
-            self.runtime.paste().commit_clip_usage(id);
+            self.host.paste().commit_clip_usage(id);
         }
         cx.notify();
         (self.on_request)(PanelRequest::AfterPaste);
@@ -160,7 +160,7 @@ impl HistoryPanel {
             self.show_toast(cbx_config::t!("toast.merge_paste_empty").to_string(), cx);
             return;
         }
-        if let Err(err) = self.runtime.paste().execute_raw_text_copy_only(merged) {
+        if let Err(err) = self.host.paste().execute_raw_text_copy_only(merged) {
             tracing::warn!(error = %err, "multi-select merge copy-only failed");
             self.show_toast(
                 cbx_config::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
@@ -169,7 +169,7 @@ impl HistoryPanel {
             return;
         }
         for id in used_ids {
-            self.runtime.paste().commit_clip_usage(id);
+            self.host.paste().commit_clip_usage(id);
         }
         self.record_copied_feedback("clip".to_owned(), cx);
         (self.on_request)(PanelRequest::AfterPaste);
@@ -182,12 +182,12 @@ impl HistoryPanel {
         id: ClipItemId,
         cx: &mut Context<'_, Self>,
     ) {
-        match self.runtime.history().toggle_favorite(id) {
+        match self.host.history().toggle_favorite(id) {
             Ok(now_favorited) => {
                 self.item_cache.remove(&id);
                 self.refresh_items(cx);
                 let hide_fav = self
-                    .runtime
+                    .host
                     .config()
                     .snapshot_config()
                     .portable
@@ -214,9 +214,9 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) {
         let result = if is_top_pinned {
-            self.runtime.history().unpin_item(id).map(|_| ())
+            self.host.history().unpin_item(id).map(|_| ())
         } else {
-            self.runtime.history().pin_item(id).map(|_| ())
+            self.host.history().pin_item(id).map(|_| ())
         };
         if let Err(err) = result {
             tracing::warn!(
@@ -239,7 +239,7 @@ impl HistoryPanel {
         direction: PinMoveDirection,
         cx: &mut Context<'_, Self>,
     ) {
-        match self.runtime.history().move_pinned_item(id, direction) {
+        match self.host.history().move_pinned_item(id, direction) {
             Ok(_) => {
                 self.item_cache.clear();
                 self.refresh_items(cx);
@@ -256,17 +256,17 @@ impl HistoryPanel {
     /// and displays a bottom Toast capsule with an interactive Undo button.
     pub(super) fn delete_clip_with_undo(&mut self, id: ClipItemId, cx: &mut Context<'_, Self>) {
         let snapshot = self
-            .runtime
+            .host
             .history()
             .capture_undo_snapshot(id, UNDO_MAX_BLOB_BYTES)
             .ok()
             .flatten();
-        if let Err(err) = self.runtime.history().delete_item(id) {
+        if let Err(err) = self.host.history().delete_item(id) {
             tracing::warn!(error = %err, "delete clip item failed");
             self.show_toast(err.to_string(), cx);
             return;
         }
-        self.runtime.paste().notify_clip_deleted_for_queue(id);
+        self.host.paste().notify_clip_deleted_for_queue(id);
         self.item_cache.remove(&id);
         if let Some(snap) = snapshot {
             let now = Instant::now();
@@ -291,7 +291,7 @@ impl HistoryPanel {
         log_context: &'static str,
         cx: &mut Context<'_, Self>,
     ) {
-        let engine = self.runtime.history();
+        let engine = self.host.history();
         let budget = default_batch_undo_budget();
         let ids_for_cache = ids.clone();
         cx.spawn(async move |this, cx| {
@@ -324,7 +324,7 @@ impl HistoryPanel {
                         for id in &ids_for_cache {
                             panel.item_cache.remove(id);
                         }
-                        panel.runtime.paste().reconcile_paste_queue();
+                        panel.host.paste().reconcile_paste_queue();
                         if reset_scroll {
                             panel.refresh_items_with_scroll(cx, true);
                         } else {
@@ -405,7 +405,7 @@ impl HistoryPanel {
         cx.notify();
 
         let reversed_snapshots: Vec<_> = batch.items.into_iter().rev().collect();
-        let engine = self.runtime.history();
+        let engine = self.host.history();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -447,7 +447,7 @@ impl HistoryPanel {
         if self.vault_ui.confirm_delete_id == Some(id) {
             self.vault_ui.confirm_delete_id = None;
             self.vault_delete_confirm_task = None;
-            if let Err(err) = self.runtime.history().delete_vault_entry(id) {
+            if let Err(err) = self.host.history().delete_vault_entry(id) {
                 tracing::warn!(error = %err, "delete vault entry failed");
                 self.show_toast(
                     cbx_config::t!(
@@ -522,13 +522,13 @@ impl HistoryPanel {
         if self.active_tab == FilterTab::Accounts || self.active_tab == FilterTab::Favorites {
             return Vec::new();
         }
-        self.runtime
+        self.host
             .history()
             .query_unprotected_ids_for_filter(ViewFilterState {
                 active_tab: self.active_tab,
                 active_group_id: self.active_group,
                 search_query: self.search_query.clone(),
-                active_app: self.runtime.capture().last_foreground_app_name(),
+                active_app: self.host.capture().last_foreground_app_name(),
                 limit: MAX_FETCH_LIMIT,
             })
             .unwrap_or_default()
@@ -659,7 +659,7 @@ impl HistoryPanel {
         );
         cx.notify();
 
-        let engine = self.runtime.history();
+        let engine = self.host.history();
         let ids_for_cache = ids.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -712,7 +712,7 @@ impl HistoryPanel {
         if name.is_empty() {
             return;
         }
-        if let Ok(gid) = self.runtime.history().create_group(name) {
+        if let Ok(gid) = self.host.history().create_group(name) {
             self.group_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.refresh_items(cx);
@@ -721,7 +721,7 @@ impl HistoryPanel {
     }
 
     pub(super) fn copy_file_paths_for_clip(&mut self, id: ClipItemId, cx: &mut Context<'_, Self>) {
-        let Ok(item) = self.runtime.history().load_cold_clip(id) else {
+        let Ok(item) = self.host.history().load_cold_clip(id) else {
             return;
         };
         let paths = extract_file_paths_from_item(&item);
@@ -730,7 +730,7 @@ impl HistoryPanel {
             return;
         }
         let payload = ClipboardPayload::Text { plain: joined };
-        if let Err(err) = self.runtime.paste().write_clipboard_with_copy_cue(&payload) {
+        if let Err(err) = self.host.paste().write_clipboard_with_copy_cue(&payload) {
             tracing::warn!(error = %err, "copy file paths to clipboard failed");
             return;
         }
@@ -744,9 +744,9 @@ impl HistoryPanel {
         copy_only: bool,
         cx: &mut Context<'_, Self>,
     ) {
-        let raw = match self.runtime.history().load_paste_payload(id, true) {
+        let raw = match self.host.history().load_paste_payload(id, true) {
             Ok(ClipboardPayload::Text { plain }) => plain,
-            _ => match self.runtime.history().load_cold_clip(id) {
+            _ => match self.host.history().load_cold_clip(id) {
                 Ok(item) => item.full_text,
                 Err(_) => return,
             },
@@ -754,9 +754,9 @@ impl HistoryPanel {
         let transformed = apply_text_transform(&raw, kind);
         if copy_only {
             let payload = ClipboardPayload::Text { plain: transformed };
-            match self.runtime.paste().write_clipboard_with_copy_cue(&payload) {
+            match self.host.paste().write_clipboard_with_copy_cue(&payload) {
                 Ok(()) => {
-                    self.runtime.paste().commit_clip_usage(id);
+                    self.host.paste().commit_clip_usage(id);
                     self.record_copied_feedback("clean".to_owned(), cx);
                     self.show_toast(cbx_config::t!("preview.copied").to_string(), cx);
                 }
@@ -771,7 +771,7 @@ impl HistoryPanel {
             }
             return;
         }
-        if let Err(err) = self.runtime.paste().execute_raw_text_paste(transformed) {
+        if let Err(err) = self.host.paste().execute_raw_text_paste(transformed) {
             tracing::warn!(error = %err, "clean-transform paste failed");
             self.show_toast(
                 cbx_config::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
@@ -779,7 +779,7 @@ impl HistoryPanel {
             );
             return;
         }
-        self.runtime.paste().commit_clip_usage(id);
+        self.host.paste().commit_clip_usage(id);
         cx.notify();
         (self.on_request)(PanelRequest::AfterPaste);
     }

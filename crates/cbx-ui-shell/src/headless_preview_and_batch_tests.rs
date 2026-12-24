@@ -457,3 +457,105 @@ fn counterexample_slim_mode_toolbox_and_shortcut_open_group_popover(cx: &mut Tes
     runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
+#[gpui_kit::test]
+fn counterexample_batch_tag_failure_preserves_tag_input_until_commit_succeeds(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("batch_tag_input_preservation");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    runtime.config().update_config(|c| {
+        c.portable.smooth_collapse_animation = false;
+    });
+
+    let clip_id = match runtime.history().create_text_item(
+        "tag-input-preservation-clip".to_owned(),
+        String::new(),
+        None,
+    ) {
+        Ok(id) => id,
+        Err(err) => panic!("create_text_item failed: {err}"),
+    };
+    let clip_ok = match runtime.history().create_text_item(
+        "tag-input-healthy-clip".to_owned(),
+        String::new(),
+        None,
+    ) {
+        Ok(id) => id,
+        Err(err) => panic!("create_text_item failed: {err}"),
+    };
+    let _ = runtime.history().sync_barrier();
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(860.0), px(540.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+
+    // 1. Open tag modal for `clip_id`, then delete the clip underneath so `add_item_tags` fails.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_open_tag_modal_for_clip(clip_id, window, cx)
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(runtime.history().delete_item(clip_id).is_ok());
+
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_set_tag_input_and_commit("alpha, beta", window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_tag_input_value(cx)),
+        "alpha, beta",
+        "failed batch tag submission must keep the user's input intact"
+    );
+
+    // 2. Open tag modal on a healthy clip and commit the same batch; input clears and both tags persist.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_open_tag_modal_for_clip(clip_ok, window, cx)
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_set_tag_input_and_commit("alpha, beta", window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_tag_input_value(cx)),
+        "",
+        "successful batch tag submission must clear the tag input"
+    );
+    let persisted = runtime
+        .history()
+        .load_cold_clip(clip_ok)
+        .map(|it| it.summary.tags)
+        .unwrap_or_default();
+    assert_eq!(persisted, vec!["alpha".to_owned(), "beta".to_owned()]);
+
+    runtime.shell().shutdown_gracefully();
+    runtime.history().shutdown();
+}

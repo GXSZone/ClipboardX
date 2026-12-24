@@ -23,6 +23,7 @@ members = [
     "crates/cbx-engine",
     "crates/cbx-shell-fsm",
     "crates/cbx-ipc",
+    "crates/cbx-client",
 
     # Lean UI primitives, pure-safe UI crates, non-UI runtime/host infrastructure, zero-GPU daemon layer, and desktop application host
     "crates/cbx-ui-primitives",
@@ -74,6 +75,7 @@ cbx-sync = { path = "crates/cbx-sync" }
 cbx-engine = { path = "crates/cbx-engine" }
 cbx-shell-fsm = { path = "crates/cbx-shell-fsm" }
 cbx-ipc = { path = "crates/cbx-ipc" }
+cbx-client = { path = "crates/cbx-client" }
 cbx-ui-primitives = { path = "crates/cbx-ui-primitives" }
 cbx-ui-core = { path = "crates/cbx-ui-core" }
 cbx-ui-vault = { path = "crates/cbx-ui-vault" }

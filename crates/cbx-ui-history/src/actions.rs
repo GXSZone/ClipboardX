@@ -193,7 +193,7 @@ impl HistoryPanel {
             self.activate_row_entry(RowEntry::Clip(summary), shift);
             return;
         }
-        match self.runtime.paste().execute_paste(clip_id, shift, false) {
+        match self.host.paste().execute_paste(clip_id, shift, false) {
             Ok(()) => (self.on_request)(PanelRequest::AfterPaste),
             Err(err) => {
                 tracing::warn!(error = %err, "clip activation by id failed");
@@ -211,17 +211,17 @@ impl HistoryPanel {
             RowEntry::Clip(summary) => {
                 if shift && summary.kind == ClipKind::Image && !summary.ocr_text.trim().is_empty() {
                     match self
-                        .runtime
+                        .host
                         .paste()
                         .execute_raw_text_paste(summary.ocr_text.trim().to_owned())
                     {
                         Ok(()) => {
-                            self.runtime.paste().commit_clip_usage(summary.id);
+                            self.host.paste().commit_clip_usage(summary.id);
                             (self.on_request)(PanelRequest::AfterPaste);
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, "image OCR text paste failed");
-                            self.runtime.shell().push_toast(
+                            self.host.shell().push_toast(
                                 cbx_config::t!(
                                     "preview.copy_failed_toast",
                                     error = err.to_string()
@@ -232,11 +232,11 @@ impl HistoryPanel {
                     }
                     return;
                 }
-                match self.runtime.paste().execute_paste(summary.id, shift, false) {
+                match self.host.paste().execute_paste(summary.id, shift, false) {
                     Ok(()) => (self.on_request)(PanelRequest::AfterPaste),
                     Err(err) => {
                         tracing::warn!(error = %err, "paste execution failed");
-                        self.runtime.shell().push_toast(
+                        self.host.shell().push_toast(
                             cbx_config::t!("preview.copy_failed_toast", error = err.to_string())
                                 .into_owned(),
                         );
@@ -249,9 +249,7 @@ impl HistoryPanel {
                 } else {
                     AutofillAction::FullSequence
                 };
-                self.runtime
-                    .paste()
-                    .execute_vault_autofill(entry.id, action);
+                self.host.paste().execute_vault_autofill(entry.id, action);
                 (self.on_request)(PanelRequest::AfterPaste);
             }
         }
@@ -277,11 +275,9 @@ impl HistoryPanel {
         match action {
             ContextMenuAction::ClipPaste { id, plain } => {
                 let res = if plain {
-                    self.runtime
-                        .paste()
-                        .execute_paste_with_mode(id, true, false)
+                    self.host.paste().execute_paste_with_mode(id, true, false)
                 } else {
-                    self.runtime.paste().execute_paste(id, false, false)
+                    self.host.paste().execute_paste(id, false, false)
                 };
                 match res {
                     Ok(()) => (self.on_request)(PanelRequest::AfterPaste),
@@ -296,11 +292,7 @@ impl HistoryPanel {
                 }
             }
             ContextMenuAction::ClipCopyOnly(id) => {
-                match self
-                    .runtime
-                    .paste()
-                    .execute_paste_with_mode(id, false, true)
-                {
+                match self.host.paste().execute_paste_with_mode(id, false, true) {
                     Ok(()) => {
                         self.record_copied_feedback("clip".to_owned(), cx);
                     }
@@ -343,7 +335,7 @@ impl HistoryPanel {
             }
             ContextMenuAction::ClipCopyOcr(ocr_text) => {
                 let payload = ClipboardPayload::Text { plain: ocr_text };
-                match self.runtime.paste().write_clipboard_with_copy_cue(&payload) {
+                match self.host.paste().write_clipboard_with_copy_cue(&payload) {
                     Ok(()) => self.record_copied_feedback("ocr".to_owned(), cx),
                     Err(err) => {
                         tracing::warn!(error = %err, "copy OCR text to clipboard failed");
@@ -371,14 +363,14 @@ impl HistoryPanel {
                 self.delete_clip_with_undo(id, cx);
             }
             ContextMenuAction::VaultAutofill { id, action } => {
-                self.runtime.paste().execute_vault_autofill(id, action);
+                self.host.paste().execute_vault_autofill(id, action);
                 (self.on_request)(PanelRequest::AfterPaste);
             }
             ContextMenuAction::VaultEdit(row_meta) => {
                 if self.is_slim {
                     self.toggle_compact(window, cx);
                 }
-                match self.runtime.history().load_vault_secret(row_meta.id) {
+                match self.host.history().load_vault_secret(row_meta.id) {
                     Ok(secret) => {
                         self.vault_ui.open_edit(&row_meta, &secret, window, cx);
                         cx.notify();
@@ -676,11 +668,7 @@ impl HistoryPanel {
             return;
         }
 
-        let primary_is_cmd = self
-            .runtime
-            .shell()
-            .capabilities()
-            .primary_modifier_is_command;
+        let primary_is_cmd = self.host.shell().capabilities().primary_modifier_is_command;
         let unhandled_super_or_raw_ctrl = (!primary_is_cmd && mods.platform)
             || (primary_is_cmd && mods.control && !key.eq_ignore_ascii_case("tab"));
         if unhandled_super_or_raw_ctrl {
@@ -732,7 +720,7 @@ impl HistoryPanel {
         self.focus_for_trigger(SearchFocusTrigger::ExplicitShortcut, window, cx);
         if window.is_window_active()
             && self
-                .runtime
+                .host
                 .desktop()
                 .replay_search_char(ch)
                 .is_some_and(|res| res.is_ok())

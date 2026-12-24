@@ -17,8 +17,6 @@ pub mod platform_bundle;
 #[cfg(feature = "gui")]
 pub mod cli_ops;
 #[cfg(feature = "gui")]
-pub mod image_registry;
-#[cfg(feature = "gui")]
 pub mod runtime;
 #[cfg(any(all(test, feature = "gui"), feature = "test-support"))]
 pub mod test_support;

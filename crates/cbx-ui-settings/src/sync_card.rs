@@ -248,7 +248,7 @@ impl SettingsView {
         if self.sync.credentials_loaded {
             return;
         }
-        let loaded = self.runtime.sync().load_sync_credentials().ok().flatten();
+        let loaded = self.host.sync().load_sync_credentials().ok().flatten();
         if let Some((pw, e2ee_bytes)) = loaded {
             let webdav_pw = Zeroizing::new(pw.as_str().to_owned());
             let e2ee_pw = std::str::from_utf8(&e2ee_bytes)
@@ -305,15 +305,15 @@ impl SettingsView {
         vals: &SyncFormValues,
         cx: &mut Context<'_, Self>,
     ) {
-        self.runtime.config().update_config(|cfg| {
+        self.host.config().update_config(|cfg| {
             cfg.local.webdav_endpoint_url = vals.endpoint_url.clone();
             cfg.local.webdav_username = vals.username.clone();
             cfg.local.webdav_remote_dir = vals.remote_dir.clone();
         });
-        self.runtime.sync().notify_sync_config_changed();
+        self.host.sync().notify_sync_config_changed();
         self.sync.in_progress = true;
         self.sync.busy_action = Some(action);
-        self.sync.activity_guard = Some(self.runtime.sync().enter_sync_operation());
+        self.sync.activity_guard = Some(self.host.sync().enter_sync_operation());
         self.sync.status = None;
         cx.notify();
     }
@@ -340,7 +340,7 @@ impl SettingsView {
             return;
         }
         let vals = self.read_sync_form_values(cx);
-        let creds_store = self.runtime.sync().sync_service();
+        let creds_store = self.host.sync().sync_service();
         if !vals.e2ee_passphrase.is_empty()
             && !is_valid_e2ee_passphrase(&vals.e2ee_passphrase)
             && !matches_saved_legacy_e2ee_passphrase(&*creds_store, &vals.e2ee_passphrase)
@@ -370,7 +370,7 @@ impl SettingsView {
                 .await;
             let _ = this.update(cx, |view, cx| match result {
                 Ok(()) => {
-                    view.runtime.sync().invalidate_webdav_sync_caches();
+                    view.host.sync().invalidate_webdav_sync_caches();
                     view.finish_sync_action(
                         cbx_config::t!("sync.creds_saved_ok").into_owned(),
                         false,
@@ -399,7 +399,7 @@ impl SettingsView {
         }
 
         self.begin_sync_action(SyncBusyAction::TestingConnection, &vals, cx);
-        let creds_store = self.runtime.sync().sync_service();
+        let creds_store = self.host.sync().sync_service();
         let webdav_password_for_save = vals.webdav_password.clone();
         let e2ee_passphrase_for_save = vals.e2ee_passphrase.clone();
         cx.spawn(async move |this, cx| {
@@ -427,7 +427,7 @@ impl SettingsView {
             let _ = this.update(cx, |view, cx| match (result, save_result) {
                 (Err(err), _) => view.finish_sync_action(err.to_string(), true, true, cx),
                 (Ok(()), Ok(true)) => {
-                    view.runtime.sync().invalidate_webdav_sync_caches();
+                    view.host.sync().invalidate_webdav_sync_caches();
                     view.finish_sync_action(
                         cbx_config::t!("sync.test_ok_saved").into_owned(),
                         false,
@@ -466,7 +466,7 @@ impl SettingsView {
             cx.notify();
             return;
         }
-        let creds_store = self.runtime.sync().sync_service();
+        let creds_store = self.host.sync().sync_service();
         if !is_valid_e2ee_passphrase(&vals.e2ee_passphrase)
             && !matches_saved_legacy_e2ee_passphrase(&*creds_store, &vals.e2ee_passphrase)
         {
@@ -507,7 +507,7 @@ impl SettingsView {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 let record = view
-                    .runtime
+                    .host
                     .sync()
                     .record_manual_webdav_sync_outcome(result.as_ref().copied());
                 view.sync.cached_last_status = Some(record);
@@ -515,11 +515,11 @@ impl SettingsView {
                     (Ok(report), save_result) => {
                         let credentials_saved = matches!(save_result, Ok(true));
                         if credentials_saved {
-                            view.runtime.sync().notify_sync_config_changed();
+                            view.host.sync().notify_sync_config_changed();
                         }
                         view.refresh_tab_metrics(SettingsTab::StorageBackup);
-                        view.runtime.shell().notify_ui(UiEvent::HistoryUpdated);
-                        view.runtime.shell().notify_ui(UiEvent::UpdateStateChanged);
+                        view.host.shell().notify_ui(UiEvent::HistoryUpdated);
+                        view.host.shell().notify_ui(UiEvent::UpdateStateChanged);
                         match save_result {
                             Ok(_) => {
                                 let message = if credentials_saved {
@@ -549,7 +549,7 @@ impl SettingsView {
                         }
                     }
                     (Err(err), _) => {
-                        view.runtime.shell().notify_ui(UiEvent::UpdateStateChanged);
+                        view.host.shell().notify_ui(UiEvent::UpdateStateChanged);
                         view.finish_sync_action(err.to_string(), true, false, cx);
                     }
                 }
@@ -582,7 +582,7 @@ impl SettingsView {
 
         let cadence_card = self.render_sync_cadence_card(cfg, s, bold_weight, palette, cx);
 
-        let rt_summon = Rc::clone(&self.runtime);
+        let rt_summon = self.host.clone();
         let pull_on_summon_card = bento_switch_card(
             "sync-pull-on-summon-toggle",
             &cbx_config::t!("sync.pull_on_summon_label"),
@@ -699,7 +699,7 @@ impl SettingsView {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let rt_cadence = Rc::clone(&self.runtime);
+        let rt_cadence = self.host.clone();
         let cadence_segments: Vec<(String, bool, SegmentClickHandler)> = WebDavSyncCadence::ALL
             .iter()
             .copied()
@@ -710,7 +710,7 @@ impl SettingsView {
                     WebDavSyncCadence::Realtime => cbx_config::t!("sync.cadence_realtime"),
                 }
                 .into_owned();
-                let rt = Rc::clone(&rt_cadence);
+                let rt = rt_cadence.clone();
                 let handler: SegmentClickHandler = Rc::new(cx.listener(move |_, _, _, cx| {
                     rt.config()
                         .update_config(|c| c.local.webdav_sync_cadence = preset);
@@ -764,7 +764,7 @@ impl SettingsView {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let rt_toggle = Rc::clone(&self.runtime);
+        let rt_toggle = self.host.clone();
         div()
             .w_full()
             .flex()

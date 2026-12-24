@@ -3,6 +3,7 @@
 //! JWT/Base64/syntax parsers, semantic and sensitive-data detectors, layered preview redaction,
 //! text hygiene and transforms, word segmentation, pinyin indexing, and the panic-isolation
 //! bulkhead for untrusted payload parsers. No I/O and no storage access.
+pub mod image_codec;
 pub mod inspector;
 pub mod isolation_bulkhead;
 pub mod parsers;
@@ -14,6 +15,10 @@ pub mod semantic;
 pub mod text_hygiene;
 pub mod text_transforms;
 pub mod word_segmenter;
+pub use image_codec::{
+    BoundedBgraImage, BoundedPreviewImage, decode_image_to_bgra_for_gpu,
+    downscale_image_for_gpu_budget,
+};
 pub use inspector::{
     INSPECT_PREFIX_WINDOW_BYTES, InspectionResult, inspect_text, parse_data_image_uri,
     parse_hex_color_normalized, strip_tracking_params,

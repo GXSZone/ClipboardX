@@ -248,11 +248,7 @@ impl HistoryPanel {
                     match self.rows.get(idx).cloned() {
                         Some(RowEntry::Clip(summary)) => {
                             let id = summary.id;
-                            match self
-                                .runtime
-                                .paste()
-                                .execute_paste_with_mode(id, false, true)
-                            {
+                            match self.host.paste().execute_paste_with_mode(id, false, true) {
                                 Ok(()) => self.record_copied_feedback("clip".to_owned(), cx),
                                 Err(err) => {
                                     tracing::warn!(error = %err, "shortcut copy-only failed");
@@ -291,11 +287,7 @@ impl HistoryPanel {
                     match self.rows.get(idx).cloned() {
                         Some(RowEntry::Clip(summary)) => {
                             let id = summary.id;
-                            match self
-                                .runtime
-                                .paste()
-                                .execute_paste_with_mode(id, false, true)
-                            {
+                            match self.host.paste().execute_paste_with_mode(id, false, true) {
                                 Ok(()) => {
                                     self.record_copied_feedback("clip".to_owned(), cx);
                                     (self.on_request)(PanelRequest::AfterPaste);
@@ -337,7 +329,7 @@ impl HistoryPanel {
                     let payload = ClipboardPayload::Text {
                         plain: summary.ocr_text.trim().to_owned(),
                     };
-                    match self.runtime.paste().write_clipboard_with_copy_cue(&payload) {
+                    match self.host.paste().write_clipboard_with_copy_cue(&payload) {
                         Ok(()) => self.record_copied_feedback("ocr".to_owned(), cx),
                         Err(err) => {
                             tracing::warn!(error = %err, "shortcut copy OCR text failed");
@@ -358,7 +350,7 @@ impl HistoryPanel {
                 if let Some(idx) = self.active_index
                     && let Some(RowEntry::Vault(entry)) = self.rows.get(idx)
                 {
-                    self.runtime
+                    self.host
                         .paste()
                         .execute_vault_autofill(entry.id, AutofillAction::UsernameOnly);
                     (self.on_request)(PanelRequest::AfterPaste);
@@ -387,9 +379,7 @@ impl HistoryPanel {
                             if self.is_slim {
                                 self.toggle_compact(window, cx);
                             }
-                            if let Ok(secret) =
-                                self.runtime.history().load_vault_secret(row_meta.id)
-                            {
+                            if let Ok(secret) = self.host.history().load_vault_secret(row_meta.id) {
                                 self.vault_ui.open_edit(&row_meta, &secret, window, cx);
                                 cx.notify();
                             }
@@ -419,7 +409,7 @@ impl HistoryPanel {
                 self.retarget_tab_spring(FilterTab::Accounts);
                 self.revealed_vault_secret = None;
                 self.refresh_items_with_scroll(cx, true);
-                if self.runtime.history().render_snapshot().vault_unlocked {
+                if self.host.history().render_snapshot().vault_unlocked {
                     if self.is_slim {
                         self.toggle_compact(window, cx);
                     }
@@ -533,9 +523,7 @@ impl HistoryPanel {
             }
             ShortcutAction::FocusSearch => {
                 (self.on_request)(PanelRequest::CloseExternalContextMenu);
-                self.runtime
-                    .desktop()
-                    .set_main_window_no_activate_click(false);
+                self.host.desktop().set_main_window_no_activate_click(false);
                 self.focus_for_trigger(SearchFocusTrigger::ExplicitShortcut, window, cx);
                 true
             }

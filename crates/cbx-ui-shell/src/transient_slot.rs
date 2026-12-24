@@ -12,7 +12,7 @@ use cbx_ui_primitives::reset_window_input_arbiter;
 use gpui_kit::App;
 
 use crate::effect_executor::bump_effect_gen;
-use cbx_runtime::image_registry::release_gpu_image;
+use cbx_ui_core::image_registry::release_gpu_image;
 
 use super::ShellController;
 
@@ -210,8 +210,8 @@ impl ShellController {
         self.pending_open_standby = false;
         self.main_window_hidden = false;
         reset_window_input_arbiter();
-        let mut full_images = self.runtime.drain_full_image_cache();
-        full_images.extend(self.runtime.take_evicted_gpu_images());
+        let mut full_images = self.images.drain_full_image_cache();
+        full_images.extend(self.images.take_evicted_gpu_images());
         if let Some((handle, view)) = self.active_window.take() {
             let _ = handle.update(cx, |_, window, cx| {
                 if let Some(extra) = view.update(cx, |ws, cx| ws.release_full_preview_image(cx)) {

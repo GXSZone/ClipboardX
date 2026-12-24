@@ -417,7 +417,7 @@ impl HistoryPanel {
         id: ClipItemId,
     ) -> Result<PreparedNativeDrag, String> {
         let item = self
-            .runtime
+            .host
             .history()
             .load_cold_clip(id)
             .map_err(|err| err.to_string())?;
@@ -446,7 +446,7 @@ impl HistoryPanel {
                     item.primary_blob_ref(),
                     item.summary.thumb_ref.as_deref(),
                     |hash| {
-                        self.runtime
+                        self.host
                             .history()
                             .load_blob_png(hash.to_owned())
                             .map_err(|err| err.to_string())
@@ -454,7 +454,7 @@ impl HistoryPanel {
                 )?;
                 used_thumb_fallback = fell_back;
                 let temp_path = self
-                    .runtime
+                    .host
                     .desktop()
                     .write_temp_drag_png(&png_bytes, &format!("clip-{}", id.0))
                     .map_err(|err| err.to_string())?;
@@ -514,8 +514,8 @@ impl HistoryPanel {
                 cx,
             );
         }
-        let drag_backend = self.runtime.desktop();
-        let runtime_for_drag = std::rc::Rc::clone(&self.runtime);
+        let drag_backend = self.host.desktop();
+        let runtime_for_drag = self.host.clone();
         cx.notify();
         // Defer modal OS native drag execution to the top-level foreground executor tick so it
         // runs outside GPUI's `AppCell`/`Entity` mutable borrow stack and prevents re-entrancy.
@@ -567,7 +567,7 @@ impl HistoryPanel {
         }
 
         let horizontal_pull_out = dx.abs() >= 36.0 && dx.abs() > dy.abs() * 1.35;
-        let outside_panel = self.runtime.desktop().is_cursor_over_main_window() == Some(false);
+        let outside_panel = self.host.desktop().is_cursor_over_main_window() == Some(false);
         if !drag.is_top_pinned || outside_panel || horizontal_pull_out {
             self.launch_native_drag_for_clip(drag.item_id, cx);
             return;
@@ -575,7 +575,7 @@ impl HistoryPanel {
 
         let pinned_count = self.pinned_clip_count();
         if pinned_count > 1 {
-            let cfg = self.runtime.config().snapshot_config();
+            let cfg = self.host.config().snapshot_config();
             let stride = self.current_list_row_stride(&cfg).max(20.0);
             let delta_rows = (dy / stride).round() as isize;
             let base_pin_idx = self
@@ -608,7 +608,7 @@ impl HistoryPanel {
         if drag.is_top_pinned
             && let Some(target_idx) = drag.target_pinned_index
             && self
-                .runtime
+                .host
                 .history()
                 .move_pinned_to(drag.item_id, target_idx)
                 .is_ok()

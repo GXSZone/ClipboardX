@@ -19,11 +19,11 @@ use gpui_kit::{
 };
 
 use cbx_config::t;
-use cbx_runtime::image_registry::{
-    CachedGpuImage, FULL_GPU_MAX_EDGE, png_dimensions, release_gpu_image,
-};
 use cbx_runtime::runtime::AppRuntime;
 use cbx_ui_core::focus_driver::focus_raw_handle;
+use cbx_ui_core::image_registry::{
+    CachedGpuImage, FULL_GPU_MAX_EDGE, png_dimensions, release_gpu_image,
+};
 use cbx_ui_core::platform_bridge::start_sticker_window_drag;
 use cbx_ui_history::preview::PreparedPreview;
 
@@ -396,7 +396,7 @@ pub(super) fn decode_sticker_data_uri_image(item: &ClipItem) -> Option<(CachedGp
         _ => return None,
     };
     if format != ImageFormat::Gif
-        && let Some(bounded) = cbx_storage::decode_image_to_bgra_for_gpu(&bytes, FULL_GPU_MAX_EDGE)
+        && let Some(bounded) = cbx_content::decode_image_to_bgra_for_gpu(&bytes, FULL_GPU_MAX_EDGE)
         && let Some(img) =
             CachedGpuImage::from_bgra_image(bounded.out_w, bounded.out_h, bounded.bgra)
     {

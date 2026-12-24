@@ -318,7 +318,9 @@ fn history_panel_new_does_not_resync_already_synced_component_theme(cx: &mut Tes
     let rt = Rc::clone(&runtime);
     let _handle = cx.open_window(size(px(680.0), px(420.0)), move |window, cx| {
         gpui_kit::component::Theme::global_mut(cx).caret = sentinel;
-        let view = cx.new(|cx| cbx_ui_history::HistoryPanel::new(rt, Rc::new(|_| {}), window, cx));
+        let view = cx.new(|cx| {
+            crate::headless_harness_tests::test_history_panel(&rt, Rc::new(|_| {}), window, cx)
+        });
         *caret_capture.borrow_mut() = Some(gpui_kit::component::Theme::global(cx).caret);
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
@@ -372,8 +374,8 @@ fn counterexample_headless_ctrl_t_pins_to_screen_ctrl_p_pins_top_and_ctrl_s_favo
             cx,
         );
         let view = cx.new(|cx| {
-            let p = cbx_ui_history::HistoryPanel::new(
-                rt,
+            let p = crate::headless_harness_tests::test_history_panel(
+                &rt,
                 Rc::new(move |req| req_sink.borrow_mut().push(req)),
                 window,
                 cx,
@@ -1181,8 +1183,8 @@ fn counterexample_headless_cmd_ctrl_enter_copies_without_auto_paste_and_dismisse
             cx,
         );
         let view = cx.new(|cx| {
-            let p = cbx_ui_history::HistoryPanel::new(
-                rt,
+            let p = crate::headless_harness_tests::test_history_panel(
+                &rt,
                 Rc::new(move |req| req_sink.borrow_mut().push(req)),
                 window,
                 cx,

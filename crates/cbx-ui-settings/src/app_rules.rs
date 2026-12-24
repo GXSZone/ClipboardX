@@ -1,8 +1,6 @@
 //! Per-application paste customization rules UI inside the General & Paste settings page,
 //! syncing user overrides directly into the live `QuirkEngine` and per-app format resolver.
 
-use std::rc::Rc;
-
 use cbx_domain::{AppConfig, AppPasteFormatMode, AppPasteRule, AppPasteShortcutMode, LayoutSpec};
 use cbx_ui_primitives::{
     ThemePalette, mono_font_family, reset_blind_drag_click_guard, was_blind_drag_consumed,
@@ -79,7 +77,7 @@ impl SettingsView {
         if pattern.is_empty() {
             return;
         }
-        self.runtime.config().mutate_app_paste_rules(|rules| {
+        self.host.config().mutate_app_paste_rules(|rules| {
             if !rules
                 .iter()
                 .any(|r| r.app_pattern.trim().eq_ignore_ascii_case(&pattern))
@@ -176,7 +174,7 @@ impl SettingsView {
             for (idx, app_name) in running_candidates.into_iter().enumerate() {
                 let target_app = app_name.to_owned();
                 let label_app = format!("+ {app_name}");
-                let rt_pick = Rc::clone(&self.runtime);
+                let rt_pick = self.host.clone();
                 running_row = running_row.child(
                     div()
                         .id(SharedString::from(format!("app-rule-running-{idx}")))
@@ -279,11 +277,11 @@ impl SettingsView {
             }
         };
 
-        let rt_toggle = Rc::clone(&self.runtime);
-        let rt_fmt = Rc::clone(&self.runtime);
-        let rt_key = Rc::clone(&self.runtime);
-        let rt_delay = Rc::clone(&self.runtime);
-        let rt_del = Rc::clone(&self.runtime);
+        let rt_toggle = self.host.clone();
+        let rt_fmt = self.host.clone();
+        let rt_key = self.host.clone();
+        let rt_delay = self.host.clone();
+        let rt_del = self.host.clone();
 
         div()
             .id(SharedString::from(format!("app-rule-row-{idx}")))

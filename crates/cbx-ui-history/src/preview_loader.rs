@@ -14,7 +14,7 @@ use gpui_kit::{Context, ListOffset, Window, px};
 
 use crate::preview::PreparedPreview;
 use crate::undo::UNDO_TTL;
-use cbx_runtime::image_registry::{
+use cbx_ui_core::image_registry::{
     CachedGpuImage, FULL_GPU_MAX_EDGE, ImagePreviewLoadTier, THUMB_GPU_MAX_EDGE,
     resolve_image_preview_load_tier,
 };
@@ -88,7 +88,7 @@ impl HistoryPanel {
 
     /// Pulls any queued transient Toast notification from `AppRuntime` and schedules auto-dismissal.
     pub fn sync_pending_toast(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(msg) = self.runtime.shell().take_pending_toast() else {
+        let Some(msg) = self.host.shell().take_pending_toast() else {
             return;
         };
         self.show_toast(msg, cx);
@@ -147,37 +147,37 @@ impl HistoryPanel {
         anchor: Option<ClipItemId>,
     ) {
         let prev_scroll = self.list_state.logical_scroll_top();
-        let cfg = self.runtime.config().snapshot_config();
+        let cfg = self.host.config().snapshot_config();
         let tab = self.active_tab;
         let query = self.search_query.clone();
         let group = self.active_group;
 
         self.pointer_hovered_index = None;
 
-        let pre_snap = self.runtime.history().render_snapshot();
+        let pre_snap = self.host.history().render_snapshot();
         if tab == FilterTab::Accounts
             && supports_trusted_vault_keyring()
             && !pre_snap.vault_unlocked
         {
-            let _ = self.runtime.vault().try_unlock_vault_trusted_session();
+            let _ = self.host.vault().try_unlock_vault_trusted_session();
         }
 
         if !query.trim().is_empty() || self.fetch_limit > 200 {
-            self.runtime.shell().expand_hot_index_if_needed();
+            self.host.shell().expand_hot_index_if_needed();
         }
 
-        let filter_result = self.runtime.history().set_filter(ViewFilterState {
+        let filter_result = self.host.history().set_filter(ViewFilterState {
             active_tab: tab,
             active_group_id: group,
             search_query: query.clone(),
-            active_app: self.runtime.capture().last_foreground_app_name(),
+            active_app: self.host.capture().last_foreground_app_name(),
             limit: self.fetch_limit,
         });
         // Zero-I/O FIFO barrier ensuring the snapshot read below deterministically reflects any
         // preceding `SetFilter` or `LockVault` command without scanning CAS thumbnails on disk.
-        let barrier_result = self.runtime.history().sync_barrier();
+        let barrier_result = self.host.history().sync_barrier();
 
-        let snap = self.runtime.history().render_snapshot();
+        let snap = self.host.history().render_snapshot();
         self.groups = snap.groups.to_vec();
         let vault_unlocked = snap.vault_unlocked;
         self.vault_initialized = snap.vault_exists;
@@ -259,8 +259,8 @@ impl HistoryPanel {
             self.revealed_vault_secret = None;
             self.vault_ui.reveal_password = false;
             if self.cached_image_full_res {
-                for img in self.runtime.drain_full_image_cache() {
-                    self.runtime.enqueue_evicted_gpu_image(img);
+                for img in self.images.drain_full_image_cache() {
+                    self.images.enqueue_evicted_gpu_image(img);
                 }
             }
             self.replace_cached_image(None, false);
@@ -352,7 +352,7 @@ impl HistoryPanel {
             };
             if summary.kind == ClipKind::Image && loaded_thumbs < WARM_THUMB_BATCH {
                 loaded_thumbs += 1;
-                let _ = self.runtime.warm_image_thumb_from_row(summary);
+                let _ = self.images.warm_image_thumb_from_row(summary);
             }
             if loaded_previews < 2 && summary.byte_size <= MAX_SINGLE_CACHED_ITEM_BYTES as u64 {
                 loaded_previews += 1;
@@ -360,8 +360,7 @@ impl HistoryPanel {
                     .item_cache
                     .get(&summary.id)
                     .is_some_and(|(it, _)| it.summary.same_persisted_state(summary));
-                if !valid_cached && let Ok(item) = self.runtime.history().load_cold_clip(summary.id)
-                {
+                if !valid_cached && let Ok(item) = self.host.history().load_cold_clip(summary.id) {
                     let prep = PreparedPreview::from_item(&item);
                     self.item_cache.insert(summary.id, (item, prep));
                 }
@@ -383,7 +382,7 @@ impl HistoryPanel {
         if let Some((_, old_img)) = self.cached_image.take()
             && !same_ptr
         {
-            self.runtime.enqueue_evicted_gpu_image(old_img);
+            self.images.enqueue_evicted_gpu_image(old_img);
         }
         self.cached_image = next;
         self.cached_image_full_res = full_res && self.cached_image.is_some();
@@ -398,7 +397,7 @@ impl HistoryPanel {
                 != next.as_ref().map(|it| it.summary.id);
         self.selected_item = next;
         if dropped_large {
-            self.runtime.desktop().trim_allocator_caches();
+            self.host.desktop().trim_allocator_caches();
         }
     }
 
@@ -467,7 +466,7 @@ impl HistoryPanel {
 
     /// Computes the logical vertical top coordinate of list row `ix` inside the visual shell.
     pub(crate) fn row_visual_top_y(&self, ix: usize) -> f32 {
-        let cfg = self.runtime.config().snapshot_config();
+        let cfg = self.host.config().snapshot_config();
         let ui_scale = cfg.ui_scale_factor();
         let top_y = (SLIM_LIST_TOP_LOGICAL_Y * ui_scale).round();
         let stride = self.current_list_row_stride(&cfg);
@@ -479,7 +478,7 @@ impl HistoryPanel {
 
     /// Computes the logical vertical center coordinate of list row `ix` inside the visual shell.
     pub(crate) fn row_visual_center_y(&self, ix: usize) -> f32 {
-        let cfg = self.runtime.config().snapshot_config();
+        let cfg = self.host.config().snapshot_config();
         let ui_scale = cfg.ui_scale_factor();
         let row_top = self.row_visual_top_y(ix);
         let half = self.current_list_row_stride(&cfg) * 0.5;
@@ -524,14 +523,14 @@ impl HistoryPanel {
                     }) {
                     (it.clone(), prep.clone())
                 } else {
-                    let fetched = self.runtime.history().load_cold_clip(id).ok()?;
+                    let fetched = self.host.history().load_cold_clip(id).ok()?;
                     let prep = PreparedPreview::from_item(&fetched);
                     self.item_cache.insert(id, (fetched.clone(), prep.clone()));
                     (fetched, prep)
                 };
 
                 let (image, image_orig_dims) = if item.summary.kind == ClipKind::Image {
-                    if let Some(cached) = self.runtime.warm_image_thumb_from_item(&item) {
+                    if let Some(cached) = self.images.warm_image_thumb_from_item(&item) {
                         (Some(cached.image), (cached.orig_w, cached.orig_h))
                     } else {
                         (
@@ -615,7 +614,7 @@ impl HistoryPanel {
                 {
                     Some((it.clone(), prep.clone()))
                 } else {
-                    self.runtime.history().load_cold_clip(id).ok().map(|item| {
+                    self.host.history().load_cold_clip(id).ok().map(|item| {
                         let prep = PreparedPreview::from_item(&item);
                         self.item_cache.insert(id, (item.clone(), prep.clone()));
                         (item, prep)
@@ -647,17 +646,17 @@ impl HistoryPanel {
                             && (!shows_canvas || self.cached_image_full_res == want_full);
                         if !same_cached {
                             if !want_full && self.cached_image_full_res {
-                                for img in self.runtime.drain_full_image_cache() {
-                                    self.runtime.enqueue_evicted_gpu_image(img);
+                                for img in self.images.drain_full_image_cache() {
+                                    self.images.enqueue_evicted_gpu_image(img);
                                 }
                             }
                             let (next_img, next_full) = if item.summary.kind == ClipKind::Image {
                                 let loaded = match tier {
                                     ImagePreviewLoadTier::ThumbnailCacheOnly => {
-                                        self.runtime.warm_image_thumb_from_item(&item)
+                                        self.images.warm_image_thumb_from_item(&item)
                                     }
                                     ImagePreviewLoadTier::FullResolutionOnDemand => {
-                                        self.runtime.get_or_load_image_full_from_item(&item)
+                                        self.images.get_or_load_image_full_from_item(&item)
                                     }
                                 };
                                 match loaded {
@@ -674,7 +673,7 @@ impl HistoryPanel {
                                     None => (None, false),
                                 }
                             } else if let Some(file) = prep.file_image.as_ref() {
-                                match self.runtime.get_or_load_file_image_for_tier(id, file, tier) {
+                                match self.images.get_or_load_file_image_for_tier(id, file, tier) {
                                     Some(entry) => (Some((id, entry.image)), entry.is_full_res),
                                     None => {
                                         // Moved, deleted, or truncated since the probe: fall back
@@ -715,8 +714,8 @@ impl HistoryPanel {
             Some(RowEntry::Vault(entry)) => {
                 let entry = entry.clone();
                 if self.cached_image_full_res {
-                    for img in self.runtime.drain_full_image_cache() {
-                        self.runtime.enqueue_evicted_gpu_image(img);
+                    for img in self.images.drain_full_image_cache() {
+                        self.images.enqueue_evicted_gpu_image(img);
                     }
                 }
                 self.replace_selected_item(None);
@@ -732,8 +731,8 @@ impl HistoryPanel {
             }
             None => {
                 if self.cached_image_full_res {
-                    for img in self.runtime.drain_full_image_cache() {
-                        self.runtime.enqueue_evicted_gpu_image(img);
+                    for img in self.images.drain_full_image_cache() {
+                        self.images.enqueue_evicted_gpu_image(img);
                     }
                 }
                 self.replace_selected_item(None);
@@ -782,13 +781,13 @@ impl HistoryPanel {
         };
         let tier = resolve_image_preview_load_tier(self.is_slim, self.image_viewport.actual_size);
         let load = |t: ImagePreviewLoadTier| match file_image.as_ref() {
-            Some(file) => self.runtime.get_or_load_file_image_for_tier(id, file, t),
+            Some(file) => self.images.get_or_load_file_image_for_tier(id, file, t),
             None => match t {
                 ImagePreviewLoadTier::ThumbnailCacheOnly => {
-                    self.runtime.warm_image_thumb_from_item(&item)
+                    self.images.warm_image_thumb_from_item(&item)
                 }
                 ImagePreviewLoadTier::FullResolutionOnDemand => {
-                    self.runtime.get_or_load_image_full_from_item(&item)
+                    self.images.get_or_load_image_full_from_item(&item)
                 }
             },
         };
@@ -802,8 +801,8 @@ impl HistoryPanel {
             }
             ImagePreviewLoadTier::ThumbnailCacheOnly => {
                 if self.cached_image_full_res {
-                    for img in self.runtime.drain_full_image_cache() {
-                        self.runtime.enqueue_evicted_gpu_image(img);
+                    for img in self.images.drain_full_image_cache() {
+                        self.images.enqueue_evicted_gpu_image(img);
                     }
                     if let Some(entry) = load(tier) {
                         self.replace_cached_image(Some((id, entry.image)), entry.is_full_res);
@@ -856,7 +855,7 @@ impl HistoryPanel {
     /// be offered under the current tab, group, and search filter state.
     pub(super) fn can_jump_clip_to_timeline(&self, clip_is_favorited: bool) -> bool {
         let hide_fav = self
-            .runtime
+            .host
             .config()
             .snapshot_config()
             .portable
@@ -890,7 +889,7 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) -> bool {
         let hide_fav = self
-            .runtime
+            .host
             .config()
             .snapshot_config()
             .portable
@@ -925,7 +924,7 @@ impl HistoryPanel {
         });
 
         let target_pos = self
-            .runtime
+            .host
             .history()
             .locate_clip_timeline_index(id, target_tab)
             .ok()
@@ -982,7 +981,7 @@ impl HistoryPanel {
             return false;
         };
 
-        let cfg = self.runtime.config().snapshot_config();
+        let cfg = self.host.config().snapshot_config();
         let stride = self.current_list_row_stride(&cfg).max(1.0);
         let vp_h = f32::from(self.list_state.viewport_bounds().size.height);
         let effective_h = if vp_h >= stride {

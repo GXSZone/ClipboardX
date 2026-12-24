@@ -61,11 +61,12 @@ use crate::lan_drop_modal::LanDropModalState;
 use crate::preview::{PreparedPreview, clamp_textarea_preview_text};
 use crate::preview_cache::{BoundedPreviewCache, ImageViewportState, search_placeholder_for_tab};
 use crate::undo::DeletedClipUndoStack;
-use cbx_runtime::image_registry::{
+use cbx_client::Host;
+use cbx_ui_core::focus_driver::{focus_raw_handle, focus_text_input};
+use cbx_ui_core::image_registry::ImageRegistry;
+use cbx_ui_core::image_registry::{
     CachedGpuImage, ImagePreviewLoadTier, resolve_image_preview_load_tier,
 };
-use cbx_runtime::runtime::AppRuntime;
-use cbx_ui_core::focus_driver::{focus_raw_handle, focus_text_input};
 use cbx_ui_core::platform_bridge::window_shadow_margin;
 pub use cbx_ui_core::view_types::{HoverPreviewRequest, HoverPreviewTarget, PanelRequest};
 use cbx_ui_vault::VaultUiState;
@@ -243,7 +244,8 @@ pub(crate) fn filter_tab_index(tab: FilterTab) -> usize {
 /// unified hover-sticky highlight, spring-animated 8-tab track, instant image preview,
 /// multi-select batch actions, in-memory delete undo, and zero-border context menus.
 pub struct HistoryPanel {
-    pub(crate) runtime: Rc<AppRuntime>,
+    pub(crate) host: Host,
+    pub(crate) images: Rc<ImageRegistry>,
     pub(crate) on_request: Rc<dyn Fn(PanelRequest)>,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) focus_stack: FocusStack,
@@ -331,14 +333,20 @@ impl Focusable for HistoryPanel {
 }
 
 impl HistoryPanel {
-    /// Constructs a new panel bound to shared runtime state and window controls.
+    /// Shared image caches this panel renders from.
+    pub fn image_registry(&self) -> Rc<ImageRegistry> {
+        Rc::clone(&self.images)
+    }
+
+    /// Constructs a new panel bound to the host, the shared image caches and window controls.
     pub fn new(
-        runtime: Rc<AppRuntime>,
+        host: Host,
+        images: Rc<ImageRegistry>,
         on_request: Rc<dyn Fn(PanelRequest)>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        let cfg = runtime.config().snapshot_config();
+        let cfg = host.config().snapshot_config();
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
 
         let is_slim = cfg.window.is_compact_mode;
@@ -419,7 +427,8 @@ impl HistoryPanel {
             cfg.scaled_list_row_stride_for(cbx_domain::LayoutSpec::LIST_ROW_HEIGHT, 2.0);
 
         let mut panel = Self {
-            runtime,
+            host,
+            images,
             on_request,
             focus_handle,
             focus_stack: FocusStack::new(FocusTarget::ClipList),
@@ -602,7 +611,7 @@ impl HistoryPanel {
 
     /// Synchronizes the embedded [`FocusStack`] with the active tab and topmost overlay layer.
     pub(crate) fn sync_focus_stack(&mut self) {
-        let vault_unlocked = self.runtime.history().render_snapshot().vault_unlocked;
+        let vault_unlocked = self.host.history().render_snapshot().vault_unlocked;
         self.focus_stack
             .reset_for_panel_open(self.active_tab, vault_unlocked);
         if let Some(layer) = self.active_overlay().focus_target() {
@@ -622,7 +631,7 @@ impl HistoryPanel {
     pub fn is_dragging_clip(&self) -> bool {
         self.row_icon_drag.is_some()
             || self.native_drag_in_flight.load(Ordering::Acquire)
-            || self.runtime.desktop().is_native_drag_active()
+            || self.host.desktop().is_native_drag_active()
     }
 
     /// Returns `true` when focus loss should be ignored (temporarily pinned window, editing form,
@@ -636,7 +645,7 @@ impl HistoryPanel {
             || self.is_color_picker_open()
             || self.has_active_ime_composition(cx)
             || self.is_dragging_clip()
-            || self.runtime.shell().has_active_modal_dialog()
+            || self.host.shell().has_active_modal_dialog()
     }
 
     pub fn is_blur_exempt(&self, cx: &App) -> bool {
@@ -837,13 +846,13 @@ impl HistoryPanel {
             self.multi_selection.clear();
             self.image_viewport.reset();
             if self.cached_image_full_res {
-                for img in self.runtime.drain_full_image_cache() {
-                    self.runtime.enqueue_evicted_gpu_image(img);
+                for img in self.images.drain_full_image_cache() {
+                    self.images.enqueue_evicted_gpu_image(img);
                 }
             }
             self.replace_cached_image(None, false);
         }
-        self.runtime.config().set_compact_mode(target_slim);
+        self.host.config().set_compact_mode(target_slim);
 
         if target_slim && !FilterTab::ALL_FULL.contains(&self.active_tab) {
             self.active_tab = FilterTab::All;
@@ -869,7 +878,7 @@ impl HistoryPanel {
     pub(crate) fn retarget_tab_spring(&mut self, tab: FilterTab) {
         let target_idx = filter_tab_index(tab) as f32;
         if self
-            .runtime
+            .host
             .config()
             .snapshot_config()
             .portable
@@ -928,10 +937,10 @@ impl HistoryPanel {
     /// Coalesces a deferred OS allocator trim after new image textures enter the render pipeline
     /// so transient pages left by GPUI's background PNG decoder are returned promptly.
     fn schedule_deferred_allocator_trim_if_needed(&mut self, cx: &mut Context<'_, Self>) {
-        if !self.runtime.take_deferred_allocator_trim() {
+        if !self.images.take_deferred_allocator_trim() {
             return;
         }
-        let runtime = Rc::clone(&self.runtime);
+        let runtime = self.host.clone();
         self.deferred_allocator_trim_task = Some(cx.spawn(async move |_, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(350))

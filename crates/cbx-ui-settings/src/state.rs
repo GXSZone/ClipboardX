@@ -204,9 +204,16 @@ mod tests {
 
         let view_slot: Rc<RefCell<Option<Entity<SettingsView>>>> = Rc::new(RefCell::new(None));
         let view_capture = Rc::clone(&view_slot);
-        let rt = Rc::clone(&runtime);
+        let rt = runtime.clone();
         let handle = cx.open_window(size(px(860.0), px(640.0)), move |window, cx| {
-            let view = cx.new(|cx| SettingsView::new(rt, Rc::new(|_, _| {}), window, cx));
+            let view = cx.new(|cx| {
+                SettingsView::new(
+                    cbx_client::Host::new(rt.clone()),
+                    Rc::new(|_, _| {}),
+                    window,
+                    cx,
+                )
+            });
             *view_capture.borrow_mut() = Some(view.clone());
             cbx_ui_primitives::BorderlessWindowRoot::new(view, window, cx)
         });

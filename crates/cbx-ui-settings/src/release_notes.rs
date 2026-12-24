@@ -2,7 +2,6 @@
 //! backed by [`super::release_notes_md`].
 
 use std::ops::Range;
-use std::rc::Rc;
 
 use cbx_domain::{AppConfig, LayoutSpec, Locale};
 use cbx_ui_primitives::{
@@ -41,7 +40,7 @@ impl SettingsView {
     ) -> AnyElement {
         let s = cfg.ui_scale_factor();
         let bold = ui_weight_bold();
-        let update_state = self.runtime.updates().update_status();
+        let update_state = self.host.updates().update_status();
         let info_opt = update_state.release_info().cloned();
 
         let (target_ver, date_str, release_url, parsed) = match &info_opt {
@@ -86,7 +85,7 @@ impl SettingsView {
         let header = self.render_release_notes_header(&target_ver, header_sub, s, palette, cx);
         let markdown_body =
             render_release_notes_markdown_body(parsed, cfg.portable.locale, s, palette);
-        let system_open = self.runtime.desktop();
+        let system_open = self.host.desktop();
         let left_actions = self.render_release_notes_left_actions(bold, s, palette, cx);
 
         let bottom_bar = div()
@@ -249,16 +248,16 @@ impl SettingsView {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let update_state = self.runtime.updates().update_status();
+        let update_state = self.host.updates().update_status();
         let is_downloading = matches!(update_state, UpdateStatus::Downloading(_));
         let is_ready = matches!(update_state, UpdateStatus::ReadyToRestart { .. });
         let info_opt = update_state.release_info().cloned();
-        let rt_apply = Rc::clone(&self.runtime);
-        let rt_dl = Rc::clone(&self.runtime);
-        let rt_ignore = Rc::clone(&self.runtime);
+        let rt_apply = self.host.clone();
+        let rt_dl = self.host.clone();
+        let rt_ignore = self.host.clone();
 
         if let Some(info) = info_opt {
-            let update_strategy = self.runtime.updates().self_update_strategy();
+            let update_strategy = self.host.updates().self_update_strategy();
             let is_external_manual = matches!(
                 update_strategy,
                 cbx_domain::SelfUpdateStrategy::ExternalManual

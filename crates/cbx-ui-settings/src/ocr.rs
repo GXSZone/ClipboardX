@@ -3,7 +3,6 @@
 //! (`OcrLanguageStrategy`), RapidOCR ONNX offline plugin lifecycle with streaming SHA-256
 //! integrity verification, air-gapped archive import, and cross-platform strategy summary.
 
-use std::rc::Rc;
 use std::sync::Arc;
 
 use cbx_domain::InstalledOcrPlugin;
@@ -29,13 +28,13 @@ impl SettingsView {
             cbx_config::t!("settings.ocr.choose_zip_prompt").into_owned(),
             cx,
             |view, path, cx| {
-                view.runtime.ocr().begin_ocr_plugin_change();
-                let plugins = view.runtime.ocr().ocr_plugin_installer();
+                view.host.ocr().begin_ocr_plugin_change();
+                let plugins = view.host.ocr().ocr_plugin_installer();
                 view.run_settings_background_job(
                     cx,
                     move || plugins.install_from_local_zip(&path),
                     |view, install_res, cx| {
-                        match view.runtime.ocr().finish_ocr_plugin_install(install_res) {
+                        match view.host.ocr().finish_ocr_plugin_install(install_res) {
                             Ok(p) => {
                                 let msg = cbx_config::t!(
                                     "settings.ocr.installed_ok",
@@ -44,7 +43,7 @@ impl SettingsView {
                                 )
                                 .into_owned();
                                 view.ocr_status = Some(msg.clone());
-                                view.cached_ocr_plugins = view.runtime.ocr().list_ocr_plugins();
+                                view.cached_ocr_plugins = view.host.ocr().list_ocr_plugins();
                                 view.show_feedback_toast(msg, false, cx);
                             }
                             Err(err) => {
@@ -72,7 +71,7 @@ impl SettingsView {
 
         let native_section = self.render_native_ocr_cards(cfg, s, bold, palette, cx);
         let plugins = self.cached_ocr_plugins.clone();
-        let dl_status = self.runtime.ocr().ocr_download_status();
+        let dl_status = self.host.ocr().ocr_download_status();
 
         let plugin_cards: AnyElement = if plugins.is_empty() {
             self.render_rapid_download_card(&dl_status, s, bold, palette, cx)
@@ -148,8 +147,8 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let s = ui_scale;
-        let native_badge_name = self.runtime.ocr().native_ocr_short_name();
-        let (pill_bg, pill_fg, pill_text) = if self.runtime.ocr().native_ocr_available() {
+        let native_badge_name = self.host.ocr().native_ocr_short_name();
+        let (pill_bg, pill_fg, pill_text) = if self.host.ocr().native_ocr_available() {
             (
                 palette.accent_green_soft,
                 palette.accent_green_ink,
@@ -255,7 +254,7 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let s = ui_scale;
-        let rt_dl = Rc::clone(&self.runtime);
+        let rt_dl = self.host.clone();
         let (btn_bg, btn_fg, btn_label, is_busy) = match dl_status {
             OcrDownloadStatus::Idle => (
                 palette.accent_blue,
@@ -287,7 +286,7 @@ impl SettingsView {
             ),
         };
 
-        let auto_download_supported = self.runtime.ocr().supports_automatic_rapidocr_download();
+        let auto_download_supported = self.host.ocr().supports_automatic_rapidocr_download();
         let rapid_subtitle = if auto_download_supported {
             format!(
                 "{} · {}",
@@ -444,7 +443,7 @@ impl SettingsView {
             s,
         );
 
-        let rt_switch = Rc::clone(&self.runtime);
+        let rt_switch = self.host.clone();
         let id_switch = plugin_id.clone();
         let switch_label = if active {
             cbx_config::t!("settings.ocr.use_native").into_owned()
@@ -453,8 +452,8 @@ impl SettingsView {
         };
 
         let plugin_for_verify = plugin.clone();
-        let verifier = self.runtime.ocr().ocr_plugin_installer();
-        let rt_rem = Rc::clone(&self.runtime);
+        let verifier = self.host.ocr().ocr_plugin_installer();
+        let rt_rem = self.host.clone();
         let id_remove = plugin_id;
 
         bento_subcard(

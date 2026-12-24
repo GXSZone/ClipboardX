@@ -442,6 +442,7 @@ impl ShellController {
         );
 
         let runtime = Rc::clone(&self.runtime);
+        let images = Rc::clone(&self.images);
         let tx = self.action_tx.clone();
         let wake_actions = Rc::clone(&self.wake_drain);
         let plat_open = Arc::clone(&platform);
@@ -465,6 +466,7 @@ impl ShellController {
             let view = cx.new(|cx| {
                 let mut ws = AppWorkspaceView::new(
                     rt,
+                    Rc::clone(&images),
                     Rc::new(move |act| {
                         let _ = act_tx.send(act);
                         wake();

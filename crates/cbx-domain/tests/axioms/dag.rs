@@ -30,6 +30,7 @@ fn workspace_converges_to_declared_crate_set_with_zero_legacy_crates() {
         "crates/cbx-engine",
         "crates/cbx-shell-fsm",
         "crates/cbx-ipc",
+        "crates/cbx-client",
         "crates/cbx-ui-primitives",
         "crates/cbx-ui-core",
         "crates/cbx-ui-vault",
@@ -84,6 +85,20 @@ fn workspace_converges_to_declared_crate_set_with_zero_legacy_crates() {
         );
     }
 }
+
+/// Production dependencies a view crate may have: contracts, the host client and shared UI
+/// layers, never runtime, engine, storage, sync, OCR, updater, daemon or OS platform crates.
+/// `cbx-ui-history` additionally uses the vault view and `cbx-platform-shared` path/image probes.
+const VIEW_CRATE_ALLOWED_DEPS: [&str; 8] = [
+    "cbx-client",
+    "cbx-config",
+    "cbx-content",
+    "cbx-domain",
+    "cbx-ipc",
+    "cbx-shell-fsm",
+    "cbx-ui-core",
+    "cbx-ui-primitives",
+];
 
 #[test]
 fn strict_crate_dag_and_zero_cross_os_platform_dependencies() {
@@ -167,7 +182,7 @@ fn strict_crate_dag_and_zero_cross_os_platform_dependencies() {
                 "cbx-config" | "cbx-content" | "cbx-ocr" | "cbx-shell-fsm"
                 | "cbx-ui-primitives" => BTreeSet::from(["cbx-domain"]),
                 "cbx-ipc" => BTreeSet::from(["cbx-domain", "cbx-config", "cbx-shell-fsm"]),
-                "cbx-storage" => BTreeSet::from(["cbx-domain", "cbx-config"]),
+                "cbx-storage" => BTreeSet::from(["cbx-domain", "cbx-config", "cbx-content"]),
                 "cbx-updater" => BTreeSet::from(["cbx-domain", "cbx-platform-shared"]),
                 "cbx-sync" => BTreeSet::from(["cbx-domain", "cbx-config", "cbx-storage"]),
                 "cbx-engine" => BTreeSet::from([
@@ -179,53 +194,25 @@ fn strict_crate_dag_and_zero_cross_os_platform_dependencies() {
                 ]),
                 "cbx-ui-core" => BTreeSet::from([
                     "cbx-config",
+                    "cbx-content",
                     "cbx-domain",
+                    "cbx-ipc",
                     "cbx-platform-shared",
                     "cbx-runtime",
                     "cbx-shell-fsm",
-                    "cbx-sync",
                     "cbx-ui-primitives",
                 ]),
-                "cbx-ui-vault" => BTreeSet::from([
-                    "cbx-config",
-                    "cbx-content",
-                    "cbx-domain",
-                    "cbx-runtime",
-                    "cbx-storage",
-                    "cbx-ui-core",
-                    "cbx-ui-primitives",
-                ]),
-                "cbx-ui-history" => BTreeSet::from([
-                    "cbx-config",
-                    "cbx-content",
-                    "cbx-ipc",
-                    "cbx-engine",
-                    "cbx-domain",
-                    "cbx-platform",
-                    "cbx-platform-shared",
-                    "cbx-runtime",
-                    "cbx-shell-fsm",
-                    "cbx-storage",
-                    "cbx-ui-core",
-                    "cbx-ui-primitives",
-                    "cbx-ui-vault",
-                ]),
-                "cbx-ui-settings" => BTreeSet::from([
-                    "cbx-config",
-                    "cbx-content",
-                    "cbx-ipc",
-                    "cbx-engine",
-                    "cbx-domain",
-                    "cbx-ocr",
-                    "cbx-platform",
-                    "cbx-platform-shared",
-                    "cbx-runtime",
-                    "cbx-storage",
-                    "cbx-sync",
-                    "cbx-ui-core",
-                    "cbx-ui-primitives",
-                ]),
+                "cbx-ui-vault" => BTreeSet::from(VIEW_CRATE_ALLOWED_DEPS),
+                "cbx-ui-history" => {
+                    let mut allowed = BTreeSet::from(VIEW_CRATE_ALLOWED_DEPS);
+                    allowed.insert("cbx-ui-vault");
+                    allowed.insert("cbx-platform-shared");
+                    allowed
+                }
+                "cbx-ui-settings" => BTreeSet::from(VIEW_CRATE_ALLOWED_DEPS),
+                "cbx-client" => BTreeSet::from(["cbx-ipc"]),
                 "cbx-ui-shell" => BTreeSet::from([
+                    "cbx-client",
                     "cbx-config",
                     "cbx-content",
                     "cbx-ipc",

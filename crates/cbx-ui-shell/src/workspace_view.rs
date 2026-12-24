@@ -1,6 +1,8 @@
 //! Unified floating workspace view hosting the history panel, inline settings center,
 //! floating liquid-glass mini-capsule chrome, borderless 8-edge resize handles, and blind-drag handling.
 
+use cbx_client::Host;
+use cbx_ui_core::image_registry::ImageRegistry;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -28,8 +30,8 @@ use crate::capsule::{
 };
 use crate::effect_executor::{BlindDragTracker, sync_native_shadow_region_scaled};
 use crate::layout_transition::{PageTransition, ShellMorphAnim, ThemeTransition};
-use cbx_runtime::image_registry::CachedGpuImage;
 use cbx_runtime::runtime::AppRuntime;
+use cbx_ui_core::image_registry::CachedGpuImage;
 use cbx_ui_core::platform_bridge::{global_platform_bundle, window_shadow_margin};
 use cbx_ui_history::HistoryPanel;
 use cbx_ui_settings::SettingsView;
@@ -105,6 +107,7 @@ pub struct AppWorkspaceView {
 impl AppWorkspaceView {
     pub(super) fn new(
         runtime: Rc<AppRuntime>,
+        images: Rc<ImageRegistry>,
         on_action: Rc<dyn Fn(ShellAction)>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
@@ -118,7 +121,8 @@ impl AppWorkspaceView {
         let action_for_panel = Rc::clone(&on_action);
         let history = cx.new(|cx| {
             HistoryPanel::new(
-                history_rt,
+                Host::new(history_rt),
+                Rc::clone(&images),
                 Rc::new(move |req| action_for_panel(ShellAction::Panel(req))),
                 window,
                 cx,
@@ -189,7 +193,8 @@ impl AppWorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        Self::new(runtime, Rc::new(|_| {}), window, cx)
+        let images = Rc::new(ImageRegistry::new(runtime.history(), runtime.desktop()));
+        Self::new(runtime, images, Rc::new(|_| {}), window, cx)
     }
 
     #[cfg(test)]
@@ -456,7 +461,7 @@ impl AppWorkspaceView {
         let settings_rt = Rc::clone(&self.runtime);
         let created = cx.new(|cx| {
             SettingsView::new(
-                settings_rt,
+                Host::new(settings_rt),
                 Rc::new(move |win, app| {
                     let _ = weak_close.update(app, |ws, cx| ws.exit_settings(win, cx));
                 }),

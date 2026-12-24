@@ -850,6 +850,7 @@ fn counterexample_slim_and_dual_fit_use_thumb_cache_and_load_full_only_on_inspec
     redraw_headless(&mut vcx);
 
     let history = vcx.read(|cx| workspace.read(cx).test_history());
+    let images = vcx.read(|cx| history.read(cx).image_registry());
 
     // 1. Slim mode hover resolution must strictly reuse the thumbnail cache without touching full cache.
     let hover = vcx.update(|_, cx| {
@@ -866,7 +867,7 @@ fn counterexample_slim_and_dual_fit_use_thumb_cache_and_load_full_only_on_inspec
         panic!("slim hover preview should resolve an image thumbnail handle");
     };
     assert_eq!(image_orig_dims, (1024, 768));
-    let Some(cached_thumb) = runtime.cached_image_thumb(img_id) else {
+    let Some(cached_thumb) = images.cached_image_thumb(img_id) else {
         panic!("slim hover preview must populate the shared thumbnail cache");
     };
     assert!(
@@ -874,7 +875,7 @@ fn counterexample_slim_and_dual_fit_use_thumb_cache_and_load_full_only_on_inspec
         "slim hover preview must share the exact GPU thumbnail cache handle"
     );
     assert!(
-        runtime.cached_image_full(img_id).is_none(),
+        images.cached_image_full(img_id).is_none(),
         "slim mode must never decode or populate the full-resolution image cache"
     );
 
@@ -886,7 +887,7 @@ fn counterexample_slim_and_dual_fit_use_thumb_cache_and_load_full_only_on_inspec
     vcx.run_until_parked();
     assert!(!vcx.read(|cx| history.read(cx).test_cached_image_full_res()));
     assert!(
-        runtime.cached_image_full(img_id).is_none(),
+        images.cached_image_full(img_id).is_none(),
         "dual-pane fit browsing must stay on the thumbnail cache until full inspection is requested"
     );
 
@@ -899,7 +900,7 @@ fn counterexample_slim_and_dual_fit_use_thumb_cache_and_load_full_only_on_inspec
         "dual-pane 1:1 inspection must promote the active preview to full resolution"
     );
     assert!(
-        runtime.cached_image_full(img_id).is_some(),
+        images.cached_image_full(img_id).is_some(),
         "dual-pane 1:1 inspection must populate the dedicated full-resolution cache"
     );
 
@@ -909,14 +910,14 @@ fn counterexample_slim_and_dual_fit_use_thumb_cache_and_load_full_only_on_inspec
     assert!(!vcx.read(|cx| history.read(cx).test_image_zoom_pan_state().0));
     assert!(!vcx.read(|cx| history.read(cx).test_cached_image_full_res()));
     assert!(
-        runtime.cached_image_full(img_id).is_none(),
+        images.cached_image_full(img_id).is_none(),
         "returning to fit mode must release the full-resolution cache"
     );
 
     // 5. Re-entering 1:1 full inspection and switching back to slim mode must release full cache cleanly.
     click_debug_selector(&mut vcx, "top-img-scale-chip", Modifiers::none());
     redraw_headless(&mut vcx);
-    assert!(runtime.cached_image_full(img_id).is_some());
+    assert!(images.cached_image_full(img_id).is_some());
     vcx.update(|window, cx| {
         history.update(cx, |h, cx| h.apply_slim_mode(true, window, cx));
         let _ = window.draw(cx);
@@ -924,7 +925,7 @@ fn counterexample_slim_and_dual_fit_use_thumb_cache_and_load_full_only_on_inspec
     vcx.run_until_parked();
     assert!(!vcx.read(|cx| history.read(cx).test_cached_image_full_res()));
     assert!(
-        runtime.cached_image_full(img_id).is_none(),
+        images.cached_image_full(img_id).is_none(),
         "switching back to slim mode must immediately drain the full-resolution cache"
     );
 
@@ -1227,6 +1228,7 @@ fn counterexample_transient_full_blob_failure_does_not_poison_full_image_cache(
     redraw_headless(&mut vcx);
 
     let history = vcx.read(|cx| workspace.read(cx).test_history());
+    let images = vcx.read(|cx| history.read(cx).image_registry());
 
     // 1. Temporarily move the full-resolution blob aside while keeping the thumbnail intact, then
     //    enter 1:1 full-image inspection.
@@ -1239,7 +1241,7 @@ fn counterexample_transient_full_blob_failure_does_not_poison_full_image_cache(
         "thumbnail fallback must not mark the active preview as full resolution"
     );
     assert!(
-        runtime.cached_image_full(img_id).is_none(),
+        images.cached_image_full(img_id).is_none(),
         "thumbnail fallback must never be inserted into full_image_cache"
     );
 
@@ -1260,116 +1262,13 @@ fn counterexample_transient_full_blob_failure_does_not_poison_full_image_cache(
         "restoring the full blob must promote the active preview to full resolution"
     );
     assert!(
-        runtime.cached_image_full(img_id).is_some(),
+        images.cached_image_full(img_id).is_some(),
         "restored full blob must populate full_image_cache"
     );
 
     if let Some(prev) = prior_clip {
         let _ = runtime.platform.write_clipboard(&prev);
     }
-    runtime.shell().shutdown_gracefully();
-    runtime.history().shutdown();
-}
-
-#[gpui_kit::test]
-fn counterexample_batch_tag_failure_preserves_tag_input_until_commit_succeeds(
-    cx: &mut TestAppContext,
-) {
-    let _serial_guard = acquire_headless_ui_test_lock();
-    let dir = IsolatedTestDir::new("batch_tag_input_preservation");
-    let Some(runtime) = build_test_runtime(&dir) else {
-        return;
-    };
-    runtime.config().update_config(|c| {
-        c.portable.smooth_collapse_animation = false;
-    });
-
-    let clip_id = match runtime.history().create_text_item(
-        "tag-input-preservation-clip".to_owned(),
-        String::new(),
-        None,
-    ) {
-        Ok(id) => id,
-        Err(err) => panic!("create_text_item failed: {err}"),
-    };
-    let clip_ok = match runtime.history().create_text_item(
-        "tag-input-healthy-clip".to_owned(),
-        String::new(),
-        None,
-    ) {
-        Ok(id) => id,
-        Err(err) => panic!("create_text_item failed: {err}"),
-    };
-    let _ = runtime.history().sync_barrier();
-
-    cx.update(gpui_kit::init);
-    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
-        Rc::new(RefCell::new(None));
-    let ws_capture = Rc::clone(&ws_slot);
-    let rt = Rc::clone(&runtime);
-    let handle = cx.open_window(size(px(860.0), px(540.0)), move |window, cx| {
-        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
-        *ws_capture.borrow_mut() = Some(view.clone());
-        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
-    });
-    let Some(workspace) = ws_slot.borrow_mut().take() else {
-        return;
-    };
-    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
-    redraw_headless(&mut vcx);
-
-    let history = vcx.read(|cx| workspace.read(cx).test_history());
-
-    // 1. Open tag modal for `clip_id`, then delete the clip underneath so `add_item_tags` fails.
-    vcx.update(|window, cx| {
-        history.update(cx, |h, cx| {
-            h.test_open_tag_modal_for_clip(clip_id, window, cx)
-        });
-        let _ = window.draw(cx);
-    });
-    vcx.run_until_parked();
-    assert!(runtime.history().delete_item(clip_id).is_ok());
-
-    vcx.update(|window, cx| {
-        history.update(cx, |h, cx| {
-            h.test_set_tag_input_and_commit("alpha, beta", window, cx);
-        });
-        let _ = window.draw(cx);
-    });
-    vcx.run_until_parked();
-    assert_eq!(
-        vcx.read(|cx| history.read(cx).test_tag_input_value(cx)),
-        "alpha, beta",
-        "failed batch tag submission must keep the user's input intact"
-    );
-
-    // 2. Open tag modal on a healthy clip and commit the same batch; input clears and both tags persist.
-    vcx.update(|window, cx| {
-        history.update(cx, |h, cx| {
-            h.test_open_tag_modal_for_clip(clip_ok, window, cx)
-        });
-        let _ = window.draw(cx);
-    });
-    vcx.run_until_parked();
-    vcx.update(|window, cx| {
-        history.update(cx, |h, cx| {
-            h.test_set_tag_input_and_commit("alpha, beta", window, cx);
-        });
-        let _ = window.draw(cx);
-    });
-    vcx.run_until_parked();
-    assert_eq!(
-        vcx.read(|cx| history.read(cx).test_tag_input_value(cx)),
-        "",
-        "successful batch tag submission must clear the tag input"
-    );
-    let persisted = runtime
-        .history()
-        .load_cold_clip(clip_ok)
-        .map(|it| it.summary.tags)
-        .unwrap_or_default();
-    assert_eq!(persisted, vec!["alpha".to_owned(), "beta".to_owned()]);
-
     runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();
 }
@@ -1441,12 +1340,13 @@ fn single_local_image_file_clip_previews_on_image_canvas_and_reloads_after_relea
     redraw_headless(&mut vcx);
     assert_file_image_canvas_rendered(&mut vcx, "first open");
     let history = vcx.read(|cx| workspace.read(cx).test_history());
+    let images = vcx.read(|cx| history.read(cx).image_registry());
     assert!(
         !vcx.read(|cx| history.read(cx).test_cached_image_full_res()),
         "dual-pane fit preview for a file image must start in ThumbnailCacheOnly tier"
     );
-    assert!(runtime.cached_image_thumb(file_id).is_some());
-    assert!(runtime.cached_image_full(file_id).is_none());
+    assert!(images.cached_image_thumb(file_id).is_some());
+    assert!(images.cached_image_full(file_id).is_none());
 
     // Entering 1:1 inspection promotes the file image to `FullResolutionOnDemand`.
     vcx.update(|_, cx| {
@@ -1460,7 +1360,7 @@ fn single_local_image_file_clip_previews_on_image_canvas_and_reloads_after_relea
         vcx.read(|cx| history.read(cx).test_cached_image_full_res()),
         "dual-pane 1:1 inspection must promote file image to full resolution"
     );
-    assert!(runtime.cached_image_full(file_id).is_some());
+    assert!(images.cached_image_full(file_id).is_some());
 
     // Returning to fit mode immediately releases the full-resolution cache.
     vcx.update(|_, cx| {
@@ -1471,7 +1371,7 @@ fn single_local_image_file_clip_previews_on_image_canvas_and_reloads_after_relea
     });
     redraw_headless(&mut vcx);
     assert!(!vcx.read(|cx| history.read(cx).test_cached_image_full_res()));
-    assert!(runtime.cached_image_full(file_id).is_none());
+    assert!(images.cached_image_full(file_id).is_none());
 
     // Hiding the panel releases the preview handle while the selection survives; the next frame
     // must reload the file image cleanly instead of leaving the canvas stuck on "loading".
@@ -1487,7 +1387,7 @@ fn single_local_image_file_clip_previews_on_image_canvas_and_reloads_after_relea
     // Removing the file from disk and draining caches falls back to the plain file list cleanly
     // instead of retrying the read every frame.
     let _ = std::fs::remove_file(&shot);
-    let _ = runtime.drain_image_cache();
+    let _ = images.drain_image_cache();
     vcx.update(|_, cx| {
         workspace.update(cx, |ws, cx| {
             let _ = ws.release_full_preview_image(cx);

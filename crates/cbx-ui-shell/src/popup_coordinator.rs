@@ -40,7 +40,7 @@ use crate::tray_menu::{TrayMenuCommand, TrayMenuView, tray_menu_scaled_size};
 use crate::{FloatingStage, HOVER_OPEN_DEBOUNCE_MS, HOVER_SCRUB_COALESCE_MS, ShellController};
 use cbx_config::t;
 use cbx_ipc::host::UiEvent;
-use cbx_runtime::image_registry::release_gpu_image;
+use cbx_ui_core::image_registry::release_gpu_image;
 use cbx_ui_core::platform_bridge::{
     apply_borderless_window_chrome, bind_gpui_frame_window_role, bind_gpui_popup_window_role,
     extract_native_window_handle, hover_popup_canvas_size, hover_popup_shadow_margin,
@@ -360,7 +360,7 @@ impl ShellController {
                 {
                     release_gpu_image(img, Some(window), cx);
                 }
-                self.runtime.flush_evicted_gpu_images(Some(window), cx);
+                self.images.flush_evicted_gpu_images(Some(window), cx);
             });
         }
     }
@@ -842,7 +842,7 @@ impl ShellController {
 
         let (image, image_dims) = if item.summary.kind == ClipKind::Image {
             let dims = (prepared.image_dims.0 as u32, prepared.image_dims.1 as u32);
-            if let Some(full) = self.runtime.get_or_load_image_full(item_id) {
+            if let Some(full) = self.images.get_or_load_image_full(item_id) {
                 let resolved_dims = if dims.0 > 0 && dims.1 > 0 {
                     dims
                 } else {

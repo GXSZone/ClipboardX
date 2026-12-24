@@ -317,7 +317,7 @@ fn print_discard_baseline_for_core_crates() {
 /// Registered per-file production-region discard baseline `(relative path, let _ = count, .ok(); count)`.
 /// A file may only keep or lower its registered counts; a new file with discards or a raised count fails.
 const DISCARD_BASELINE: &[(&str, usize, usize)] = &[
-    ("crates/cbx-storage/src/crypto.rs", 0, 1),
+    ("crates/cbx-content/src/image_codec.rs", 0, 1),
     ("crates/cbx-storage/src/history_formats.rs", 2, 0),
     ("crates/cbx-storage/src/history_repo.rs", 1, 0),
     ("crates/cbx-storage/src/history_sync_apply.rs", 0, 1),
@@ -616,8 +616,6 @@ fn app_runtime_field_count(root: &std::path::Path) -> usize {
 
 /// Registered `Rc<AppRuntime>` occurrences per UI-layer production file; only shrink.
 const UI_HOST_COUPLING_BASELINE: &[(&str, usize)] = &[
-    ("crates/cbx-ui-history/src/lib.rs", 2),
-    ("crates/cbx-ui-settings/src/lib.rs", 2),
     ("crates/cbx-ui-shell/src/context_popup.rs", 2),
     ("crates/cbx-ui-shell/src/hover_preview/mod.rs", 2),
     ("crates/cbx-ui-shell/src/lib.rs", 1),
@@ -628,7 +626,7 @@ const UI_HOST_COUPLING_BASELINE: &[(&str, usize)] = &[
 ];
 
 /// Registered `AppRuntime` struct field count; must never grow.
-const APP_RUNTIME_FIELD_CAP: usize = 41;
+const APP_RUNTIME_FIELD_CAP: usize = 40;
 
 /// Returns violations for UI-layer `Rc<AppRuntime>` counts against the registered baseline.
 pub(crate) fn host_coupling_violations(

@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 [dependencies]
 cbx-domain.workspace = true
+image.workspace = true
 pinyin.workspace = true
 rand.workspace = true
 regex.workspace = true

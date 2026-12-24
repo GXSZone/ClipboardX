@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 
 use super::{PreparedPreview, PreviewCallbacks, PreviewRenderProps};
-use cbx_runtime::image_registry::CachedGpuImage;
+use cbx_ui_core::image_registry::CachedGpuImage;
 
 /// Extracts canonical file path entries from a `ClipKind::Files` clip item (`meta_json["paths"]`
 /// falling back to non-empty lines of `full_text`).

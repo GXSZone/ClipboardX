@@ -10,7 +10,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, FontWeight, ObjectFit, SharedString, div, img, px};
 
 use cbx_config::i18n::is_zh_locale;
-use cbx_runtime::image_registry::CachedGpuImage;
+use cbx_ui_core::image_registry::CachedGpuImage;
 use cbx_ui_core::platform_bridge::ui_weight_bold;
 
 use super::smart_cards::{smart_card_header, smart_card_primary_btn, smart_card_secondary_btn};

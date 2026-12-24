@@ -187,7 +187,7 @@ impl HistoryPanel {
         let ui_scale = ctx.ui_scale;
         let slim_visual = ctx.slim_visual;
         let icon_sz = spx(ui_scale, 13.0);
-        let q_snap = self.runtime.paste().paste_queue_snapshot();
+        let q_snap = self.host.paste().paste_queue_snapshot();
         let toolbox_has_active_tool = self.toolbox_popover_open
             || q_snap.capture_recording
             || q_snap.has_pending_items()
@@ -280,12 +280,7 @@ impl HistoryPanel {
             palette,
             resolve_topbar_tooltip_spec(TopbarIconButton::Settings, tooltip_ctx),
             cx.listener(|this, _, _, _| {
-                if this
-                    .runtime
-                    .updates()
-                    .update_status()
-                    .has_actionable_update()
-                {
+                if this.host.updates().update_status().has_actionable_update() {
                     (this.on_request)(PanelRequest::OpenSettingsAbout);
                 } else {
                     (this.on_request)(PanelRequest::OpenSettings);
@@ -392,7 +387,7 @@ impl HistoryPanel {
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
                         if !was_blind_drag_consumed() {
-                            if this.runtime.history().render_snapshot().vault_unlocked {
+                            if this.host.history().render_snapshot().vault_unlocked {
                                 this.vault_ui.open_new(window, cx);
                                 cx.notify();
                             } else {
@@ -462,7 +457,7 @@ impl HistoryPanel {
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         if !was_blind_drag_consumed() {
-                            let _ = this.runtime.capture().toggle_pause();
+                            let _ = this.host.capture().toggle_pause();
                             cx.notify();
                         }
                     }))
@@ -566,7 +561,7 @@ impl HistoryPanel {
             })
             .on_click(cx.listener(|this, _, _, cx| {
                 if !was_blind_drag_consumed() {
-                    let _ = this.runtime.sync().trigger_manual_webdav_sync(true);
+                    let _ = this.host.sync().trigger_manual_webdav_sync(true);
                     cx.notify();
                 }
             }))

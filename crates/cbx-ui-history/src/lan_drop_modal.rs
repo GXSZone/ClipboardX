@@ -24,7 +24,7 @@ use gpui_kit::{
     MouseButton, ObjectFit, Task, Window, div, img, px, rgb,
 };
 
-use cbx_runtime::image_registry::png_dimensions;
+use cbx_ui_core::image_registry::png_dimensions;
 use cbx_ui_core::platform_bridge::ui_weight_bold;
 
 use super::shared_ui::{centered_modal_overlay, floating_modal_card};
@@ -151,7 +151,7 @@ impl HistoryPanel {
 
         let received_count = Arc::new(AtomicUsize::new(0));
         let received_for_cb = Arc::clone(&received_count);
-        let server = match self.runtime.sync().start_lan_drop(
+        let server = match self.host.sync().start_lan_drop(
             config.clone(),
             Arc::new(move || {
                 received_for_cb.fetch_add(1, Ordering::AcqRel);
@@ -303,7 +303,7 @@ impl HistoryPanel {
                 RowEntry::Clip(s) => Some(s),
                 RowEntry::Vault(_) => None,
             })?;
-        let loaded = self.runtime.history().load_cold_clip(summary.id).ok()?;
+        let loaded = self.host.history().load_cold_clip(summary.id).ok()?;
         self.clip_item_to_lan_shared(&loaded)
     }
 
@@ -314,7 +314,7 @@ impl HistoryPanel {
                     .primary_blob_ref()
                     .or(item.summary.thumb_ref.as_deref())?;
                 let png_bytes = self
-                    .runtime
+                    .host
                     .history()
                     .load_blob_png(blob_ref.to_owned())
                     .ok()?;
@@ -351,7 +351,7 @@ impl HistoryPanel {
             return;
         };
         if let Err(err) = self
-            .runtime
+            .host
             .paste()
             .write_clipboard_with_copy_cue(&ClipboardPayload::Text { plain: url })
         {

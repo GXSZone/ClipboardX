@@ -204,9 +204,20 @@ mod regression_tests {
 
         let slot: Rc<RefCell<Option<Entity<HistoryPanel>>>> = Rc::new(RefCell::new(None));
         let capture = Rc::clone(&slot);
-        let rt = Rc::clone(&runtime);
+        let rt = runtime.clone();
         let handle = cx.open_window(size(px(760.0), px(520.0)), move |window, cx| {
-            let panel = cx.new(|cx| HistoryPanel::new(rt, Rc::new(|_| {}), window, cx));
+            let panel = cx.new(|cx| {
+                HistoryPanel::new(
+                    cbx_client::Host::new(rt.clone()),
+                    Rc::new(cbx_ui_core::image_registry::ImageRegistry::new(
+                        rt.history(),
+                        rt.desktop(),
+                    )),
+                    Rc::new(|_| {}),
+                    window,
+                    cx,
+                )
+            });
             *capture.borrow_mut() = Some(panel.clone());
             cbx_ui_primitives::BorderlessWindowRoot::new(panel, window, cx)
         });

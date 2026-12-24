@@ -116,7 +116,7 @@ The examples below use the stable cask. For beta, replace `clipboardx` with `cli
 
 ## Architecture
 
-ClipboardX uses a **24-crate layered architecture** with a strict DAG. Twenty-one crates enforce `#![forbid(unsafe_code)]`; all OS FFI lives strictly inside three mutually independent platform crates (`cbx-platform-{win,macos,linux}`) with shared per-OS `src/ffi/` foundations, zero lateral imports between fault-domain modules, and **zero `enigo` or `clipboard-rs` dependencies** (native Win32 single-lock clipboard & `SendInput`, macOS `NSPasteboard` & `CGEvent`, and Linux `dlopen` `libX11`/`libXtst` + pure-Rust `zbus` Wayland integration), backed by a single-writer `CoreEngineActor` publishing wait-free `ArcSwap` snapshots to `gpui-kit 0.13`.
+ClipboardX uses a **25-crate layered architecture** with a strict DAG. Twenty-two crates enforce `#![forbid(unsafe_code)]`; all OS FFI lives strictly inside three mutually independent platform crates (`cbx-platform-{win,macos,linux}`) with shared per-OS `src/ffi/` foundations, zero lateral imports between fault-domain modules, and **zero `enigo` or `clipboard-rs` dependencies** (native Win32 single-lock clipboard & `SendInput`, macOS `NSPasteboard` & `CGEvent`, and Linux `dlopen` `libX11`/`libXtst` + pure-Rust `zbus` Wayland integration), backed by a single-writer `CoreEngineActor` publishing wait-free `ArcSwap` snapshots to `gpui-kit 0.13`.
 
 | Crate | Responsibility |
 | :--- | :--- |
@@ -134,7 +134,8 @@ ClipboardX uses a **24-crate layered architecture** with a strict DAG. Twenty-on
 | `cbx-sync` | On-demand zero-resident-port LAN QR instant drop and client-side `Argon2id + XChaCha20-Poly1305` E2EE WebDAV incremental `sync_oplog` synchronization |
 | `cbx-engine` | SoA `HotIndex`, 5-dimensional hybrid search (FTS5, Pinyin, fuzzy, regex, tags), `.cbx` archives, and single-writer `CoreEngineActor` |
 | `cbx-shell-fsm` | Pure functional window-shell state machine, focus arbitration, hover-triangle geometry, and sequential paste queue (zero UI dependency) |
-| `cbx-ipc` | Pure-safe dual-process IPC v2 message schema, bounded byte-frame reader (32 MiB), version handshake, and golden wire fixtures |
+| `cbx-ipc` | Typed host ports and boundary data types (`host`), plus the dual-process IPC v2 message schema, bounded byte-frame reader (32 MiB), version handshake, and golden wire fixtures |
+| `cbx-client` | UI-side `Host` handle: every view reaches the host through typed capability ports from `cbx-ipc::host` |
 | `cbx-ui-primitives` | Lean `gpui-kit` visual primitives, cached tonal palettes, local SVG icons, spring motion tokens, and proportional `UiScale` |
 | `cbx-runtime` | Non-UI runtime services, config persistence, background workers, host/worker orchestration, and feature-gated (`gui`) `AppRuntime`/GPU image cache/CLI operations |
 | `cbx-daemon` | Zero-GPU daemon host loop, IPC dispatch, config reload, capsule host, worker supervision, and atomic-update Clean-Room relaunch |

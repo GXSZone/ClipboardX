@@ -6,6 +6,7 @@
 
 pub mod focus_driver;
 pub mod formatting;
+pub mod image_registry;
 pub mod platform_bridge;
 #[cfg(feature = "test-support")]
 pub mod test_support;

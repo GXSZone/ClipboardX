@@ -34,3 +34,23 @@ pub use sync::{
 };
 pub use update::{UpdatePort, UpdateStatus};
 pub use vault::VaultSessionPort;
+
+use std::sync::Arc;
+
+/// Every port the UI uses, served by one host implementation.
+pub trait HostPorts {
+    fn updates(&self) -> &dyn UpdatePort;
+    fn ocr(&self) -> &dyn OcrPort;
+    fn config(&self) -> &dyn ConfigPort;
+    fn capture(&self) -> &dyn CapturePort;
+    fn paste(&self) -> &dyn PastePort;
+    fn sync(&self) -> &dyn SyncPort;
+    fn hotkeys(&self) -> &dyn HotkeyPort;
+    fn data(&self) -> &dyn DataPort;
+    fn vault(&self) -> &dyn VaultSessionPort;
+    fn shell(&self) -> &dyn ShellPort;
+    /// Background-safe history service.
+    fn history(&self) -> Arc<dyn HistoryService>;
+    /// Background-safe desktop integration.
+    fn desktop(&self) -> Arc<dyn DesktopPort>;
+}

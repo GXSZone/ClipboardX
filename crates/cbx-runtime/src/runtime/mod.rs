@@ -55,7 +55,6 @@ use cbx_updater::{StagedUpdate, prune_stale_updates_dir};
 pub use crate::daemon::shared::{dir_size, ensure_runtime_dirs};
 pub use crate::daemon::shared::{request_relaunch_on_exit, take_relaunch_request_on_exit};
 use crate::daemon::worker_bridge::{WorkerIpcClient, WorkerPushEvent};
-use crate::image_registry::ImageCacheState;
 
 use self::components::{RuntimePaths, RuntimeUiBridge};
 use self::config_persister::{
@@ -179,7 +178,6 @@ pub struct AppRuntime {
     tray: Mutex<Option<Box<dyn TrayController>>>,
     pub last_foreground: Mutex<Option<ForegroundWindowToken>>,
     pub last_foreground_app: Mutex<Option<String>>,
-    pub images: ImageCacheState,
     _watcher: Mutex<Option<Box<dyn ClipboardWatchSubscription>>>,
     _wakeup_guard: Option<Box<dyn Send>>,
     _shutdown_hook_guard: ShutdownHookGuard,
@@ -458,7 +456,6 @@ impl AppRuntime {
             tray: Mutex::new(None),
             last_foreground: Mutex::new(None),
             last_foreground_app: Mutex::new(None),
-            images: ImageCacheState::new(),
             _watcher: Mutex::new(ocr_bundle.watcher),
             _wakeup_guard: wakeup_guard,
             _shutdown_hook_guard: shutdown_hook_guard,

@@ -78,7 +78,7 @@ struct LeftColumnContent {
 impl Render for HistoryPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let palette = self.palette.clone();
-        let cfg = self.runtime.config().snapshot_config();
+        let cfg = self.host.config().snapshot_config();
         let ui_scale = cfg.ui_scale_factor();
         let drawer = self.compute_history_drawer_layout(&cfg, ui_scale);
         let pre =
@@ -105,11 +105,7 @@ impl Render for HistoryPanel {
                 .map(|(_, img)| img.clone())
         });
 
-        let has_update_badge = self
-            .runtime
-            .updates()
-            .update_status()
-            .has_actionable_update();
+        let has_update_badge = self.host.updates().update_status().has_actionable_update();
 
         let mut right_pane = if layout.show_right || layout.show_slim_locked_vault {
             Some(self.build_right_pane(
@@ -231,7 +227,7 @@ impl HistoryPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> HistoryPreRenderState {
-        self.runtime.flush_evicted_gpu_images(Some(window), cx);
+        self.images.flush_evicted_gpu_images(Some(window), cx);
         self.step_tab_spring_frame(window, cx);
         self.sync_search_placeholder_for_tab(false, window, cx);
 
@@ -277,8 +273,8 @@ impl HistoryPanel {
         }
         self.sync_pending_toast(cx);
         let copied_badge = self.current_copied_label();
-        let is_paused = self.runtime.capture().is_paused();
-        let vault_unlocked = self.runtime.history().render_snapshot().vault_unlocked;
+        let is_paused = self.host.capture().is_paused();
+        let vault_unlocked = self.host.history().render_snapshot().vault_unlocked;
         if !vault_unlocked
             && (self.vault_ui.editor_open
                 || self.selected_vault.is_some()
@@ -448,7 +444,7 @@ impl HistoryPanel {
         {
             self.load_preview_entry();
         }
-        self.runtime.flush_evicted_gpu_images(Some(window), cx);
+        self.images.flush_evicted_gpu_images(Some(window), cx);
         self.schedule_deferred_allocator_trim_if_needed(cx);
     }
 
