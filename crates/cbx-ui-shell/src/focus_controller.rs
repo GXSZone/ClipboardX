@@ -283,7 +283,7 @@ impl ShellController {
     /// Deep standby reclamation (`60s` quiet capsule/tray): destroys the hidden hover preview
     /// OS window, drops all cached GPU thumbnail textures, tears down an already-hidden `AutoHide`
     /// main window on platforms preferring unified-memory GPU release, shrinks engine caches,
-    /// cleans stale drag temp files, and trims the OS process working set.
+    /// cleans stale drag temp files, and returns freed allocator pages to the OS.
     pub(super) fn perform_deep_idle_reclaim(&mut self, cx: &mut App) {
         let can_reclaim = self.main_window_hidden
             || match &self.active_window {
@@ -341,7 +341,6 @@ impl ShellController {
         self.standby_background_dirty_since = None;
         self.runtime.reclaim_storage_memory();
         let _ = cleanup_stale_temp_drag_pngs(Duration::from_secs(300));
-        self.runtime.platform.system.trim_process_working_set();
     }
 
     /// Tears down an already-hidden `AutoHide` main window so the OS reclaims its `CAMetalLayer`
@@ -372,7 +371,6 @@ impl ShellController {
                     let shell = ctrl.borrow();
                     if shell.active_window.is_none() && !shell.main_window_opening {
                         shell.runtime.reclaim_storage_memory();
-                        shell.runtime.platform.system.trim_process_working_set();
                     }
                 }
             });

@@ -788,7 +788,7 @@ mod tests {
             0
         }
 
-        fn trim_process_working_set(&self) {}
+        fn trim_allocator_caches(&self) {}
 
         fn show_native_confirm_dialog(&self, _: &str, _: &str, _: &str) -> io::Result<bool> {
             Ok(false)

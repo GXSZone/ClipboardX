@@ -646,7 +646,7 @@ pub(super) fn schedule_main_window_hide(
                 let mut shell = ctrl.borrow_mut();
                 if shell.main_window_hidden || shell.active_window.is_none() {
                     shell.perform_light_idle_reclaim(cx);
-                    shell.runtime.platform.system.trim_process_working_set();
+                    shell.runtime.platform.system.trim_allocator_caches();
                 }
             }
         });

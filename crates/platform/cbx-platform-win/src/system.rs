@@ -1,4 +1,4 @@
-//! Windows system capability detection, local UTC timezone queries, standby working-set trimming,
+//! Windows system capability detection, local UTC timezone queries, allocator release,
 //! rollback-safe directory swaps, native `MessageBoxW` confirmation alerts, `ShellExecuteW`
 //! browser opening, Explorer file reveal, background child flag configuration, and WinRT OCR.
 
@@ -198,10 +198,6 @@ mod win_impl {
     use std::process::Command;
 
     use cbx_model::PlatformError;
-    use windows::Win32::System::Memory::{
-        SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
-    };
-    use windows::Win32::System::Threading::GetCurrentProcess;
     use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
     use windows::Win32::UI::WindowsAndMessaging::{
         IDOK, MB_ICONWARNING, MB_OKCANCEL, MB_SETFOREGROUND, MESSAGEBOX_RESULT, MessageBoxW,
@@ -224,11 +220,6 @@ mod win_impl {
             lp_directory: *const u16,
             n_show_cmd: i32,
         ) -> isize;
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn K32EmptyWorkingSet(h_process: *mut c_void) -> i32;
     }
 
     #[cfg(feature = "gui-allocator")]
@@ -260,23 +251,6 @@ mod win_impl {
             unsafe {
                 mi_collect(true);
             }
-        }
-    }
-
-    pub(super) fn trim_process_working_set() {
-        trim_allocator_caches();
-        // SAFETY: `GetCurrentProcess()` returns the pseudo-handle for this process;
-        // `K32EmptyWorkingSet` and `SetProcessWorkingSetSizeEx(..., -1, -1, 0)` cooperatively
-        // trim idle working-set pages without affecting active virtual allocations.
-        unsafe {
-            let proc = GetCurrentProcess();
-            let _ = K32EmptyWorkingSet(proc.0);
-            let _ = SetProcessWorkingSetSizeEx(
-                proc,
-                usize::MAX,
-                usize::MAX,
-                SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
-            );
         }
     }
 
@@ -754,10 +728,6 @@ impl SystemBackend for WinSystemBackend {
         win_impl::local_utc_offset_seconds()
     }
 
-    fn trim_process_working_set(&self) {
-        win_impl::trim_process_working_set();
-    }
-
     fn trim_allocator_caches(&self) {
         win_impl::trim_allocator_caches();
     }
@@ -815,7 +785,7 @@ impl SystemBackend for WinSystemBackend {
         0
     }
 
-    fn trim_process_working_set(&self) {}
+    fn trim_allocator_caches(&self) {}
 
     fn atomic_swap_directories(&self, a: &Path, b: &Path) -> io::Result<()> {
         swap_directories_with_rollback(a, b)
@@ -951,9 +921,9 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn background_child_command_and_working_set_trim_execute_cleanly() {
+    fn background_child_command_and_allocator_trim_execute_cleanly() {
         let backend = WinSystemBackend::new();
-        backend.trim_process_working_set();
+        backend.trim_allocator_caches();
 
         let mut cmd = Command::new("cmd.exe");
         backend.configure_background_child_command(&mut cmd);
@@ -1140,10 +1110,10 @@ mod tests {
     }
 
     #[test]
-    fn counterexample_windows_allocator_and_working_set_trim_are_safe_and_idempotent() {
+    fn counterexample_windows_allocator_trim_is_safe_and_idempotent() {
         let backend = WinSystemBackend::new();
         backend.trim_allocator_caches();
-        backend.trim_process_working_set();
+        backend.trim_allocator_caches();
     }
 
     #[test]

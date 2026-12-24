@@ -172,8 +172,8 @@ pub const ALL_CLI_OPTION_SPECS: &[CliOptionSpec] = &[
         value_hint: None,
         arity: CliValueArity::None,
         public_in_help_and_docs: false,
-        help_summary_en: "Run automated GUI startup and working-set trim smoke test",
-        help_summary_zh: "运行自动化 GUI 启动与工作集回收烟雾测试",
+        help_summary_en: "Run automated GUI startup and allocator release smoke test",
+        help_summary_zh: "运行自动化 GUI 启动与分配器内存释放烟雾测试",
     },
     CliOptionSpec {
         primary_flag: DAEMON_SMOKE_CLI_FLAG,

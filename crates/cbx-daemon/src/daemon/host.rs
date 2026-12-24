@@ -523,7 +523,7 @@ fn run_daemon_smoke_probe(
     }
 
     let _ = engine.shrink_memory();
-    platform.system.trim_process_working_set();
+    platform.system.trim_allocator_caches();
     let pid = std::process::id();
     let _ = writeln!(std::io::stderr(), "CLIPBOARDX_DAEMON_SMOKE_IDLE pid={pid}");
     let _ = std::io::stderr().flush();
@@ -545,7 +545,7 @@ fn run_daemon_smoke_probe(
 /// Runs the zero-GPU thin background daemon host loop.
 ///
 /// When `smoke_mode` is `true`, exercises clipboard storage, tray initialization, a full
-/// ephemeral `--ui-worker` launch/shutdown cycle, and working-set reclamation, printing a
+/// ephemeral `--ui-worker` launch/shutdown cycle, and allocator release, printing a
 /// machine-readable `CLIPBOARDX_DAEMON_SMOKE_IDLE pid=<pid>` marker for CI RSS measurement.
 pub fn run_thin_daemon(
     paths: AppPaths,
@@ -633,7 +633,7 @@ pub fn run_thin_daemon(
         tracing::warn!(error = %err, "daemon launch-at-startup synchronization failed");
     }
     let _ = engine.shrink_memory();
-    platform.system.trim_process_working_set();
+    platform.system.trim_allocator_caches();
 
     tracing::info!(
         start_minimized,

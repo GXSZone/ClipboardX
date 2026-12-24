@@ -538,7 +538,7 @@ pub enum IdleReclaimTier {
     /// and editor buffers cleared.
     LightReclaimed,
     /// Quiet for at least [`IDLE_DEEP_RECLAIM_SECS`]: hidden hover preview window destroyed,
-    /// GPU thumbnail textures dropped, SQLite caches shrunk, and OS working set trimmed.
+    /// GPU thumbnail textures dropped, SQLite caches shrunk, and freed allocator pages returned.
     DeepReclaimed,
 }
 

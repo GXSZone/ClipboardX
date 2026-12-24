@@ -18,6 +18,7 @@
 | **Vault 与机密剪贴板** | 保险箱会话仅经私有 `VaultSessionGate`（严分主动续期与被动读取），移除遗留明文 API；密码/TOTP 写入统一走静默机密通道与 30s 自毁 | 已固化为 `vault_session_gate_is_sole_accessor_and_legacy_plaintext_apis_are_removed`、`vault_secret_clipboard_writes_and_totp_renders_use_guarded_channels` |
 | **磁盘预算与伪屏障** | 日志统一 `DiskBoundedRollingLog`（单日 8 MiB / 目录 32 MiB）、迁移排除 `logs`/`updates`、SQLite WAL 封顶 16 MiB；同步屏障用 `engine.sync_barrier()` 禁调 `cas_thumb_bytes()` | 已固化为 `disk_budget_log_cap_migration_exclusions_and_sqlite_wal_limit_enforced`、`production_app_forbids_cas_thumb_bytes_as_sync_barrier` |
 | **IPC 帧、归档与重启** | 双进程管道禁调 `read_line(&mut String)` 须走 `read_next_ipc_frame`；`.7z`/macOS ZIP 解包前置清单审计、`0o0777` 权限掩码；自更新锁释放后 Clean-Room 重启；Mutter `transfer_async` 限流；`--check-update-once` 只读 Fail-Closed | 已固化为 `destructive_audit_invariants_lock_ipc_framing_archive_gates_relaunch_and_compositor_caps` |
+| **内存释放不换出** | 回收只归还分配器已释放的页（`mi_collect` / `malloc_trim` / `malloc_zone_pressure_relief`），禁止 `EmptyWorkingSet` / `SetProcessWorkingSetSize` / `MADV_PAGEOUT` / `MADV_DONTNEED` / `MADV_COLD` 把活跃页推入页面文件、swap 或压缩内存 | 已固化为 `memory_release_never_forces_live_pages_to_disk`、`counterexample_forced_eviction_detector_flags_api_calls_and_ignores_comments` |
 | **线程与 UI 写操作** | `cbx-app` 生产代码禁止 `let _ =` / `.ok()` 丢弃线程创建错误（统一 `worker_supervisor`）；UI 目录关键写操作禁止 `let _ =` 吞错 | 已固化为 `cbx_app_forbids_discarded_thread_spawns`、`ui_modules_forbid_discarding_critical_write_results` |
 | **词法扫描与文档同步** | 公理扫描须用词法状态机跳过嵌套块注释与含 URL 的字符串；变更日志、相对链接、`CliSpec` 保持同步 | 已固化为 `counterexample_lexical_scanner_handles_nested_block_comments_urls_and_raw_strings`、`markdown_relative_links_and_subsystem_code_paths_resolve_on_disk` |
 
@@ -64,11 +65,11 @@
 - **铁证**：2026-12-09 全仓审计、`crates/cbx-engine/src/isolation_bulkhead.rs`。
 - **Seen**：1（2026-12-09）
 
-### 7. Linux `MADV_DONTNEED` 严禁作用于 ELF Full RELRO 脏页
-- **规则**：Linux 工作集回收须读 `/proc/self/smaps` 做 Fail-Closed 校验，仅当 `Private_Dirty == 0 && Anonymous == 0 && Rss > 0` 才下发 `MADV_DONTNEED`；其余脏页一律走无损 `MADV_PAGEOUT`。`--smoke-test` 必须在两次开窗之间真实执行 `trim_process_working_set()`。
-- **原因**：ELF Full RELRO 段重定位后为 `r--p` 私有脏页，对其 `MADV_DONTNEED` 会把 GOT/vtable 抹零导致瞬间 `SIGSEGV`。
-- **铁证**：Issue `#22`（2026-12-11）。
-- **Seen**：1（2026-12-11）
+### 7. 内存回收只释放空闲页；分配器保留策略须三端实测
+- **规则**：回收只能丢弃缓存与渲染资源，并让分配器归还已释放的页；禁止强制换出活跃页（门禁见速查表）。内存验收使用不受工作集缩减影响的口径：Windows 提交内存（Private Bytes）、Linux 匿名 PSS 加 `VmSwap`、macOS physical footprint。引入、保留或调整分配器及其选项，须附三端对比数据。
+- **原因**：强制缩减工作集只是把活跃页推进页面文件或 swap，任务管理器数字变小，提交内存不变，再次唤出时要从磁盘读回；分配器默认的保留策略会白占数十 MiB。
+- **铁证**：2026-12-24 三端实测：Windows 工作集缩到 9 MiB 时提交内存仍为 110 MiB，闲置后唤出慢约 37 ms、约 1.2 万次缺页；Linux `mimalloc` arena 提前提交叠加透明大页占用 45 MiB `AnonHugePages`，单进程 swap 2.9 MiB；macOS `mimalloc` 滞留 30–45 MiB 后改用系统分配器（v0.8.10）。
+- **Seen**：2（2026-12-14, 2026-12-24）
 
 ### 8. 跨平台 CI 单测与无头运行器约束
 - **规则**：

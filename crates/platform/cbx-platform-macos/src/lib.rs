@@ -57,8 +57,8 @@ pub use input::{
     should_emit_accessibility_prompt, simulated_key_to_macos_keycode,
 };
 pub use system::{
-    DARWIN_RENAME_SWAP, DARWIN_RTLD_DEFAULT_ADDR, MacosMemoryTrimPlan, MacosMemoryTrimScope,
-    MacosNativeOcrProvider, MacosSystemBackend, NS_PASTEBOARD_ACCESS_BEHAVIOR_ALWAYS_ALLOW,
+    DARWIN_RENAME_SWAP, DARWIN_RTLD_DEFAULT_ADDR, MacosMemoryTrimPlan, MacosNativeOcrProvider,
+    MacosSystemBackend, NS_PASTEBOARD_ACCESS_BEHAVIOR_ALWAYS_ALLOW,
     NS_PASTEBOARD_ACCESS_BEHAVIOR_ALWAYS_DENY, NS_PASTEBOARD_ACCESS_BEHAVIOR_ASK,
     NS_PASTEBOARD_ACCESS_BEHAVIOR_DEFAULT, classify_macos_pasteboard_access_behavior,
     classify_macos_secret_store_policy, plan_macos_memory_trim, should_fallback_from_renamex_np,

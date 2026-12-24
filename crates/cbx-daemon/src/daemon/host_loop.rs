@@ -302,7 +302,7 @@ impl<F: FnOnce()> DaemonLoopCtx<'_, F> {
             self.capsule_host
                 .on_worker_exited(self.platform, &cfg_now, self.caps);
             let _ = self.engine.shrink_memory();
-            self.platform.system.trim_process_working_set();
+            self.platform.system.trim_allocator_caches();
         }
     }
 

@@ -48,9 +48,3 @@ pub(crate) fn trim_allocator_caches() {
         }
     }
 }
-
-/// Reclaims idle allocator pages across all Apple `libsystem_malloc` zones during hidden-window
-/// or deep standby trimming.
-pub(crate) fn trim_process_working_set() {
-    trim_allocator_caches();
-}

@@ -616,3 +616,75 @@ fn counterexample_platform_gate_scanners_see_whitespace_split_cfg_and_inline_uns
     assert!(has_unsafe_impl("unsafe impl<T> Trait for T<T> {}"));
     assert!(!has_unsafe_impl("impl X { unsafe fn f() {} }"));
 }
+
+/// OS APIs that evict live pages to the page file, swap, or compressor instead of freeing them.
+/// Memory reclamation may only return already-freed allocator pages (`mi_collect`, `malloc_trim`,
+/// `malloc_zone_pressure_relief`); live pages must stay resident.
+const FORCED_EVICTION_APIS: &[&str] = &[
+    concat!("Empty", "WorkingSet"),
+    concat!("SetProcessWorkingSet", "Size"),
+    concat!("MADV_", "PAGEOUT"),
+    concat!("MADV_", "DONTNEED"),
+    concat!("MADV_", "COLD"),
+];
+
+/// Returns the forced-eviction APIs referenced by already stripped production code.
+fn forced_eviction_api_hits(stripped_prod: &str) -> Vec<&'static str> {
+    FORCED_EVICTION_APIS
+        .iter()
+        .copied()
+        .filter(|api| stripped_prod.contains(api))
+        .collect()
+}
+
+#[test]
+fn memory_release_never_forces_live_pages_to_disk() {
+    let root = workspace_root();
+    let mut files = Vec::new();
+    collect_rs_files(&root.join("crates"), &mut files);
+    let mut violations = Vec::new();
+    for file in files {
+        let rel = file.to_string_lossy().replace('\\', "/");
+        if is_axioms_test_file(&file) || rel.contains("/tests/") || rel.ends_with("tests.rs") {
+            continue;
+        }
+        let raw = fs::read_to_string(&file).unwrap_or_default();
+        let hits = forced_eviction_api_hits(&strip_production_code(&raw));
+        if !hits.is_empty() {
+            violations.push(format!("{rel}: {hits:?}"));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "forced working-set eviction pushes live pages to disk; only release freed allocator pages:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn counterexample_forced_eviction_detector_flags_api_calls_and_ignores_comments() {
+    let call = format!(
+        "unsafe {{ let _ = K32{}(proc.0); }}",
+        concat!("Empty", "WorkingSet")
+    );
+    assert_eq!(
+        forced_eviction_api_hits(&strip_production_code(&call)),
+        vec![concat!("Empty", "WorkingSet")]
+    );
+    let madvise = format!("madvise(addr, len, LINUX_{});", concat!("MADV_", "PAGEOUT"));
+    assert_eq!(
+        forced_eviction_api_hits(&strip_production_code(&madvise)),
+        vec![concat!("MADV_", "PAGEOUT")]
+    );
+    let comment_only = format!(
+        "// historical note: {}\nfn f() {{}}",
+        concat!("MADV_", "DONTNEED")
+    );
+    assert!(forced_eviction_api_hits(&strip_production_code(&comment_only)).is_empty());
+    let test_only = format!(
+        "#[cfg(test)]\nmod tests {{ fn f() {{ let _ = {}; }} }}",
+        concat!("MADV_", "COLD")
+    );
+    assert!(forced_eviction_api_hits(&strip_production_code(&test_only)).is_empty());
+    assert!(forced_eviction_api_hits(&strip_production_code("mi_collect(true);")).is_empty());
+}

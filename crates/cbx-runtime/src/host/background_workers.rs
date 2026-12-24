@@ -339,7 +339,7 @@ const WATCHER_INIT_RETRY_BACKOFFS_MS: [u64; 4] = [1_000, 2_000, 5_000, 10_000];
 
 /// Starts the background OS clipboard watcher with duplicate-burst coalescing, sensitive/regex
 /// skip evaluation, continuous paste-queue recording, automatic image OCR queueing, post-image
-/// working-set trimming, and bounded background retry if initial platform registration fails.
+/// allocator release, and bounded background retry if initial platform registration fails.
 pub fn start_background_clipboard_watcher(deps: ClipboardWatcherDeps) -> StartedClipboardWatcher {
     let ClipboardWatcherDeps {
         platform,

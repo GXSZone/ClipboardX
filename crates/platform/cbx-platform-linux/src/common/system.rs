@@ -3,7 +3,7 @@
 //! Performs live session protocol classification (`LinuxX11`, `LinuxWaylandWithXWayland`,
 //! `LinuxWaylandPure`), pure-Rust `zbus` fail-closed D-Bus Secret Service
 //! (`org.freedesktop.secrets`) availability and unlock probing, Portal `GlobalShortcuts` version
-//! probing, glibc `malloc_trim(0)` working-set reclamation, atomic directory exchange, native
+//! probing, `mi_collect` / glibc `malloc_trim(0)` allocator release, atomic directory exchange, native
 //! `zenity`/`kdialog` confirmation alerts, `xdg-open` URL launching, and pure-Rust `zbus`
 //! `org.freedesktop.FileManager1.ShowItems` file reveal with `xdg-open` parent-directory fallback.
 
@@ -265,7 +265,7 @@ impl OcrProvider for LinuxTesseractOcrProvider {
     }
 }
 
-/// Isolated Linux system capability probe, shell integration, and working-set backend.
+/// Isolated Linux system capability probe, shell integration, and allocator release backend.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LinuxSystemBackend;
 
@@ -714,11 +714,6 @@ impl SystemBackend for LinuxSystemBackend {
 
     fn local_utc_offset_seconds(&self) -> i32 {
         query_unix_utc_offset_seconds()
-    }
-
-    fn trim_process_working_set(&self) {
-        #[cfg(target_os = "linux")]
-        crate::ffi::libc_ext::trim_glibc_working_set();
     }
 
     fn trim_allocator_caches(&self) {

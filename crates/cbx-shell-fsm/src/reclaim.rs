@@ -8,7 +8,7 @@ use cbx_model::WindowBlurBehavior;
 use crate::policy::IdleReclaimTier;
 
 /// Delay (milliseconds) after calling `window.remove_window()` during deep idle teardown before
-/// running the post-teardown allocator and working-set trim.
+/// running the post-teardown allocator release.
 ///
 /// Allows asynchronous native window teardown (such as AppKit's foreground `close` + `autorelease`
 /// drain that releases `CAMetalLayer`, `MetalRenderer`, and `MetalAtlas`) to finish deallocating
