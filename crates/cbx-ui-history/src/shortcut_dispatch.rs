@@ -216,7 +216,7 @@ impl HistoryPanel {
                     .is_some_and(|it| self.clip_shows_image_canvas(it.summary.id, it.summary.kind))
                 {
                     self.image_viewport.toggle_actual_size();
-                    self.sync_active_image_resolution();
+                    self.sync_active_image_resolution(cx);
                     cx.notify();
                 }
                 true

@@ -404,70 +404,73 @@ fn filter_draggable_file_paths(raw_paths: Vec<String>) -> FilteredDraggablePaths
     }
 }
 
+fn prepare_native_drag_payload_off_thread(
+    history: &dyn cbx_ipc::host::HistoryService,
+    desktop: &dyn cbx_ipc::host::DesktopPort,
+    palette: &ThemePalette,
+    id: ClipItemId,
+    cached_item: Option<cbx_domain::ClipItem>,
+) -> Result<(PreparedNativeDrag, cbx_domain::ClipSummary), String> {
+    let item = match cached_item {
+        Some(it) => it,
+        None => history.load_cold_clip(id).map_err(|err| err.to_string())?,
+    };
+    let summary = item.summary.clone();
+    let badge = build_native_drag_badge(
+        item.summary.kind,
+        item.summary.subtype,
+        item.summary.detected_lang.as_deref(),
+        &item.summary.preview_text,
+        &item.summary.meta_json,
+        palette,
+    );
+    let mut missing_file_count = 0_usize;
+    let mut used_thumb_fallback = false;
+    let data = match item.summary.kind {
+        ClipKind::Files => {
+            let filtered = filter_draggable_file_paths(extract_file_paths_from_item(&item));
+            missing_file_count = filtered.missing_count;
+            if filtered.existing.is_empty() {
+                NativeDragData::Text(item.full_text)
+            } else {
+                NativeDragData::Files(filtered.existing)
+            }
+        }
+        ClipKind::Image => {
+            let (png_bytes, fell_back) = resolve_image_drag_png_bytes(
+                item.primary_blob_ref(),
+                item.summary.thumb_ref.as_deref(),
+                |hash| {
+                    history
+                        .load_blob_png(hash.to_owned())
+                        .map_err(|err| err.to_string())
+                },
+            )?;
+            used_thumb_fallback = fell_back;
+            let temp_path = desktop
+                .write_temp_drag_png(&png_bytes, &format!("clip-{}", id.0))
+                .map_err(|err| err.to_string())?;
+            NativeDragData::Files(vec![temp_path])
+        }
+        ClipKind::Text | ClipKind::RichText => NativeDragData::Text(item.full_text),
+    };
+    Ok((
+        PreparedNativeDrag {
+            data,
+            badge,
+            missing_file_count,
+            used_thumb_fallback,
+        },
+        summary,
+    ))
+}
+
 impl HistoryPanel {
     pub(super) fn pinned_clip_count(&self) -> usize {
         self.rows
             .iter()
             .filter(|row| matches!(row, RowEntry::Clip(s) if s.is_top_pinned()))
             .count()
-    }
-
-    pub(super) fn build_native_drag_payload(
-        &self,
-        id: ClipItemId,
-    ) -> Result<PreparedNativeDrag, String> {
-        let item = self
-            .host
-            .history()
-            .load_cold_clip(id)
-            .map_err(|err| err.to_string())?;
-        let badge = build_native_drag_badge(
-            item.summary.kind,
-            item.summary.subtype,
-            item.summary.detected_lang.as_deref(),
-            &item.summary.preview_text,
-            &item.summary.meta_json,
-            &self.palette,
-        );
-        let mut missing_file_count = 0_usize;
-        let mut used_thumb_fallback = false;
-        let data = match item.summary.kind {
-            ClipKind::Files => {
-                let filtered = filter_draggable_file_paths(extract_file_paths_from_item(&item));
-                missing_file_count = filtered.missing_count;
-                if filtered.existing.is_empty() {
-                    NativeDragData::Text(item.full_text)
-                } else {
-                    NativeDragData::Files(filtered.existing)
-                }
-            }
-            ClipKind::Image => {
-                let (png_bytes, fell_back) = resolve_image_drag_png_bytes(
-                    item.primary_blob_ref(),
-                    item.summary.thumb_ref.as_deref(),
-                    |hash| {
-                        self.host
-                            .history()
-                            .load_blob_png(hash.to_owned())
-                            .map_err(|err| err.to_string())
-                    },
-                )?;
-                used_thumb_fallback = fell_back;
-                let temp_path = self
-                    .host
-                    .desktop()
-                    .write_temp_drag_png(&png_bytes, &format!("clip-{}", id.0))
-                    .map_err(|err| err.to_string())?;
-                NativeDragData::Files(vec![temp_path])
-            }
-            ClipKind::Text | ClipKind::RichText => NativeDragData::Text(item.full_text),
-        };
-        Ok(PreparedNativeDrag {
-            data,
-            badge,
-            missing_file_count,
-            used_thumb_fallback,
-        })
     }
 
     pub(super) fn launch_native_drag_for_clip(
@@ -478,67 +481,134 @@ impl HistoryPanel {
         self.row_icon_drag = None;
         self.pressed_clip_id = None;
         (self.on_request)(PanelRequest::HoverPreview(None));
+        let history = self.host.history();
+        let expected_epochs = history.live_epochs();
+        if !history.authorize_clip_access(id, expected_epochs.0, expected_epochs.2) {
+            self.item_cache.remove(&id);
+            cx.notify();
+            return;
+        }
+        let expected_summary = self.rows.iter().find_map(|row| match row {
+            RowEntry::Clip(s) if s.id == id => Some((**s).clone()),
+            _ => None,
+        });
+        let cached_item = self
+            .item_cache
+            .get(&id)
+            .filter(|(it, _)| {
+                expected_summary
+                    .as_ref()
+                    .is_none_or(|s| it.summary.same_persisted_state(s))
+            })
+            .map(|(it, _)| it.clone());
         let Some(guard) = NativeDragFlightGuard::try_acquire(&self.native_drag_in_flight) else {
             cx.notify();
             return;
         };
-        let prepared = match self.build_native_drag_payload(id) {
-            Ok(prepared) => prepared,
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    item_id = id.0,
-                    "failed to prepare native drag-out payload"
-                );
-                self.show_toast(
-                    cbx_config::t!("toast.drag_prepare_failed", error = err).into_owned(),
-                    cx,
-                );
-                drop(guard);
-                cx.notify();
-                return;
-            }
-        };
-        if prepared.missing_file_count > 0 {
-            self.show_toast(
-                cbx_config::t!(
-                    "toast.drag_skipped_missing_files",
-                    count = prepared.missing_file_count
-                )
-                .into_owned(),
-                cx,
-            );
-        } else if prepared.used_thumb_fallback {
-            self.show_toast(
-                cbx_config::t!("toast.drag_image_thumb_fallback").into_owned(),
-                cx,
-            );
-        }
-        let drag_backend = self.host.desktop();
-        let runtime_for_drag = self.host.clone();
-        cx.notify();
-        // Defer modal OS native drag execution to the top-level foreground executor tick so it
-        // runs outside GPUI's `AppCell`/`Entity` mutable borrow stack and prevents re-entrancy.
-        cx.foreground_executor()
-            .spawn(async move {
-                let _guard = guard;
-                if drag_backend.start_native_drag_with_badge(&prepared.data, Some(&prepared.badge))
-                    == NativeDragOutcome::Dropped
-                {
-                    runtime_for_drag.paste().commit_clip_usage(id);
-                    runtime_for_drag.paste().emit_paste_sound_cue_if_enabled();
-                    if prepared.missing_file_count > 0 {
-                        runtime_for_drag.shell().push_toast(
-                            cbx_config::t!(
-                                "toast.drag_skipped_missing_files",
-                                count = prepared.missing_file_count
-                            )
-                            .into_owned(),
-                        );
-                    }
+
+        let desktop = self.host.desktop();
+        let palette = self.palette.clone();
+        self.drag_prepare_gen = self.drag_prepare_gen.wrapping_add(1);
+        let prep_gen = self.drag_prepare_gen;
+
+        self.drag_prepare_task = Some(cx.spawn(async move |weak, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    prepare_native_drag_payload_off_thread(
+                        history.as_ref(),
+                        desktop.as_ref(),
+                        &palette,
+                        id,
+                        cached_item,
+                    )
+                })
+                .await;
+
+            let _ = weak.update(cx, |panel, cx| {
+                if panel.drag_prepare_gen != prep_gen {
+                    drop(guard);
+                    return;
                 }
-            })
-            .detach();
+                panel.drag_prepare_task = None;
+                let live_history = panel.host.history();
+                if !crate::async_preview::epochs_and_clip_still_authorized(
+                    &live_history,
+                    id,
+                    expected_epochs,
+                ) {
+                    panel.item_cache.remove(&id);
+                    drop(guard);
+                    return;
+                }
+                let prepared = match outcome {
+                    Ok((prepared, summary)) => {
+                        if let Some(ref exp) = expected_summary
+                            && !summary.same_persisted_state(exp)
+                        {
+                            drop(guard);
+                            return;
+                        }
+                        prepared
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            item_id = id.0,
+                            "failed to prepare native drag-out payload"
+                        );
+                        panel.show_toast(
+                            cbx_config::t!("toast.drag_prepare_failed", error = err).into_owned(),
+                            cx,
+                        );
+                        drop(guard);
+                        cx.notify();
+                        return;
+                    }
+                };
+                if prepared.missing_file_count > 0 {
+                    panel.show_toast(
+                        cbx_config::t!(
+                            "toast.drag_skipped_missing_files",
+                            count = prepared.missing_file_count
+                        )
+                        .into_owned(),
+                        cx,
+                    );
+                } else if prepared.used_thumb_fallback {
+                    panel.show_toast(
+                        cbx_config::t!("toast.drag_image_thumb_fallback").into_owned(),
+                        cx,
+                    );
+                }
+                let drag_backend = panel.host.desktop();
+                let runtime_for_drag = panel.host.clone();
+                cx.notify();
+                // Defer modal OS native drag execution to the top-level foreground executor tick
+                // so it runs outside GPUI's `AppCell`/`Entity` mutable borrow stack.
+                cx.foreground_executor()
+                    .spawn(async move {
+                        let _guard = guard;
+                        if drag_backend
+                            .start_native_drag_with_badge(&prepared.data, Some(&prepared.badge))
+                            == NativeDragOutcome::Dropped
+                        {
+                            runtime_for_drag.paste().commit_clip_usage(id);
+                            runtime_for_drag.paste().emit_paste_sound_cue_if_enabled();
+                            if prepared.missing_file_count > 0 {
+                                runtime_for_drag.shell().push_toast(
+                                    cbx_config::t!(
+                                        "toast.drag_skipped_missing_files",
+                                        count = prepared.missing_file_count
+                                    )
+                                    .into_owned(),
+                                );
+                            }
+                        }
+                    })
+                    .detach();
+            });
+        }));
     }
 
     pub(super) fn handle_row_icon_drag_move(

@@ -428,13 +428,17 @@ impl HistoryPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let want_full_image =
-            resolve_image_preview_load_tier(self.is_slim, self.image_viewport.actual_size)
-                == ImagePreviewLoadTier::FullResolutionOnDemand;
+        let want_tier =
+            resolve_image_preview_load_tier(self.is_slim, self.image_viewport.actual_size);
+        let want_full_image = want_tier == ImagePreviewLoadTier::FullResolutionOnDemand;
         if show_right
+            && self.preview_load_task.is_none()
+            && self.preview_load_error.is_none()
             && (self.selected_item.is_none()
+                || !self.selected_item_hydrated
                 || self.selected_item.as_ref().is_some_and(|item| {
-                    self.clip_shows_image_canvas(item.summary.id, item.summary.kind)
+                    self.image_load_attempted != Some((item.summary.id, want_tier))
+                        && self.clip_shows_image_canvas(item.summary.id, item.summary.kind)
                         && (self
                             .cached_image
                             .as_ref()
@@ -442,7 +446,7 @@ impl HistoryPanel {
                             || self.cached_image_full_res != want_full_image)
                 }))
         {
-            self.load_preview_entry();
+            self.load_preview_entry(cx);
         }
         self.images.flush_evicted_gpu_images(Some(window), cx);
         self.schedule_deferred_allocator_trim_if_needed(cx);

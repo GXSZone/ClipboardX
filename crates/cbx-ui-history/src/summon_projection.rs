@@ -6,10 +6,9 @@
 
 use std::rc::Rc;
 
-use cbx_domain::{ClipItem, ClipItemId, FilterTab, ProjectionRevision};
+use cbx_domain::{FilterTab, ProjectionRevision};
 use gpui_kit::{Context, px};
 
-use crate::preview::PreparedPreview;
 use crate::preview_cache::{
     filter_vault_rows_for_accounts_tab, filter_vault_rows_for_all_tab,
     resolve_anchored_active_index,
@@ -37,7 +36,7 @@ impl HistoryPanel {
         let group = self.active_group;
 
         self.pointer_hovered_index = None;
-        self.preview_load_task = None;
+        self.cancel_all_async_cold_loads();
 
         let history = self.host.history();
         let live_epochs = history.live_epochs();
@@ -224,90 +223,19 @@ impl HistoryPanel {
             }
         } else {
             self.active_index = resolve_anchored_active_index(&self.rows, self.active_index, None);
+            self.warm_visible_thumbnails(0, cx);
             self.populate_summon_preview_nonblocking(cx);
         }
         cx.notify();
     }
 
-    /// Populates the right-pane preview for the active row without blocking on SQLite: uses warm
-    /// in-memory cache immediately or renders a lightweight summary preview while hydrating full
-    /// cold text asynchronously in the background.
+    /// Populates the right-pane preview for the active row without blocking on SQLite: reuses
+    /// warm in-memory caches immediately or renders a lightweight summary preview while hydrating
+    /// full cold text and image handles asynchronously off the UI thread.
     fn populate_summon_preview_nonblocking(&mut self, cx: &mut Context<'_, Self>) {
         if self.is_slim {
             return;
         }
-        let Some(idx) = self.active_preview_index() else {
-            return;
-        };
-        let Some(RowEntry::Clip(summary)) = self.rows.get(idx).cloned() else {
-            return;
-        };
-        let id = summary.id;
-        if self
-            .item_cache
-            .get(&id)
-            .is_some_and(|(it, _)| it.summary.same_persisted_state(&summary))
-        {
-            self.load_preview_entry();
-            return;
-        }
-        let lightweight = ClipItem {
-            summary: (*summary).clone(),
-            full_text: summary
-                .derived_text
-                .clone()
-                .unwrap_or_else(|| summary.preview_text.clone()),
-            formats: Vec::new(),
-        };
-        let prep = PreparedPreview::from_item(&lightweight);
-        self.replace_selected_item(Some(lightweight));
-        self.prepared_preview = Some(prep);
-        self.schedule_async_cold_preview(id, cx);
-    }
-
-    fn schedule_async_cold_preview(&mut self, id: ClipItemId, cx: &mut Context<'_, Self>) {
-        self.preview_load_gen = self.preview_load_gen.wrapping_add(1);
-        let load_gen = self.preview_load_gen;
-        let history = self.host.history();
-        let (expected_dataset, _expected_vault, expected_privacy) = history.live_epochs();
-        if !history.authorize_clip_access(id, expected_dataset, expected_privacy) {
-            return;
-        }
-        self.preview_load_task = Some(cx.spawn(async move |weak, cx| {
-            let loaded = cx
-                .background_executor()
-                .spawn(async move { history.load_cold_clip(id).ok() })
-                .await;
-            let Some(item) = loaded else {
-                return;
-            };
-            let _ = weak.update(cx, |panel, cx| {
-                if panel.preview_load_gen != load_gen {
-                    return;
-                }
-                let live_history = panel.host.history();
-                let (live_dataset, _live_vault, live_privacy) = live_history.live_epochs();
-                if live_dataset != expected_dataset
-                    || live_privacy != expected_privacy
-                    || !live_history.authorize_clip_access(id, expected_dataset, expected_privacy)
-                {
-                    panel.item_cache.remove(&id);
-                    return;
-                }
-                let still_selected = panel
-                    .active_preview_index()
-                    .and_then(|idx| panel.rows.get(idx))
-                    .is_some_and(|row| matches!(row, RowEntry::Clip(s) if s.id == id));
-                if !still_selected {
-                    return;
-                }
-                let prep = PreparedPreview::from_item(&item);
-                panel.item_cache.insert(id, (item, prep));
-                panel.replace_selected_item(None);
-                panel.prepared_preview = None;
-                panel.load_preview_entry();
-                cx.notify();
-            });
-        }));
+        self.load_preview_entry(cx);
     }
 }

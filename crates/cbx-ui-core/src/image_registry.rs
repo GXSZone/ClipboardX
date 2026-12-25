@@ -8,11 +8,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cbx_content::{decode_image_to_bgra_for_gpu, downscale_image_for_gpu_budget};
 use cbx_domain::{ClipItem, ClipItemId, ClipKind, ClipSummary};
 use cbx_platform_shared::{
     EncodedImageFormat, PreviewableImageFile, dimensions_within_decode_budget,
-    read_bounded_image_file_bytes,
 };
 use gpui_kit::{Image, ImageFormat, ImageSource, RenderImage};
 use image::{Frame, RgbaImage};
@@ -60,7 +58,7 @@ const LARGE_IMAGE_DECODED_TRIM_THRESHOLD_BYTES: usize = 512 * 1024;
 const LARGE_IMAGE_RAW_TRIM_THRESHOLD_BYTES: usize = 256 * 1024;
 /// Decoded cache-entry threshold above which a coalesced post-render allocator trim is scheduled
 /// to reclaim transient heap pages left by GPUI's background `ImageDecoder`.
-const DEFERRED_RENDER_TRIM_THRESHOLD_BYTES: usize = 64 * 1024;
+pub(crate) const DEFERRED_RENDER_TRIM_THRESHOLD_BYTES: usize = 64 * 1024;
 
 pub const MAX_SHARED_IMAGE_CACHE: usize = 16;
 /// Upper bound on decoded RGBA texture + encoded byte budget retained by the shared thumbnail LRU (`4 MiB`).
@@ -280,16 +278,16 @@ impl BoundedImageLruCache {
 /// represent the authoritative image (`true`) or a transient thumbnail fallback (`false`) when
 /// `blob_ref` existed but could not be read.
 #[derive(Debug, PartialEq, Eq)]
-struct ResolvedFullImageBytes {
-    bytes: Vec<u8>,
-    is_full_res: bool,
+pub(crate) struct ResolvedFullImageBytes {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) is_full_res: bool,
 }
 
 /// Resolves full-resolution image bytes for the main preview canvas, prioritizing `blob_ref`
 /// and falling back to `thumb_ref` only when the full blob is absent or unreadable. When
 /// `blob_ref` is present yet temporarily unreadable, the returned fallback carries
 /// `is_full_res = false` so callers never poison the full-resolution cache with a thumbnail.
-fn resolve_full_image_bytes(
+pub(crate) fn resolve_full_image_bytes(
     blob_ref: Option<&str>,
     thumb_ref: Option<&str>,
     mut load_blob: impl FnMut(&str) -> Option<Vec<u8>>,
@@ -317,7 +315,7 @@ fn resolve_full_image_bytes(
 }
 
 /// Maps a sniffed local image container onto the matching GPUI decoder format.
-const fn gpui_image_format(format: EncodedImageFormat) -> ImageFormat {
+pub(crate) const fn gpui_image_format(format: EncodedImageFormat) -> ImageFormat {
     match format {
         EncodedImageFormat::Png => ImageFormat::Png,
         EncodedImageFormat::Jpeg => ImageFormat::Jpeg,
@@ -329,7 +327,7 @@ const fn gpui_image_format(format: EncodedImageFormat) -> ImageFormat {
 
 /// Sniffs the container format and pixel dimensions directly from in-memory image bytes and
 /// validates them against anti-OOM decode bounds before handing bytes to GPUI or decoding.
-fn probe_encoded_image_header(bytes: &[u8]) -> Option<(EncodedImageFormat, u32, u32)> {
+pub(crate) fn probe_encoded_image_header(bytes: &[u8]) -> Option<(EncodedImageFormat, u32, u32)> {
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -405,6 +403,37 @@ impl ImageRegistry {
         self.state.full_image_cache.borrow_mut().get(id)
     }
 
+    /// Binds an already off-thread decoded thumbnail into the bounded UI-thread LRU cache.
+    pub fn insert_decoded_image_thumb(
+        &self,
+        id: ClipItemId,
+        ready: crate::image_decode::DecodedImageReady,
+    ) -> CachedImageThumb {
+        if ready.needs_deferred_trim {
+            self.mark_deferred_allocator_trim();
+        }
+        let entry = ready.entry;
+        self.insert_image_cache(id, entry.clone());
+        entry
+    }
+
+    /// Binds an already off-thread decoded image into the full-resolution tier when `is_full_res`
+    /// is true (or returns a transient fallback without poisoning the full cache).
+    pub fn insert_decoded_image_full(
+        &self,
+        id: ClipItemId,
+        ready: crate::image_decode::DecodedImageReady,
+    ) -> CachedImageThumb {
+        if ready.needs_deferred_trim {
+            self.mark_deferred_allocator_trim();
+        }
+        let entry = ready.entry;
+        if entry.is_full_res {
+            self.insert_full_image_cache(id, entry.clone());
+        }
+        entry
+    }
+
     fn insert_image_cache(&self, id: ClipItemId, entry: CachedImageThumb) {
         let evicted = self.state.image_cache.borrow_mut().insert(id, entry);
         if !evicted.is_empty() {
@@ -454,93 +483,18 @@ impl ImageRegistry {
         max_edge: u32,
         is_full_res: bool,
     ) -> CachedImageThumb {
-        let raw_len = raw_bytes.len();
-        if let Some(bounded) = decode_image_to_bgra_for_gpu(&raw_bytes, max_edge) {
-            drop(raw_bytes);
-            let orig_w = if fallback_w > 0 {
-                fallback_w
-            } else {
-                bounded.orig_w
-            };
-            let orig_h = if fallback_h > 0 {
-                fallback_h
-            } else {
-                bounded.orig_h
-            };
-            let out_w = bounded.out_w;
-            let out_h = bounded.out_h;
-            let was_resized = bounded.was_resized;
-            let estimated_bytes = bounded.bgra.len();
-            if let Some(image) = CachedGpuImage::from_bgra_image(out_w, out_h, bounded.bgra) {
-                if should_trim_allocator_after_image_decode(raw_len, orig_w, orig_h, was_resized) {
-                    self.desktop.trim_allocator_caches();
-                }
-                if estimated_bytes >= DEFERRED_RENDER_TRIM_THRESHOLD_BYTES {
-                    self.mark_deferred_allocator_trim();
-                }
-                return CachedImageThumb {
-                    image,
-                    orig_w,
-                    orig_h,
-                    estimated_bytes,
-                    is_full_res,
-                };
-            }
-            return CachedImageThumb {
-                image: CachedGpuImage::Encoded(Arc::new(Image::from_bytes(
-                    ImageFormat::Png,
-                    Vec::new(),
-                ))),
-                orig_w,
-                orig_h,
-                estimated_bytes: 0,
-                is_full_res,
-            };
-        }
-
-        let (final_bytes, orig_w, orig_h, out_w, out_h, was_resized) =
-            if let Some(bounded) = downscale_image_for_gpu_budget(&raw_bytes, max_edge) {
-                let ow = if fallback_w > 0 {
-                    fallback_w
-                } else {
-                    bounded.orig_w
-                };
-                let oh = if fallback_h > 0 {
-                    fallback_h
-                } else {
-                    bounded.orig_h
-                };
-                (
-                    bounded.bytes,
-                    ow,
-                    oh,
-                    bounded.out_w,
-                    bounded.out_h,
-                    bounded.was_resized,
-                )
-            } else {
-                let (pw, ph) = png_dimensions(&raw_bytes).unwrap_or((fallback_w, fallback_h));
-                let ow = if fallback_w > 0 { fallback_w } else { pw };
-                let oh = if fallback_h > 0 { fallback_h } else { ph };
-                (raw_bytes, ow, oh, pw, ph, false)
-            };
-        if should_trim_allocator_after_image_decode(raw_len, orig_w, orig_h, was_resized) {
-            self.desktop.trim_allocator_caches();
-        }
-        let estimated_bytes = estimate_image_memory_bytes(&final_bytes, out_w, out_h);
-        if estimated_bytes >= DEFERRED_RENDER_TRIM_THRESHOLD_BYTES {
+        let ready = crate::image_decode::decode_gpu_bounded_png_off_thread(
+            raw_bytes,
+            fallback_w,
+            fallback_h,
+            max_edge,
+            is_full_res,
+            self.desktop.as_ref(),
+        );
+        if ready.needs_deferred_trim {
             self.mark_deferred_allocator_trim();
         }
-        CachedImageThumb {
-            image: CachedGpuImage::Encoded(Arc::new(Image::from_bytes(
-                ImageFormat::Png,
-                final_bytes,
-            ))),
-            orig_w,
-            orig_h,
-            estimated_bytes,
-            is_full_res,
-        }
+        ready.entry
     }
 
     /// Releases every LRU-evicted image from GPUI's GPU sprite atlas and asset cache, immediately
@@ -719,12 +673,11 @@ impl ImageRegistry {
         file: &PreviewableImageFile,
         tier: ImagePreviewLoadTier,
     ) -> Option<CachedImageThumb> {
-        let (max_edge, is_full_res) = match tier {
+        match tier {
             ImagePreviewLoadTier::ThumbnailCacheOnly => {
                 if let Some(hit) = self.cached_image_thumb(id) {
                     return Some(hit);
                 }
-                (THUMB_GPU_MAX_EDGE, false)
             }
             ImagePreviewLoadTier::FullResolutionOnDemand => {
                 if let Some(hit) = self.cached_image_full(id)
@@ -732,94 +685,21 @@ impl ImageRegistry {
                 {
                     return Some(hit);
                 }
-                (FULL_GPU_MAX_EDGE, true)
             }
-        };
-
-        let bytes = read_bounded_image_file_bytes(&file.path)?;
-        let (actual_format, actual_w, actual_h) = probe_encoded_image_header(&bytes)?;
-        let raw_len = bytes.len();
-        let entry = if actual_w <= max_edge && actual_h <= max_edge {
-            let estimated_bytes = estimate_image_memory_bytes(&bytes, actual_w, actual_h);
-            if estimated_bytes >= DEFERRED_RENDER_TRIM_THRESHOLD_BYTES {
-                self.mark_deferred_allocator_trim();
-            }
-            CachedImageThumb {
-                image: CachedGpuImage::Encoded(Arc::new(Image::from_bytes(
-                    gpui_image_format(actual_format),
-                    bytes,
-                ))),
-                orig_w: actual_w,
-                orig_h: actual_h,
-                estimated_bytes,
-                is_full_res,
-            }
-        } else if let Some(bounded) = decode_image_to_bgra_for_gpu(&bytes, max_edge) {
-            drop(bytes);
-            let orig_w = if bounded.orig_w > 0 {
-                bounded.orig_w
-            } else {
-                actual_w
-            };
-            let orig_h = if bounded.orig_h > 0 {
-                bounded.orig_h
-            } else {
-                actual_h
-            };
-            let estimated_bytes = bounded.bgra.len();
-            let image =
-                CachedGpuImage::from_bgra_image(bounded.out_w, bounded.out_h, bounded.bgra)?;
-            if should_trim_allocator_after_image_decode(
-                raw_len,
-                orig_w,
-                orig_h,
-                bounded.was_resized,
-            ) {
-                self.desktop.trim_allocator_caches();
-            }
-            if estimated_bytes >= DEFERRED_RENDER_TRIM_THRESHOLD_BYTES {
-                self.mark_deferred_allocator_trim();
-            }
-            CachedImageThumb {
-                image,
-                orig_w,
-                orig_h,
-                estimated_bytes,
-                is_full_res,
-            }
-        } else {
-            let bounded = downscale_image_for_gpu_budget(&bytes, max_edge)?;
-            if should_trim_allocator_after_image_decode(
-                raw_len,
-                bounded.orig_w,
-                bounded.orig_h,
-                bounded.was_resized,
-            ) {
-                self.desktop.trim_allocator_caches();
-            }
-            let estimated_bytes =
-                estimate_image_memory_bytes(&bounded.bytes, bounded.out_w, bounded.out_h);
-            if estimated_bytes >= DEFERRED_RENDER_TRIM_THRESHOLD_BYTES {
-                self.mark_deferred_allocator_trim();
-            }
-            CachedImageThumb {
-                image: CachedGpuImage::Encoded(Arc::new(Image::from_bytes(
-                    ImageFormat::Png,
-                    bounded.bytes,
-                ))),
-                orig_w: bounded.orig_w,
-                orig_h: bounded.orig_h,
-                estimated_bytes,
-                is_full_res,
-            }
-        };
-
-        if is_full_res {
-            self.insert_full_image_cache(id, entry.clone());
-        } else {
-            self.insert_image_cache(id, entry.clone());
         }
-        Some(entry)
+        let ready = crate::image_decode::load_file_image_for_tier_off_thread(
+            file,
+            tier,
+            self.desktop.as_ref(),
+        )?;
+        match tier {
+            ImagePreviewLoadTier::ThumbnailCacheOnly => {
+                Some(self.insert_decoded_image_thumb(id, ready))
+            }
+            ImagePreviewLoadTier::FullResolutionOnDemand => {
+                Some(self.insert_decoded_image_full(id, ready))
+            }
+        }
     }
 }
 

@@ -232,6 +232,25 @@ impl CoreEngineActor {
             .map_err(enqueue_reject_to_error)
     }
 
+    /// Executes a read-only cold lookup on the single-writer engine thread under the
+    /// `EngineTaskClass::Query` priority class so backpressure rejects immediately without
+    /// consuming write metrics and shutdown cancels cleanly.
+    fn exec_query<T: Send + 'static>(
+        &self,
+        estimated_bytes: usize,
+        f: impl FnOnce(&mut CoreEngine) -> Result<T, ClipboardXError> + Send + 'static,
+    ) -> Result<T, ClipboardXError> {
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        self.enqueue_work(
+            EngineTaskClass::Query,
+            estimated_bytes,
+            Box::new(move |engine| {
+                let _ = reply_tx.send(f(engine));
+            }),
+        )?;
+        reply_rx.recv().map_err(|_| actor_closed_error())?
+    }
+
     /// Executes `f` synchronously on the single-writer engine thread and returns its `Result`.
     pub(crate) fn exec<T: Send + 'static>(
         &self,
@@ -883,7 +902,7 @@ impl CoreEngineActor {
     }
 
     pub fn load_cold_clip(&self, id: ClipItemId) -> Result<ClipItem, ClipboardXError> {
-        self.exec(move |e| e.load_cold_clip(id))
+        self.exec_query(128, move |e| e.load_cold_clip(id))
     }
 
     /// Returns all unprotected (neither favorited nor top-pinned) clip IDs matching `filter`
@@ -932,7 +951,7 @@ impl CoreEngineActor {
         id: ClipItemId,
         plain_text_only: bool,
     ) -> Result<ClipboardPayload, ClipboardXError> {
-        self.exec(move |e| e.load_paste_payload(id, plain_text_only))
+        self.exec_query(128, move |e| e.load_paste_payload(id, plain_text_only))
     }
 
     pub fn load_write_batch(
@@ -980,7 +999,10 @@ impl CoreEngineActor {
 
     pub fn load_blob_png(&self, blob_ref: impl Into<String>) -> Result<Vec<u8>, ClipboardXError> {
         let blob_ref = blob_ref.into();
-        self.exec(move |e| Ok(e.store().blobs().get_image_png_bytes(&blob_ref)?))
+        let bytes = blob_ref.len().saturating_add(128);
+        self.exec_query(bytes, move |e| {
+            Ok(e.store().blobs().get_image_png_bytes(&blob_ref)?)
+        })
     }
 
     pub fn load_merged_plain_text(

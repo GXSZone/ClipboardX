@@ -4,6 +4,9 @@
 //! drawer transition metrics, spring tab tracking, lifecycle controls, test hooks, and root `Render`.
 
 mod actions;
+#[cfg(test)]
+mod async_cold_load_tests;
+mod async_preview;
 mod batch_actions;
 mod chrome;
 pub mod clean_transform_strip;
@@ -317,16 +320,30 @@ pub struct HistoryPanel {
     pub(crate) revealed_sensitive_id: Option<ClipItemId>,
     pub(crate) external_context_anchor_row: Option<usize>,
     pub(crate) selected_item: Option<ClipItem>,
+    pub(crate) selected_item_hydrated: bool,
     pub(crate) prepared_preview: Option<PreparedPreview>,
     pub(crate) item_cache: BoundedPreviewCache,
     pub(crate) preview_load_task: Option<Task<()>>,
     pub(crate) preview_load_gen: u64,
+    pub(crate) preview_load_error: Option<(ClipItemId, String)>,
+    pub(crate) warm_task: Option<Task<()>>,
+    pub(crate) warm_gen: u64,
+    pub(crate) content_edit_load_task: Option<Task<()>>,
+    pub(crate) content_edit_load_gen: u64,
+    pub(crate) lan_drop_sync_task: Option<Task<()>>,
+    pub(crate) lan_drop_sync_gen: u64,
+    pub(crate) drag_prepare_task: Option<Task<()>>,
+    pub(crate) drag_prepare_gen: u64,
     pub(crate) selected_vault: Option<VaultRowMeta>,
     pub(crate) revealed_vault_secret: Option<(VaultEntryId, Zeroizing<String>)>,
     pub(crate) vault_initialized: bool,
     pub(crate) vault_has_passphrase: bool,
     pub(crate) cached_image: Option<(ClipItemId, CachedGpuImage)>,
     pub(crate) cached_image_full_res: bool,
+    pub(crate) image_load_attempted: Option<(
+        ClipItemId,
+        cbx_ui_core::image_registry::ImagePreviewLoadTier,
+    )>,
     pub(crate) last_panel_height: f32,
     pub(crate) copied_feedback: Option<(String, Instant)>,
     pub(crate) copied_clear_task: Option<Task<()>>,
@@ -536,16 +553,27 @@ impl HistoryPanel {
             revealed_sensitive_id: None,
             external_context_anchor_row: None,
             selected_item: None,
+            selected_item_hydrated: false,
             prepared_preview: None,
             item_cache: BoundedPreviewCache::new(),
             preview_load_task: None,
             preview_load_gen: 0,
+            preview_load_error: None,
+            warm_task: None,
+            warm_gen: 0,
+            content_edit_load_task: None,
+            content_edit_load_gen: 0,
+            lan_drop_sync_task: None,
+            lan_drop_sync_gen: 0,
+            drag_prepare_task: None,
+            drag_prepare_gen: 0,
             selected_vault: None,
             revealed_vault_secret: None,
             vault_initialized: false,
             vault_has_passphrase: false,
             cached_image: None,
             cached_image_full_res: false,
+            image_load_attempted: None,
             last_panel_height: cfg.effective_window_height(),
             copied_feedback: None,
             copied_clear_task: None,
@@ -921,7 +949,7 @@ impl HistoryPanel {
         }
         self.refresh_items_with_scroll(cx, false);
         if !target_slim {
-            self.load_preview_entry();
+            self.load_preview_entry(cx);
         }
         self.sync_search_placeholder_for_tab(true, window, cx);
         cx.notify();

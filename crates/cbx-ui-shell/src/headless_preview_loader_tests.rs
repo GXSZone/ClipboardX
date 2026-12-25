@@ -861,8 +861,8 @@ fn counterexample_slim_and_dual_fit_use_thumb_cache_and_load_full_only_on_inspec
 
     // 1. Slim mode hover resolution must strictly reuse the thumbnail cache without touching full cache.
     let hover = vcx.update(|_, cx| {
-        history.update(cx, |h, _| {
-            h.resolve_hover_preview_content(cbx_ui_history::HoverPreviewTarget::Clip(img_id))
+        history.update(cx, |h, cx| {
+            h.resolve_hover_preview_content(cbx_ui_history::HoverPreviewTarget::Clip(img_id), cx)
         })
     });
     let Some(cbx_ui_history::HoverPreviewContent::Clip {
@@ -900,6 +900,7 @@ fn counterexample_slim_and_dual_fit_use_thumb_cache_and_load_full_only_on_inspec
 
     // 3. Explicitly clicking 1:1 actual-size in dual-pane loads the full-resolution image on demand.
     click_debug_selector(&mut vcx, "top-img-scale-chip", Modifiers::none());
+    vcx.run_until_parked();
     redraw_headless(&mut vcx);
     assert!(vcx.read(|cx| history.read(cx).test_image_zoom_pan_state().0));
     assert!(
@@ -1269,7 +1270,7 @@ fn counterexample_transient_full_blob_failure_does_not_poison_full_image_cache(
     assert!(std::fs::rename(&hidden_blob_path, &primary_blob_path).is_ok());
     vcx.update(|window, cx| {
         history.update(cx, |h, cx| {
-            h.sync_active_image_resolution();
+            h.sync_active_image_resolution(cx);
             cx.notify();
         });
         let _ = window.draw(cx);
@@ -1376,6 +1377,8 @@ fn single_local_image_file_clip_previews_on_image_canvas_and_reloads_after_relea
         });
     });
     redraw_headless(&mut vcx);
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
     assert!(
         vcx.read(|cx| history.read(cx).test_cached_image_full_res()),
         "dual-pane 1:1 inspection must promote file image to full resolution"
@@ -1390,6 +1393,8 @@ fn single_local_image_file_clip_previews_on_image_canvas_and_reloads_after_relea
         });
     });
     redraw_headless(&mut vcx);
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
     assert!(!vcx.read(|cx| history.read(cx).test_cached_image_full_res()));
     assert!(images.cached_image_full(file_id).is_none());
 
@@ -1401,6 +1406,8 @@ fn single_local_image_file_clip_previews_on_image_canvas_and_reloads_after_relea
             cx.notify();
         });
     });
+    redraw_headless(&mut vcx);
+    vcx.run_until_parked();
     redraw_headless(&mut vcx);
     assert_file_image_canvas_rendered(&mut vcx, "after release");
 

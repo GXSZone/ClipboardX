@@ -696,7 +696,7 @@ impl ShellController {
                     }
                     content_opt = ws
                         .history
-                        .update(cx, |h, _| h.resolve_hover_preview_content(req.target));
+                        .update(cx, |h, cx| h.resolve_hover_preview_content(req.target, cx));
                 });
             })
             .is_ok();

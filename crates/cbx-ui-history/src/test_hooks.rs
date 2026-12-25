@@ -440,11 +440,11 @@ mod regression_tests {
         // 2. All tab search + single-item same-epoch deletion suppression:
         //    item_cache, preview, direct apply, summon projection, and mouse/keyboard activation
         //    must all drop `doomed_id` while keeping `public_id` usable.
-        vcx.update(|_window, cx| {
+        let frozen_all_search = vcx.update(|_window, cx| {
             panel.update(cx, |p, cx| {
                 p.test_switch_filter_tab(FilterTab::All, cx);
                 p.test_set_search_query("Canary", cx);
-                let frozen_all_search = p.host.history().render_snapshot();
+                let snap = p.host.history().render_snapshot();
                 assert!(
                     p.rows
                         .iter()
@@ -456,7 +456,7 @@ mod regression_tests {
                         .any(|r| matches!(r, RowEntry::Clip(c) if c.id == public_id))
                 );
 
-                // Warm preview cache for `doomed_id`.
+                // Warm preview cache for `doomed_id` asynchronously.
                 if let Some(idx) = p
                     .rows
                     .iter()
@@ -464,6 +464,12 @@ mod regression_tests {
                 {
                     p.select_index(idx, cx);
                 }
+                snap
+            })
+        });
+        vcx.run_until_parked();
+        vcx.update(|_window, cx| {
+            panel.update(cx, |p, cx| {
                 assert!(p.item_cache.get(&doomed_id).is_some());
 
                 // Delete `doomed_id` (same dataset/privacy epoch, suppressed by ID).

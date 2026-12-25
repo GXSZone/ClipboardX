@@ -100,6 +100,42 @@ fn parse_meta_dimensions(meta_json: &str) -> (u32, u32) {
     (w, h)
 }
 
+fn clip_item_text_to_lan_shared(item: &ClipItem) -> Option<LanSharedClip> {
+    let text = item
+        .summary
+        .derived_text
+        .as_deref()
+        .unwrap_or(item.full_text.as_str());
+    (!text.is_empty()).then(|| LanSharedClip::Text {
+        plain: text.to_owned(),
+    })
+}
+
+fn clip_item_to_lan_shared_off_thread(
+    history: &dyn cbx_ipc::host::HistoryService,
+    item: &ClipItem,
+) -> Option<LanSharedClip> {
+    match item.summary.kind {
+        ClipKind::Image => {
+            let blob_ref = item
+                .primary_blob_ref()
+                .or(item.summary.thumb_ref.as_deref())?;
+            let png_bytes = history.load_blob_png(blob_ref.to_owned()).ok()?;
+            if png_bytes.is_empty() {
+                return None;
+            }
+            let (width, height) = png_dimensions(&png_bytes)
+                .unwrap_or_else(|| parse_meta_dimensions(&item.summary.meta_json));
+            Some(LanSharedClip::Image {
+                png_bytes,
+                width,
+                height,
+            })
+        }
+        ClipKind::Text | ClipKind::RichText | ClipKind::Files => clip_item_text_to_lan_shared(item),
+    }
+}
+
 impl HistoryPanel {
     /// Returns `true` when the on-demand LAN QR quick-drop modal is currently open.
     pub(super) fn is_lan_drop_open(&self) -> bool {
@@ -109,6 +145,8 @@ impl HistoryPanel {
     /// Synchronously stops any active LAN drop server and clears modal state so the TCP port
     /// is guaranteed closed before returning.
     pub(super) fn stop_lan_drop_server(&mut self) -> bool {
+        self.lan_drop_sync_gen = self.lan_drop_sync_gen.wrapping_add(1);
+        self.lan_drop_sync_task = None;
         if let Some(mut state) = self.lan_drop.take() {
             state.server.stop();
             true
@@ -168,10 +206,6 @@ impl HistoryPanel {
             }
         };
 
-        let shared_clip = self.resolve_current_shared_clip();
-        let has_shared_clip = shared_clip.is_some();
-        server.set_shared_clip(shared_clip);
-
         let qr_image = Arc::new(Image::from_bytes(
             ImageFormat::Png,
             server.qr_png_bytes().to_vec(),
@@ -200,10 +234,11 @@ impl HistoryPanel {
             config_template: config,
             received_count,
             last_synced_received: 0,
-            has_shared_clip,
+            has_shared_clip: false,
             url_copied_at: None,
             _countdown_task: Some(countdown_task),
         });
+        self.sync_lan_drop_shared_clip(cx);
         cx.notify();
     }
 
@@ -274,72 +309,132 @@ impl HistoryPanel {
         self.sync_pending_toast(cx);
         self.item_cache.clear();
         self.refresh_items_with_scroll(cx, true);
-        self.sync_lan_drop_shared_clip();
+        self.sync_lan_drop_shared_clip(cx);
         true
     }
 
     /// Synchronizes the currently selected clip into the active LAN drop server shared slot
-    /// so paired phones can view or download the desktop selection with one tap.
-    pub(super) fn sync_lan_drop_shared_clip(&mut self) {
+    /// without blocking the UI thread on SQLite or blob reads; hot text hits apply immediately
+    /// while unhydrated items and images load off-thread with generation and authorization checks.
+    pub(super) fn sync_lan_drop_shared_clip(&mut self, cx: &mut Context<'_, Self>) {
         if self.lan_drop.is_none() {
+            self.lan_drop_sync_gen = self.lan_drop_sync_gen.wrapping_add(1);
+            self.lan_drop_sync_task = None;
             return;
         }
-        let shared = self.resolve_current_shared_clip();
-        let has_shared = shared.is_some();
-        if let Some(st) = self.lan_drop.as_mut() {
-            st.server.set_shared_clip(shared);
-            st.has_shared_clip = has_shared;
-        }
-    }
-
-    fn resolve_current_shared_clip(&self) -> Option<LanSharedClip> {
-        if let Some(item) = self.selected_item.as_ref() {
-            return self.clip_item_to_lan_shared(item);
-        }
-        let summary = self
+        let target_summary = self
             .active_index
             .and_then(|ix| self.rows.get(ix))
             .and_then(|row| match row {
-                RowEntry::Clip(s) => Some(s),
+                RowEntry::Clip(s) => Some((**s).clone()),
                 RowEntry::Vault(_) => None,
-            })?;
-        let loaded = self.host.history().load_cold_clip(summary.id).ok()?;
-        self.clip_item_to_lan_shared(&loaded)
-    }
-
-    fn clip_item_to_lan_shared(&self, item: &ClipItem) -> Option<LanSharedClip> {
-        match item.summary.kind {
-            ClipKind::Image => {
-                let blob_ref = item
-                    .primary_blob_ref()
-                    .or(item.summary.thumb_ref.as_deref())?;
-                let png_bytes = self
-                    .host
-                    .history()
-                    .load_blob_png(blob_ref.to_owned())
-                    .ok()?;
-                if png_bytes.is_empty() {
-                    return None;
-                }
-                let (width, height) = png_dimensions(&png_bytes)
-                    .unwrap_or_else(|| parse_meta_dimensions(&item.summary.meta_json));
-                Some(LanSharedClip::Image {
-                    png_bytes,
-                    width,
-                    height,
-                })
+            })
+            .or_else(|| self.selected_item.as_ref().map(|it| it.summary.clone()));
+        let Some(expected_summary) = target_summary else {
+            self.lan_drop_sync_gen = self.lan_drop_sync_gen.wrapping_add(1);
+            self.lan_drop_sync_task = None;
+            if let Some(st) = self.lan_drop.as_mut() {
+                st.server.set_shared_clip(None);
+                st.has_shared_clip = false;
             }
-            ClipKind::Text | ClipKind::RichText | ClipKind::Files => {
-                let text = item
-                    .summary
-                    .derived_text
-                    .as_deref()
-                    .unwrap_or(item.full_text.as_str());
-                (!text.is_empty()).then(|| LanSharedClip::Text {
-                    plain: text.to_owned(),
-                })
+            return;
+        };
+        let target_id = expected_summary.id;
+        let history = self.host.history();
+        let expected_epochs = history.live_epochs();
+        if !history.authorize_clip_access(target_id, expected_epochs.0, expected_epochs.2) {
+            self.lan_drop_sync_gen = self.lan_drop_sync_gen.wrapping_add(1);
+            self.lan_drop_sync_task = None;
+            if let Some(st) = self.lan_drop.as_mut() {
+                st.server.set_shared_clip(None);
+                st.has_shared_clip = false;
             }
+            return;
         }
+
+        // Hot fast path for already-hydrated non-image clips (zero SQLite or blob I/O).
+        let hot_item = self
+            .selected_item
+            .as_ref()
+            .filter(|it| {
+                self.selected_item_hydrated
+                    && it.summary.id == target_id
+                    && it.summary.same_persisted_state(&expected_summary)
+            })
+            .cloned()
+            .or_else(|| {
+                self.item_cache
+                    .get(&target_id)
+                    .filter(|(it, _)| it.summary.same_persisted_state(&expected_summary))
+                    .map(|(it, _)| it.clone())
+            });
+        if let Some(ref item) = hot_item
+            && item.summary.kind != ClipKind::Image
+        {
+            self.lan_drop_sync_gen = self.lan_drop_sync_gen.wrapping_add(1);
+            self.lan_drop_sync_task = None;
+            let shared = clip_item_text_to_lan_shared(item);
+            let has_shared = shared.is_some();
+            if let Some(st) = self.lan_drop.as_mut() {
+                st.server.set_shared_clip(shared);
+                st.has_shared_clip = has_shared;
+            }
+            return;
+        }
+
+        self.lan_drop_sync_gen = self.lan_drop_sync_gen.wrapping_add(1);
+        let sync_gen = self.lan_drop_sync_gen;
+        self.lan_drop_sync_task = Some(cx.spawn(async move |weak, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let item = match hot_item {
+                        Some(it) => it,
+                        None => history.load_cold_clip(target_id).ok()?,
+                    };
+                    if !item.summary.same_persisted_state(&expected_summary) {
+                        return None;
+                    }
+                    let shared = clip_item_to_lan_shared_off_thread(history.as_ref(), &item);
+                    Some((item.summary, shared))
+                })
+                .await;
+
+            let _ = weak.update(cx, |panel, cx| {
+                if panel.lan_drop_sync_gen != sync_gen {
+                    return;
+                }
+                panel.lan_drop_sync_task = None;
+                let live_history = panel.host.history();
+                if !crate::async_preview::epochs_and_clip_still_authorized(
+                    &live_history,
+                    target_id,
+                    expected_epochs,
+                ) {
+                    if let Some(st) = panel.lan_drop.as_mut() {
+                        st.server.set_shared_clip(None);
+                        st.has_shared_clip = false;
+                    }
+                    cx.notify();
+                    return;
+                }
+                let Some(st) = panel.lan_drop.as_mut() else {
+                    return;
+                };
+                match loaded {
+                    Some((_, shared)) => {
+                        let has_shared = shared.is_some();
+                        st.server.set_shared_clip(shared);
+                        st.has_shared_clip = has_shared;
+                    }
+                    None => {
+                        st.server.set_shared_clip(None);
+                        st.has_shared_clip = false;
+                    }
+                }
+                cx.notify();
+            });
+        }));
     }
 
     fn copy_lan_drop_pairing_url(&mut self, cx: &mut Context<'_, Self>) {

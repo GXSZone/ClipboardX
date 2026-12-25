@@ -365,50 +365,155 @@ impl HistoryPanel {
         .detach();
     }
 
-    /// Opens the inline multi-line editor for editable text clip items.
+    /// Opens the inline multi-line editor for editable text clip items without blocking the UI
+    /// thread on cold reads; hydrates off-thread on cache miss and verifies authorization and
+    /// persisted item version before opening.
     pub(super) fn begin_content_edit(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.is_slim {
             self.toggle_compact(window, cx);
         }
-        let target_id_opt = self
-            .selected_item
-            .as_ref()
-            .map(|it| it.summary.id)
-            .or_else(|| {
-                let idx = self.active_index?;
-                match self.rows.get(idx)? {
-                    RowEntry::Clip(s) => Some(s.id),
-                    RowEntry::Vault(_) => None,
-                }
-            });
-        let Some(target_id) = target_id_opt else {
+        let row_summary = self
+            .active_index
+            .and_then(|idx| self.rows.get(idx))
+            .and_then(|row| match row {
+                RowEntry::Clip(s) => Some((**s).clone()),
+                RowEntry::Vault(_) => None,
+            })
+            .or_else(|| self.selected_item.as_ref().map(|it| it.summary.clone()));
+        let Some(expected_summary) = row_summary else {
             return;
         };
-        let item = self
-            .selected_item
-            .clone()
-            .filter(|it| it.summary.id == target_id)
-            .or_else(|| self.host.history().load_cold_clip(target_id).ok());
-        let Some(item) = item else {
+        let target_id = expected_summary.id;
+        let history = self.host.history();
+        let expected_epochs = history.live_epochs();
+        if !history.authorize_clip_access(target_id, expected_epochs.0, expected_epochs.2) {
+            self.item_cache.remove(&target_id);
             return;
-        };
-        if !matches!(item.summary.kind, ClipKind::Text | ClipKind::RichText) {
+        }
+        if !matches!(expected_summary.kind, ClipKind::Text | ClipKind::RichText) {
             self.open_note_and_group_editor(true, window, cx);
             return;
         }
+
+        // Hot-cache fast path: plain text items already hydrated in memory open immediately.
+        let hot_item = self
+            .selected_item
+            .as_ref()
+            .filter(|it| {
+                self.selected_item_hydrated
+                    && it.summary.id == target_id
+                    && it.summary.same_persisted_state(&expected_summary)
+            })
+            .cloned()
+            .or_else(|| {
+                self.item_cache
+                    .get(&target_id)
+                    .filter(|(it, _)| it.summary.same_persisted_state(&expected_summary))
+                    .map(|(it, _)| it.clone())
+            });
+        if let Some(item) = hot_item
+            && item.summary.kind == ClipKind::Text
+        {
+            self.content_edit_load_gen = self.content_edit_load_gen.wrapping_add(1);
+            self.content_edit_load_task = None;
+            let initial = item.summary.derived_text.clone().unwrap_or(item.full_text);
+            self.open_content_editor_with_initial_text(target_id, initial, window, cx);
+            return;
+        }
+
+        // Off-thread cold-read path for unhydrated text or rich-text payload extraction.
+        self.content_edit_load_gen = self.content_edit_load_gen.wrapping_add(1);
+        let load_gen = self.content_edit_load_gen;
+        self.content_edit_load_task = Some(cx.spawn_in(window, async move |weak, cx| {
+            let outcome: Result<(cbx_domain::ClipItem, String), String> = cx
+                .background_executor()
+                .spawn(async move {
+                    let item = history
+                        .load_cold_clip(target_id)
+                        .map_err(|err| err.to_string())?;
+                    let initial = match history.load_paste_payload(target_id, true) {
+                        Ok(ClipboardPayload::Text { plain })
+                        | Ok(ClipboardPayload::RichText { plain, .. }) => plain,
+                        _ => item
+                            .summary
+                            .derived_text
+                            .clone()
+                            .unwrap_or_else(|| item.full_text.clone()),
+                    };
+                    Ok((item, initial))
+                })
+                .await;
+
+            let _ = weak.update_in(cx, |panel, window, cx| {
+                if panel.content_edit_load_gen != load_gen {
+                    return;
+                }
+                panel.content_edit_load_task = None;
+                let live_history = panel.host.history();
+                if !crate::async_preview::epochs_and_clip_still_authorized(
+                    &live_history,
+                    target_id,
+                    expected_epochs,
+                ) {
+                    panel.item_cache.remove(&target_id);
+                    return;
+                }
+                let still_matching = panel
+                    .active_index
+                    .and_then(|idx| panel.rows.get(idx))
+                    .is_some_and(|row| {
+                        matches!(
+                            row,
+                            RowEntry::Clip(s) if s.id == target_id && s.same_persisted_state(&expected_summary)
+                        )
+                    });
+                if !still_matching {
+                    return;
+                }
+                match outcome {
+                    Ok((item, initial)) => {
+                        if !item.summary.same_persisted_state(&expected_summary) {
+                            return;
+                        }
+                        if !matches!(item.summary.kind, ClipKind::Text | ClipKind::RichText) {
+                            panel.open_note_and_group_editor(true, window, cx);
+                            return;
+                        }
+                        let prep = crate::preview::PreparedPreview::from_item(&item);
+                        panel.item_cache.insert(target_id, (item, prep));
+                        panel.open_content_editor_with_initial_text(target_id, initial, window, cx);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            item_id = target_id.0,
+                            error = %err,
+                            "off-thread load for inline content editor failed"
+                        );
+                        panel.show_toast(
+                            cbx_config::t!("editor.save_failed_toast", error = err).into_owned(),
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                }
+            });
+        }));
+    }
+
+    fn open_content_editor_with_initial_text(
+        &mut self,
+        target_id: ClipItemId,
+        initial: String,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         self.close_transient_overlays_for_open();
         self.confirm_clear_open = false;
         self.scoped_clear_ids = None;
         self.batch_group_modal_open = false;
         self.alias_editing_id = None;
         self.group_editing_id = None;
-        self.content_editing_id = Some(item.summary.id);
-        let initial = match self.host.history().load_paste_payload(target_id, true) {
-            Ok(ClipboardPayload::Text { plain }) | Ok(ClipboardPayload::RichText { plain, .. }) => {
-                plain
-            }
-            _ => item.full_text,
-        };
+        self.content_editing_id = Some(target_id);
         self.content_input
             .update(cx, |s, cx| s.set_value(initial, window, cx));
         focus_textarea(&self.content_input, None, window, cx);

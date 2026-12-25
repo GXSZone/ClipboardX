@@ -640,7 +640,7 @@ impl HistoryPanel {
                 }
                 let _ = weak_scale.update(cx, |p, cx| {
                     p.image_viewport.toggle_actual_size();
-                    p.sync_active_image_resolution();
+                    p.sync_active_image_resolution(cx);
                     cx.notify();
                 });
             }),
@@ -652,7 +652,7 @@ impl HistoryPanel {
                     }
                     let _ = weak_fit.update(cx, |p, cx| {
                         p.image_viewport.set_actual_size(actual);
-                        p.sync_active_image_resolution();
+                        p.sync_active_image_resolution(cx);
                         cx.notify();
                     });
                 }
@@ -679,7 +679,7 @@ impl HistoryPanel {
                         );
                         p.image_viewport.actual_size = next_actual;
                         p.image_viewport.zoom_factor = next_zoom;
-                        p.sync_active_image_resolution();
+                        p.sync_active_image_resolution(cx);
                         if !next_actual {
                             p.image_viewport.pan = (0.0, 0.0);
                             p.image_viewport.pan_drag = None;

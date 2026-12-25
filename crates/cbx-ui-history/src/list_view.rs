@@ -378,7 +378,7 @@ impl HistoryPanel {
             if active_changed {
                 self.text_clean_popover_open = false;
                 self.text_clean_hovered_kind = None;
-                self.load_preview_entry();
+                self.load_preview_entry(cx);
             }
         } else if self.is_slim {
             let hover_req =

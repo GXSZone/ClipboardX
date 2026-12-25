@@ -14,8 +14,7 @@ use gpui_kit::{Context, ListOffset, Window, px};
 use crate::preview::PreparedPreview;
 use crate::undo::UNDO_TTL;
 use cbx_ui_core::image_registry::{
-    CachedGpuImage, FULL_GPU_MAX_EDGE, ImagePreviewLoadTier, THUMB_GPU_MAX_EDGE,
-    resolve_image_preview_load_tier,
+    CachedGpuImage, ImagePreviewLoadTier, THUMB_GPU_MAX_EDGE, resolve_image_preview_load_tier,
 };
 use cbx_ui_core::platform_bridge::supports_trusted_vault_keyring;
 
@@ -27,7 +26,7 @@ pub(crate) use super::preview_cache::{
 use super::{
     HistoryPanel, HoverPreviewContent, HoverPreviewRequest, HoverPreviewTarget,
     INITIAL_FETCH_LIMIT, MAX_FETCH_LIMIT, PanelRequest, RowEntry, SLIM_LIST_TOP_LOGICAL_Y,
-    ToastBanner, WARM_THUMB_BATCH,
+    ToastBanner,
 };
 
 impl HistoryPanel {
@@ -173,7 +172,7 @@ impl HistoryPanel {
                 if self.active_index != first_idx {
                     self.active_index = first_idx;
                     if !self.is_slim {
-                        self.load_preview_entry();
+                        self.load_preview_entry(cx);
                     }
                     cx.notify();
                 }
@@ -202,43 +201,10 @@ impl HistoryPanel {
         self.refresh_items_with_scroll(cx, true);
     }
 
-    /// Loads image thumbnails into the shared runtime cache and precomputes the first visible
-    /// `PreparedPreview` entries starting at `start` so rapid pointer sweeps hit in-memory cache.
-    pub(super) fn warm_visible_thumbnails(&mut self, start: usize) {
-        let history = self.host.history();
-        let (applied_ds, _applied_vault, applied_priv) = self.query_coordinator.applied_epochs();
-        let mut loaded_thumbs = 0usize;
-        let mut loaded_previews = 0usize;
-        for row in self.rows.get(start..).unwrap_or_default() {
-            if loaded_thumbs >= WARM_THUMB_BATCH && loaded_previews >= 2 {
-                break;
-            }
-            let RowEntry::Clip(summary) = row else {
-                continue;
-            };
-            if !history.authorize_clip_access(summary.id, applied_ds, applied_priv) {
-                self.item_cache.remove(&summary.id);
-                continue;
-            }
-            if summary.kind == ClipKind::Image && loaded_thumbs < WARM_THUMB_BATCH {
-                loaded_thumbs += 1;
-                let _ = self.images.warm_image_thumb_from_row(summary);
-            }
-            if loaded_previews < 2 && summary.byte_size <= MAX_SINGLE_CACHED_ITEM_BYTES as u64 {
-                loaded_previews += 1;
-                let valid_cached = self
-                    .item_cache
-                    .get(&summary.id)
-                    .is_some_and(|(it, _)| it.summary.same_persisted_state(summary));
-                if !valid_cached
-                    && let Ok(item) = history.load_cold_clip(summary.id)
-                    && history.authorize_clip_access(summary.id, applied_ds, applied_priv)
-                {
-                    let prep = PreparedPreview::from_item(&item);
-                    self.item_cache.insert(summary.id, (item, prep));
-                }
-            }
-        }
+    /// Schedules bounded, cancellable off-thread warming of visible image thumbnails and small
+    /// preview entries starting at `start` without ever blocking the UI thread on SQLite.
+    pub(super) fn warm_visible_thumbnails(&mut self, start: usize, cx: &mut Context<'_, Self>) {
+        self.schedule_warm_visible_thumbnails(start, cx);
     }
 
     /// Replaces the currently bound preview image handle, enqueueing any replaced GPU image for
@@ -262,6 +228,15 @@ impl HistoryPanel {
     }
 
     pub(super) fn replace_selected_item(&mut self, next: Option<ClipItem>) {
+        let hydrated = next.is_some();
+        self.replace_selected_item_with_state(next, hydrated);
+    }
+
+    pub(super) fn replace_selected_item_with_state(
+        &mut self,
+        next: Option<ClipItem>,
+        hydrated: bool,
+    ) {
         let dropped_large = self
             .selected_item
             .as_ref()
@@ -269,14 +244,17 @@ impl HistoryPanel {
             && self.selected_item.as_ref().map(|it| it.summary.id)
                 != next.as_ref().map(|it| it.summary.id);
         self.selected_item = next;
+        self.selected_item_hydrated = hydrated && self.selected_item.is_some();
         if dropped_large {
             self.host.desktop().trim_allocator_caches();
         }
     }
 
-    /// Releases the currently displayed full-resolution preview image handle, clears multi-selection,
-    /// and zeroizes any revealed vault password when hiding the panel or collapsing to the mini-capsule.
+    /// Releases the currently displayed full-resolution preview image handle, cancels in-flight
+    /// off-thread cold loads, clears multi-selection, and zeroizes any revealed vault password
+    /// when hiding the panel or collapsing to the mini-capsule.
     pub fn release_full_preview_image(&mut self) -> Option<CachedGpuImage> {
+        self.cancel_all_async_cold_loads();
         let _ = self.stop_lan_drop_server();
         self.batch_manage_mode = false;
         self.batch_group_modal_open = false;
@@ -296,6 +274,7 @@ impl HistoryPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Option<CachedGpuImage> {
+        self.cancel_all_async_cold_loads();
         self.item_cache.clear();
         self.item_cache.shrink_to_fit();
         self.fetch_limit = INITIAL_FETCH_LIMIT;
@@ -378,34 +357,54 @@ impl HistoryPanel {
         })
     }
 
-    /// Resolves full preview data for the external slim-mode hover popup, reusing `item_cache`
-    /// and warmed GPU thumbnail handles while keeping vault rows strictly password-free.
+    /// Resolves preview data for the external slim-mode hover popup using only non-blocking
+    /// in-memory caches on the UI thread; on cache miss returns a safe lightweight summary preview
+    /// immediately and schedules bounded off-thread hydration.
     pub fn resolve_hover_preview_content(
         &mut self,
         target: HoverPreviewTarget,
+        cx: &mut Context<'_, Self>,
     ) -> Option<HoverPreviewContent> {
+        let history = self.host.history();
+        let (live_ds, live_vault, live_priv) = history.live_epochs();
         match target {
             HoverPreviewTarget::Clip(id) => {
+                if !history.authorize_clip_access(id, live_ds, live_priv) {
+                    self.item_cache.remove(&id);
+                    return None;
+                }
                 let summary_hint = self.rows.iter().find_map(|r| match r {
-                    RowEntry::Clip(s) if s.id == id => Some(s),
+                    RowEntry::Clip(s) if s.id == id => Some((**s).clone()),
                     _ => None,
                 });
+                let mut need_hydration = false;
                 let (item, prepared) = if let Some((it, prep)) =
                     self.item_cache.get(&id).filter(|(it, _)| {
-                        summary_hint.is_none_or(|s| it.summary.same_persisted_state(s))
+                        summary_hint
+                            .as_ref()
+                            .is_none_or(|s| it.summary.same_persisted_state(s))
                     }) {
                     (it.clone(), prep.clone())
                 } else {
-                    let fetched = self.host.history().load_cold_clip(id).ok()?;
-                    let prep = PreparedPreview::from_item(&fetched);
-                    self.item_cache.insert(id, (fetched.clone(), prep.clone()));
-                    (fetched, prep)
+                    let summary = summary_hint.clone()?;
+                    need_hydration = true;
+                    let lightweight = ClipItem {
+                        full_text: summary
+                            .derived_text
+                            .clone()
+                            .unwrap_or_else(|| summary.preview_text.clone()),
+                        summary,
+                        formats: Vec::new(),
+                    };
+                    let prep = PreparedPreview::from_item(&lightweight);
+                    (lightweight, prep)
                 };
 
                 let (image, image_orig_dims) = if item.summary.kind == ClipKind::Image {
-                    if let Some(cached) = self.images.warm_image_thumb_from_item(&item) {
+                    if let Some(cached) = self.images.cached_image_thumb(id) {
                         (Some(cached.image), (cached.orig_w, cached.orig_h))
                     } else {
+                        need_hydration = true;
                         (
                             None,
                             (prepared.image_dims.0 as u32, prepared.image_dims.1 as u32),
@@ -420,6 +419,10 @@ impl HistoryPanel {
                     (None, (0, 0))
                 };
 
+                if need_hydration && let Some(summary) = summary_hint {
+                    self.schedule_async_hover_hydration(summary, cx);
+                }
+
                 Some(HoverPreviewContent::Clip {
                     item: Rc::new(item),
                     prepared: Rc::new(prepared),
@@ -427,20 +430,26 @@ impl HistoryPanel {
                     image_orig_dims,
                 })
             }
-            HoverPreviewTarget::Vault(vid) => self.rows.iter().find_map(|r| match r {
-                RowEntry::Vault(entry) if entry.id == vid => {
-                    Some(HoverPreviewContent::Vault(Rc::new(entry.clone())))
+            HoverPreviewTarget::Vault(vid) => {
+                if !history.authorize_vault_access(vid, live_ds, live_vault) {
+                    return None;
                 }
-                _ => None,
-            }),
+                self.rows.iter().find_map(|r| match r {
+                    RowEntry::Vault(entry) if entry.id == vid => {
+                        Some(HoverPreviewContent::Vault(Rc::new(entry.clone())))
+                    }
+                    _ => None,
+                })
+            }
         }
     }
 
-    pub(super) fn load_preview_entry(&mut self) {
+    pub(super) fn load_preview_entry(&mut self, cx: &mut Context<'_, Self>) {
         let (applied_ds, applied_vault, applied_priv) = self.query_coordinator.applied_epochs();
         let target = self
             .active_preview_index()
-            .and_then(|idx| self.rows.get(idx));
+            .and_then(|idx| self.rows.get(idx))
+            .cloned();
         match target {
             Some(RowEntry::Clip(summary)) => {
                 self.selected_vault = None;
@@ -453,8 +462,9 @@ impl HistoryPanel {
                     .history()
                     .authorize_clip_access(id, applied_ds, applied_priv)
                 {
+                    self.cancel_active_preview_load();
                     self.item_cache.remove(&id);
-                    self.replace_selected_item(None);
+                    self.replace_selected_item_with_state(None, false);
                     self.prepared_preview = None;
                     self.replace_cached_image(None, false);
                     self.image_viewport.reset();
@@ -462,6 +472,13 @@ impl HistoryPanel {
                 }
                 if self.revealed_sensitive_id != Some(id) {
                     self.revealed_sensitive_id = None;
+                }
+                if self
+                    .preview_load_error
+                    .as_ref()
+                    .is_some_and(|(err_id, _)| *err_id != id)
+                {
+                    self.preview_load_error = None;
                 }
                 let tier =
                     resolve_image_preview_load_tier(self.is_slim, self.image_viewport.actual_size);
@@ -472,10 +489,11 @@ impl HistoryPanel {
                         .as_ref()
                         .is_some_and(|(cached_id, _)| *cached_id == id)
                         && self.cached_image_full_res == want_full);
-                if self
-                    .selected_item
-                    .as_ref()
-                    .is_some_and(|it| it.summary.same_persisted_state(summary))
+                if self.selected_item_hydrated
+                    && self
+                        .selected_item
+                        .as_ref()
+                        .is_some_and(|it| it.summary.same_persisted_state(&summary))
                     && self
                         .prepared_preview
                         .as_ref()
@@ -491,120 +509,133 @@ impl HistoryPanel {
                         id,
                         viewport_key.as_deref().unwrap_or(&summary.content_hash),
                     );
+                    self.sync_lan_drop_shared_clip(cx);
                     return;
                 }
-                let resolved = if let Some((it, prep)) = self
+
+                let cached_hit = self
                     .item_cache
                     .get(&id)
-                    .filter(|(it, _)| it.summary.same_persisted_state(summary))
-                {
-                    Some((it.clone(), prep.clone()))
-                } else {
-                    self.host.history().load_cold_clip(id).ok().map(|item| {
-                        let prep = PreparedPreview::from_item(&item);
-                        self.item_cache.insert(id, (item.clone(), prep.clone()));
-                        (item, prep)
-                    })
-                };
-                match resolved {
-                    Some((item, mut prep)) => {
-                        let viewport_key = prep
-                            .file_image
-                            .as_ref()
-                            .map(cbx_platform_shared::PreviewableImageFile::viewport_key);
-                        let _ = self.image_viewport.sync_for_clip(
-                            id,
-                            viewport_key
-                                .as_deref()
-                                .unwrap_or(&item.summary.content_hash),
-                        );
-                        let tier = resolve_image_preview_load_tier(
-                            self.is_slim,
-                            self.image_viewport.actual_size,
-                        );
-                        let want_full = tier == ImagePreviewLoadTier::FullResolutionOnDemand;
-                        let shows_canvas =
-                            item.summary.kind == ClipKind::Image || prep.file_image.is_some();
-                        let same_cached = self
-                            .cached_image
-                            .as_ref()
-                            .is_some_and(|(cached_id, _)| *cached_id == id)
-                            && (!shows_canvas || self.cached_image_full_res == want_full);
-                        if !same_cached {
-                            if !want_full && self.cached_image_full_res {
-                                for img in self.images.drain_full_image_cache() {
-                                    self.images.enqueue_evicted_gpu_image(img);
-                                }
+                    .filter(|(it, _)| it.summary.same_persisted_state(&summary))
+                    .map(|(it, prep)| (it.clone(), prep.clone()));
+
+                if let Some((item, mut prep)) = cached_hit {
+                    let viewport_key = prep
+                        .file_image
+                        .as_ref()
+                        .map(cbx_platform_shared::PreviewableImageFile::viewport_key);
+                    let _ = self.image_viewport.sync_for_clip(
+                        id,
+                        viewport_key
+                            .as_deref()
+                            .unwrap_or(&item.summary.content_hash),
+                    );
+                    let tier = resolve_image_preview_load_tier(
+                        self.is_slim,
+                        self.image_viewport.actual_size,
+                    );
+                    let want_full = tier == ImagePreviewLoadTier::FullResolutionOnDemand;
+                    let shows_canvas =
+                        item.summary.kind == ClipKind::Image || prep.file_image.is_some();
+                    let needs_image_load =
+                        shows_canvas || item.summary.subtype == SmartSubtype::Base64;
+                    let same_cached = self
+                        .cached_image
+                        .as_ref()
+                        .is_some_and(|(cached_id, _)| *cached_id == id)
+                        && (!shows_canvas || self.cached_image_full_res == want_full);
+
+                    let mut schedule_bg_image = false;
+                    if !same_cached {
+                        if !want_full && self.cached_image_full_res {
+                            for img in self.images.drain_full_image_cache() {
+                                self.images.enqueue_evicted_gpu_image(img);
                             }
-                            let (next_img, next_full) = if item.summary.kind == ClipKind::Image {
-                                let loaded = match tier {
-                                    ImagePreviewLoadTier::ThumbnailCacheOnly => {
-                                        self.images.warm_image_thumb_from_item(&item)
-                                    }
-                                    ImagePreviewLoadTier::FullResolutionOnDemand => {
-                                        self.images.get_or_load_image_full_from_item(&item)
-                                    }
-                                };
-                                match loaded {
-                                    Some(entry) => {
-                                        if (prep.image_dims.0 == 0 || prep.image_dims.1 == 0)
-                                            && entry.orig_w > 0
-                                            && entry.orig_h > 0
-                                        {
-                                            prep.image_dims =
-                                                (u64::from(entry.orig_w), u64::from(entry.orig_h));
-                                        }
-                                        (Some((id, entry.image)), entry.is_full_res)
-                                    }
-                                    None => (None, false),
-                                }
-                            } else if let Some(file) = prep.file_image.as_ref() {
-                                match self.images.get_or_load_file_image_for_tier(id, file, tier) {
-                                    Some(entry) => (Some((id, entry.image)), entry.is_full_res),
-                                    None => {
-                                        // Moved, deleted, or truncated since the probe: fall back
-                                        // to the plain file list instead of retrying every frame.
-                                        prep.file_image = None;
-                                        prep.image_dims = (0, 0);
-                                        self.item_cache.insert(id, (item.clone(), prep.clone()));
-                                        (None, false)
-                                    }
-                                }
-                            } else if item.summary.subtype == SmartSubtype::Base64 {
-                                let target_edge = if want_full {
-                                    FULL_GPU_MAX_EDGE
-                                } else {
-                                    THUMB_GPU_MAX_EDGE
-                                };
-                                (
-                                    load_data_uri_image(item.full_text.trim(), target_edge)
-                                        .map(|decoded| (id, decoded)),
-                                    want_full,
-                                )
-                            } else {
-                                (None, false)
-                            };
-                            self.replace_cached_image(next_img, next_full);
                         }
-                        self.replace_selected_item(Some(item));
-                        self.prepared_preview = Some(prep);
+                        if shows_canvas {
+                            if let Some((img, is_full, (orig_w, orig_h))) =
+                                self.lookup_cached_image_only(id, tier)
+                            {
+                                if (prep.image_dims.0 == 0 || prep.image_dims.1 == 0)
+                                    && orig_w > 0
+                                    && orig_h > 0
+                                {
+                                    prep.image_dims = (u64::from(orig_w), u64::from(orig_h));
+                                }
+                                self.replace_cached_image(Some((id, img)), is_full);
+                            } else {
+                                // Keep thumbnail visible while promoting to full resolution off-thread.
+                                if let Some((thumb_img, _, _)) = self.lookup_cached_image_only(
+                                    id,
+                                    ImagePreviewLoadTier::ThumbnailCacheOnly,
+                                ) {
+                                    self.replace_cached_image(Some((id, thumb_img)), false);
+                                } else {
+                                    self.replace_cached_image(None, false);
+                                }
+                                schedule_bg_image = true;
+                            }
+                        } else if needs_image_load {
+                            schedule_bg_image = true;
+                            self.replace_cached_image(None, false);
+                        } else {
+                            self.replace_cached_image(None, false);
+                        }
                     }
-                    None => {
-                        self.replace_selected_item(None);
-                        self.prepared_preview = None;
-                        self.replace_cached_image(None, false);
-                        self.image_viewport.reset();
+
+                    self.replace_selected_item_with_state(Some(item), true);
+                    self.prepared_preview = Some(prep);
+                    self.preview_load_error = None;
+                    if schedule_bg_image {
+                        self.schedule_async_preview_load((*summary).clone(), tier, cx);
+                    } else {
+                        self.cancel_active_preview_load();
                     }
+                    self.sync_lan_drop_shared_clip(cx);
+                    return;
                 }
+
+                // Cold cache miss: bind lightweight summary immediately so first row and keyboard
+                // input never wait on SQLite, then hydrate full text and image off the UI thread.
+                let lightweight = ClipItem {
+                    summary: (*summary).clone(),
+                    full_text: summary
+                        .derived_text
+                        .clone()
+                        .unwrap_or_else(|| summary.preview_text.clone()),
+                    formats: Vec::new(),
+                };
+                let prep = PreparedPreview::from_item(&lightweight);
+                let _ = self.image_viewport.sync_for_clip(id, &summary.content_hash);
+                let tier =
+                    resolve_image_preview_load_tier(self.is_slim, self.image_viewport.actual_size);
+                if summary.kind == ClipKind::Image
+                    && let Some((img, is_full, _)) =
+                        self.lookup_cached_image_only(id, tier).or_else(|| {
+                            self.lookup_cached_image_only(
+                                id,
+                                ImagePreviewLoadTier::ThumbnailCacheOnly,
+                            )
+                        })
+                {
+                    self.replace_cached_image(Some((id, img)), is_full);
+                } else {
+                    self.replace_cached_image(None, false);
+                }
+                self.replace_selected_item_with_state(Some(lightweight), false);
+                self.prepared_preview = Some(prep);
+                self.schedule_async_preview_load((*summary).clone(), tier, cx);
+                self.sync_lan_drop_shared_clip(cx);
             }
             Some(RowEntry::Vault(entry)) => {
+                self.cancel_active_preview_load();
                 let entry = entry.clone();
                 if self.cached_image_full_res {
                     for img in self.images.drain_full_image_cache() {
                         self.images.enqueue_evicted_gpu_image(img);
                     }
                 }
-                self.replace_selected_item(None);
+                self.replace_selected_item_with_state(None, false);
                 self.prepared_preview = None;
                 self.replace_cached_image(None, false);
                 self.image_viewport.reset();
@@ -625,14 +656,16 @@ impl HistoryPanel {
                     self.vault_ui.confirm_delete_id = None;
                 }
                 self.selected_vault = Some(entry);
+                self.sync_lan_drop_shared_clip(cx);
             }
             None => {
+                self.cancel_active_preview_load();
                 if self.cached_image_full_res {
                     for img in self.images.drain_full_image_cache() {
                         self.images.enqueue_evicted_gpu_image(img);
                     }
                 }
-                self.replace_selected_item(None);
+                self.replace_selected_item_with_state(None, false);
                 self.prepared_preview = None;
                 self.selected_vault = None;
                 self.revealed_vault_secret = None;
@@ -640,9 +673,9 @@ impl HistoryPanel {
                 self.vault_ui.confirm_delete_id = None;
                 self.replace_cached_image(None, false);
                 self.image_viewport.reset();
+                self.sync_lan_drop_shared_clip(cx);
             }
         }
-        self.sync_lan_drop_shared_clip();
     }
 
     /// Returns whether clip `id` renders the zoomable image preview canvas: image clips, plus
@@ -657,43 +690,31 @@ impl HistoryPanel {
 
     /// Synchronizes the active right-pane preview texture between the lightweight thumbnail cache
     /// (fit-to-pane browsing) and on-demand full-resolution inspection (`1:1` / zoomed view in
-    /// dual-pane mode), immediately releasing full-resolution textures when leaving inspection.
-    pub fn sync_active_image_resolution(&mut self) {
+    /// dual-pane mode), binding hot cache hits immediately and scheduling off-thread decoding on
+    /// cache miss without blocking the UI thread.
+    pub fn sync_active_image_resolution(&mut self, cx: &mut Context<'_, Self>) {
+        self.image_load_attempted = None;
         let Some(item) = self.selected_item.clone() else {
             return;
         };
         let id = item.summary.id;
-        let file_image = if item.summary.kind == ClipKind::Image {
-            None
-        } else {
-            let Some(file) = self
+        let is_image_canvas = item.summary.kind == ClipKind::Image
+            || self
                 .prepared_preview
                 .as_ref()
-                .filter(|p| p.item_id == id)
-                .and_then(|p| p.file_image.clone())
-            else {
-                return;
-            };
-            Some(file)
-        };
+                .is_some_and(|p| p.item_id == id && p.file_image.is_some());
+        if !is_image_canvas {
+            return;
+        }
         let tier = resolve_image_preview_load_tier(self.is_slim, self.image_viewport.actual_size);
-        let load = |t: ImagePreviewLoadTier| match file_image.as_ref() {
-            Some(file) => self.images.get_or_load_file_image_for_tier(id, file, t),
-            None => match t {
-                ImagePreviewLoadTier::ThumbnailCacheOnly => {
-                    self.images.warm_image_thumb_from_item(&item)
-                }
-                ImagePreviewLoadTier::FullResolutionOnDemand => {
-                    self.images.get_or_load_image_full_from_item(&item)
-                }
-            },
-        };
         match tier {
             ImagePreviewLoadTier::FullResolutionOnDemand => {
-                if !self.cached_image_full_res
-                    && let Some(entry) = load(tier)
-                {
-                    self.replace_cached_image(Some((id, entry.image)), entry.is_full_res);
+                if !self.cached_image_full_res {
+                    if let Some((img, is_full, _)) = self.lookup_cached_image_only(id, tier) {
+                        self.replace_cached_image(Some((id, img)), is_full);
+                    } else {
+                        self.schedule_async_preview_load(item.summary, tier, cx);
+                    }
                 }
             }
             ImagePreviewLoadTier::ThumbnailCacheOnly => {
@@ -701,10 +722,11 @@ impl HistoryPanel {
                     for img in self.images.drain_full_image_cache() {
                         self.images.enqueue_evicted_gpu_image(img);
                     }
-                    if let Some(entry) = load(tier) {
-                        self.replace_cached_image(Some((id, entry.image)), entry.is_full_res);
+                    if let Some((img, is_full, _)) = self.lookup_cached_image_only(id, tier) {
+                        self.replace_cached_image(Some((id, img)), is_full);
                     } else {
                         self.replace_cached_image(None, false);
+                        self.schedule_async_preview_load(item.summary, tier, cx);
                     }
                 }
             }
@@ -720,6 +742,7 @@ impl HistoryPanel {
         if self.active_index != Some(clamped)
             || (self.selected_item.is_none() && self.selected_vault.is_none())
         {
+            self.image_load_attempted = None;
             self.active_index = Some(clamped);
             self.close_inline_editors();
             self.text_clean_popover_open = false;
@@ -730,9 +753,9 @@ impl HistoryPanel {
                 self.vault_ui.reveal_password = false;
                 let req = self.hover_preview_request_for_index(clamped, true);
                 (self.on_request)(PanelRequest::HoverPreview(req));
-                self.sync_lan_drop_shared_clip();
+                self.sync_lan_drop_shared_clip(cx);
             } else {
-                self.load_preview_entry();
+                self.load_preview_entry(cx);
             }
             cx.notify();
         }
@@ -875,7 +898,11 @@ impl HistoryPanel {
         true
     }
 
-    pub(super) fn center_timeline_jump_on_index(&mut self, new_idx: usize) {
+    pub(super) fn center_timeline_jump_on_index(
+        &mut self,
+        new_idx: usize,
+        cx: &mut Context<'_, Self>,
+    ) {
         let cfg = self.host.config().snapshot_config();
         let stride = self.current_list_row_stride(&cfg).max(1.0);
         let vp_h = f32::from(self.list_state.viewport_bounds().size.height);
@@ -894,7 +921,7 @@ impl HistoryPanel {
         if self.is_slim && new_idx != 0 {
             let req = self.hover_preview_request_for_index(new_idx, true);
             (self.on_request)(PanelRequest::HoverPreview(req));
-            self.sync_lan_drop_shared_clip();
+            self.sync_lan_drop_shared_clip(cx);
         }
         self.arm_hover_selection_deadzone(Instant::now());
     }

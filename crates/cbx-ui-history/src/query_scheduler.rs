@@ -640,15 +640,16 @@ impl HistoryPanel {
                     |&ix| matches!(self.rows.get(ix), Some(RowEntry::Clip(s)) if s.id == target_id),
                 )
             {
-                self.center_timeline_jump_on_index(new_idx);
+                self.center_timeline_jump_on_index(new_idx, cx);
             }
             let start = if reset_scroll {
                 self.active_index.unwrap_or(0)
             } else {
                 0
             };
-            self.warm_visible_thumbnails(start);
-            self.load_preview_entry();
+            self.image_load_attempted = None;
+            self.warm_visible_thumbnails(start, cx);
+            self.load_preview_entry(cx);
         }
         cx.notify();
     }
@@ -676,8 +677,7 @@ impl HistoryPanel {
         self.rows = Rc::from([]);
         self.multi_selection.clear();
         self.item_cache.clear();
-        self.preview_load_task = None;
-        self.preview_load_gen = self.preview_load_gen.wrapping_add(1);
+        self.cancel_all_async_cold_loads();
         let row_stride = self.current_list_row_stride(&cfg);
         self.list_state.reset_with_uniform_height(0, px(row_stride));
         self.clear_preview_and_selection_state();
