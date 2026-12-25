@@ -73,7 +73,7 @@ use crate::host::background_workers::{
 };
 use crate::host::confidential_scrubber::ConfidentialClipboardScrubber;
 pub use crate::host::storage_worker::SyncCredentialsStore;
-use crate::host::storage_worker::spawn_engine_actor;
+use crate::host::storage_worker::spawn_engine_actor_with_limits;
 
 type UiWakeupCallback = Arc<dyn Fn() + Send + Sync>;
 pub type UiWakeupSlot = Arc<Mutex<Option<UiWakeupCallback>>>;
@@ -189,6 +189,7 @@ struct RuntimeBootstrapOptions {
     isolated_local_secret: bool,
     start_background_workers: bool,
     sync_os_autostart: bool,
+    queue_limits: cbx_engine::EngineQueueLimits,
 }
 
 impl AppRuntime {
@@ -214,6 +215,7 @@ impl AppRuntime {
                 isolated_local_secret: false,
                 start_background_workers: true,
                 sync_os_autostart: true,
+                queue_limits: cbx_engine::EngineQueueLimits::default(),
             },
             before_opening_data,
         )
@@ -231,6 +233,7 @@ impl AppRuntime {
                 isolated_local_secret: true,
                 start_background_workers: false,
                 sync_os_autostart: false,
+                queue_limits: cbx_engine::EngineQueueLimits::default(),
             },
             || Ok(()),
         )
@@ -258,6 +261,26 @@ impl AppRuntime {
         paths: AppPaths,
         platform: Arc<PlatformBundle>,
     ) -> Result<Rc<Self>, ClipboardXError> {
+        let defaults = cbx_engine::EngineQueueLimits::default();
+        Self::new_for_headless_ui_test_with_platform_and_queue_caps(
+            paths,
+            platform,
+            defaults.control_capacity,
+            defaults.work_capacity,
+            defaults.work_max_bytes,
+        )
+    }
+
+    /// Initializes a deterministic headless UI test runtime with an explicit [`PlatformBundle`]
+    /// and bounded engine queue limits for dual-queue saturation verification.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_for_headless_ui_test_with_platform_and_queue_caps(
+        paths: AppPaths,
+        platform: Arc<PlatformBundle>,
+        control_capacity: usize,
+        work_capacity: usize,
+        work_max_bytes: usize,
+    ) -> Result<Rc<Self>, ClipboardXError> {
         Self::bootstrap_with_platform(
             paths,
             platform,
@@ -265,6 +288,11 @@ impl AppRuntime {
                 isolated_local_secret: true,
                 start_background_workers: false,
                 sync_os_autostart: false,
+                queue_limits: cbx_engine::EngineQueueLimits {
+                    control_capacity,
+                    work_capacity,
+                    work_max_bytes,
+                },
             },
             || Ok(()),
         )
@@ -280,6 +308,7 @@ impl AppRuntime {
             isolated_local_secret,
             start_background_workers,
             sync_os_autostart,
+            queue_limits,
         } = opts;
         ensure_runtime_dirs(&paths)?;
 
@@ -308,12 +337,13 @@ impl AppRuntime {
         let engine_wakeup =
             build_engine_wakeup(&ui_tx, &ui_wakeup, &auto_sync_worker, &maintenance_worker);
 
-        let (engine, sync_credentials) = spawn_engine_actor(
+        let (engine, sync_credentials) = spawn_engine_actor_with_limits(
             &paths,
             config.clone(),
             &caps,
             isolated_local_secret,
             Some(engine_wakeup),
+            queue_limits,
             before_opening_data,
         )?;
         let last_hotkey_issue: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));

@@ -353,6 +353,7 @@ pub(super) fn resize_visual_window(window: &mut Window, visual_w: f32, visual_h:
 pub(super) fn schedule_main_window_hide(
     bounds_gen_cell: &Rc<Cell<u64>>,
     focus_gen_cell: &Rc<Cell<u64>>,
+    platform: Arc<PlatformBundle>,
     weak_ctrl: Weak<RefCell<ShellController>>,
     fallback_handle: Option<AnyWindowHandle>,
     cx: &mut App,
@@ -363,7 +364,6 @@ pub(super) fn schedule_main_window_hide(
         if guard_cell.get() != token {
             return;
         }
-        let platform = global_platform_bundle();
         if !platform.window_frame.set_main_window_visible(false) {
             cx.update(|cx| {
                 if guard_cell.get() != token {

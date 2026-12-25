@@ -34,6 +34,8 @@ mod headless_settings_integration_tests;
 #[cfg(test)]
 mod headless_shell_tests;
 #[cfg(test)]
+mod headless_slow_writer_e2e_tests;
+#[cfg(test)]
 mod headless_switch_tests;
 #[cfg(test)]
 mod headless_sync_tests;
@@ -415,6 +417,7 @@ impl ShellController {
             schedule_main_window_hide(
                 &self.window_bounds_gen,
                 &self.window_focus_gen,
+                Arc::clone(&self.runtime.platform),
                 self.weak_self.clone(),
                 fallback_handle,
                 cx,

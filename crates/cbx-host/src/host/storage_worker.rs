@@ -152,13 +152,36 @@ pub fn run_startup_artifact_recovery(
     }
 }
 
-/// Opens storage repositories under the sole storage boundary and spawns a [`CoreEngineActor`].
+/// Opens storage repositories under the sole storage boundary and spawns a [`CoreEngineActor`]
+/// using default queue limits.
 pub fn spawn_engine_actor(
     paths: &AppPaths,
     config: AppConfig,
     caps: &PlatformCapabilities,
     isolated_local_secret: bool,
     wakeup: Option<EngineWakeup>,
+    before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
+) -> Result<(CoreEngineActor, SyncCredentialsStore), ClipboardXError> {
+    spawn_engine_actor_with_limits(
+        paths,
+        config,
+        caps,
+        isolated_local_secret,
+        wakeup,
+        cbx_engine::EngineQueueLimits::default(),
+        before_opening_data,
+    )
+}
+
+/// Opens storage repositories under the sole storage boundary and spawns a [`CoreEngineActor`]
+/// with explicit queue capacity and byte-budget limits.
+pub fn spawn_engine_actor_with_limits(
+    paths: &AppPaths,
+    config: AppConfig,
+    caps: &PlatformCapabilities,
+    isolated_local_secret: bool,
+    wakeup: Option<EngineWakeup>,
+    queue_limits: cbx_engine::EngineQueueLimits,
     before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
 ) -> Result<(CoreEngineActor, SyncCredentialsStore), ClipboardXError> {
     let redacted_dir = redact_home_paths(&paths.data_dir.display().to_string());
@@ -210,7 +233,7 @@ pub fn spawn_engine_actor(
         DEFAULT_HOT_INDEX_SOFT_CAP,
         wakeup,
     )?;
-    let actor = CoreEngineActor::spawn(engine)?;
+    let actor = CoreEngineActor::spawn_with_limits(engine, queue_limits)?;
     Ok((actor, sync_credentials))
 }
 
