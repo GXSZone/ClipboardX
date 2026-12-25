@@ -217,9 +217,7 @@ impl RetentionRepo<'_> {
             }
         }
 
-        for hash in orphaned_blobs {
-            self.gc_blob_if_unreferenced(&hash)?;
-        }
+        let _gc_report = self.gc_blobs_post_commit(orphaned_blobs);
         if tombstoned_any {
             crate::fault_log::reclaim(self.0.reclaim_disk_space(), "prune_retention");
         }
@@ -564,9 +562,7 @@ impl RetentionRepo<'_> {
             (blobs, count)
         };
 
-        for hash in orphaned {
-            self.gc_blob_if_unreferenced(&hash)?;
-        }
+        let _gc_report = self.gc_blobs_post_commit(orphaned);
         if purged_count > 0 {
             crate::fault_log::reclaim(self.0.reclaim_disk_space(), "purge_expired_otp");
         }

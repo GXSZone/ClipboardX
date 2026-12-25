@@ -16,6 +16,7 @@ pub enum ErrorCode {
     Validation,
     Keyring,
     Database,
+    CommitUncertain,
     Crypto,
     BlobIo,
     VaultKeyMismatch,
@@ -53,6 +54,7 @@ impl ErrorCode {
             Self::Validation => "validation",
             Self::Keyring => "storage.keyring",
             Self::Database => "storage.database",
+            Self::CommitUncertain => "storage.commit_uncertain",
             Self::Crypto => "storage.crypto",
             Self::BlobIo => "storage.blob_io",
             Self::VaultKeyMismatch => "storage.vault_key_mismatch",
@@ -179,6 +181,9 @@ pub enum StorageError {
     #[error("database error: {0}")]
     Database(ErrorDetail),
 
+    #[error("database commit outcome uncertain: {0}")]
+    CommitUncertain(ErrorDetail),
+
     #[error("encryption/decryption failed or authentication tag mismatch: {0}")]
     Crypto(ErrorDetail),
 
@@ -213,6 +218,11 @@ impl StorageError {
     pub fn database(message: impl Into<String>) -> Self {
         Self::Database(ErrorDetail::new(ErrorCode::Database, message))
     }
+    /// Builds a [`StorageError::CommitUncertain`] when a transaction failed at commit and its
+    /// durability outcome cannot be confirmed from the error alone.
+    pub fn commit_uncertain(message: impl Into<String>) -> Self {
+        Self::CommitUncertain(ErrorDetail::new(ErrorCode::CommitUncertain, message))
+    }
     /// Builds a [`StorageError::Crypto`] with its structured detail.
     pub fn crypto(message: impl Into<String>) -> Self {
         Self::Crypto(ErrorDetail::new(ErrorCode::Crypto, message))
@@ -238,6 +248,7 @@ impl StorageError {
         match self {
             Self::Keyring(_) => ErrorCode::Keyring,
             Self::Database(_) => ErrorCode::Database,
+            Self::CommitUncertain(_) => ErrorCode::CommitUncertain,
             Self::Crypto(_) => ErrorCode::Crypto,
             Self::BlobIo(_) => ErrorCode::BlobIo,
             Self::VaultLocked => ErrorCode::VaultLocked,

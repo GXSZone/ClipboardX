@@ -152,9 +152,7 @@ impl SyncOplogRepo<'_> {
             self.blobs().mark_blobs_committed(&committed_blobs);
         }
 
-        for hash in orphaned_blobs {
-            self.gc_blob_if_unreferenced(&hash)?;
-        }
+        let _gc_report = self.gc_blobs_post_commit(orphaned_blobs);
         Ok(applied)
     }
 
@@ -506,9 +504,7 @@ impl SyncOplogRepo<'_> {
             (true, blobs)
         };
 
-        for hash in orphaned_blobs {
-            self.gc_blob_if_unreferenced(&hash)?;
-        }
+        let _gc_report = self.gc_blobs_post_commit(orphaned_blobs);
         Ok(deleted_active)
     }
 

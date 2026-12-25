@@ -25,6 +25,7 @@ mod history_sync_apply;
 mod history_sync_export;
 pub mod keyring;
 pub mod migrations;
+pub mod pending_blob_gc;
 pub mod vault;
 mod vault_envelope;
 
@@ -54,8 +55,7 @@ pub use history_eviction_pool::{
     PRUNE_RETENTION_STAGE1_BATCH_LIMIT, PruneRetentionOutcome, normalize_tag_input,
 };
 pub use history_formats::SyncOplogRecord;
-pub use history_maintenance::CheckedDeleteResult;
-pub use history_maintenance::validate_group_name;
+pub use history_maintenance::{BatchDeleteStorageResult, CheckedDeleteResult, validate_group_name};
 pub use history_merge::{IngestWriteOutcome, SAME_PLAIN_MERGE_WINDOW_MS, source_apps_compatible};
 pub use history_queries::{ColdSearchQuery, SearchCandidate, estimate_search_candidate_bytes};
 pub use history_repo::{
@@ -68,4 +68,8 @@ pub use history_sync::{
 };
 pub use keyring::{CachedDerivedSyncKey, OsSecretStore, StoredSyncCredentialsWithCache};
 pub use migrations::{migrate_history_db, migrate_vault_db};
+pub use pending_blob_gc::{
+    MAX_BLOB_CLEANUP_RETRIES, MAX_PENDING_BLOB_CLEANUP_ENTRIES, PendingBlobCleanupRetryReport,
+    PostCommitGcReport, StorageFaultHook, StorageFaultStage,
+};
 pub use vault::VaultStore;

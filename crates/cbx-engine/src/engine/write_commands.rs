@@ -64,12 +64,23 @@ impl CoreEngine {
         effects: MutationEffects,
         value: T,
     ) -> WriteOutcome<T> {
+        self.finish_committed_outcome_with_cleanup(command_id, effects, value, None)
+    }
+
+    fn finish_committed_outcome_with_cleanup<T>(
+        &mut self,
+        command_id: CommandId,
+        effects: MutationEffects,
+        value: T,
+        cleanup_warning: Option<String>,
+    ) -> WriteOutcome<T> {
         let data_revision = DataRevision(self.data_revision);
         match self.apply_effects_classified(effects) {
             Ok(projection_revision) => WriteOutcome::Committed {
                 command_id,
                 data_revision,
                 projection_revision,
+                cleanup_warning,
                 value,
             },
             Err((pending, err)) => WriteOutcome::CommittedProjectionPending {
@@ -77,9 +88,21 @@ impl CoreEngine {
                 data_revision,
                 pending,
                 error: err.to_string(),
+                cleanup_warning,
                 value,
             },
         }
+    }
+
+    /// Retries deferred post-commit CAS blob cleanups without modifying business records or
+    /// replaying any delete command.
+    pub fn retry_pending_blob_cleanups(&self) -> cbx_storage::PendingBlobCleanupRetryReport {
+        self.store.retry_pending_blob_cleanups()
+    }
+
+    /// Returns the number of deferred post-commit CAS blob cleanup candidates currently queued.
+    pub fn pending_blob_cleanup_count(&self) -> usize {
+        self.store.pending_blob_cleanup_count()
     }
 
     /// Creates a manual text clip under the five-state [`WriteOutcome`] contract with bounded
@@ -142,6 +165,7 @@ impl CoreEngine {
                 data_revision: DataRevision(self.data_revision),
                 pending: cbx_domain::ProjectionPendingKind::HotIndexReload,
                 error: err.to_string(),
+                cleanup_warning: None,
                 value: created_id,
             }
         } else {
@@ -267,6 +291,7 @@ impl CoreEngine {
                 data_revision: DataRevision(self.data_revision),
                 pending: cbx_domain::ProjectionPendingKind::HotIndexReload,
                 error: err.to_string(),
+                cleanup_warning: None,
                 value: new_id,
             }
         } else {
@@ -401,21 +426,35 @@ impl CoreEngine {
         }) || snapshots.iter().any(|s| s.item.summary.is_top_pinned());
 
         self.revocation_gate.suppress_clips(&cmd.ids);
-        let deleted = match self.store.clips().delete_items_batch(&cmd.ids) {
-            Ok(count) => count,
-            Err(err) => {
-                self.revocation_gate.unsuppress_clips(&cmd.ids);
-                let outcome = WriteOutcome::NotCommitted {
-                    command_id: cmd.command_id,
-                    reason: err.to_string(),
-                };
-                self.command_receipts.record(
-                    cmd.command_id,
-                    StoredCommandReceipt::BatchDelete(outcome.clone()),
-                );
-                return outcome;
-            }
-        };
+        let (deleted, cleanup_warning) =
+            match self.store.clips().delete_items_batch_checked(&cmd.ids) {
+                Ok(res) => (res.deleted, res.cleanup_warning),
+                Err(StorageError::CommitUncertain(detail)) => {
+                    // Commit durability is uncertain: keep revocation suppression active until
+                    // authoritative reconciliation resolves what actually committed.
+                    let outcome = WriteOutcome::UnknownOutcome {
+                        command_id: cmd.command_id,
+                        reason: detail.to_string(),
+                    };
+                    self.command_receipts.record(
+                        cmd.command_id,
+                        StoredCommandReceipt::BatchDelete(outcome.clone()),
+                    );
+                    return outcome;
+                }
+                Err(err) => {
+                    self.revocation_gate.unsuppress_clips(&cmd.ids);
+                    let outcome = WriteOutcome::NotCommitted {
+                        command_id: cmd.command_id,
+                        reason: err.to_string(),
+                    };
+                    self.command_receipts.record(
+                        cmd.command_id,
+                        StoredCommandReceipt::BatchDelete(outcome.clone()),
+                    );
+                    return outcome;
+                }
+            };
 
         let value = (deleted, snapshots);
         if deleted == 0 {
@@ -445,7 +484,12 @@ impl CoreEngine {
                 effects = effects | MutationEffects::PIN_ORDERS;
             }
         }
-        let outcome = self.finish_committed_outcome(cmd.command_id, effects, value);
+        let outcome = self.finish_committed_outcome_with_cleanup(
+            cmd.command_id,
+            effects,
+            value,
+            cleanup_warning,
+        );
         self.command_receipts.record(
             cmd.command_id,
             StoredCommandReceipt::BatchDelete(outcome.clone()),
@@ -562,6 +606,7 @@ impl CoreEngine {
                     data_revision: DataRevision(self.data_revision),
                     pending: cbx_domain::ProjectionPendingKind::HotIndexReload,
                     error: err.to_string(),
+                    cleanup_warning: None,
                     value: summary_val,
                 };
                 self.command_receipts.record(
@@ -840,6 +885,7 @@ impl CoreEngine {
                         data_revision: DataRevision(self.data_revision),
                         pending: cbx_domain::ProjectionPendingKind::HotIndexReload,
                         error: err.to_string(),
+                        cleanup_warning: None,
                         value: SyncApplyReceipt {
                             applied_ops,
                             skipped_ops,

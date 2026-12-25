@@ -22,6 +22,10 @@ use crate::history_formats::{
 use crate::history_maintenance::shift_pin_neighbors;
 use crate::history_queries::{SUMMARY_SELECT_COLUMNS, map_summary_row};
 use crate::migrations::migrate_history_db;
+use crate::pending_blob_gc::{
+    PendingBlobCleanupQueue, PendingBlobCleanupRetryReport, PostCommitGcReport, StorageFaultHook,
+    StorageFaultStage,
+};
 pub use cbx_domain::NewFormatRecord;
 
 /// Standard 16-byte header magic present at offset 0 of every plaintext SQLite 3 database file.
@@ -93,6 +97,8 @@ pub struct HistoryStore {
     conn: Arc<Mutex<Connection>>,
     blobs: Arc<dyn BlobStorePort>,
     hlc: Arc<HlcClock>,
+    pending_blob_cleanups: Arc<Mutex<PendingBlobCleanupQueue>>,
+    fault_hook: Arc<Mutex<Option<StorageFaultHook>>>,
 }
 
 /// Zero-cost borrowed repository view for clip rows, multi-format records, ordering, and queries.
@@ -147,20 +153,12 @@ macro_rules! impl_repo_blob_gc {
         $(
             impl $repo<'_> {
                 #[inline]
-                pub(crate) fn gc_blob_if_unreferenced(&self, hash: &str) -> Result<(), StorageError> {
-                    self.0.gc_blob_if_unreferenced(hash)
-                }
-
-                #[inline]
-                pub(crate) fn gc_blobs_if_unreferenced<I, S>(
-                    &self,
-                    hashes: I,
-                ) -> Result<(), StorageError>
+                pub(crate) fn gc_blobs_post_commit<I, S>(&self, hashes: I) -> PostCommitGcReport
                 where
                     I: IntoIterator<Item = S>,
                     S: AsRef<str>,
                 {
-                    self.0.gc_blobs_if_unreferenced(hashes)
+                    self.0.gc_blobs_post_commit(hashes)
                 }
             }
         )+
@@ -169,8 +167,12 @@ macro_rules! impl_repo_blob_gc {
 
 impl SyncOplogRepo<'_> {
     #[inline]
-    pub(crate) fn gc_blob_if_unreferenced(&self, hash: &str) -> Result<(), StorageError> {
-        self.0.gc_blob_if_unreferenced(hash)
+    pub(crate) fn gc_blobs_post_commit<I, S>(&self, hashes: I) -> PostCommitGcReport
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.0.gc_blobs_post_commit(hashes)
     }
 }
 
@@ -223,7 +225,58 @@ impl HistoryStore {
             conn: Arc::new(Mutex::new(conn)),
             blobs,
             hlc,
+            pending_blob_cleanups: Arc::new(Mutex::new(PendingBlobCleanupQueue::default())),
+            fault_hook: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Installs or clears a deterministic storage fault hook for commit/GC boundary tests.
+    pub fn set_fault_hook(&self, hook: Option<StorageFaultHook>) {
+        if let Ok(mut slot) = self.fault_hook.lock() {
+            *slot = hook;
+        }
+    }
+
+    pub(crate) fn check_fault_stage(&self, stage: StorageFaultStage) -> Result<(), StorageError> {
+        let hook = self.fault_hook.lock().ok().and_then(|slot| slot.clone());
+        if let Some(hook) = hook {
+            hook(stage)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pending_blob_cleanups(&self) -> &Arc<Mutex<PendingBlobCleanupQueue>> {
+        &self.pending_blob_cleanups
+    }
+
+    /// Returns the number of distinct CAS blob hashes queued for deferred post-commit cleanup.
+    pub fn pending_blob_cleanup_count(&self) -> usize {
+        self.pending_blob_cleanups
+            .lock()
+            .map(|q| q.len())
+            .unwrap_or(0)
+    }
+
+    /// Returns `true` when `hash` is currently queued in the deferred post-commit cleanup queue.
+    pub fn is_blob_cleanup_pending(&self, hash: &str) -> bool {
+        self.pending_blob_cleanups
+            .lock()
+            .map(|q| q.contains(hash))
+            .unwrap_or(false)
+    }
+
+    /// Returns the retry attempt counter for a queued deferred cleanup hash, if present.
+    pub fn pending_blob_cleanup_attempts(&self, hash: &str) -> Option<u32> {
+        self.pending_blob_cleanups
+            .lock()
+            .ok()
+            .and_then(|q| q.attempts_for(hash))
+    }
+
+    /// Retries deferred post-commit CAS blob cleanups without modifying SQLite business rows or
+    /// replaying deletes. Each candidate is re-verified against live SQLite references first.
+    pub fn retry_pending_blob_cleanups(&self) -> PendingBlobCleanupRetryReport {
+        self.retry_pending_blob_cleanups_impl()
     }
 
     /// Returns the aggregate repository view for clip rows, formats, pinning, and queries.
@@ -731,9 +784,7 @@ impl ClipRepo<'_> {
             }
         };
 
-        for old_ref in stale_blobs {
-            self.gc_blob_if_unreferenced(&old_ref)?;
-        }
+        let _gc_report = self.gc_blobs_post_commit(stale_blobs);
 
         Ok(ClipItemId(duplicate_id.unwrap_or(id.0)))
     }

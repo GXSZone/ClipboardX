@@ -324,11 +324,13 @@ impl HistoryPanel {
                     command_id,
                     data_revision,
                     projection_revision,
+                    cleanup_warning,
                     ..
                 } => cbx_domain::WriteOutcome::Committed {
                     command_id,
                     data_revision,
                     projection_revision,
+                    cleanup_warning,
                     value: (),
                 },
                 cbx_domain::WriteOutcome::CommittedProjectionPending {
@@ -336,12 +338,14 @@ impl HistoryPanel {
                     data_revision,
                     pending,
                     error,
+                    cleanup_warning,
                     ..
                 } => cbx_domain::WriteOutcome::CommittedProjectionPending {
                     command_id,
                     data_revision,
                     pending,
                     error,
+                    cleanup_warning,
                     value: (),
                 },
                 cbx_domain::WriteOutcome::Rejected { command_id, reason } => {

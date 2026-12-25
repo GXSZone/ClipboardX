@@ -190,9 +190,7 @@ impl ClipRepo<'_> {
             self.blobs().mark_blobs_committed(&committed_blobs);
         }
 
-        for candidate in stale_blobs {
-            self.gc_blob_if_unreferenced(&candidate)?;
-        }
+        let _gc_report = self.gc_blobs_post_commit(stale_blobs);
 
         Ok(outcome)
     }
@@ -581,9 +579,7 @@ impl ClipRepo<'_> {
             (true, stale)
         };
 
-        for candidate in stale_blobs {
-            self.gc_blob_if_unreferenced(&candidate)?;
-        }
+        let _gc_report = self.gc_blobs_post_commit(stale_blobs);
 
         Ok(merged)
     }

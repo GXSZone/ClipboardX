@@ -349,8 +349,11 @@ impl CoreEngine {
             .clips()
             .delete_item_checked(cmd.id, cmd.expected_updated_at_ms);
 
-        let was_top_pinned = match delete_res {
-            Ok(CheckedDeleteResult::Deleted { was_top_pinned }) => was_top_pinned,
+        let (was_top_pinned, cleanup_warning) = match delete_res {
+            Ok(CheckedDeleteResult::Deleted {
+                was_top_pinned,
+                cleanup_warning,
+            }) => (was_top_pinned, cleanup_warning),
             Ok(CheckedDeleteResult::NotFound) => {
                 self.revocation_gate.unsuppress_clips(&[cmd.id]);
                 let outcome = WriteOutcome::Rejected {
@@ -374,6 +377,19 @@ impl CoreEngine {
                         expected_updated_at_ms,
                         actual_updated_at_ms,
                     },
+                };
+                self.command_receipts.record(
+                    cmd.command_id,
+                    StoredCommandReceipt::DeleteItem(outcome.clone()),
+                );
+                return outcome;
+            }
+            Err(cbx_domain::StorageError::CommitUncertain(detail)) => {
+                // Commit durability is uncertain: keep revocation suppression active so a
+                // possibly-committed deletion cannot resurface before authoritative reconciliation.
+                let outcome = WriteOutcome::UnknownOutcome {
+                    command_id: cmd.command_id,
+                    reason: detail.to_string(),
                 };
                 self.command_receipts.record(
                     cmd.command_id,
@@ -416,6 +432,7 @@ impl CoreEngine {
                 command_id: cmd.command_id,
                 data_revision: data_rev,
                 projection_revision,
+                cleanup_warning,
                 value: summary,
             },
             Err((pending, err)) => WriteOutcome::CommittedProjectionPending {
@@ -423,6 +440,7 @@ impl CoreEngine {
                 data_revision: data_rev,
                 pending,
                 error: err.to_string(),
+                cleanup_warning,
                 value: summary,
             },
         };

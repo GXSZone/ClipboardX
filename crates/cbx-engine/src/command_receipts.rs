@@ -141,6 +141,7 @@ mod tests {
                     command_id: cid,
                     data_revision: DataRevision(i),
                     projection_revision: ProjectionRevision(i),
+                    cleanup_warning: None,
                     value: DeleteItemSummary {
                         deleted_id: ClipItemId(i as i64),
                         was_top_pinned: false,

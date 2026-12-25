@@ -202,6 +202,7 @@ impl DittoImportJob {
                         command_id,
                         data_revision: rev,
                         projection_revision: cbx_domain::ProjectionRevision(rev.0),
+                        cleanup_warning: None,
                         value: DittoImportStep::Progress { processed, total },
                     },
                 }
@@ -213,6 +214,7 @@ impl DittoImportJob {
                         command_id,
                         data_revision: cbx_domain::DataRevision(proj_rev.0),
                         projection_revision: proj_rev,
+                        cleanup_warning: None,
                         value: DittoImportStep::Finished(stats),
                     },
                     Err(err) => cbx_domain::WriteOutcome::CommittedProjectionPending {
@@ -220,6 +222,7 @@ impl DittoImportJob {
                         data_revision: self.actor.current_snapshot().data_revision,
                         pending: cbx_domain::ProjectionPendingKind::HotIndexReload,
                         error: err.to_string(),
+                        cleanup_warning: None,
                         value: DittoImportStep::Finished(stats),
                     },
                 };

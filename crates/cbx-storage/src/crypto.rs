@@ -46,15 +46,25 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 pub struct BlobStore {
     root_dir: PathBuf,
     active_read_leases: Arc<Mutex<HashMap<String, usize>>>,
+    lifecycle_lock_timeout: std::time::Duration,
 }
 
 impl BlobStore {
     pub fn new(root_dir: PathBuf) -> Result<Self, StorageError> {
+        Self::with_lifecycle_lock_timeout(root_dir, BLOB_LIFECYCLE_LOCK_TIMEOUT)
+    }
+
+    /// Creates a [`BlobStore`] using an explicit bounded wait timeout for `.gc.lock`.
+    pub fn with_lifecycle_lock_timeout(
+        root_dir: PathBuf,
+        lifecycle_lock_timeout: std::time::Duration,
+    ) -> Result<Self, StorageError> {
         fs::create_dir_all(&root_dir)
             .map_err(|err| StorageError::blob_io(format!("create blob root failed: {err}")))?;
         Ok(Self {
             root_dir,
             active_read_leases: Arc::new(Mutex::new(HashMap::new())),
+            lifecycle_lock_timeout,
         })
     }
 
@@ -145,7 +155,7 @@ impl BlobStore {
     /// (crashed peer or wedged thread) surfaces a timeout `StorageError::BlobIo` instead of
     /// hanging the caller forever.
     pub fn lock_blob_lifecycle(&self) -> Result<BlobLifecycleLease, StorageError> {
-        self.lock_blob_lifecycle_with_timeout(BLOB_LIFECYCLE_LOCK_TIMEOUT)
+        self.lock_blob_lifecycle_with_timeout(self.lifecycle_lock_timeout)
     }
 
     /// Acquires the CAS lifecycle lease with an explicit bounded wait. Nested same-thread

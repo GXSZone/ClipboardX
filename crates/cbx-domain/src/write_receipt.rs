@@ -98,10 +98,13 @@ pub enum WriteOutcome<T> {
         reason: String,
     },
     /// Authoritative transaction committed and all required read projections cover `data_revision`.
+    /// Optional `cleanup_warning` surfaces non-fatal post-commit blob GC deferrals without
+    /// misreporting the committed transaction as rolled back.
     Committed {
         command_id: CommandId,
         data_revision: DataRevision,
         projection_revision: ProjectionRevision,
+        cleanup_warning: Option<String>,
         value: T,
     },
     /// Authoritative transaction committed, but updating derived read projections failed and
@@ -111,6 +114,7 @@ pub enum WriteOutcome<T> {
         data_revision: DataRevision,
         pending: ProjectionPendingKind,
         error: String,
+        cleanup_warning: Option<String>,
         value: T,
     },
     /// Transport disconnect or crash prevented confirming whether the transaction committed;
@@ -149,6 +153,19 @@ impl<T> WriteOutcome<T> {
     /// Returns `true` when the outcome could not be confirmed and requires fact reconciliation.
     pub const fn is_unknown(&self) -> bool {
         matches!(self, Self::UnknownOutcome { .. })
+    }
+
+    /// Returns any non-fatal post-commit cleanup warning attached to a committed receipt.
+    pub fn cleanup_warning(&self) -> Option<&str> {
+        match self {
+            Self::Committed {
+                cleanup_warning, ..
+            }
+            | Self::CommittedProjectionPending {
+                cleanup_warning, ..
+            } => cleanup_warning.as_deref(),
+            Self::Rejected { .. } | Self::NotCommitted { .. } | Self::UnknownOutcome { .. } => None,
+        }
     }
 
     /// Borrows the committed payload when the transaction committed.
