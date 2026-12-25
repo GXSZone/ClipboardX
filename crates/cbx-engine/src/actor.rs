@@ -21,6 +21,10 @@ use cbx_domain::{
 use crossbeam_channel::{Receiver, Sender};
 use zeroize::Zeroizing;
 
+use crate::actor_queue::{
+    ControlCommand, EngineQueueAccounting, EngineQueueLimits, EngineQueueMetricsSnapshot,
+    EngineTaskClass, EnqueueReject, WorkEnvelope,
+};
 use crate::clip_ops::load_merged_plain_text;
 pub use crate::engine::{CoreEngine, EngineWakeup};
 use crate::snapshot::{SnapshotReadHandle, SnapshotRevocationGate};
@@ -91,7 +95,9 @@ impl VisibilityCoalescer {
 /// from SQLite locks while offering lock-free [`SnapshotReadHandle`] reads and typed RPC helpers.
 #[derive(Clone)]
 pub struct CoreEngineActor {
-    tx: Sender<EngineCommand>,
+    control_tx: Sender<ControlCommand>,
+    work_tx: Sender<WorkEnvelope>,
+    accounting: Arc<EngineQueueAccounting>,
     snapshot: SnapshotReadHandle,
     visibility: Arc<VisibilityCoalescer>,
     worker: Arc<Mutex<Option<JoinHandle<()>>>>,
@@ -102,21 +108,44 @@ pub struct CoreEngineActor {
 }
 
 impl CoreEngineActor {
-    /// Spawns a dedicated background worker thread owning `engine`.
+    /// Spawns a dedicated background worker thread owning `engine` with default queue limits.
     pub fn spawn(engine: CoreEngine) -> Result<Self, ClipboardXError> {
+        Self::spawn_with_limits(engine, EngineQueueLimits::default())
+    }
+
+    /// Spawns a dedicated background worker thread owning `engine` with explicit queue capacity
+    /// and byte-budget limits.
+    pub fn spawn_with_limits(
+        engine: CoreEngine,
+        limits: EngineQueueLimits,
+    ) -> Result<Self, ClipboardXError> {
         let snapshot = engine.snapshot_handle();
         let visibility = Arc::new(VisibilityCoalescer::new(true));
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let accounting = Arc::new(EngineQueueAccounting::new(limits));
+        let (control_tx, control_rx) = crossbeam_channel::bounded(limits.control_capacity.max(4));
+        let (work_tx, work_rx) = crossbeam_channel::bounded(limits.work_capacity.max(1));
+        let loop_visibility = Arc::clone(&visibility);
+        let loop_accounting = Arc::clone(&accounting);
         let handle = thread::Builder::new()
             .name("cbx-core-engine".to_owned())
-            .spawn(move || run_actor_loop(engine, rx))
+            .spawn(move || {
+                run_actor_loop(
+                    engine,
+                    control_rx,
+                    work_rx,
+                    loop_visibility,
+                    loop_accounting,
+                )
+            })
             .map_err(|err| {
                 ClipboardXError::Storage(StorageError::database(format!(
                     "spawn CoreEngineActor thread failed: {err}"
                 )))
             })?;
         Ok(Self {
-            tx,
+            control_tx,
+            work_tx,
+            accounting,
             snapshot,
             visibility,
             worker: Arc::new(Mutex::new(Some(handle))),
@@ -127,6 +156,24 @@ impl CoreEngineActor {
                 crate::service_sync::EngineSyncSessionState::default(),
             )),
         })
+    }
+
+    /// Returns a point-in-time snapshot of queue depths, peaks, rejections, and cancellations.
+    pub fn queue_metrics(&self) -> EngineQueueMetricsSnapshot {
+        self.accounting.snapshot()
+    }
+
+    /// Immediately invalidates all queued low-priority background work (`BackgroundWork`) without
+    /// dropping any already-accepted interactive writes.
+    pub fn cancel_background_work(&self) {
+        self.accounting.bump_cancel_generation();
+        if self
+            .control_tx
+            .try_send(ControlCommand::CancelBackground)
+            .is_err()
+        {
+            tracing::debug!("control channel full or closed while queueing CancelBackground");
+        }
     }
 
     /// Acquires the off-actor synchronization serializer lock without blocking the engine thread.
@@ -176,14 +223,53 @@ impl CoreEngineActor {
         Arc::clone(self.snapshot.gate())
     }
 
-    /// Returns a raw command sender for asynchronous dispatch.
-    pub fn command_sender(&self) -> Sender<EngineCommand> {
-        self.tx.clone()
+    /// Enqueues an [`EngineCommand`] asynchronously onto the appropriate priority channel.
+    pub fn send(&self, cmd: EngineCommand) -> Result<(), ClipboardXError> {
+        match cmd {
+            EngineCommand::Task(task) => {
+                self.enqueue_work(EngineTaskClass::InteractiveWrite, 256, task)
+            }
+            EngineCommand::Shutdown => {
+                self.accounting.mark_shutting_down();
+                self.accounting.bump_cancel_generation();
+                self.control_tx
+                    .send(ControlCommand::Shutdown)
+                    .map_err(|_| actor_closed_error())
+            }
+        }
     }
 
-    /// Enqueues an [`EngineCommand`] asynchronously without blocking for completion.
-    pub fn send(&self, cmd: EngineCommand) -> Result<(), ClipboardXError> {
-        self.tx.send(cmd).map_err(|_| actor_closed_error())
+    /// Enqueues a cancellable low-priority background job under the bounded work queue budget.
+    pub fn send_background_task(
+        &self,
+        estimated_bytes: usize,
+        task: impl FnOnce(&mut CoreEngine) + Send + 'static,
+    ) -> Result<(), ClipboardXError> {
+        self.enqueue_work(
+            EngineTaskClass::BackgroundWork,
+            estimated_bytes,
+            Box::new(task),
+        )
+    }
+
+    fn enqueue_work(
+        &self,
+        class: EngineTaskClass,
+        estimated_bytes: usize,
+        task: BoxedEngineTask,
+    ) -> Result<(), ClipboardXError> {
+        let cancel_gen = self.accounting.current_cancel_generation();
+        self.accounting
+            .try_enqueue(
+                &self.work_tx,
+                WorkEnvelope {
+                    class,
+                    estimated_bytes,
+                    cancel_gen,
+                    task,
+                },
+            )
+            .map_err(enqueue_reject_to_error)
     }
 
     /// Executes `f` synchronously on the single-writer engine thread and returns its `Result`.
@@ -191,10 +277,22 @@ impl CoreEngineActor {
         &self,
         f: impl FnOnce(&mut CoreEngine) -> Result<T, ClipboardXError> + Send + 'static,
     ) -> Result<T, ClipboardXError> {
+        self.exec_sized(256, f)
+    }
+
+    fn exec_sized<T: Send + 'static>(
+        &self,
+        estimated_bytes: usize,
+        f: impl FnOnce(&mut CoreEngine) -> Result<T, ClipboardXError> + Send + 'static,
+    ) -> Result<T, ClipboardXError> {
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
-        self.send(EngineCommand::Task(Box::new(move |engine| {
-            let _ = reply_tx.send(f(engine));
-        })))?;
+        self.enqueue_work(
+            EngineTaskClass::InteractiveWrite,
+            estimated_bytes,
+            Box::new(move |engine| {
+                let _ = reply_tx.send(f(engine));
+            }),
+        )?;
         reply_rx.recv().map_err(|_| actor_closed_error())?
     }
 
@@ -204,30 +302,39 @@ impl CoreEngineActor {
         f: impl FnOnce(&mut CoreEngine) -> T + Send + 'static,
     ) -> Result<T, ClipboardXError> {
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
-        self.send(EngineCommand::Task(Box::new(move |engine| {
-            let _ = reply_tx.send(f(engine));
-        })))?;
+        self.enqueue_work(
+            EngineTaskClass::InteractiveWrite,
+            128,
+            Box::new(move |engine| {
+                let _ = reply_tx.send(f(engine));
+            }),
+        )?;
         reply_rx.recv().map_err(|_| actor_closed_error())
     }
 
-    /// Dispatches a fire-and-forget mutation onto the engine thread, logging any error with `op`.
+    /// Dispatches a fire-and-forget low-priority job onto the bounded work queue, logging errors.
     fn fire_logged(
         &self,
         op: &'static str,
         f: impl FnOnce(&mut CoreEngine) -> Result<(), ClipboardXError> + Send + 'static,
     ) -> Result<(), ClipboardXError> {
-        self.send(EngineCommand::Task(Box::new(move |engine| {
-            if let Err(err) = f(engine) {
-                tracing::warn!(error = %err, "CoreEngineActor {op} failed");
-            }
-        })))
+        self.enqueue_work(
+            EngineTaskClass::BackgroundWork,
+            128,
+            Box::new(move |engine| {
+                if let Err(err) = f(engine) {
+                    tracing::warn!(error = %err, "CoreEngineActor {op} failed");
+                }
+            }),
+        )
     }
 
     pub fn ingest_event(
         &self,
         event: CapturedClipboardEvent,
     ) -> Result<Option<ClipItemId>, ClipboardXError> {
-        self.exec(move |e| e.ingest_event(event))
+        let estimated_bytes = estimate_captured_event_bytes(&event);
+        self.exec_sized(estimated_bytes, move |e| e.ingest_event(event))
     }
 
     pub fn set_filter(&self, filter: ViewFilterState) -> Result<(), ClipboardXError> {
@@ -238,14 +345,28 @@ impl CoreEngineActor {
     /// terminal [`QueryOutcome`] distinguishing enqueue rejection from compute failure.
     pub fn execute_query(&self, request: QueryRequest) -> QueryOutcome {
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
-        let send_res = self.send(EngineCommand::Task(Box::new(move |engine| {
-            let outcome = engine.execute_query(&request);
-            let _ = reply_tx.send(outcome);
-        })));
-        if send_res.is_err() {
-            return QueryOutcome::RejectedNotEnqueued {
-                reason: QueryRejectReason::EngineClosed,
+        let cancel_gen = self.accounting.current_cancel_generation();
+        let estimated_bytes = request.filter.search_query.len().saturating_add(128);
+        let send_res = self.accounting.try_enqueue(
+            &self.work_tx,
+            WorkEnvelope {
+                class: EngineTaskClass::Query,
+                estimated_bytes,
+                cancel_gen,
+                task: Box::new(move |engine| {
+                    let outcome = engine.execute_query(&request);
+                    let _ = reply_tx.send(outcome);
+                }),
+            },
+        );
+        if let Err(reject) = send_res {
+            let reason = match reject {
+                EnqueueReject::QueueFull | EnqueueReject::ByteBudgetExceeded => {
+                    QueryRejectReason::QueueFull
+                }
+                EnqueueReject::EngineClosed => QueryRejectReason::EngineClosed,
             };
+            return QueryOutcome::RejectedNotEnqueued { reason };
         }
         match reply_rx.recv() {
             Ok(outcome) => outcome,
@@ -477,7 +598,7 @@ impl CoreEngineActor {
     }
 
     pub fn shrink_memory(&self) -> Result<(), ClipboardXError> {
-        self.send(EngineCommand::Task(Box::new(|e| e.shrink_memory())))
+        self.send_background_task(64, |e| e.shrink_memory())
     }
 
     /// Zero-I/O FIFO round-trip barrier ensuring all previously queued fire-and-forget commands
@@ -486,19 +607,15 @@ impl CoreEngineActor {
         self.exec(|_| Ok(()))
     }
 
-    /// Non-blocking generation-coalesced UI visibility notification.
-    ///
-    /// Never blocks the UI thread on the single-writer engine: rapid hide/show bursts coalesce
-    /// into a single actor wakeup carrying the latest desired visibility.
+    /// Non-blocking generation-coalesced UI visibility notification delivered on the priority
+    /// control channel so heavy work backlogs never stall show/hide visibility updates.
     pub fn set_ui_visible(&self, visible: bool) {
         if !self.visibility.record(visible) {
             return;
         }
-        let coalescer = Arc::clone(&self.visibility);
         if self
-            .send(EngineCommand::Task(Box::new(move |engine| {
-                coalescer.drain_into(engine);
-            })))
+            .control_tx
+            .try_send(ControlCommand::Visibility)
             .is_err()
         {
             self.visibility.queued.store(false, Ordering::Release);
@@ -538,7 +655,15 @@ impl CoreEngineActor {
 
     pub fn lock_vault(&self) -> Result<(), ClipboardXError> {
         self.snapshot.gate().bump_vault_epoch();
-        self.fire_logged("lock_vault", CoreEngine::lock_vault)
+        self.control_tx
+            .try_send(ControlCommand::LockVault)
+            .or_else(|err| match err {
+                crossbeam_channel::TrySendError::Full(cmd) => self.control_tx.send(cmd),
+                crossbeam_channel::TrySendError::Disconnected(_) => {
+                    Err(crossbeam_channel::SendError(ControlCommand::LockVault))
+                }
+            })
+            .map_err(|_| actor_closed_error())
     }
 
     pub fn reset_vault(&self) -> Result<(), ClipboardXError> {
@@ -716,17 +841,14 @@ impl CoreEngineActor {
         let _ = self.exec_val(|e| e.checkpoint_wal_passive());
     }
 
-    /// Requests a synchronous `WAL TRUNCATE` checkpoint on the single-writer actor thread with
-    /// a bounded `1500ms` timeout so OS shutdown hooks never block indefinitely.
+    /// Requests a synchronous `WAL TRUNCATE` checkpoint on the priority control channel with
+    /// a bounded `1500ms` timeout so OS shutdown hooks never block behind queued background work.
     pub fn checkpoint_wal_truncate(&self) {
         const SHUTDOWN_WAL_TIMEOUT: Duration = Duration::from_millis(1500);
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
         if self
-            .tx
-            .send(EngineCommand::Task(Box::new(move |e| {
-                e.checkpoint_wal_truncate();
-                let _ = reply_tx.send(());
-            })))
+            .control_tx
+            .send(ControlCommand::WalCheckpointTruncate(reply_tx))
             .is_ok()
         {
             let _ = reply_rx.recv_timeout(SHUTDOWN_WAL_TIMEOUT);
@@ -762,13 +884,20 @@ impl CoreEngineActor {
         crate::ditto::DittoImportJob::open(self.clone(), path)
     }
 
-    /// Signals the background actor thread to flush WAL checkpoints and terminate cleanly.
+    /// Signals ordered shutdown on the priority control channel: stops accepting new work,
+    /// cancels queued background jobs, drains every already-accepted interactive write to a
+    /// terminal reply, checkpoints WAL, and joins the engine thread.
     pub fn shutdown(&self) {
-        let _ = self.tx.send(EngineCommand::Shutdown);
+        self.accounting.mark_shutting_down();
+        self.accounting.bump_cancel_generation();
+        if self.control_tx.send(ControlCommand::Shutdown).is_err() {
+            tracing::debug!("CoreEngineActor control channel already closed during shutdown");
+        }
         if let Ok(mut guard) = self.worker.lock()
             && let Some(handle) = guard.take()
+            && handle.join().is_err()
         {
-            let _ = handle.join();
+            tracing::warn!("CoreEngineActor worker thread panicked during shutdown");
         }
     }
 }
@@ -779,12 +908,138 @@ fn actor_closed_error() -> ClipboardXError {
     ))
 }
 
-fn run_actor_loop(mut engine: CoreEngine, rx: Receiver<EngineCommand>) {
-    while let Ok(cmd) = rx.recv() {
-        match cmd {
-            EngineCommand::Task(task) => task(&mut engine),
-            EngineCommand::Shutdown => break,
+fn enqueue_reject_to_error(reject: EnqueueReject) -> ClipboardXError {
+    match reject {
+        EnqueueReject::QueueFull => ClipboardXError::Storage(StorageError::database(
+            "CoreEngineActor work queue is full".to_owned(),
+        )),
+        EnqueueReject::ByteBudgetExceeded => ClipboardXError::Storage(StorageError::database(
+            "CoreEngineActor work queue byte budget exceeded".to_owned(),
+        )),
+        EnqueueReject::EngineClosed => actor_closed_error(),
+    }
+}
+
+fn estimate_captured_event_bytes(event: &CapturedClipboardEvent) -> usize {
+    let payload_bytes = match &event.payload {
+        ClipboardPayload::Text { plain } => plain.len(),
+        ClipboardPayload::RichText { plain, html, rtf } => plain
+            .len()
+            .saturating_add(html.as_ref().map_or(0, String::len))
+            .saturating_add(rtf.as_ref().map_or(0, String::len)),
+        ClipboardPayload::Image { png_bytes, .. } => png_bytes.len(),
+        ClipboardPayload::Files { paths } => paths.iter().map(String::len).sum(),
+    };
+    let formats_bytes: usize = event.native_formats.iter().map(|f| f.bytes.len()).sum();
+    payload_bytes
+        .saturating_add(formats_bytes)
+        .saturating_add(256)
+}
+
+fn handle_control_command(
+    engine: &mut CoreEngine,
+    cmd: ControlCommand,
+    visibility: &VisibilityCoalescer,
+    accounting: &EngineQueueAccounting,
+) -> bool {
+    match cmd {
+        ControlCommand::Visibility => {
+            visibility.drain_into(engine);
+            false
         }
+        ControlCommand::LockVault => {
+            if let Err(err) = engine.lock_vault() {
+                tracing::warn!(error = %err, "CoreEngineActor priority lock_vault failed");
+            }
+            false
+        }
+        ControlCommand::CancelBackground => {
+            accounting.current_cancel_generation();
+            false
+        }
+        ControlCommand::WalCheckpointTruncate(reply_tx) => {
+            engine.checkpoint_wal_truncate();
+            if reply_tx.send(()).is_err() {
+                tracing::debug!("WAL truncate caller dropped before reply");
+            }
+            false
+        }
+        ControlCommand::Shutdown => true,
+    }
+}
+
+fn process_work_envelope(
+    engine: &mut CoreEngine,
+    envelope: WorkEnvelope,
+    accounting: &EngineQueueAccounting,
+    draining_for_shutdown: bool,
+) {
+    accounting.on_dequeue(envelope.estimated_bytes);
+    match envelope.class {
+        EngineTaskClass::BackgroundWork => {
+            if draining_for_shutdown || envelope.cancel_gen < accounting.current_cancel_generation()
+            {
+                accounting.record_cancelled();
+                return;
+            }
+            (envelope.task)(engine);
+        }
+        EngineTaskClass::Query => {
+            if draining_for_shutdown {
+                accounting.record_cancelled();
+                return;
+            }
+            (envelope.task)(engine);
+        }
+        EngineTaskClass::InteractiveWrite => {
+            // Every accepted interactive write always completes and delivers its terminal reply.
+            (envelope.task)(engine);
+            accounting.record_completed_write();
+        }
+    }
+}
+
+fn run_actor_loop(
+    mut engine: CoreEngine,
+    control_rx: Receiver<ControlCommand>,
+    work_rx: Receiver<WorkEnvelope>,
+    visibility: Arc<VisibilityCoalescer>,
+    accounting: Arc<EngineQueueAccounting>,
+) {
+    let mut shutting_down = false;
+    while !shutting_down {
+        while let Ok(ctrl) = control_rx.try_recv() {
+            if handle_control_command(&mut engine, ctrl, &visibility, &accounting) {
+                shutting_down = true;
+                break;
+            }
+        }
+        if shutting_down {
+            break;
+        }
+        crossbeam_channel::select_biased! {
+            recv(control_rx) -> msg => match msg {
+                Ok(ctrl) => {
+                    if handle_control_command(&mut engine, ctrl, &visibility, &accounting) {
+                        shutting_down = true;
+                    }
+                }
+                Err(_) => break,
+            },
+            recv(work_rx) -> msg => match msg {
+                Ok(env) => process_work_envelope(&mut engine, env, &accounting, false),
+                Err(_) => break,
+            },
+        }
+    }
+
+    // Drain any already-accepted interactive writes to terminal completion while cancelling
+    // remaining background jobs and queries.
+    while let Ok(env) = work_rx.try_recv() {
+        process_work_envelope(&mut engine, env, &accounting, true);
+    }
+    while let Ok(ctrl) = control_rx.try_recv() {
+        handle_control_command(&mut engine, ctrl, &visibility, &accounting);
     }
     engine.checkpoint_wal_passive();
 }

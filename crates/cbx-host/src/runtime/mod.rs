@@ -39,7 +39,7 @@ use cbx_domain::{
     AppConfig, ClipItemId, ClipboardXError, ForegroundWindowToken, HotkeyEventKind,
     PlatformCapabilities, QuickPasteHotkeyPrefix, SingleInstanceWakeup, UpdateReleaseInfo,
 };
-use cbx_engine::{CoreEngineActor, EngineCommand, EngineWakeup, SnapshotReadHandle};
+use cbx_engine::{CoreEngineActor, EngineWakeup, SnapshotReadHandle};
 use cbx_ocr::{ChildCommandConfigurator, OcrPluginManager, OcrRuntimeRegistry};
 use cbx_platform::{
     CaptureGate, ClipboardWatchSubscription, GlobalHotkeySlots, HotkeySubscription,
@@ -438,8 +438,13 @@ impl AppRuntime {
         self.snapshot.load_full()
     }
 
-    /// Stops watchers, wakeups, global hotkeys, and tray handles, flushes pending config writes,
-    /// checkpoints SQLite WAL journals, and joins the single-writer engine thread before exit.
+    /// Executes ordered shutdown:
+    /// 1. Stop external producers (clipboard watcher, single-instance wakeup, hotkeys, tray).
+    /// 2. Revoke vault authorization, cancel queued low-priority background work, and stop
+    ///    accepting new paste tasks.
+    /// 3. Flush persisted configuration state.
+    /// 4. Checkpoint SQLite WAL and shut down the single-writer engine (draining every
+    ///    already-accepted interactive write to a terminal reply before joining).
     pub fn shutdown_gracefully(&self) {
         if let Ok(mut guard) = self._watcher.lock() {
             *guard = None;
@@ -451,6 +456,11 @@ impl AppRuntime {
             *guard = None;
         }
         self.destroy_tray();
+        if let Err(err) = self.engine.lock_vault() {
+            tracing::debug!(error = %err, "shutdown_gracefully lock_vault skipped");
+        }
+        self.engine.cancel_background_work();
+        self.dispatch.paste_executor.shutdown();
         if let Err(err) = self.config_persister.flush_now() {
             tracing::warn!(error = %err, "shutdown_gracefully config flush failed");
         }
@@ -489,10 +499,12 @@ impl AppRuntime {
     /// caches, then purges the engine thread's own allocator caches (`malloc_trim` / Apple zones).
     pub fn reclaim_storage_memory(&self) {
         let system = Arc::clone(&self.platform.system);
-        let _ = self.engine.send(EngineCommand::Task(Box::new(move |e| {
+        if let Err(err) = self.engine.send_background_task(64, move |e| {
             e.shrink_memory();
             system.trim_allocator_caches();
-        })));
+        }) {
+            tracing::debug!(error = %err, "reclaim_storage_memory skipped under backpressure");
+        }
     }
 
     pub fn drain_ui_events(&self) -> Vec<UiEvent> {

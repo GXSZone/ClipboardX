@@ -1,16 +1,21 @@
 //! Single-consumer serial task worker used by the host to serialize focus-sensitive paste and credential autofill operations in strict FIFO order.
 
-use std::sync::mpsc::{self, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread;
+
+/// Bounded FIFO capacity for queued paste and autofill tasks.
+pub const PASTE_WORKER_QUEUE_CAPACITY: usize = 32;
 
 type BoxedPasteTask = Box<dyn FnOnce() + Send + 'static>;
 
 /// On-demand single-queue serial worker executing OS focus verification, synthetic paste
-/// chords, and vault autofill sequences strictly one after another in FIFO order.
+/// chords, and vault autofill sequences strictly one after another in bounded FIFO order.
 #[derive(Clone, Default)]
 pub struct PasteExecutor {
-    tx: Arc<Mutex<Option<Sender<BoxedPasteTask>>>>,
+    tx: Arc<Mutex<Option<SyncSender<BoxedPasteTask>>>>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl PasteExecutor {
@@ -18,12 +23,20 @@ impl PasteExecutor {
         Self::default()
     }
 
-    /// Enqueues a focus-sensitive paste or autofill closure onto the single-consumer worker thread,
-    /// lazily spawning the worker on first use and respawning if the channel ever disconnected.
+    /// Stops accepting new paste/autofill tasks and closes the worker sender during shutdown.
+    pub fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        if let Ok(mut slot) = self.tx.lock() {
+            *slot = None;
+        }
+    }
+
+    /// Enqueues a focus-sensitive paste or autofill closure onto the bounded single-consumer
+    /// worker thread, lazily spawning the worker on first use and respawning if disconnected.
     ///
-    /// Returns `Err` when spawning the worker thread fails so callers can surface explicit user
-    /// feedback instead of silently dropping the first task.
-    #[must_use = "handle paste worker spawn failure instead of silently dropping tasks"]
+    /// Returns `Err` when shutting down, when the bounded queue is full, or when spawning the
+    /// worker thread fails so callers surface explicit feedback instead of dropping tasks.
+    #[must_use = "handle paste worker spawn or backpressure failure instead of silently dropping tasks"]
     pub fn enqueue(&self, task: impl FnOnce() + Send + 'static) -> Result<(), std::io::Error> {
         self.enqueue_with_spawner(task, |worker| {
             thread::Builder::new()
@@ -41,6 +54,12 @@ impl PasteExecutor {
     where
         F: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
     {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "paste executor is shutting down",
+            ));
+        }
         let mut boxed: Option<BoxedPasteTask> = Some(Box::new(task));
         let mut slot = self
             .tx
@@ -50,10 +69,16 @@ impl PasteExecutor {
         if let Some(existing_tx) = slot.as_ref()
             && let Some(job) = boxed.take()
         {
-            match existing_tx.send(job) {
+            match existing_tx.try_send(job) {
                 Ok(()) => return Ok(()),
-                Err(rejected) => {
-                    boxed = Some(rejected.0);
+                Err(TrySendError::Full(_)) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "paste executor queue is full",
+                    ));
+                }
+                Err(TrySendError::Disconnected(rejected)) => {
+                    boxed = Some(rejected);
                     *slot = None;
                 }
             }
@@ -62,14 +87,14 @@ impl PasteExecutor {
         let Some(job) = boxed.take() else {
             return Ok(());
         };
-        let (tx, rx) = mpsc::channel::<BoxedPasteTask>();
+        let (tx, rx) = mpsc::sync_channel::<BoxedPasteTask>(PASTE_WORKER_QUEUE_CAPACITY);
         let worker: Box<dyn FnOnce() + Send> = Box::new(move || {
             while let Ok(next_task) = rx.recv() {
                 next_task();
             }
         });
         spawn_worker(worker)?;
-        tx.send(job).map_err(|_| {
+        tx.try_send(job).map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::BrokenPipe, "paste worker exited")
         })?;
         *slot = Some(tx);
@@ -121,5 +146,43 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(ran.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn counterexample_paste_executor_enforces_bounded_capacity_and_rejects_after_shutdown() {
+        let executor = PasteExecutor::new();
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+
+        assert!(
+            executor
+                .enqueue(move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                })
+                .is_ok()
+        );
+        assert!(
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .is_ok()
+        );
+
+        for _ in 0..PASTE_WORKER_QUEUE_CAPACITY {
+            assert!(executor.enqueue(|| {}).is_ok());
+        }
+        let overflow = executor.enqueue(|| {});
+        assert!(
+            matches!(overflow, Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock),
+            "paste queue must reject with WouldBlock once full"
+        );
+
+        let _ = release_tx.send(());
+        executor.shutdown();
+        let after_shutdown = executor.enqueue(|| {});
+        assert!(
+            matches!(after_shutdown, Err(ref err) if err.kind() == std::io::ErrorKind::BrokenPipe),
+            "paste executor must reject tasks after shutdown"
+        );
     }
 }

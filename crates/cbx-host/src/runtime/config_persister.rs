@@ -126,12 +126,15 @@ fn persist_dirty_generations(
 /// Tracks monotonic desired vs. persisted generations so neither a failed worker spawn (`EAGAIN`)
 /// nor a transient disk write error in a prior worker batch can ever be masked as `Ok(())` on a
 /// subsequent [`Self::flush`].
+/// Bounded capacity for coalesced config persistence wakeups and flush barriers.
+const CONFIG_PERSIST_QUEUE_CAPACITY: usize = 64;
+
 #[derive(Clone)]
 pub struct ConfigPersister {
     config_store: ConfigStore,
     config: Arc<ArcSwap<AppConfig>>,
     startup_sync: Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>,
-    tx: Arc<Mutex<Option<Sender<ConfigPersistMsg>>>>,
+    tx: Arc<Mutex<Option<mpsc::SyncSender<ConfigPersistMsg>>>>,
     persist_lock: Arc<Mutex<()>>,
     generations: Arc<Mutex<PersistGenerations>>,
 }
@@ -152,7 +155,7 @@ impl ConfigPersister {
         }
     }
 
-    fn ensure_worker_tx(&self) -> Option<Sender<ConfigPersistMsg>> {
+    fn ensure_worker_tx(&self) -> Option<mpsc::SyncSender<ConfigPersistMsg>> {
         self.ensure_worker_tx_with(|task| {
             thread::Builder::new()
                 .name("clipboardx-config-writer".to_owned())
@@ -161,7 +164,10 @@ impl ConfigPersister {
         })
     }
 
-    fn ensure_worker_tx_with<F>(&self, spawn_worker: F) -> Option<Sender<ConfigPersistMsg>>
+    fn ensure_worker_tx_with<F>(
+        &self,
+        spawn_worker: F,
+    ) -> Option<mpsc::SyncSender<ConfigPersistMsg>>
     where
         F: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
     {
@@ -169,7 +175,7 @@ impl ConfigPersister {
         if let Some(existing) = slot.as_ref() {
             return Some(existing.clone());
         }
-        let (tx, rx) = mpsc::channel::<ConfigPersistMsg>();
+        let (tx, rx) = mpsc::sync_channel::<ConfigPersistMsg>(CONFIG_PERSIST_QUEUE_CAPACITY);
         let config_store = self.config_store.clone();
         let config = Arc::clone(&self.config);
         let startup_sync = Arc::clone(&self.startup_sync);
@@ -246,8 +252,9 @@ impl ConfigPersister {
     pub fn schedule_save(&self, sync_startup: Option<bool>) {
         self.mark_dirty(true, false, sync_startup);
         if let Some(tx) = self.ensure_worker_tx() {
-            if tx.send(ConfigPersistMsg::Wake).is_ok() {
-                return;
+            match tx.try_send(ConfigPersistMsg::Wake) {
+                Ok(()) | Err(mpsc::TrySendError::Full(_)) => return,
+                Err(mpsc::TrySendError::Disconnected(_)) => {}
             }
             if let Ok(mut slot) = self.tx.lock() {
                 *slot = None;
@@ -259,8 +266,9 @@ impl ConfigPersister {
     pub fn schedule_window_state_save(&self) {
         self.mark_dirty(false, true, None);
         if let Some(tx) = self.ensure_worker_tx() {
-            if tx.send(ConfigPersistMsg::Wake).is_ok() {
-                return;
+            match tx.try_send(ConfigPersistMsg::Wake) {
+                Ok(()) | Err(mpsc::TrySendError::Full(_)) => return,
+                Err(mpsc::TrySendError::Disconnected(_)) => {}
             }
             if let Ok(mut slot) = self.tx.lock() {
                 *slot = None;
@@ -276,8 +284,9 @@ impl ConfigPersister {
     {
         self.mark_dirty(true, false, sync_startup);
         if let Some(tx) = self.ensure_worker_tx_with(spawn_worker) {
-            if tx.send(ConfigPersistMsg::Wake).is_ok() {
-                return;
+            match tx.try_send(ConfigPersistMsg::Wake) {
+                Ok(()) | Err(mpsc::TrySendError::Full(_)) => return,
+                Err(mpsc::TrySendError::Disconnected(_)) => {}
             }
             if let Ok(mut slot) = self.tx.lock() {
                 *slot = None;
