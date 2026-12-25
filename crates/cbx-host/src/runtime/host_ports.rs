@@ -212,6 +212,12 @@ impl HistoryService for EngineHistory {
     fn render_snapshot(&self) -> Arc<RenderSnapshot> {
         self.snapshot.load_full()
     }
+    fn first_screen_projection(&self) -> Arc<cbx_domain::FirstScreenProjection> {
+        self.snapshot.load_first_screen()
+    }
+    fn sanitize_stale_snapshot(&self, stale: &Arc<RenderSnapshot>) -> Arc<RenderSnapshot> {
+        self.snapshot.sanitize_stale_snapshot(stale)
+    }
     fn set_filter(&self, filter: ViewFilterState) -> Result<(), ClipboardXError> {
         self.engine.set_filter(filter)
     }

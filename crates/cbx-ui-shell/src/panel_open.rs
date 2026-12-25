@@ -199,7 +199,9 @@ impl ShellController {
                             ws.reset_history_for_panel_summon(cx);
                         } else if ws.history_snapshot_dirty && !was_capsule_standby {
                             ws.history_snapshot_dirty = false;
-                            ws.history.update(cx, |h, cx| h.refresh_items(cx));
+                            ws.history.update(cx, |h, cx| {
+                                h.apply_nonblocking_summon_projection(cx, false);
+                            });
                         }
                         if (was_hidden || reposition_to_cursor)
                             && !ws.is_on_settings()
@@ -351,6 +353,8 @@ impl ShellController {
         let caps = env.caps;
         let cfg = &env.cfg;
         self.runtime.capture().remember_foreground_window();
+        self.runtime.history().set_ui_visible(true);
+        self.runtime.sync().notify_panel_summoned_for_sync();
         self.summon_input(summon_kind(req.open_settings_immediately), cx);
         let initial_focus_mode = self.panel_focus_mode();
         self.main_window_opening = true;

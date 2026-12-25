@@ -109,7 +109,7 @@ impl HistoryPanel {
         if !should_reset_history_on_summon(self.is_dual_batch_mode(), self.is_editing_inline_form())
         {
             if snapshot_dirty {
-                self.refresh_items(cx);
+                self.apply_nonblocking_summon_projection(cx, false);
             }
             return;
         }
@@ -119,7 +119,7 @@ impl HistoryPanel {
         self.multi_selection.clear();
         (self.on_request)(PanelRequest::HoverPreview(None));
         self.arm_hover_selection_deadzone(Instant::now());
-        self.refresh_items_with_scroll(cx, true);
+        self.apply_nonblocking_summon_projection(cx, true);
     }
 
     pub(super) fn refresh_items_with_scroll(
@@ -203,6 +203,7 @@ impl HistoryPanel {
         };
 
         let mut combined = Vec::new();
+        self.first_screen_confirmed = self.list_query_error.is_none() && snap.confirmed;
         if self.list_query_error.is_some() {
             self.total_count = 0;
         } else if tab == FilterTab::Accounts {
@@ -384,7 +385,7 @@ impl HistoryPanel {
         self.cached_image_full_res = full_res && self.cached_image.is_some();
     }
 
-    fn replace_selected_item(&mut self, next: Option<ClipItem>) {
+    pub(super) fn replace_selected_item(&mut self, next: Option<ClipItem>) {
         let dropped_large = self
             .selected_item
             .as_ref()
@@ -456,7 +457,7 @@ impl HistoryPanel {
         self.cached_image.take().map(|(_, img)| img).or(light_img)
     }
 
-    fn active_preview_index(&self) -> Option<usize> {
+    pub(super) fn active_preview_index(&self) -> Option<usize> {
         self.active_index
     }
 

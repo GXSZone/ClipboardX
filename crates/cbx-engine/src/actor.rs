@@ -7,6 +7,7 @@ use cbx_domain::{
 };
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -31,12 +32,67 @@ pub enum EngineCommand {
     Shutdown,
 }
 
+/// Coalesces rapid UI visibility transitions into a single lock-free generation-stamped state
+/// so summoning or hiding the panel never blocks on the single-writer engine thread.
+struct VisibilityCoalescer {
+    desired_visible: AtomicBool,
+    generation: AtomicU64,
+    queued: AtomicBool,
+}
+
+impl VisibilityCoalescer {
+    fn new(initial_visible: bool) -> Self {
+        Self {
+            desired_visible: AtomicBool::new(initial_visible),
+            generation: AtomicU64::new(0),
+            queued: AtomicBool::new(false),
+        }
+    }
+
+    /// Records the latest desired visibility and returns `true` when the caller should enqueue
+    /// one coalesced flush task onto the actor channel.
+    fn record(&self, visible: bool) -> bool {
+        self.desired_visible.store(visible, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.queued
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Drains the latest coalesced visibility state inside the single-writer engine loop.
+    fn drain_into(&self, engine: &mut CoreEngine) {
+        loop {
+            let gen_before = self.generation.load(Ordering::Acquire);
+            let desired = self.desired_visible.load(Ordering::Acquire);
+            if let Err(err) = engine.set_ui_visible(desired) {
+                tracing::warn!(error = %err, desired, "CoreEngineActor coalesced set_ui_visible failed");
+            }
+            self.queued.store(false, Ordering::Release);
+            if self.generation.load(Ordering::Acquire) == gen_before {
+                break;
+            }
+            if self
+                .queued
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+}
+
 /// Background single-writer engine actor handle keeping UI threads completely decoupled
 /// from SQLite locks while offering lock-free [`SnapshotReadHandle`] reads and typed RPC helpers.
 #[derive(Clone)]
 pub struct CoreEngineActor {
     tx: Sender<EngineCommand>,
     snapshot: SnapshotReadHandle,
+    visibility: Arc<VisibilityCoalescer>,
     worker: Arc<Mutex<Option<JoinHandle<()>>>>,
     #[cfg(feature = "sync")]
     sync_mutex: Arc<Mutex<()>>,
@@ -48,6 +104,7 @@ impl CoreEngineActor {
     /// Spawns a dedicated background worker thread owning `engine`.
     pub fn spawn(engine: CoreEngine) -> Result<Self, ClipboardXError> {
         let snapshot = engine.snapshot_handle();
+        let visibility = Arc::new(VisibilityCoalescer::new(true));
         let (tx, rx) = crossbeam_channel::unbounded();
         let handle = thread::Builder::new()
             .name("cbx-core-engine".to_owned())
@@ -60,6 +117,7 @@ impl CoreEngineActor {
         Ok(Self {
             tx,
             snapshot,
+            visibility,
             worker: Arc::new(Mutex::new(Some(handle))),
             #[cfg(feature = "sync")]
             sync_mutex: Arc::new(Mutex::new(())),
@@ -406,14 +464,28 @@ impl CoreEngineActor {
         self.exec(|_| Ok(()))
     }
 
-    /// Updates UI panel visibility so background captures skip snapshot materialization while
-    /// hidden and materialize synchronously once when the panel opens.
+    /// Non-blocking generation-coalesced UI visibility notification.
+    ///
+    /// Never blocks the UI thread on the single-writer engine: rapid hide/show bursts coalesce
+    /// into a single actor wakeup carrying the latest desired visibility.
     pub fn set_ui_visible(&self, visible: bool) {
-        if visible {
-            let _ = self.exec(|e| e.set_ui_visible(true));
-        } else {
-            let _ = self.fire_logged("set_ui_visible", |e| e.set_ui_visible(false));
+        if !self.visibility.record(visible) {
+            return;
         }
+        let coalescer = Arc::clone(&self.visibility);
+        if self
+            .send(EngineCommand::Task(Box::new(move |engine| {
+                coalescer.drain_into(engine);
+            })))
+            .is_err()
+        {
+            self.visibility.queued.store(false, Ordering::Release);
+        }
+    }
+
+    /// Returns the monotonic visibility notification generation recorded on this actor handle.
+    pub fn visibility_generation(&self) -> u64 {
+        self.visibility.generation()
     }
 
     pub fn reload_from_storage(&self) -> Result<(), ClipboardXError> {

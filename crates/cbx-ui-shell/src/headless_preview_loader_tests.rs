@@ -103,6 +103,7 @@ fn headless_refresh_rows_preserves_image_zoom_pan_and_reloads_metadata_updates(
         return;
     };
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    vcx.run_until_parked();
     redraw_headless(&mut vcx);
 
     let history = vcx.read(|cx| workspace.read(cx).test_history());
@@ -365,6 +366,7 @@ fn headless_url_preview_wraps_long_unbroken_links_without_overflow_or_clipping_a
         return;
     };
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    vcx.run_until_parked();
     redraw_headless(&mut vcx);
 
     let history = vcx.read(|cx| workspace.read(cx).test_history());
@@ -682,6 +684,7 @@ fn counterexample_panel_summon_resets_scroll_selection_and_fetch_limit_to_top(
         return;
     };
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    vcx.run_until_parked();
     redraw_headless(&mut vcx);
 
     let history = vcx.read(|cx| workspace.read(cx).test_history());
@@ -846,6 +849,7 @@ fn counterexample_slim_and_dual_fit_use_thumb_cache_and_load_full_only_on_inspec
         return;
     };
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    vcx.run_until_parked();
     redraw_headless(&mut vcx);
 
     let history = vcx.read(|cx| workspace.read(cx).test_history());
@@ -1043,6 +1047,7 @@ fn counterexample_issue65_hover_preview_persists_independent_image_and_text_zoom
         return;
     };
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    vcx.run_until_parked();
     redraw_headless(&mut vcx);
 
     // 1. Default 16:9 image hover card uses the enlarged 160px height (284x160).
@@ -1224,6 +1229,7 @@ fn counterexample_transient_full_blob_failure_does_not_poison_full_image_cache(
         return;
     };
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    vcx.run_until_parked();
     redraw_headless(&mut vcx);
 
     let history = vcx.read(|cx| workspace.read(cx).test_history());
@@ -1336,6 +1342,7 @@ fn single_local_image_file_clip_previews_on_image_canvas_and_reloads_after_relea
     };
 
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    vcx.run_until_parked();
     redraw_headless(&mut vcx);
     assert_file_image_canvas_rendered(&mut vcx, "first open");
     let history = vcx.read(|cx| workspace.read(cx).test_history());

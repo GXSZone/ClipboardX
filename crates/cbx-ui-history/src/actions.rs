@@ -118,7 +118,7 @@ impl HistoryPanel {
                 self.active_index = None;
                 self.pointer_hovered_index = None;
                 self.multi_selection.clear();
-                self.refresh_items_with_scroll(cx, true);
+                self.apply_nonblocking_summon_projection(cx, true);
             }
             return;
         }

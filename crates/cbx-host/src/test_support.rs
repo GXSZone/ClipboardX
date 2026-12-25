@@ -4,8 +4,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cbx_domain::{CapturedClipboardEvent, ClipboardPayload};
 
@@ -85,4 +85,61 @@ pub fn ingest_text(rt: &AppRuntime, text: &str, app_name: &str, ts_ms: i64) {
         res.is_ok(),
         "ingest_event should succeed for test fixture: {res:?}"
     );
+}
+
+/// Holds the single-writer engine thread behind a condition variable until released or dropped.
+pub struct WriterLatchGuard {
+    release: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl WriterLatchGuard {
+    /// Releases the paused writer thread immediately.
+    pub fn release(self) {
+        drop(self);
+    }
+}
+
+impl Drop for WriterLatchGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.release;
+        if let Ok(mut released) = lock.lock() {
+            *released = true;
+            cv.notify_all();
+        }
+    }
+}
+
+/// Pauses `rt`'s single-writer engine thread for up to `max_wait` and returns once the writer has
+/// entered the latch, allowing headless UI tests to verify non-blocking summon and dismissal.
+pub fn pause_engine_writer(rt: &AppRuntime, max_wait: Duration) -> WriterLatchGuard {
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered_worker = Arc::clone(&entered);
+    let release_worker = Arc::clone(&release);
+    let _ = rt
+        .engine
+        .send(cbx_engine::EngineCommand::Task(Box::new(move |_| {
+            {
+                let (lock, cv) = &*entered_worker;
+                if let Ok(mut started) = lock.lock() {
+                    *started = true;
+                    cv.notify_all();
+                }
+            }
+            let (lock, cv) = &*release_worker;
+            if let Ok(guard) = lock.lock() {
+                let _ = cv.wait_timeout_while(guard, max_wait, |done| !*done);
+            }
+        })));
+    let (lock, cv) = &*entered;
+    if let Ok(guard) = lock.lock() {
+        let _ = cv.wait_timeout_while(guard, Duration::from_secs(2), |started| !*started);
+    }
+    WriterLatchGuard { release }
+}
+
+/// Advances the live privacy epoch on `rt`'s revocation gate so tests can verify unconfirmed
+/// safe-empty fallback when no trusted snapshot exists.
+pub fn bump_privacy_epoch(rt: &AppRuntime) {
+    rt.engine.revocation_gate().bump_privacy_epoch();
 }

@@ -10,6 +10,10 @@ impl HistoryPanel {
         self.rows.len()
     }
 
+    pub fn test_first_screen_confirmed(&self) -> bool {
+        self.first_screen_confirmed
+    }
+
     pub fn test_active_tab(&self) -> FilterTab {
         self.active_tab
     }

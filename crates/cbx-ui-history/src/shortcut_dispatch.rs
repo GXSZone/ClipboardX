@@ -442,7 +442,7 @@ impl HistoryPanel {
                 } else if self.active_group.is_some() {
                     self.active_group = None;
                     self.fetch_limit = INITIAL_FETCH_LIMIT;
-                    self.refresh_items_with_scroll(cx, true);
+                    self.apply_nonblocking_summon_projection(cx, true);
                 } else if !self.search_query.is_empty() || self.pending_search_query.is_some() {
                     self.pending_search_query = None;
                     self.search_debounce_task = None;
@@ -451,7 +451,7 @@ impl HistoryPanel {
                     self.search_input
                         .update(cx, |state, cx| state.set_value("", window, cx));
                     self.focus_panel_host(window, cx);
-                    self.refresh_items_with_scroll(cx, true);
+                    self.apply_nonblocking_summon_projection(cx, true);
                 } else {
                     self.request_hide_window(cx);
                 }

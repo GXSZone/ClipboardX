@@ -98,3 +98,139 @@ fn counterexample_first_cli_toggle_after_minimized_start_expands_parked_capsule(
         "the first CLI toggle must expand the parked capsule into the visible full panel"
     );
 }
+
+/// With the single-writer engine thread blocked behind a 2-second latch, summoning the panel,
+/// typing in the search box, dismissing via Escape, and degrading to a safe empty state when
+/// privacy is revoked must all complete immediately without stalling on the writer.
+#[gpui_kit::test]
+fn counterexample_summon_type_esc_and_safe_empty_under_2s_writer_latch(cx: &mut TestAppContext) {
+    use std::time::Instant;
+
+    use cbx_domain::PasteActionMode;
+    use cbx_host::test_support::{bump_privacy_epoch, ingest_text, pause_engine_writer};
+    use gpui_kit::{AppContext, Styled, VisualTestContext, px, size};
+
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("summon_under_2s_writer_latch");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    runtime.config().update_config(|c| {
+        c.window.is_compact_mode = false;
+        c.portable.paste_mode = PasteActionMode::CopyOnly;
+    });
+    ingest_text(&runtime, "older-clip", "Notes", 1_700_000_001_000);
+    ingest_text(&runtime, "top-sentinel-row", "Editor", 1_700_000_002_000);
+    let _ = runtime.history().sync_barrier();
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<crate::AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(720.0), px(480.0)), move |window, cx| {
+        let view = cx.new(|cx| crate::AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+
+    // Pause the single-writer thread for 2 seconds and keep the latch held throughout summon,
+    // typing, Escape dismissal, and revoked-cache fallback.
+    let latch = pause_engine_writer(&runtime, Duration::from_secs(2));
+
+    let t_summon = Instant::now();
+    runtime.history().set_ui_visible(true);
+    vcx.update(|_, cx| {
+        workspace.update(cx, |ws, cx| ws.reset_history_for_panel_summon(cx));
+    });
+    let summon_elapsed = t_summon.elapsed();
+    assert!(
+        summon_elapsed < Duration::from_millis(250),
+        "summon blocked for {summon_elapsed:?} while writer was latched"
+    );
+    assert!(vcx.read(|cx| history.read(cx).test_first_screen_confirmed()));
+    assert_eq!(
+        vcx.read(|cx| {
+            history
+                .read(cx)
+                .test_first_clip_summary()
+                .map(|s| s.preview_text)
+        }),
+        Some("top-sentinel-row".to_owned()),
+        "valid cached projection must paint the exact top row while writer is latched"
+    );
+
+    // Typing and Escape on the UI thread complete immediately without waiting for the writer latch.
+    // Drive real keystrokes directly on the window so the assertion measures true UI-thread
+    // responsiveness (rather than `TestAppContext::run_until_parked` draining background tasks
+    // parked behind the intentional 2-second writer latch).
+    let t_input = Instant::now();
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.focus_for_trigger(
+                cbx_shell_fsm::SearchFocusTrigger::ExplicitShortcut,
+                window,
+                cx,
+            );
+        });
+        for key in ["a", "b", "c"] {
+            if let Ok(ks) = gpui_kit::Keystroke::parse(key) {
+                window.dispatch_keystroke(ks, cx);
+            }
+        }
+        let _ = window.draw(cx);
+    });
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_search_input_value(cx)),
+        "abc",
+        "typing into search box must apply immediately while writer is latched"
+    );
+    vcx.update(|window, cx| {
+        if let Ok(esc) = gpui_kit::Keystroke::parse("escape") {
+            window.dispatch_keystroke(esc.clone(), cx);
+            window.dispatch_keystroke(esc, cx);
+        }
+        let _ = window.draw(cx);
+    });
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_search_input_value(cx)),
+        "",
+        "Escape must clear search input immediately while writer is latched"
+    );
+    runtime.history().set_ui_visible(false);
+    let input_elapsed = t_input.elapsed();
+    assert!(
+        input_elapsed < Duration::from_millis(250),
+        "typing + Esc + hide blocked for {input_elapsed:?} while writer was latched"
+    );
+
+    // Revoke privacy while the writer is still latched: re-summoning must paint a safe empty
+    // state with `first_screen_confirmed == false` instead of stale rows.
+    bump_privacy_epoch(&runtime);
+    let t_revoked = Instant::now();
+    runtime.history().set_ui_visible(true);
+    vcx.update(|_, cx| {
+        workspace.update(cx, |ws, cx| ws.reset_history_for_panel_summon(cx));
+    });
+    let revoked_elapsed = t_revoked.elapsed();
+    assert!(
+        revoked_elapsed < Duration::from_millis(250),
+        "revoked summon blocked for {revoked_elapsed:?} while writer was latched"
+    );
+    assert_eq!(vcx.read(|cx| history.read(cx).test_visible_row_count()), 0);
+    assert!(
+        !vcx.read(|cx| history.read(cx).test_first_screen_confirmed()),
+        "untrusted safe empty state must never be reported as a confirmed first screen"
+    );
+
+    // Release the latch and confirm normal projection resumes cleanly.
+    latch.release();
+    let _ = runtime.history().sync_barrier();
+    runtime.shell().shutdown_gracefully();
+    runtime.history().shutdown();
+}

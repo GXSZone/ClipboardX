@@ -8,18 +8,27 @@ use std::sync::Arc;
 use cbx_domain::{
     BatchDeleteOutcome, BatchRestoreOutcome, CapturedClipboardEvent, CbxExportStats,
     CbxImportStats, ClipItem, ClipItemId, ClipboardPayload, ClipboardXError, DeletedClipSnapshot,
-    DiskReclaimOutcome, DittoImportRun, FilterTab, GroupId, PinMoveDirection, PortablePreferences,
-    RenderSnapshot, UndoCaptureBudget, VaultEntryDraft, VaultEntryId, VaultFailureKind,
-    VaultPassphraseChangePlan, VaultSecretDetail, ViewFilterState,
+    DiskReclaimOutcome, DittoImportRun, FilterTab, FirstScreenProjection, GroupId,
+    PinMoveDirection, PortablePreferences, RenderSnapshot, UndoCaptureBudget, VaultEntryDraft,
+    VaultEntryId, VaultFailureKind, VaultPassphraseChangePlan, VaultSecretDetail, ViewFilterState,
 };
 
 /// Blocking access to the single history writer plus its lock-free render snapshot.
 pub trait HistoryService: Send + Sync {
     /// Latest published render snapshot (never blocks).
     fn render_snapshot(&self) -> Arc<RenderSnapshot>;
+    /// Bounded first-screen safe projection (`<= 40` rows, `<= 128 KiB`, never blocks).
+    fn first_screen_projection(&self) -> Arc<FirstScreenProjection> {
+        Arc::new(FirstScreenProjection::default())
+    }
+    /// Re-checks a retained snapshot reference against live dataset/vault/privacy epochs and
+    /// suppression sets without blocking.
+    fn sanitize_stale_snapshot(&self, stale: &Arc<RenderSnapshot>) -> Arc<RenderSnapshot> {
+        Arc::clone(stale)
+    }
     /// Updates the filter that drives the published snapshot.
     fn set_filter(&self, filter: ViewFilterState) -> Result<(), ClipboardXError>;
-    /// Tells the engine whether the panel is visible so it can size its caches.
+    /// Non-blocking, generation-coalesced visibility notification for the engine.
     fn set_ui_visible(&self, visible: bool);
     /// Waits until every previously queued mutation is applied.
     fn sync_barrier(&self) -> Result<(), ClipboardXError>;

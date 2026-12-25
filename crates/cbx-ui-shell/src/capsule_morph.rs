@@ -839,7 +839,9 @@ impl AppWorkspaceView {
                     ws.stage = FloatingStage::FullPanel;
                     if ws.page == ActivePage::History && ws.history_snapshot_dirty {
                         ws.history_snapshot_dirty = false;
-                        ws.history.update(cx, |h, cx| h.refresh_items(cx));
+                        ws.history.update(cx, |h, cx| {
+                            h.apply_nonblocking_summon_projection(cx, false);
+                        });
                     }
                     ws.shell_morph = Some(
                         ShellMorphAnim::new(
@@ -1046,7 +1048,7 @@ impl AppWorkspaceView {
         self.history.update(cx, |h, cx| {
             h.set_animated_palette(palette, cx);
             if need_refresh {
-                h.refresh_items(cx);
+                h.apply_nonblocking_summon_projection(cx, false);
             }
             h.focus_for_trigger(SearchFocusTrigger::PanelSummonOrRestore, window, cx);
         });

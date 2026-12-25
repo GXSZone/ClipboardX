@@ -21,6 +21,7 @@ pub mod preview_loader;
 mod right_pane;
 mod shared_ui;
 mod shortcut_dispatch;
+mod summon_projection;
 mod tag_editor;
 #[cfg(any(test, feature = "test-support"))]
 mod test_hooks;
@@ -300,6 +301,7 @@ pub struct HistoryPanel {
     pub(crate) fetch_limit: usize,
     pub(crate) rows: Rc<[RowEntry]>,
     pub(crate) total_count: u64,
+    pub(crate) first_screen_confirmed: bool,
     pub(crate) active_index: Option<usize>,
     pub(crate) pointer_hovered_index: Option<usize>,
     pub(crate) hover_deadzone: PointerDeadzoneGuard,
@@ -313,6 +315,8 @@ pub struct HistoryPanel {
     pub(crate) selected_item: Option<ClipItem>,
     pub(crate) prepared_preview: Option<PreparedPreview>,
     pub(crate) item_cache: BoundedPreviewCache,
+    pub(crate) preview_load_task: Option<Task<()>>,
+    pub(crate) preview_load_gen: u64,
     pub(crate) selected_vault: Option<VaultRowMeta>,
     pub(crate) revealed_vault_secret: Option<(VaultEntryId, Zeroizing<String>)>,
     pub(crate) vault_initialized: bool,
@@ -514,6 +518,7 @@ impl HistoryPanel {
             fetch_limit: INITIAL_FETCH_LIMIT,
             rows: Rc::from([]),
             total_count: 0,
+            first_screen_confirmed: false,
             active_index: None,
             pointer_hovered_index: None,
             hover_deadzone: PointerDeadzoneGuard::new(),
@@ -527,6 +532,8 @@ impl HistoryPanel {
             selected_item: None,
             prepared_preview: None,
             item_cache: BoundedPreviewCache::new(),
+            preview_load_task: None,
+            preview_load_gen: 0,
             selected_vault: None,
             revealed_vault_secret: None,
             vault_initialized: false,
@@ -542,7 +549,7 @@ impl HistoryPanel {
             deferred_allocator_trim_task: None,
         };
         actions::ensure_history_panel_key_bindings(cx);
-        panel.refresh_items(cx);
+        panel.apply_nonblocking_summon_projection(cx, true);
         panel
     }
 
