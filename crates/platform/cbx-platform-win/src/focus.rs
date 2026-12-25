@@ -901,12 +901,20 @@ mod foreground {
 mod foreground_watch;
 
 #[cfg(target_os = "windows")]
+#[path = "focus_fullscreen_watch.rs"]
+mod fullscreen_watch;
+
+#[cfg(target_os = "windows")]
 impl WindowFocusBackend for WinWindowFocusBackend {
     fn watch_foreground_changes(
         &self,
         sink: Option<cbx_platform_shared::ForegroundChangeSink>,
     ) -> bool {
         foreground_watch::watch(sink)
+    }
+
+    fn watch_fullscreen(&self, sink: Option<cbx_platform_shared::FullscreenChangeSink>) -> bool {
+        fullscreen_watch::watch(sink)
     }
 
     fn query_active_window_info(&self) -> ActiveWindowInfo {

@@ -472,6 +472,15 @@ mod macos_impl {
             super::foreground_watch::watch(sink)
         }
 
+        fn watch_fullscreen(
+            &self,
+            sink: Option<cbx_platform_shared::FullscreenChangeSink>,
+        ) -> bool {
+            super::foreground_watch::watch_fullscreen(sink, || {
+                MacosWindowFocusBackend::new().is_fullscreen_app_active()
+            })
+        }
+
         fn query_active_window_info(&self) -> ActiveWindowInfo {
             let _pool = AutoreleasePool::new();
             // SAFETY: Reads `frontmostApplication` metadata from `NSWorkspace`.

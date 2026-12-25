@@ -304,6 +304,10 @@ impl InputBackend for WinInputBackend {
         pointer_watch::watch(sink)
     }
 
+    fn watch_pointer_motion(&self, sink: Option<cbx_platform_shared::PointerMotionSink>) -> bool {
+        pointer_watch::watch_motion(sink)
+    }
+
     fn watch_hotkey_release(
         &self,
         watch: Option<(&str, cbx_platform_shared::HotkeyReleaseSink)>,

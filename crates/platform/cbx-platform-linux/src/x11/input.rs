@@ -558,6 +558,18 @@ impl InputBackend for LinuxX11InputBackend {
         }
     }
 
+    fn watch_pointer_motion(&self, sink: Option<cbx_platform_shared::PointerMotionSink>) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            crate::ffi::x11_desktop_events::watch_pointer_motion(sink)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = sink;
+            false
+        }
+    }
+
     fn watch_hotkey_release(
         &self,
         watch: Option<(&str, cbx_platform_shared::HotkeyReleaseSink)>,

@@ -70,7 +70,7 @@ use cbx_shell_fsm::{
     ShellMachine, TrayRetryState, estimate_display_scale_factor, resolve_visible_panel_topmost,
 };
 use cbx_ui_primitives::{
-    MotionSpec, arm_hotkey_hold, is_blind_dragging, is_hotkey_held, poll_hotkey_physical_release,
+    MotionSpec, arm_hotkey_hold, is_hotkey_held, poll_hotkey_physical_release,
     reset_window_input_arbiter,
 };
 use gpui_kit::{AnyWindowHandle, App, Entity};
@@ -135,8 +135,14 @@ pub(crate) enum ShellAction {
     FocusFactsChanged,
     /// The OS foreground window changed.
     Foreground(cbx_platform_shared::ForegroundChange),
+    /// The OS fullscreen application state changed.
+    FullscreenChanged(cbx_platform_shared::FullscreenChange),
     /// A desktop pointer button was pressed or released.
     PointerButton(cbx_platform_shared::PointerButtonEvent),
+    /// A desktop pointer motion coordinate delivered while an on-demand gesture watch is armed.
+    PointerMoved(cbx_domain::ScreenPoint),
+    /// The pointer entered or left the hover preview popup card.
+    HoverPreviewPointerChanged(bool),
     /// An on-demand hotkey release transition reported by the OS input backend.
     HotkeyRelease(cbx_platform_shared::HotkeyReleaseEvent),
     /// The focus policy's wake-up armed for this instant fired.
@@ -216,6 +222,7 @@ pub struct ShellController {
     /// The policy's pending wake-up and the timer task that delivers it.
     pub(crate) focus_wake: Option<(Instant, gpui_kit::Task<()>)>,
     pub(crate) pointer_watch_armed: bool,
+    pub(crate) pointer_motion_watch_armed: bool,
     /// Toggle hotkey spec currently subscribed for on-demand release events (`None` = disarmed).
     pub(crate) hotkey_release_watch_spec: Option<String>,
     /// Housekeeping timers (reclamation, tray retry, startup trim, worker respawn).
@@ -236,7 +243,8 @@ pub struct ShellController {
     pub(crate) tray_retry: TrayRetryState,
     pub(crate) last_tray_ignore_next_armed: bool,
     pub(crate) capsule_hidden_for_fullscreen: bool,
-    pub(crate) last_fullscreen_check_at: Option<Instant>,
+    pub(crate) fullscreen_watch_armed: bool,
+    pub(crate) last_fullscreen_active: bool,
     pub(crate) last_applied_topmost: Option<bool>,
     pub(crate) window_bounds_gen: Rc<Cell<u64>>,
     pub(crate) window_focus_gen: Rc<Cell<u64>>,
@@ -576,9 +584,18 @@ impl ShellController {
                 ShellAction::WindowShown(session) => self.on_main_window_shown(session, cx),
                 ShellAction::OwnFocusChanged(gained) => self.on_own_focus_changed(gained, cx),
                 ShellAction::ActivationSettled(session) => self.on_activation_settled(session, cx),
-                ShellAction::FocusFactsChanged => {}
+                ShellAction::FocusFactsChanged => {
+                    if self.hover_preview_visible {
+                        self.evaluate_hover_preview_lifecycle(None, Instant::now(), cx);
+                    }
+                }
                 ShellAction::Foreground(change) => self.on_foreground_changed(change),
+                ShellAction::FullscreenChanged(change) => self.on_fullscreen_changed(change, cx),
                 ShellAction::PointerButton(event) => self.on_pointer_button(event, cx),
+                ShellAction::PointerMoved(pos) => self.on_pointer_moved(pos, cx),
+                ShellAction::HoverPreviewPointerChanged(inside) => {
+                    self.on_hover_preview_pointer_changed(inside, cx);
+                }
                 ShellAction::HotkeyRelease(event) => self.on_hotkey_release(event, cx),
                 ShellAction::FocusWake(armed_for) => self.on_focus_wake(armed_for),
                 ShellAction::ResizeSettled => self.commit_pending_window_dimensions(cx),
@@ -593,16 +610,7 @@ impl ShellController {
     fn tick(&mut self, cx: &mut App) {
         self.drain_pending_actions(cx);
 
-        let now = Instant::now();
         let cfg = self.runtime.config().snapshot_config();
-        self.sync_fullscreen_capsule_visibility(&cfg, now, cx);
-        if self.mouse_hold_fsm.is_holding()
-            && let Some(pos) = self.runtime.platform.display.cursor_screen_pos()
-        {
-            let _ = self.mouse_hold_fsm.moved(pos);
-        }
-
-        self.poll_shell_windows_on_tick(now, cx);
         self.handle_tick_hotkey_event(&cfg, cx);
         self.sync_hotkey_release_watch(&cfg, cx);
 
@@ -615,25 +623,6 @@ impl ShellController {
         }
         self.pump_focus(cx);
         self.sync_deadlines(cx);
-    }
-
-    /// Follows the pointer over the context menu, hover preview and panel unless quiet standby
-    /// skips it.
-    fn poll_shell_windows_on_tick(&mut self, now: Instant, cx: &mut App) {
-        let skip_window_polling = self.is_quiet_standby(cx)
-            && self.idle_reclaim_tier != IdleReclaimTier::Active
-            && self.tray_menu_window.is_none()
-            && self.context_popup_window.is_none()
-            && self.color_loupe_window.is_none()
-            && !self.hover_preview_visible
-            && self.hover_preview_pending.is_none()
-            && !is_blind_dragging();
-
-        if !skip_window_polling {
-            self.poll_context_menu_hover(cx);
-            self.poll_hover_preview_lifecycle(now, cx);
-            self.poll_pointer_hover(now, cx);
-        }
     }
 
     /// Handles a hotkey event produced by the runtime hotkey tick and the resulting trigger outcome.

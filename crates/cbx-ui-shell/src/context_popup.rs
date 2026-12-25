@@ -959,9 +959,29 @@ impl ShellController {
         );
     }
 
-    /// Follows the pointer between panel rows and the open context menu: dwelling on another
-    /// row closes the menu and previews that row.
-    pub(super) fn poll_context_menu_hover(&mut self, cx: &mut App) {
+    /// Returns the one-shot deadline when diagonal aim-corridor protection for the open
+    /// external context menu expires while the pointer is hovering a neighboring row.
+    pub(crate) fn context_menu_corridor_due(&self) -> Option<Instant> {
+        let _ = self.context_popup_window?;
+        let hovered_other = self
+            .context_hovered_preview_req
+            .map(|r| r.row_index)
+            .is_some_and(|row| self.context_hover_tracker.anchor_row() != Some(row));
+        if hovered_other {
+            self.context_hover_tracker.corridor_timeout_at()
+        } else {
+            None
+        }
+    }
+
+    /// Follows pointer motion events between panel rows and the open context menu: hovering
+    /// another row outside the diagonal aim corridor closes the menu and previews that row.
+    pub(crate) fn evaluate_context_menu_hover(
+        &mut self,
+        cursor_override: Option<(i32, i32)>,
+        now: Instant,
+        cx: &mut App,
+    ) {
         let Some((handle, _)) = self.context_popup_window else {
             return;
         };
@@ -970,8 +990,7 @@ impl ShellController {
             return;
         }
         let platform = &self.runtime.platform;
-        let cursor_pos = platform.display.cursor_screen_pos();
-        let now = Instant::now();
+        let cursor_pos = cursor_override.or_else(|| platform.display.cursor_screen_pos());
         let over_popup = platform
             .window_focus
             .is_cursor_over_tray_menu()

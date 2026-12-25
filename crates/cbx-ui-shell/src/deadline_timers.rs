@@ -1,23 +1,26 @@
-//! One-shot timers for the shell's housekeeping: standby memory reclamation, tray icon
-//! registration retries, the post-launch storage trim, and respawning failed background workers.
-//! Each timer exists only while its condition holds and is re-derived from shell state after
-//! every event the shell handles.
+//! One-shot timers for the shell's housekeeping and interactive deadlines: standby memory
+//! reclamation, tray icon registration retries, post-launch storage trim, respawning failed
+//! background workers, mouse-hold summon, hover preview open/leave grace, capsule hover dwell,
+//! and context-menu aim corridor expiry. Each timer exists only while its condition holds and
+//! is re-derived from shell state after every event the shell handles.
 
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use cbx_domain::CapsuleExpandTrigger;
 use cbx_shell_fsm::{
     IDLE_DEEP_RECLAIM_SECS, IDLE_LIGHT_RECLAIM_SECS, IdleReclaimTier,
     STANDBY_BACKGROUND_TRIM_COOLDOWN_SECS,
 };
+use cbx_ui_primitives::MotionSpec;
 use gpui_kit::{App, Task};
 
-use crate::{ShellAction, ShellController};
+use crate::{FloatingStage, ShellAction, ShellController};
 
 /// Interval between respawn attempts for a background worker whose thread failed to start.
 const SUPERVISOR_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Housekeeping deadline kinds; each owns at most one pending timer.
+/// Housekeeping and gesture deadline kinds; each owns at most one pending timer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ShellDeadline {
     IdleReclaim,
@@ -25,15 +28,23 @@ pub(crate) enum ShellDeadline {
     StartupTrim,
     SupervisorRetry,
     MouseHold,
+    HoverPreviewPending,
+    HoverPreviewLeave,
+    CapsuleHoverDwell,
+    ContextMenuCorridor,
 }
 
 impl ShellDeadline {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 9] = [
         Self::IdleReclaim,
         Self::TrayRetry,
         Self::StartupTrim,
         Self::SupervisorRetry,
         Self::MouseHold,
+        Self::HoverPreviewPending,
+        Self::HoverPreviewLeave,
+        Self::CapsuleHoverDwell,
+        Self::ContextMenuCorridor,
     ];
 
     const fn slot(self) -> usize {
@@ -43,6 +54,10 @@ impl ShellDeadline {
             Self::StartupTrim => 2,
             Self::SupervisorRetry => 3,
             Self::MouseHold => 4,
+            Self::HoverPreviewPending => 5,
+            Self::HoverPreviewLeave => 6,
+            Self::CapsuleHoverDwell => 7,
+            Self::ContextMenuCorridor => 8,
         }
     }
 }
@@ -50,7 +65,7 @@ impl ShellDeadline {
 /// Pending housekeeping timers and the instant each was armed for.
 #[derive(Default)]
 pub(crate) struct DeadlineTimers {
-    slots: [Option<(Instant, Task<()>)>; 5],
+    slots: [Option<(Instant, Task<()>)>; 9],
 }
 
 impl DeadlineTimers {
@@ -81,7 +96,7 @@ pub(crate) fn idle_reclaim_due(
 }
 
 impl ShellController {
-    /// Brings every housekeeping timer and desktop pointer watch in line with current shell state.
+    /// Brings every one-shot timer and on-demand platform event watch in line with current shell state.
     pub(crate) fn sync_deadlines(&mut self, cx: &mut App) {
         let now = Instant::now();
         let cfg = self.runtime.config().snapshot_config();
@@ -89,11 +104,13 @@ impl ShellController {
         if !cfg.portable.mouse_trigger_button.is_enabled() {
             self.mouse_hold_fsm.reset();
         }
+        self.sync_fullscreen_watch(&cfg, cx);
         self.sync_pointer_watch();
+        self.sync_pointer_motion_watch(cx);
         self.sync_tray_visibility_and_retry(show_tray, now, cx);
         self.advance_idle_reclaim_state(now, cx);
         for kind in ShellDeadline::ALL {
-            let due = self.deadline_due(kind, now);
+            let due = self.deadline_due(kind, now, cx);
             if due == self.deadlines.armed_for(kind) {
                 continue;
             }
@@ -102,7 +119,7 @@ impl ShellController {
         }
     }
 
-    fn deadline_due(&self, kind: ShellDeadline, now: Instant) -> Option<Instant> {
+    fn deadline_due(&self, kind: ShellDeadline, now: Instant, cx: &App) -> Option<Instant> {
         match kind {
             ShellDeadline::IdleReclaim => idle_reclaim_due(
                 self.quiet_idle_since,
@@ -119,6 +136,29 @@ impl ShellController {
                 })
             }
             ShellDeadline::MouseHold => self.mouse_hold_fsm.pending_deadline(),
+            ShellDeadline::HoverPreviewPending => self.hover_preview_pending_due(),
+            ShellDeadline::HoverPreviewLeave => self.hover_preview_leave_due(),
+            ShellDeadline::CapsuleHoverDwell => self.capsule_hover_dwell_due(cx),
+            ShellDeadline::ContextMenuCorridor => self.context_menu_corridor_due(),
+        }
+    }
+
+    fn capsule_hover_dwell_due(&self, cx: &App) -> Option<Instant> {
+        if self.main_window_hidden {
+            return None;
+        }
+        let (_, view) = self.active_window.as_ref()?;
+        let ws = view.read(cx);
+        if ws.stage == FloatingStage::MiniCapsuleIdle
+            && ws.capsule_expand_trigger == CapsuleExpandTrigger::Hover
+            && ws.is_pointer_over
+            && !ws.suppress_hover_until_leave
+            && !ws.pending_stage_transition
+        {
+            ws.hover_entered_at
+                .map(|entered| entered + Duration::from_millis(MotionSpec::CAPSULE_HOVER_OPEN_MS))
+        } else {
+            None
         }
     }
 
@@ -134,8 +174,8 @@ impl ShellController {
         })
     }
 
-    /// A housekeeping timer fired; stale messages from cancelled or rescheduled timers are
-    /// ignored so backoff intervals and idle tiers never jump ahead.
+    /// A one-shot timer fired; stale messages from cancelled or rescheduled timers are
+    /// ignored so backoff intervals, idle tiers, and gesture delays never jump ahead.
     pub(crate) fn on_deadline(&mut self, kind: ShellDeadline, armed_for: Instant, cx: &mut App) {
         if self.deadlines.armed_for(kind) != Some(armed_for) {
             return;
@@ -164,6 +204,15 @@ impl ShellController {
             }
             ShellDeadline::MouseHold => {
                 self.on_mouse_hold_deadline(now, cx);
+            }
+            ShellDeadline::HoverPreviewPending | ShellDeadline::HoverPreviewLeave => {
+                self.evaluate_hover_preview_lifecycle(None, now, cx);
+            }
+            ShellDeadline::CapsuleHoverDwell => {
+                self.evaluate_pointer_hover(None, now, cx);
+            }
+            ShellDeadline::ContextMenuCorridor => {
+                self.evaluate_context_menu_hover(None, now, cx);
             }
         }
     }
@@ -195,5 +244,111 @@ mod tests {
             idle_reclaim_due(Some(since), IdleReclaimTier::DeepReclaimed, Some(dirty)),
             Some(dirty + Duration::from_secs(STANDBY_BACKGROUND_TRIM_COOLDOWN_SECS))
         );
+    }
+
+    #[gpui_kit::test]
+    fn counterexample_event_driven_fullscreen_mouse_hold_and_quiet_standby_watch_lifecycle(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use cbx_domain::{MouseTriggerButton, WindowBlurBehavior};
+        use cbx_host::test_support::{IsolatedTestDir, build_test_runtime};
+        use cbx_platform_shared::{FullscreenChange, PointerButton, PointerButtonEvent};
+        use cbx_ui_core::test_support::acquire_headless_ui_test_lock;
+
+        let _serial = acquire_headless_ui_test_lock();
+        let dir = IsolatedTestDir::new("event_driven_shell_watches");
+        let Some(runtime) = build_test_runtime(&dir) else {
+            return;
+        };
+        runtime.config().update_config(|c| {
+            c.portable.blur_behavior = WindowBlurBehavior::DockRightCapsule;
+            c.portable.hide_capsule_in_fullscreen = true;
+            c.portable.mouse_trigger_button = MouseTriggerButton::MiddleClickHold;
+            c.portable.mouse_hold_threshold_ms = 250;
+        });
+
+        cx.update(gpui_kit::init);
+        let controller = cx.update(|cx| ShellController::build(std::rc::Rc::clone(&runtime), cx));
+        cx.update(|cx| {
+            let mut shell = controller.borrow_mut();
+            shell.remote_wake = Some(std::sync::Arc::new(|| {}));
+            shell.main_window_hidden = true;
+            shell.sync_deadlines(cx);
+            assert!(
+                !shell.pointer_motion_watch_armed,
+                "quiet hidden standby must keep desktop pointer motion watch disarmed"
+            );
+            assert_eq!(shell.deadlines.armed_for(ShellDeadline::MouseHold), None);
+            assert_eq!(
+                shell
+                    .deadlines
+                    .armed_for(ShellDeadline::HoverPreviewPending),
+                None
+            );
+            assert_eq!(
+                shell.deadlines.armed_for(ShellDeadline::HoverPreviewLeave),
+                None
+            );
+
+            // Mouse-hold press arms the motion watch and one-shot deadline; drifting past
+            // threshold and moving back to origin immediately cancels both without polling.
+            let t0 = Instant::now();
+            shell.on_pointer_button(
+                PointerButtonEvent {
+                    occurred_at: t0,
+                    button: PointerButton::Middle,
+                    pressed: true,
+                    position: (400, 400),
+                    over_own_window: false,
+                },
+                cx,
+            );
+            shell.sync_deadlines(cx);
+            assert!(shell.mouse_hold_fsm.is_holding());
+            assert!(
+                shell
+                    .deadlines
+                    .armed_for(ShellDeadline::MouseHold)
+                    .is_some()
+            );
+
+            shell.on_pointer_moved((430, 400), cx);
+            shell.on_pointer_moved((400, 400), cx);
+            shell.sync_deadlines(cx);
+            assert!(!shell.mouse_hold_fsm.is_holding());
+            assert_eq!(shell.deadlines.armed_for(ShellDeadline::MouseHold), None);
+            assert!(
+                !shell.pointer_motion_watch_armed,
+                "cancelling mouse hold must disarm pointer motion watch immediately"
+            );
+
+            // Fullscreen enter/exit events transition state without any polling interval.
+            shell.on_fullscreen_changed(
+                FullscreenChange {
+                    occurred_at: Instant::now(),
+                    fullscreen: true,
+                },
+                cx,
+            );
+            assert!(shell.last_fullscreen_active);
+            shell.on_fullscreen_changed(
+                FullscreenChange {
+                    occurred_at: Instant::now(),
+                    fullscreen: false,
+                },
+                cx,
+            );
+            assert!(!shell.last_fullscreen_active);
+
+            // Disabling hide_capsule_in_fullscreen disarms fullscreen watch cleanly.
+            runtime.config().update_config(|c| {
+                c.portable.hide_capsule_in_fullscreen = false;
+            });
+            shell.sync_deadlines(cx);
+            assert!(!shell.fullscreen_watch_armed);
+        });
+
+        runtime.shell().shutdown_gracefully();
+        runtime.history().shutdown();
     }
 }

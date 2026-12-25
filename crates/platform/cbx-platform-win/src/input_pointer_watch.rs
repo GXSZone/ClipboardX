@@ -2,35 +2,37 @@
 //! while a sink is set; the hook callback reports and returns at once, never waiting on the UI.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use cbx_domain::PlatformError;
-use cbx_platform_shared::{PointerButton, PointerButtonEvent, PointerButtonSink};
+use cbx_platform_shared::{
+    PointerButton, PointerButtonEvent, PointerButtonSink, PointerMotionSink,
+};
 use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetWindowThreadProcessId, HC_ACTION, HHOOK, MSLLHOOKSTRUCT, SetWindowsHookExW,
     UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WindowFromPoint,
+    WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WindowFromPoint,
 };
 
 use crate::ffi::event_thread::{EventThread, occurred_at};
 
 static SINK: Mutex<Option<PointerButtonSink>> = Mutex::new(None);
+static MOTION_ARMED: AtomicBool = AtomicBool::new(false);
+static MOTION_SINK: Mutex<Option<PointerMotionSink>> = Mutex::new(None);
 static WATCHER: Mutex<Option<EventThread>> = Mutex::new(None);
 
 const XBUTTON1: u32 = 0x0001;
 const XBUTTON2: u32 = 0x0002;
 
-/// Installs, replaces or removes the pointer-button sink; the hook lives exactly as long.
-pub(super) fn watch(sink: Option<PointerButtonSink>) -> bool {
-    let start = sink.is_some();
-    if let Ok(mut slot) = SINK.lock() {
-        *slot = sink;
-    }
+fn sync_watcher_thread() -> bool {
+    let any_active =
+        SINK.lock().ok().is_some_and(|s| s.is_some()) || MOTION_ARMED.load(Ordering::Acquire);
     let Ok(mut watcher) = WATCHER.lock() else {
         return false;
     };
-    if !start {
+    if !any_active {
         *watcher = None;
         return true;
     }
@@ -38,12 +40,30 @@ pub(super) fn watch(sink: Option<PointerButtonSink>) -> bool {
         match EventThread::start("clipboardx-pointer-watch", install, uninstall) {
             Ok(thread) => *watcher = Some(thread),
             Err(err) => {
-                tracing::warn!(error = %err, "desktop pointer button events are unavailable");
+                tracing::warn!(error = %err, "desktop pointer events are unavailable");
                 return false;
             }
         }
     }
     true
+}
+
+/// Installs, replaces or removes the pointer-button sink; the hook lives only while any sink is set.
+pub(super) fn watch(sink: Option<PointerButtonSink>) -> bool {
+    if let Ok(mut slot) = SINK.lock() {
+        *slot = sink;
+    }
+    sync_watcher_thread()
+}
+
+/// Installs, replaces or removes the on-demand pointer-motion sink.
+pub(super) fn watch_motion(sink: Option<PointerMotionSink>) -> bool {
+    let enabled = sink.is_some();
+    if let Ok(mut slot) = MOTION_SINK.lock() {
+        *slot = sink;
+    }
+    MOTION_ARMED.store(enabled, Ordering::Release);
+    sync_watcher_thread()
 }
 
 fn install() -> Result<HHOOK, PlatformError> {
@@ -102,7 +122,14 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
     if code == HC_ACTION as i32 && lparam.0 != 0 {
         // SAFETY: For `HC_ACTION` the system passes a valid `MSLLHOOKSTRUCT` for this call.
         let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-        if let Some((button, pressed)) = classify_button_message(wparam.0 as u32, info.mouseData)
+        let msg = wparam.0 as u32;
+        if msg == WM_MOUSEMOVE {
+            if MOTION_ARMED.load(Ordering::Acquire)
+                && let Some(sink) = MOTION_SINK.try_lock().ok().and_then(|slot| slot.clone())
+            {
+                sink((info.pt.x, info.pt.y));
+            }
+        } else if let Some((button, pressed)) = classify_button_message(msg, info.mouseData)
             && let Some(sink) = SINK.lock().ok().and_then(|slot| slot.clone())
         {
             sink(PointerButtonEvent {

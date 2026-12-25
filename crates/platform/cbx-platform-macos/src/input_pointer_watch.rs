@@ -7,7 +7,9 @@ use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use cbx_platform_shared::{PointerButton, PointerButtonEvent, PointerButtonSink};
+use cbx_platform_shared::{
+    PointerButton, PointerButtonEvent, PointerButtonSink, PointerMotionSink,
+};
 
 use crate::ffi::appkit;
 use crate::ffi::objc::{
@@ -20,18 +22,30 @@ static MONITORS: Mutex<Option<(usize, usize)>> = Mutex::new(None);
 /// Leaked block literals: `(global handler, local handler)`.
 static BLOCKS: OnceLock<(usize, usize)> = OnceLock::new();
 
+static MOTION_SINK: Mutex<Option<PointerMotionSink>> = Mutex::new(None);
+static MOTION_MONITORS: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+static MOTION_BLOCKS: OnceLock<(usize, usize)> = OnceLock::new();
+
 const NS_LEFT_MOUSE_DOWN: usize = 1;
 const NS_LEFT_MOUSE_UP: usize = 2;
 const NS_RIGHT_MOUSE_DOWN: usize = 3;
 const NS_RIGHT_MOUSE_UP: usize = 4;
+const NS_MOUSE_MOVED: usize = 5;
+const NS_LEFT_MOUSE_DRAGGED: usize = 6;
+const NS_RIGHT_MOUSE_DRAGGED: usize = 7;
 const NS_OTHER_MOUSE_DOWN: usize = 25;
 const NS_OTHER_MOUSE_UP: usize = 26;
+const NS_OTHER_MOUSE_DRAGGED: usize = 27;
 const BUTTON_EVENT_MASK: usize = (1 << NS_LEFT_MOUSE_DOWN)
     | (1 << NS_LEFT_MOUSE_UP)
     | (1 << NS_RIGHT_MOUSE_DOWN)
     | (1 << NS_RIGHT_MOUSE_UP)
     | (1 << NS_OTHER_MOUSE_DOWN)
     | (1 << NS_OTHER_MOUSE_UP);
+const MOTION_EVENT_MASK: usize = (1 << NS_MOUSE_MOVED)
+    | (1 << NS_LEFT_MOUSE_DRAGGED)
+    | (1 << NS_RIGHT_MOUSE_DRAGGED)
+    | (1 << NS_OTHER_MOUSE_DRAGGED);
 /// `BLOCK_IS_GLOBAL`: the literal is static data, so `Block_copy` returns it unchanged.
 const BLOCK_IS_GLOBAL: i32 = 1 << 28;
 
@@ -209,6 +223,101 @@ pub(super) fn watch(sink: Option<PointerButtonSink>) -> bool {
     unsafe {
         let _ = objc::msg_ptr0(global, sel(c"retain"));
         let _ = objc::msg_ptr0(local, sel(c"retain"));
+    }
+    *monitors = Some((global as usize, local as usize));
+    true
+}
+
+fn report_motion() {
+    let Some(sink) = MOTION_SINK.lock().ok().and_then(|slot| slot.clone()) else {
+        return;
+    };
+    let _pool = AutoreleasePool::new();
+    let (primary_h, space) = appkit::snapshot_display_space();
+    // SAFETY: Read-only class property in global bottom-left Cocoa coordinates.
+    let loc = unsafe { objc::msg_point0(cls(c"NSEvent"), sel(c"mouseLocation")) };
+    let (pt_x, pt_y) = (loc.x, primary_h - loc.y);
+    let position = space
+        .point_pts_to_phys(pt_x, pt_y)
+        .unwrap_or((pt_x.round() as i32, pt_y.round() as i32));
+    sink(position);
+}
+
+extern "C" fn motion_global_handler(_block: *mut c_void, _event: *mut c_void) {
+    report_motion();
+}
+
+extern "C" fn motion_local_handler(_block: *mut c_void, event: *mut c_void) -> *mut c_void {
+    report_motion();
+    event
+}
+
+/// Installs, replaces or removes the on-demand pointer-motion sink.
+pub(super) fn watch_motion(sink: Option<PointerMotionSink>) -> bool {
+    let start = sink.is_some();
+    if let Ok(mut slot) = MOTION_SINK.lock() {
+        *slot = sink;
+    }
+    let Ok(mut monitors) = MOTION_MONITORS.lock() else {
+        return false;
+    };
+    let _pool = AutoreleasePool::new();
+    if !start {
+        if let Some((global, local)) = monitors.take() {
+            // SAFETY: Both tokens were returned by `NSEvent` and retained below.
+            unsafe {
+                for token in [global, local] {
+                    if token == 0 {
+                        continue;
+                    }
+                    let token = token as *mut c_void;
+                    objc::msg_void1_ptr(cls(c"NSEvent"), sel(c"removeMonitor:"), token);
+                    objc::msg_void0(token, sel(c"release"));
+                }
+            }
+        }
+        return true;
+    }
+    if monitors.is_some() {
+        return true;
+    }
+    let &(global_block, local_block) = MOTION_BLOCKS.get_or_init(|| {
+        (
+            leak_block(motion_global_handler as *const c_void),
+            leak_block(motion_local_handler as *const c_void),
+        )
+    });
+    // SAFETY: Registers motion monitors with static global blocks that outlive them.
+    let (global, local) = unsafe {
+        (
+            msg_ptr2_usize_ptr(
+                cls(c"NSEvent"),
+                sel(c"addGlobalMonitorForEventsMatchingMask:handler:"),
+                MOTION_EVENT_MASK,
+                global_block as *mut c_void,
+            ),
+            msg_ptr2_usize_ptr(
+                cls(c"NSEvent"),
+                sel(c"addLocalMonitorForEventsMatchingMask:handler:"),
+                MOTION_EVENT_MASK,
+                local_block as *mut c_void,
+            ),
+        )
+    };
+    if global.is_null() && local.is_null() {
+        if let Ok(mut slot) = MOTION_SINK.lock() {
+            *slot = None;
+        }
+        return false;
+    }
+    // SAFETY: Retain live monitor objects until removal.
+    unsafe {
+        if !global.is_null() {
+            let _ = objc::msg_ptr0(global, sel(c"retain"));
+        }
+        if !local.is_null() {
+            let _ = objc::msg_ptr0(local, sel(c"retain"));
+        }
     }
     *monitors = Some((global as usize, local as usize));
     true

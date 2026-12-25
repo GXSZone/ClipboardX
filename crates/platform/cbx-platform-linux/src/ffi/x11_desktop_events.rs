@@ -11,8 +11,9 @@ use std::time::Instant;
 
 use cbx_domain::ForegroundWindowToken;
 use cbx_platform_shared::{
-    ForegroundChange, ForegroundChangeSink, NativeWindowHandle, PointerButton, PointerButtonEvent,
-    PointerButtonSink, global_window_roles,
+    ForegroundChange, ForegroundChangeSink, FullscreenChange, FullscreenChangeSink,
+    NativeWindowHandle, PointerButton, PointerButtonEvent, PointerButtonSink, PointerMotionSink,
+    global_window_roles,
 };
 
 use super::x11::{X11Api, XEvent, close_x11_display, load_x11_api, open_x11_display};
@@ -21,12 +22,14 @@ const RTLD_LAZY: c_int = 1;
 const PROPERTY_CHANGE_MASK: i64 = 1 << 22;
 const PROPERTY_NOTIFY: c_int = 28;
 const GENERIC_EVENT: c_int = 35;
+const XA_ATOM: c_ulong = 4;
 const XA_WINDOW: c_ulong = 33;
 const XA_CARDINAL: c_ulong = 6;
 const XI_ALL_MASTER_DEVICES: c_int = 1;
 const XI_RAW_KEY_RELEASE: c_int = 14;
 const XI_RAW_BUTTON_PRESS: c_int = 15;
 const XI_RAW_BUTTON_RELEASE: c_int = 16;
+const XI_RAW_MOTION: c_int = 17;
 const POLLIN: i16 = 0x0001;
 const POLLERR: i16 = 0x0008;
 const POLLHUP: i16 = 0x0010;
@@ -112,7 +115,9 @@ struct EventLoopHandle {
 }
 
 static FOREGROUND_SINK: Mutex<Option<ForegroundChangeSink>> = Mutex::new(None);
+static FULLSCREEN_SINK: Mutex<Option<FullscreenChangeSink>> = Mutex::new(None);
 static POINTER_SINK: Mutex<Option<PointerButtonSink>> = Mutex::new(None);
+static MOTION_SINK: Mutex<Option<PointerMotionSink>> = Mutex::new(None);
 static RAW_KEY_RELEASE_SINK: Mutex<Option<Arc<dyn Fn() + Send + Sync + 'static>>> =
     Mutex::new(None);
 /// Active event thread handle; cleared if the X11 connection drops so later calls can restart.
@@ -182,6 +187,35 @@ pub(crate) fn watch_foreground(sink: Option<ForegroundChangeSink>) -> bool {
     !start || ensure_started().is_some()
 }
 
+/// Installs, replaces or removes the fullscreen-change sink (`_NET_WM_STATE_FULLSCREEN` on the
+/// active window, including same-window F11 toggles).
+pub(crate) fn watch_fullscreen(sink: Option<FullscreenChangeSink>) -> bool {
+    let start = sink.is_some();
+    if let Ok(mut slot) = FULLSCREEN_SINK.lock() {
+        *slot = sink;
+    }
+    if let Some((_, wake_wr)) = ensure_started() {
+        wake_event_loop(wake_wr);
+        true
+    } else {
+        !start
+    }
+}
+
+/// Installs, replaces or removes the on-demand XInput2 raw pointer-motion sink.
+pub(crate) fn watch_pointer_motion(sink: Option<PointerMotionSink>) -> bool {
+    let start = sink.is_some();
+    if let Ok(mut slot) = MOTION_SINK.lock() {
+        *slot = sink;
+    }
+    if let Some((raw_buttons, wake_wr)) = ensure_started() {
+        wake_event_loop(wake_wr);
+        !start || raw_buttons
+    } else {
+        !start
+    }
+}
+
 /// Installs, replaces or removes the on-demand XInput2 raw key-release sink.
 pub(crate) fn watch_raw_key_release(sink: Option<Arc<dyn Fn() + Send + Sync + 'static>>) -> bool {
     let start = sink.is_some();
@@ -238,6 +272,8 @@ struct Watch {
     root: c_ulong,
     active_atom: c_ulong,
     pid_atom: c_ulong,
+    wm_state_atom: c_ulong,
+    wm_fullscreen_atom: c_ulong,
     wake_rd: c_int,
     wake_wr: c_int,
 }
@@ -273,11 +309,13 @@ fn start_event_thread() -> Option<EventLoopHandle> {
         return None;
     };
     // SAFETY: `dpy` is a fresh connection owned by this watch.
-    let (root, active_atom, pid_atom) = unsafe {
+    let (root, active_atom, pid_atom, wm_state_atom, wm_fullscreen_atom) = unsafe {
         (
             (api.default_root_window)(dpy),
             (api.intern_atom)(dpy, c"_NET_ACTIVE_WINDOW".as_ptr(), 0),
             (api.intern_atom)(dpy, c"_NET_WM_PID".as_ptr(), 0),
+            (api.intern_atom)(dpy, c"_NET_WM_STATE".as_ptr(), 0),
+            (api.intern_atom)(dpy, c"_NET_WM_STATE_FULLSCREEN".as_ptr(), 0),
         )
     };
     // SAFETY: Subscribes this connection to root property changes.
@@ -289,10 +327,18 @@ fn start_event_thread() -> Option<EventLoopHandle> {
         .lock()
         .ok()
         .is_some_and(|s| s.is_some());
+    let initial_motion = MOTION_SINK.lock().ok().is_some_and(|s| s.is_some());
     let xi = load_xi_api().and_then(|xi| {
         probe_xi_opcode(&xi, dpy).map(|op| {
-            if initial_pointer || initial_key_release {
-                set_xi_raw_mask(&xi, dpy, root, initial_pointer, initial_key_release);
+            if initial_pointer || initial_key_release || initial_motion {
+                set_xi_raw_mask(
+                    &xi,
+                    dpy,
+                    root,
+                    initial_pointer,
+                    initial_key_release,
+                    initial_motion,
+                );
             }
             (xi, op)
         })
@@ -309,12 +355,14 @@ fn start_event_thread() -> Option<EventLoopHandle> {
         root,
         active_atom,
         pid_atom,
+        wm_state_atom,
+        wm_fullscreen_atom,
         wake_rd,
         wake_wr,
     };
     match thread::Builder::new()
         .name("clipboardx-x11-desktop-events".to_owned())
-        .spawn(move || run(watch, initial_pointer, initial_key_release))
+        .spawn(move || run(watch, initial_pointer, initial_key_release, initial_motion))
     {
         Ok(_) => Some(EventLoopHandle {
             raw_buttons,
@@ -345,8 +393,15 @@ fn probe_xi_opcode(xi: &XiApi, dpy: *mut c_void) -> Option<c_int> {
     available.then_some(opcode)
 }
 
-/// Subscribes to or unsubscribes from XInput2 raw button and raw key-release events on the root window.
-fn set_xi_raw_mask(xi: &XiApi, dpy: *mut c_void, root: c_ulong, buttons: bool, key_release: bool) {
+/// Subscribes to or unsubscribes from XInput2 raw button, key-release, and motion events.
+fn set_xi_raw_mask(
+    xi: &XiApi,
+    dpy: *mut c_void,
+    root: c_ulong,
+    buttons: bool,
+    key_release: bool,
+    motion: bool,
+) {
     let mut bits = [0u8; 3];
     if buttons {
         for evtype in [XI_RAW_BUTTON_PRESS, XI_RAW_BUTTON_RELEASE] {
@@ -356,6 +411,10 @@ fn set_xi_raw_mask(xi: &XiApi, dpy: *mut c_void, root: c_ulong, buttons: bool, k
     }
     if key_release {
         let bit = XI_RAW_KEY_RELEASE as usize;
+        bits[bit / 8] |= 1 << (bit % 8);
+    }
+    if motion {
+        let bit = XI_RAW_MOTION as usize;
         bits[bit / 8] |= 1 << (bit % 8);
     }
     let mut mask = XiEventMask {
@@ -419,6 +478,70 @@ impl Watch {
         }
         self.window_property(window, self.pid_atom, XA_CARDINAL)
             .is_some_and(|pid| pid as u32 == std::process::id())
+    }
+
+    fn window_has_fullscreen_atom(&self, window: c_ulong) -> bool {
+        if window == 0 || self.wm_state_atom == 0 || self.wm_fullscreen_atom == 0 {
+            return false;
+        }
+        let (mut actual, mut format, mut items, mut after) = (0, 0, 0, 0);
+        let mut data: *mut c_uchar = null_mut();
+        // SAFETY: Reads up to 64 `_NET_WM_STATE` atoms and frees `data` with `XFree`.
+        unsafe {
+            let ok = (self.api.get_window_property)(
+                self.dpy,
+                window,
+                self.wm_state_atom,
+                0,
+                64,
+                0,
+                XA_ATOM,
+                &mut actual,
+                &mut format,
+                &mut items,
+                &mut after,
+                &mut data,
+            ) == 0;
+            let mut found = false;
+            if ok && actual == XA_ATOM && format == 32 && !data.is_null() {
+                let slice = std::slice::from_raw_parts(data.cast::<c_ulong>(), items as usize);
+                found = slice.contains(&self.wm_fullscreen_atom);
+            }
+            if !data.is_null() {
+                let _ = (self.api.free)(data.cast());
+            }
+            found
+        }
+    }
+
+    fn sync_fullscreen_tracking(&self, tracked_win: &mut c_ulong, last_fs: &mut Option<bool>) {
+        let Some(sink) = FULLSCREEN_SINK.lock().ok().and_then(|slot| slot.clone()) else {
+            *tracked_win = 0;
+            *last_fs = None;
+            return;
+        };
+        let active = self
+            .window_property(self.root, self.active_atom, XA_WINDOW)
+            .unwrap_or(0);
+        if active != *tracked_win {
+            *tracked_win = active;
+            if active != 0 && active != self.root {
+                // SAFETY: Subscribes to `_NET_WM_STATE` property notifications on the active window.
+                unsafe {
+                    let _ = (self.api.select_input)(self.dpy, active, PROPERTY_CHANGE_MASK as _);
+                    let _ = (self.api.flush)(self.dpy);
+                }
+            }
+        }
+        let fullscreen =
+            active != 0 && !self.window_is_own(active) && self.window_has_fullscreen_atom(active);
+        if *last_fs != Some(fullscreen) {
+            *last_fs = Some(fullscreen);
+            sink(FullscreenChange {
+                occurred_at: Instant::now(),
+                fullscreen,
+            });
+        }
     }
 
     fn report_foreground(&self) {
@@ -519,6 +642,13 @@ impl Watch {
             }
             return;
         }
+        if evtype == XI_RAW_MOTION {
+            if let Some(sink) = MOTION_SINK.lock().ok().and_then(|slot| slot.clone()) {
+                let (position, _) = self.pointer_context();
+                sink(position);
+            }
+            return;
+        }
         let pressed = match evtype {
             XI_RAW_BUTTON_PRESS => true,
             XI_RAW_BUTTON_RELEASE => false,
@@ -552,12 +682,20 @@ fn drain_wake_pipe(fd: c_int) {
     }
 }
 
-fn run(watch: Watch, mut raw_buttons_armed: bool, mut raw_key_release_armed: bool) {
+fn run(
+    watch: Watch,
+    mut raw_buttons_armed: bool,
+    mut raw_key_release_armed: bool,
+    mut raw_motion_armed: bool,
+) {
     // SAFETY: `watch.dpy` is owned exclusively by this thread.
     let x11_fd = unsafe { (watch.api.connection_number)(watch.dpy) };
     if x11_fd < 0 {
         return;
     }
+    let mut tracked_active_win: c_ulong = 0;
+    let mut last_fullscreen: Option<bool> = None;
+    watch.sync_fullscreen_tracking(&mut tracked_active_win, &mut last_fullscreen);
     loop {
         // Drain every event already buffered in Xlib before blocking in `poll(2)`.
         loop {
@@ -580,6 +718,15 @@ fn run(watch: Watch, mut raw_buttons_armed: bool, mut raw_key_release_armed: boo
                     let (window, atom) = unsafe { (event.property.window, event.property.atom) };
                     if window == watch.root && atom == watch.active_atom {
                         watch.report_foreground();
+                        watch.sync_fullscreen_tracking(
+                            &mut tracked_active_win,
+                            &mut last_fullscreen,
+                        );
+                    } else if window == tracked_active_win && atom == watch.wm_state_atom {
+                        watch.sync_fullscreen_tracking(
+                            &mut tracked_active_win,
+                            &mut last_fullscreen,
+                        );
                     }
                 }
                 GENERIC_EVENT => {
@@ -617,21 +764,33 @@ fn run(watch: Watch, mut raw_buttons_armed: bool, mut raw_key_release_armed: boo
         }
         if (fds[1].revents & POLLIN) != 0 {
             drain_wake_pipe(watch.wake_rd);
+            watch.sync_fullscreen_tracking(&mut tracked_active_win, &mut last_fullscreen);
             let want_buttons = POINTER_SINK.lock().ok().is_some_and(|s| s.is_some());
             let want_key_release = RAW_KEY_RELEASE_SINK
                 .lock()
                 .ok()
                 .is_some_and(|s| s.is_some());
-            if (want_buttons != raw_buttons_armed || want_key_release != raw_key_release_armed)
+            let want_motion = MOTION_SINK.lock().ok().is_some_and(|s| s.is_some());
+            if (want_buttons != raw_buttons_armed
+                || want_key_release != raw_key_release_armed
+                || want_motion != raw_motion_armed)
                 && let Some((xi, _)) = &watch.xi
             {
-                set_xi_raw_mask(xi, watch.dpy, watch.root, want_buttons, want_key_release);
+                set_xi_raw_mask(
+                    xi,
+                    watch.dpy,
+                    watch.root,
+                    want_buttons,
+                    want_key_release,
+                    want_motion,
+                );
                 // SAFETY: Pushes updated XInput2 subscription mask to the X server.
                 unsafe {
                     let _ = (watch.api.flush)(watch.dpy);
                 }
                 raw_buttons_armed = want_buttons;
                 raw_key_release_armed = want_key_release;
+                raw_motion_armed = want_motion;
             }
         }
     }

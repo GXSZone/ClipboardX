@@ -181,7 +181,37 @@ impl ShellController {
         if !change.own_process {
             self.runtime.capture().remember_foreground_window();
         }
+        if !self.fullscreen_watch_armed {
+            let cfg = self.runtime.config().snapshot_config();
+            if cfg.portable.hide_capsule_in_fullscreen
+                && effective_blur_behavior(&cfg) == WindowBlurBehavior::DockRightCapsule
+            {
+                self.last_fullscreen_active = self
+                    .runtime
+                    .platform
+                    .window_focus
+                    .is_fullscreen_app_active();
+            }
+        }
         self.focus_dirty = true;
+    }
+
+    /// Processes an on-demand desktop pointer motion event for mouse-hold drift cancellation,
+    /// active hover-preview aim corridors, external context menus, and capsule hover tracking.
+    pub(crate) fn on_pointer_moved(&mut self, pos: cbx_domain::ScreenPoint, cx: &mut App) {
+        let now = Instant::now();
+        if self.mouse_hold_fsm.is_holding() {
+            let _ = self.mouse_hold_fsm.moved(pos);
+        }
+        if self.context_popup_window.is_some() {
+            self.evaluate_context_menu_hover(Some(pos), now, cx);
+        }
+        if self.hover_preview_visible || self.hover_preview_pending.is_some() {
+            self.evaluate_hover_preview_lifecycle(Some(pos), now, cx);
+        }
+        if !self.main_window_hidden && self.active_window.is_some() {
+            self.evaluate_pointer_hover(Some(pos), now, cx);
+        }
     }
 
     pub(crate) fn on_pointer_button(&mut self, event: PointerButtonEvent, cx: &mut App) {
@@ -528,6 +558,46 @@ impl ShellController {
         }
     }
 
+    /// Subscribes to desktop pointer motion events only during short-lived gestures or hover
+    /// corridors (active mouse-hold summon, visible/pending hover preview, open external context
+    /// menu, hover-expanded panel, or pointer resting on the docked capsule). Quiet hidden and
+    /// quiet capsule standby always keep the motion hook disarmed.
+    pub(crate) fn sync_pointer_motion_watch(&mut self, cx: &App) {
+        let panel_hover_active = !self.main_window_hidden
+            && self.active_window.as_ref().is_some_and(|(_, view)| {
+                let ws = view.read(cx);
+                ws.hover_expanded_panel
+                    || (ws.stage == FloatingStage::MiniCapsuleIdle
+                        && (ws.is_pointer_over || ws.suppress_hover_until_leave))
+            });
+        let needed = self.mouse_hold_fsm.is_holding()
+            || self.hover_preview_visible
+            || self.hover_preview_pending.is_some()
+            || self.context_popup_window.is_some()
+            || self.context_popup_opening
+            || self.context_hover_tracker.is_active()
+            || panel_hover_active;
+        if needed == self.pointer_motion_watch_armed {
+            return;
+        }
+        let Some(remote_wake) = self.remote_wake.clone() else {
+            return;
+        };
+        let input = &self.runtime.platform.input;
+        if needed {
+            let tx = self.action_tx.clone();
+            let installed = input.watch_pointer_motion(Some(Arc::new(move |pos| {
+                if tx.send(ShellAction::PointerMoved(pos)).is_ok() {
+                    remote_wake();
+                }
+            })));
+            self.pointer_motion_watch_armed = installed;
+        } else {
+            let _ = input.watch_pointer_motion(None);
+            self.pointer_motion_watch_armed = false;
+        }
+    }
+
     /// Keeps the visible panel's topmost layer in line with settings, modal dialogs and pinning.
     fn sync_panel_topmost(&mut self, cx: &mut App) {
         if self.main_window_hidden || self.active_window.is_none() {
@@ -576,9 +646,14 @@ impl ShellController {
         }
     }
 
-    /// Follows the pointer over the panel for capsule hover expansion and hover-preview leave
-    /// timing, and reports coverage changes to the focus policy.
-    pub(crate) fn poll_pointer_hover(&mut self, now: Instant, cx: &mut App) {
+    /// Follows pointer motion and hover transitions over the panel for capsule hover expansion
+    /// and hover-preview leave timing, and reports coverage changes to the focus policy.
+    pub(crate) fn evaluate_pointer_hover(
+        &mut self,
+        cursor_override: Option<(i32, i32)>,
+        now: Instant,
+        cx: &mut App,
+    ) {
         if self.tray_menu_window.is_some()
             || self.color_loupe_window.is_some()
             || self.color_loupe_opening
@@ -599,15 +674,15 @@ impl ShellController {
             let just_opened = self.context_popup_window.is_some_and(|(_, opened)| {
                 opened.elapsed() < Duration::from_millis(TRAY_MENU_FOCUS_BLUR_GRACE_MS)
             });
+            let cursor_pos = cursor_override.or_else(|| focus.display.cursor_screen_pos());
             let over_context = just_opened
                 || focus
                     .window_focus
                     .is_cursor_over_tray_menu()
                     .unwrap_or(false)
-                || self.context_hover_tracker.is_cursor_over_menu_or_bridge(
-                    focus.display.cursor_screen_pos(),
-                    CONTEXT_MENU_CORRIDOR_PX,
-                );
+                || self
+                    .context_hover_tracker
+                    .is_cursor_over_menu_or_bridge(cursor_pos, CONTEXT_MENU_CORRIDOR_PX);
             let cursor_over_any =
                 merge_panel_cursor_coverage(cursor_over_main, over_preview, over_context);
             let _ = handle.update(cx, |_, window, cx| {

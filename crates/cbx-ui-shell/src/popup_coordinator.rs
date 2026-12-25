@@ -11,9 +11,9 @@ use cbx_domain::{
     AppConfig, ClipItemId, ClipKind, HoverPopupPlacement, SmartSubtype, TrayAction,
     WindowBlurBehavior, WindowRole,
 };
-use cbx_platform_shared::NativeWindowHandle;
+use cbx_platform_shared::{FullscreenChange, NativeWindowHandle};
 use cbx_shell_fsm::{
-    FullscreenCapsuleAction, HoverBridgeAction, HoverPopupLayoutInput,
+    FullscreenCapsuleAction, HOVER_BRIDGE_GRACE_MS, HoverBridgeAction, HoverPopupLayoutInput,
     evaluate_fullscreen_capsule_action, next_hover_bridge_action,
 };
 use cbx_ui_primitives::is_blind_dragging;
@@ -37,7 +37,9 @@ use crate::pin_sticker::{
 };
 use crate::popup_hover_open::HoverPreviewOpenCtx;
 use crate::tray_menu::{TrayMenuCommand, TrayMenuView, tray_menu_scaled_size};
-use crate::{FloatingStage, HOVER_OPEN_DEBOUNCE_MS, HOVER_SCRUB_COALESCE_MS, ShellController};
+use crate::{
+    FloatingStage, HOVER_OPEN_DEBOUNCE_MS, HOVER_SCRUB_COALESCE_MS, ShellAction, ShellController,
+};
 use cbx_config::t;
 use cbx_ipc::host::UiEvent;
 use cbx_ui_core::image_registry::release_gpu_image;
@@ -48,9 +50,6 @@ use cbx_ui_core::platform_bridge::{
 };
 use cbx_ui_history::HoverPreviewRequest;
 use cbx_ui_history::preview::PreparedPreview;
-
-/// Minimum interval between `is_fullscreen_app_active()` probes to keep standby polling cheap.
-const FULLSCREEN_CHECK_INTERVAL_MS: u64 = 500;
 
 impl ShellController {
     /// Reconciles `cfg.show_tray_icon` and runs bounded exponential-backoff recovery when startup
@@ -90,12 +89,61 @@ impl ShellController {
         }
     }
 
-    /// Automatically hides the docked mini-capsule while a fullscreen game or video owns the
-    /// screen and restores it once the fullscreen session ends.
-    pub(super) fn sync_fullscreen_capsule_visibility(
+    /// Subscribes to OS fullscreen notifications only when `hide_capsule_in_fullscreen` is enabled
+    /// with the docked mini-capsule standby mode, and reconciles capsule visibility on state edges.
+    pub(crate) fn sync_fullscreen_watch(&mut self, cfg: &AppConfig, cx: &mut App) {
+        let effective_blur = cbx_ui_core::platform_bridge::effective_blur_behavior(cfg);
+        let wanted = cfg.portable.hide_capsule_in_fullscreen
+            && effective_blur == WindowBlurBehavior::DockRightCapsule;
+
+        if !wanted {
+            if self.fullscreen_watch_armed {
+                let _ = self.runtime.platform.window_focus.watch_fullscreen(None);
+                self.fullscreen_watch_armed = false;
+            }
+            self.last_fullscreen_active = false;
+            if self.capsule_hidden_for_fullscreen {
+                self.apply_fullscreen_capsule_state(false, cfg, cx);
+            }
+            return;
+        }
+
+        if !self.fullscreen_watch_armed
+            && let Some(remote_wake) = self.remote_wake.clone()
+        {
+            let tx = self.action_tx.clone();
+            let installed = self
+                .runtime
+                .platform
+                .window_focus
+                .watch_fullscreen(Some(Arc::new(move |change| {
+                    if tx.send(ShellAction::FullscreenChanged(change)).is_ok() {
+                        remote_wake();
+                    }
+                })));
+            self.fullscreen_watch_armed = installed;
+            self.last_fullscreen_active = self
+                .runtime
+                .platform
+                .window_focus
+                .is_fullscreen_app_active();
+        }
+
+        self.apply_fullscreen_capsule_state(self.last_fullscreen_active, cfg, cx);
+    }
+
+    /// Handles an OS fullscreen transition event reported by the platform window-focus backend.
+    pub(crate) fn on_fullscreen_changed(&mut self, change: FullscreenChange, cx: &mut App) {
+        self.last_fullscreen_active = change.fullscreen;
+        let cfg = self.runtime.config().snapshot_config();
+        self.apply_fullscreen_capsule_state(change.fullscreen, &cfg, cx);
+    }
+
+    /// Applies the pure fullscreen capsule visibility transition without periodic polling.
+    pub(super) fn apply_fullscreen_capsule_state(
         &mut self,
+        fullscreen_active: bool,
         cfg: &AppConfig,
-        now: Instant,
         cx: &mut App,
     ) {
         let is_capsule_idle = !self.main_window_hidden
@@ -103,35 +151,7 @@ impl ShellController {
                 .active_window
                 .as_ref()
                 .is_some_and(|(_, view)| view.read(cx).is_quiet_capsule_idle());
-
         let effective_blur = cbx_ui_core::platform_bridge::effective_blur_behavior(cfg);
-        if !self.capsule_hidden_for_fullscreen
-            && (!cfg.portable.hide_capsule_in_fullscreen
-                || effective_blur != WindowBlurBehavior::DockRightCapsule
-                || !is_capsule_idle)
-        {
-            return;
-        }
-
-        if self.last_fullscreen_check_at.is_some_and(|last| {
-            now.saturating_duration_since(last)
-                < Duration::from_millis(FULLSCREEN_CHECK_INTERVAL_MS)
-        }) {
-            return;
-        }
-        self.last_fullscreen_check_at = Some(now);
-
-        let fullscreen_active = if cfg.portable.hide_capsule_in_fullscreen
-            && effective_blur == WindowBlurBehavior::DockRightCapsule
-        {
-            self.runtime
-                .platform
-                .window_focus
-                .is_fullscreen_app_active()
-        } else {
-            false
-        };
-
         match evaluate_fullscreen_capsule_action(
             cfg.portable.hide_capsule_in_fullscreen,
             effective_blur,
@@ -518,7 +538,52 @@ impl ShellController {
         }
     }
 
-    pub(super) fn poll_hover_preview_lifecycle(&mut self, now: Instant, cx: &mut App) {
+    /// Returns the next one-shot deadline for opening or switching a pending hover preview card.
+    pub(crate) fn hover_preview_pending_due(&self) -> Option<Instant> {
+        let (_, queued_at) = self.hover_preview_pending?;
+        if self.hover_preview_aim_deferred {
+            return self.hover_aim.corridor_timeout_at();
+        }
+        let delay_ms = if self.hover_preview_visible {
+            HOVER_SCRUB_COALESCE_MS
+        } else {
+            HOVER_OPEN_DEBOUNCE_MS
+        };
+        Some(queued_at + Duration::from_millis(delay_ms))
+    }
+
+    /// Returns the one-shot cross-gap leave grace deadline for the visible hover preview card.
+    pub(crate) fn hover_preview_leave_due(&self) -> Option<Instant> {
+        if !self.hover_preview_visible || self.hover_preview_keyboard_pinned {
+            return None;
+        }
+        self.hover_preview_leave_at
+            .map(|left| left + Duration::from_millis(HOVER_BRIDGE_GRACE_MS))
+    }
+
+    /// Handles pointer enter/leave notifications emitted directly by the hover preview popup view.
+    pub(crate) fn on_hover_preview_pointer_changed(&mut self, inside: bool, cx: &mut App) {
+        let now = Instant::now();
+        if inside {
+            self.hover_preview_leave_at = None;
+            self.hover_preview_keyboard_pinned = false;
+            if self.hover_preview_aim_deferred {
+                self.hover_preview_pending = None;
+                self.hover_preview_aim_deferred = false;
+            }
+        } else {
+            self.evaluate_hover_preview_lifecycle(None, now, cx);
+        }
+    }
+
+    /// Event- and deadline-driven lifecycle evaluator for hover preview open debounce, safe aim
+    /// corridor protection, and cross-gap leave dismissal.
+    pub(crate) fn evaluate_hover_preview_lifecycle(
+        &mut self,
+        cursor_override: Option<(i32, i32)>,
+        now: Instant,
+        cx: &mut App,
+    ) {
         if is_blind_dragging() {
             self.close_hover_preview(cx);
             return;
@@ -529,7 +594,9 @@ impl ShellController {
                     self.hover_preview_pending = None;
                     self.hover_preview_aim_deferred = false;
                 }
-            } else if let Some(cur_pos) = self.runtime.platform.display.cursor_screen_pos() {
+            } else if let Some(cur_pos) =
+                cursor_override.or_else(|| self.runtime.platform.display.cursor_screen_pos())
+            {
                 if self.hover_preview_aim_deferred {
                     if !self.hover_aim.should_defer_row_switch(Some(cur_pos), now)
                         && let Some((req, _)) = self.hover_preview_pending.take()

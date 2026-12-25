@@ -114,14 +114,15 @@ pub use input::{
     MACOS_VK_TAB, PASSIVE_SUMMON_VISIBILITY_GRACE_MS, ParsedGlobalHotkey, ParsedHotkeySpec,
     PassiveHookSessionEval, PassiveOverlayEpoch, PassiveOverlaySession,
     PassiveOverlayWakeupCallback, PassiveSessionPhase, PasteShortcut, PlannedHookBinding,
-    PointerButton, PointerButtonEvent, PointerButtonSink, QuirkAction, QuirkEngine, QuirkOsFilter,
-    QuirkPlan, QuirkRule, RECENT_SUMMON_MODIFIER_INHERIT_MS, SlotRegistrationPlan, TriggerOutcome,
-    XK_ALT_L, XK_ALT_R, XK_CONTROL_L, XK_CONTROL_R, XK_SHIFT_L, XK_SHIFT_R, XK_SUPER_L, XK_SUPER_R,
-    decode_hotkey_modifiers, encode_hotkey_modifiers, is_reserved_system_hotkey,
-    is_reserved_system_hotkey_for_os, is_reserved_system_key, is_reserved_system_key_for_os,
-    is_safe_posix_override_mode, keymap, macos_virtual_keycode, normalize_quirk_app_id,
-    orphaned_modifier_keyups, panel_text_input_ready, parse_global_hotkey_spec, parse_hotkey,
-    parse_hotkey_spec, passive_session, paste_chord, plan_and_register_global_hotkeys,
+    PointerButton, PointerButtonEvent, PointerButtonSink, PointerMotionSink, QuirkAction,
+    QuirkEngine, QuirkOsFilter, QuirkPlan, QuirkRule, RECENT_SUMMON_MODIFIER_INHERIT_MS,
+    SlotRegistrationPlan, TriggerOutcome, XK_ALT_L, XK_ALT_R, XK_CONTROL_L, XK_CONTROL_R,
+    XK_SHIFT_L, XK_SHIFT_R, XK_SUPER_L, XK_SUPER_R, decode_hotkey_modifiers,
+    encode_hotkey_modifiers, is_reserved_system_hotkey, is_reserved_system_hotkey_for_os,
+    is_reserved_system_key, is_reserved_system_key_for_os, is_safe_posix_override_mode, keymap,
+    macos_virtual_keycode, normalize_quirk_app_id, orphaned_modifier_keyups,
+    panel_text_input_ready, parse_global_hotkey_spec, parse_hotkey, parse_hotkey_spec,
+    passive_session, paste_chord, plan_and_register_global_hotkeys,
     plan_modifier_aware_paste_steps, preferred_paste_shortcut_for_app, quirks,
     requires_native_text_input, resolve_hotkey_event, resolve_user_app_paste_format,
     split_hotkey_spec, user_pattern_matches_app, validate_global_hotkey_slots,
@@ -140,8 +141,9 @@ pub use system::{
 };
 pub use unc_path::is_network_unc_path;
 pub use window_focus::{
-    FocusVerifyTiming, ForegroundChange, ForegroundChangeSink, WindowFocusBackend,
-    restore_and_verify_foreground, verify_foreground_active,
+    FocusVerifyTiming, ForegroundChange, ForegroundChangeSink, FullscreenChange,
+    FullscreenChangeSink, WindowFocusBackend, restore_and_verify_foreground,
+    verify_foreground_active,
 };
 pub use window_frame::{AtomicCurtainOps, AtomicWindowTransitionGuard, WindowFrameBackend};
 pub use window_identity::{KeyInjectionKind, NativeWindowHandle, wayland_window_app_id};

@@ -6,6 +6,7 @@ pub mod keymap;
 pub mod passive_session;
 pub mod paste_chord;
 pub mod quirks;
+mod trigger_fsm;
 
 use cbx_domain::HotkeyCaptureSubscription;
 use std::sync::Arc;
@@ -13,8 +14,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use cbx_domain::{
-    AppConfig, HotkeyEventKind, HotkeyTriggerMode, MouseTriggerButton, OsKind,
-    PassivePanelKeyEvent, PlatformError, QuickPasteHotkeyPrefix, ScreenPoint, SimulatedKey,
+    AppConfig, HotkeyEventKind, MouseTriggerButton, OsKind, PassivePanelKeyEvent, PlatformError,
+    QuickPasteHotkeyPrefix, ScreenPoint, SimulatedKey,
 };
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 
@@ -42,6 +43,7 @@ pub use quirks::{
     is_safe_posix_override_mode, normalize_quirk_app_id, resolve_user_app_paste_format,
     user_pattern_matches_app,
 };
+pub use trigger_fsm::{HotkeyTriggerStateMachine, TriggerOutcome};
 
 const VK_DELETE: u32 = 0x2E;
 const VK_H: u32 = 0x48;
@@ -104,6 +106,10 @@ pub struct PointerButtonEvent {
 
 /// Receives [`PointerButtonEvent`]s on a platform thread; must return without blocking.
 pub type PointerButtonSink = Arc<dyn Fn(PointerButtonEvent) + Send + Sync + 'static>;
+
+/// Receives desktop-wide physical pointer coordinates during short-lived gestures (mouse hold,
+/// active hover corridor) on a platform thread; must return without blocking.
+pub type PointerMotionSink = Arc<dyn Fn(ScreenPoint) + Send + Sync + 'static>;
 
 /// Physical release snapshot for a watched global hotkey chord.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -306,6 +312,13 @@ pub trait InputBackend: Send + Sync {
     /// observer only while a sink is set. Returns `false` when the platform cannot observe the
     /// pointer outside its own windows (Wayland).
     fn watch_pointer_buttons(&self, _sink: Option<PointerButtonSink>) -> bool {
+        false
+    }
+
+    /// Starts (`Some`) or stops (`None`) reporting desktop-wide pointer motion coordinates to
+    /// `sink`. Installed only during active gestures or visible hover surfaces and disarmed in
+    /// standby so idle sessions receive zero motion traffic.
+    fn watch_pointer_motion(&self, _sink: Option<PointerMotionSink>) -> bool {
         false
     }
 
@@ -653,131 +666,6 @@ where
     })
 }
 
-/// Pure state machine driving `Toggle`, `HoldToPeek`, and `SmartHybrid` window visibility.
-#[derive(Debug, Clone)]
-pub struct HotkeyTriggerStateMachine {
-    visible: bool,
-    pressed_at: Option<Instant>,
-    hold_session_active: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TriggerOutcome {
-    None,
-    Show,
-    Hide,
-}
-
-impl Default for HotkeyTriggerStateMachine {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl HotkeyTriggerStateMachine {
-    pub const fn new() -> Self {
-        Self {
-            visible: false,
-            pressed_at: None,
-            hold_session_active: false,
-        }
-    }
-
-    pub const fn is_visible(&self) -> bool {
-        self.visible
-    }
-
-    pub const fn needs_modifier_polling(&self) -> bool {
-        self.visible && self.hold_session_active
-    }
-
-    pub fn on_hotkey_pressed(&mut self, mode: HotkeyTriggerMode, now: Instant) -> TriggerOutcome {
-        if self.visible {
-            if self.hold_session_active {
-                return TriggerOutcome::None;
-            }
-            self.visible = false;
-            self.pressed_at = None;
-            self.hold_session_active = false;
-            return TriggerOutcome::Hide;
-        }
-
-        self.visible = true;
-        self.pressed_at = Some(now);
-        self.hold_session_active = matches!(
-            mode,
-            HotkeyTriggerMode::HoldToPeek | HotkeyTriggerMode::SmartHybrid
-        );
-        TriggerOutcome::Show
-    }
-
-    pub fn on_hotkey_release_event(
-        &mut self,
-        mode: HotkeyTriggerMode,
-        main_key_held: bool,
-        modifier_held: bool,
-        hold_threshold_ms: u64,
-        now: Instant,
-    ) -> TriggerOutcome {
-        self.on_modifier_tick(mode, main_key_held || modifier_held, hold_threshold_ms, now)
-    }
-
-    pub fn on_modifier_tick(
-        &mut self,
-        mode: HotkeyTriggerMode,
-        modifier_still_held: bool,
-        hold_threshold_ms: u64,
-        now: Instant,
-    ) -> TriggerOutcome {
-        if !self.visible || !self.hold_session_active || modifier_still_held {
-            return TriggerOutcome::None;
-        }
-
-        match mode {
-            HotkeyTriggerMode::Toggle => {
-                self.hold_session_active = false;
-                TriggerOutcome::None
-            }
-            HotkeyTriggerMode::HoldToPeek => {
-                self.visible = false;
-                self.hold_session_active = false;
-                self.pressed_at = None;
-                TriggerOutcome::Hide
-            }
-            HotkeyTriggerMode::SmartHybrid => {
-                let held_ms = self
-                    .pressed_at
-                    .map(|t| now.saturating_duration_since(t).as_millis() as u64)
-                    .unwrap_or(0);
-                self.hold_session_active = false;
-                if held_ms >= hold_threshold_ms {
-                    self.visible = false;
-                    self.pressed_at = None;
-                    TriggerOutcome::Hide
-                } else {
-                    TriggerOutcome::None
-                }
-            }
-        }
-    }
-
-    pub fn mark_hidden(&mut self) {
-        self.visible = false;
-        self.pressed_at = None;
-        self.hold_session_active = false;
-    }
-
-    pub fn mark_shown(&mut self) {
-        self.visible = true;
-    }
-
-    /// Disarms any active `HoldToPeek` / `SmartHybrid` modifier-release auto-hide session once the
-    /// user explicitly interacts with the summoned panel via keyboard or pointer.
-    pub fn mark_interacted(&mut self) {
-        self.hold_session_active = false;
-    }
-}
-
 const fn canonical_key_to_global_code(key: CanonicalKey) -> Option<Code> {
     match key {
         CanonicalKey::KeyA => Some(Code::KeyA),
@@ -861,6 +749,8 @@ const fn canonical_key_to_global_code(key: CanonicalKey) -> Option<Code> {
 mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
+
+    use cbx_domain::HotkeyTriggerMode;
 
     use super::*;
 
@@ -1066,103 +956,6 @@ mod tests {
     }
 
     #[test]
-    fn counterexample_slow_380ms_win_v_chord_stays_open_and_user_interaction_disarms_hold_hide() {
-        let default_threshold = cbx_domain::AppConfig::DEFAULT_HOLD_THRESHOLD_MS;
-        let t0 = Instant::now();
-
-        // 1. A deliberate 380ms `Win+V` chord release must keep the summoned panel open instead of
-        //    immediately collapsing back into standby.
-        let mut slow_tap = HotkeyTriggerStateMachine::new();
-        assert_eq!(
-            slow_tap.on_hotkey_pressed(HotkeyTriggerMode::SmartHybrid, t0),
-            TriggerOutcome::Show
-        );
-        assert_eq!(
-            slow_tap.on_modifier_tick(
-                HotkeyTriggerMode::SmartHybrid,
-                false,
-                default_threshold,
-                t0 + Duration::from_millis(380),
-            ),
-            TriggerOutcome::None
-        );
-        assert!(slow_tap.is_visible());
-
-        // 2. Once the user navigates or clicks inside the panel, releasing the modifier after
-        //    700ms must never auto-hide the panel mid-interaction.
-        let mut interacted = HotkeyTriggerStateMachine::new();
-        assert_eq!(
-            interacted.on_hotkey_pressed(HotkeyTriggerMode::SmartHybrid, t0),
-            TriggerOutcome::Show
-        );
-        interacted.mark_interacted();
-        assert!(!interacted.needs_modifier_polling());
-        assert_eq!(
-            interacted.on_modifier_tick(
-                HotkeyTriggerMode::SmartHybrid,
-                false,
-                default_threshold,
-                t0 + Duration::from_millis(700),
-            ),
-            TriggerOutcome::None
-        );
-        assert!(interacted.is_visible());
-
-        // 3. Pure hold-to-peek (>= 500ms without interaction) still auto-hides cleanly on release.
-        let mut peek = HotkeyTriggerStateMachine::new();
-        assert_eq!(
-            peek.on_hotkey_pressed(HotkeyTriggerMode::SmartHybrid, t0),
-            TriggerOutcome::Show
-        );
-        assert_eq!(
-            peek.on_modifier_tick(
-                HotkeyTriggerMode::SmartHybrid,
-                false,
-                default_threshold,
-                t0 + Duration::from_millis(620),
-            ),
-            TriggerOutcome::Hide
-        );
-        assert!(!peek.is_visible());
-    }
-
-    #[test]
-    fn property_hotkey_trigger_fsm_smart_hybrid_monotonic_across_durations_and_interaction_states()
-    {
-        let t0 = Instant::now();
-        for threshold_ms in [250_u64, 500, 800] {
-            for interacted in [false, true] {
-                for held_ms in (0_u64..=1100).step_by(50) {
-                    let mut sm = HotkeyTriggerStateMachine::new();
-                    assert_eq!(
-                        sm.on_hotkey_pressed(HotkeyTriggerMode::SmartHybrid, t0),
-                        TriggerOutcome::Show
-                    );
-                    if interacted {
-                        sm.mark_interacted();
-                    }
-                    let outcome = sm.on_modifier_tick(
-                        HotkeyTriggerMode::SmartHybrid,
-                        false,
-                        threshold_ms,
-                        t0 + Duration::from_millis(held_ms),
-                    );
-                    let expected_hide = !interacted && held_ms >= threshold_ms;
-                    assert_eq!(
-                        outcome,
-                        if expected_hide {
-                            TriggerOutcome::Hide
-                        } else {
-                            TriggerOutcome::None
-                        }
-                    );
-                    assert_eq!(sm.is_visible(), !expected_hide);
-                }
-            }
-        }
-    }
-
-    #[test]
     fn property_hotkey_dispatch_generation_guard_tracks_latest_and_releases_only_when_empty() {
         let slot = GlobalHotkeyDispatchSlot::new();
         let active_gen = AtomicU64::new(0);
@@ -1213,56 +1006,6 @@ mod tests {
         }
         assert!(slot.ensure_single_dispatcher());
         slot.release_dispatcher();
-    }
-
-    #[test]
-    fn property_hotkey_trigger_main_or_modifier_release_order_and_single_trigger_while_held() {
-        let t0 = Instant::now();
-        for mode in [
-            HotkeyTriggerMode::HoldToPeek,
-            HotkeyTriggerMode::SmartHybrid,
-        ] {
-            for main_released_first in [true, false] {
-                let mut sm = HotkeyTriggerStateMachine::new();
-                assert_eq!(sm.on_hotkey_pressed(mode, t0), TriggerOutcome::Show);
-                for repeat_ms in [50_u64, 150, 300] {
-                    assert_eq!(
-                        sm.on_hotkey_pressed(mode, t0 + Duration::from_millis(repeat_ms)),
-                        TriggerOutcome::None
-                    );
-                }
-                let (mid_main, mid_mod) = if main_released_first {
-                    (false, true)
-                } else {
-                    (true, false)
-                };
-                assert_eq!(
-                    sm.on_hotkey_release_event(
-                        mode,
-                        mid_main,
-                        mid_mod,
-                        500,
-                        t0 + Duration::from_millis(600),
-                    ),
-                    TriggerOutcome::None
-                );
-                assert!(sm.is_visible());
-                assert!(sm.needs_modifier_polling());
-
-                assert_eq!(
-                    sm.on_hotkey_release_event(
-                        mode,
-                        false,
-                        false,
-                        500,
-                        t0 + Duration::from_millis(650),
-                    ),
-                    TriggerOutcome::Hide
-                );
-                assert!(!sm.is_visible());
-                assert!(!sm.needs_modifier_polling());
-            }
-        }
     }
 
     #[test]

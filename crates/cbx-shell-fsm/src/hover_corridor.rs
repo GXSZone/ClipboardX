@@ -259,6 +259,12 @@ impl HoverAimTracker {
         point_in_triangle(cur, anchor, v_top, v_bottom)
     }
 
+    /// Returns the instant when the active corridor dwell protection expires, if armed.
+    pub fn corridor_timeout_at(&self) -> Option<Instant> {
+        self.last_toward_card_at
+            .map(|at| at + Duration::from_millis(CORRIDOR_DWELL_TIMEOUT_MS))
+    }
+
     fn is_moving_toward_card(card: HoverCardRect, dx: f32, dy: f32) -> bool {
         let toward_dx = if card.opened_on_left { -dx } else { dx };
         toward_dx >= MIN_TOWARD_DX_PX && dy.abs() <= toward_dx * 2.4
@@ -368,6 +374,11 @@ impl ExternalContextHoverTracker {
     /// Returns the source row index that opened the active external context menu, if any.
     pub const fn anchor_row(&self) -> Option<usize> {
         self.anchor_row
+    }
+
+    /// Returns the instant when diagonal corridor protection expires for the active menu, if armed.
+    pub fn corridor_timeout_at(&self) -> Option<Instant> {
+        self.anchor_row.and_then(|_| self.aim.corridor_timeout_at())
     }
 
     /// Evaluates the latest pointer hover state and decides whether to keep the context menu
@@ -1063,5 +1074,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn counterexample_corridor_timeout_at_matches_exact_oneshot_release() {
+        let t0 = Instant::now();
+        let card = HoverCardRect::from_i32(420, 120, 740, 420, false);
+        let mut tracker = HoverAimTracker::new();
+        tracker.set_target_card(card, Some((200, 260)), t0);
+        let t1 = t0 + Duration::from_millis(20);
+        assert!(tracker.should_defer_row_switch(Some((230, 270)), t1));
+        let due = tracker
+            .corridor_timeout_at()
+            .expect("active corridor must expose exact one-shot deadline");
+        assert_eq!(due, t1 + Duration::from_millis(CORRIDOR_DWELL_TIMEOUT_MS));
+        // Before deadline: still deferred while stationary inside triangle.
+        assert!(tracker.should_defer_row_switch(Some((230, 270)), due - Duration::from_millis(1)));
+        // At exact deadline: releases deferral without needing periodic polling.
+        assert!(!tracker.should_defer_row_switch(Some((230, 270)), due));
     }
 }

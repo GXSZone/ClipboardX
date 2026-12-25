@@ -43,11 +43,27 @@ pub struct ForegroundChange {
 /// Receives [`ForegroundChange`]s on a platform thread; must return without blocking.
 pub type ForegroundChangeSink = Arc<dyn Fn(ForegroundChange) + Send + Sync + 'static>;
 
+/// Fullscreen state transition reported by [`WindowFocusBackend::watch_fullscreen`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FullscreenChange {
+    pub occurred_at: Instant,
+    pub fullscreen: bool,
+}
+
+/// Receives [`FullscreenChange`]s on a platform thread; must return without blocking.
+pub type FullscreenChangeSink = Arc<dyn Fn(FullscreenChange) + Send + Sync + 'static>;
+
 /// Platform backend contract for foreground application tracking and auxiliary popup windows.
 pub trait WindowFocusBackend: Send + Sync {
     /// Starts (`Some`) or stops (`None`) reporting foreground-window changes to `sink`, replacing
     /// any previous sink. Returns `false` when the platform cannot observe them (Wayland).
     fn watch_foreground_changes(&self, _sink: Option<ForegroundChangeSink>) -> bool {
+        false
+    }
+
+    /// Starts (`Some`) or stops (`None`) reporting OS fullscreen state transitions (including
+    /// same-window F11 fullscreen without a foreground switch).
+    fn watch_fullscreen(&self, _sink: Option<FullscreenChangeSink>) -> bool {
         false
     }
 

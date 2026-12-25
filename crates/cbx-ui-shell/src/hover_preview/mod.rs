@@ -89,6 +89,7 @@ pub struct HoverPreviewPopupView {
     resize_pointer_guard: Option<(Option<(i32, i32)>, Instant)>,
     copied_feedback: Option<(SharedString, Instant)>,
     feedback_clear_task: Option<Task<()>>,
+    on_pointer_change: Option<Rc<dyn Fn(bool)>>,
     _activation_sub: Option<gpui_kit::Subscription>,
 }
 
@@ -139,8 +140,16 @@ impl HoverPreviewPopupView {
             resize_pointer_guard: None,
             copied_feedback: None,
             feedback_clear_task: None,
+            on_pointer_change: None,
             _activation_sub: None,
         }
+    }
+
+    /// Subscribes this hover preview window to pointer enter/leave notifications so the shell
+    /// updates hover-preview leave deadlines without periodic polling.
+    pub fn with_pointer_observer(mut self, on_pointer_change: Rc<dyn Fn(bool)>) -> Self {
+        self.on_pointer_change = Some(on_pointer_change);
+        self
     }
 
     /// Subscribes this hover preview window to toolkit activation changes so non-strict platforms
@@ -486,6 +495,9 @@ impl Render for HoverPreviewPopupView {
                             this.pointer_inside = *hovered;
                             if *hovered {
                                 this.resize_pointer_guard = None;
+                            }
+                            if let Some(cb) = &this.on_pointer_change {
+                                cb(*hovered);
                             }
                             cx.notify();
                         }

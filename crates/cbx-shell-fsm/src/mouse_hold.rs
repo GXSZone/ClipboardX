@@ -270,4 +270,33 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn property_out_and_back_drift_excursion_always_cancels_before_deadline() {
+        let base = Instant::now();
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            let max_px = (MOUSE_HOLD_MAX_DRIFT_LOGICAL_PX * scale).round() as i32;
+            for (dx, dy) in [
+                (max_px + 1, 0),
+                (-(max_px + 1), 0),
+                (0, max_px + 1),
+                (0, -(max_px + 1)),
+                (max_px, max_px),
+            ] {
+                let mut fsm = MouseHoldTriggerFsm::new();
+                let anchor = (800, 600);
+                let due = fsm
+                    .pressed(anchor, base, 300, scale, false)
+                    .expect("hold must arm");
+                assert!(fsm.moved((anchor.0 + dx, anchor.1 + dy)));
+                assert_eq!(fsm.pending_deadline(), None);
+                // Returning to the exact anchor before deadline must never resurrect the hold.
+                assert!(!fsm.moved(anchor));
+                assert_eq!(
+                    fsm.deadline(due + Duration::from_millis(5), Some(anchor), false),
+                    MouseHoldOutcome::Idle
+                );
+            }
+        }
+    }
 }
