@@ -74,6 +74,10 @@ impl Drop for TraySlotGuard<'_> {
 }
 
 #[cfg(target_os = "macos")]
+type MacosTrayWakeupSlot =
+    std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync + 'static>>>>;
+
+#[cfg(target_os = "macos")]
 struct MacosTrayController {
     _tray: tray_icon::TrayIcon,
     _menu: tray_icon::menu::Menu,
@@ -82,33 +86,14 @@ struct MacosTrayController {
     item_ignore_next: tray_icon::menu::MenuItem,
     item_settings: tray_icon::menu::MenuItem,
     item_quit: tray_icon::menu::MenuItem,
+    rx: std::sync::Mutex<std::sync::mpsc::Receiver<TrayAction>>,
+    wakeup: MacosTrayWakeupSlot,
 }
 
 #[cfg(target_os = "macos")]
 impl TrayController for MacosTrayController {
     fn poll_action(&self) -> Option<TrayAction> {
-        use tray_icon::menu::MenuEvent;
-        use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
-
-        while let Ok(ev) = MenuEvent::receiver().try_recv() {
-            if let Some(action) = map_macos_tray_menu_id(ev.id.0.as_str()) {
-                return Some(action);
-            }
-        }
-
-        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click {
-                button,
-                button_state,
-                ..
-            } = ev
-                && matches!(button_state, MouseButtonState::Up)
-                && matches!(button, MouseButton::Left)
-            {
-                return Some(TrayAction::ShowOrHide);
-            }
-        }
-        None
+        self.rx.lock().ok()?.try_recv().ok()
     }
 
     fn sync_labels(&self, labels: &NativeTrayLabels) {
@@ -118,11 +103,28 @@ impl TrayController for MacosTrayController {
         self.item_settings.set_text(&labels.settings);
         self.item_quit.set_text(&labels.quit);
     }
+
+    fn set_wakeup_callback(
+        &self,
+        callback: std::sync::Arc<dyn Fn() + Send + Sync + 'static>,
+    ) -> bool {
+        if let Ok(mut slot) = self.wakeup.lock() {
+            *slot = Some(callback);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
 impl Drop for MacosTrayController {
     fn drop(&mut self) {
+        tray_icon::TrayIconEvent::set_event_handler(None::<fn(tray_icon::TrayIconEvent)>);
+        tray_icon::menu::MenuEvent::set_event_handler(None::<fn(tray_icon::menu::MenuEvent)>);
+        if let Ok(mut slot) = self.wakeup.lock() {
+            *slot = None;
+        }
         TRAY_DISPATCH_SLOT.release_dispatcher();
     }
 }
@@ -228,6 +230,38 @@ impl DesktopBackend for MacosDesktopBackend {
             .build()
             .map_err(|err| PlatformError::tray(format!("create tray icon failed: {err}")))?;
 
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wakeup: MacosTrayWakeupSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let menu_tx = tx.clone();
+        let menu_wakeup = std::sync::Arc::clone(&wakeup);
+        MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+            if let Some(action) = map_macos_tray_menu_id(ev.id.0.as_str())
+                && menu_tx.send(action).is_ok()
+            {
+                let cb = menu_wakeup.lock().ok().and_then(|g| g.clone());
+                if let Some(cb) = cb {
+                    cb();
+                }
+            }
+        }));
+        let click_wakeup = std::sync::Arc::clone(&wakeup);
+        TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
+            if let TrayIconEvent::Click {
+                button,
+                button_state,
+                ..
+            } = ev
+                && matches!(button_state, tray_icon::MouseButtonState::Up)
+                && matches!(button, tray_icon::MouseButton::Left)
+                && tx.send(TrayAction::ShowOrHide).is_ok()
+            {
+                let cb = click_wakeup.lock().ok().and_then(|g| g.clone());
+                if let Some(cb) = cb {
+                    cb();
+                }
+            }
+        }));
+
         slot_guard.disarm();
         Ok(Box::new(MacosTrayController {
             _tray: tray,
@@ -237,6 +271,8 @@ impl DesktopBackend for MacosDesktopBackend {
             item_ignore_next,
             item_settings,
             item_quit,
+            rx: std::sync::Mutex::new(rx),
+            wakeup,
         }))
     }
 

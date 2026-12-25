@@ -884,18 +884,28 @@ mod win_impl {
         }
     }
 
+    type TrayWakeupSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync + 'static>>>>;
+
     struct WinTrayController {
         host: Arc<WinLifecycleHost>,
         owns_dispatch: AtomicBool,
+        rx: Mutex<std::sync::mpsc::Receiver<TrayAction>>,
+        wakeup: TrayWakeupSlot,
     }
 
-    impl WinTrayController {
-        fn try_claim_dispatch(&self) -> bool {
-            if self.owns_dispatch.load(Ordering::Acquire) {
-                return true;
+    impl TrayController for WinTrayController {
+        fn poll_action(&self) -> Option<TrayAction> {
+            if !self.owns_dispatch.load(Ordering::Acquire) {
+                return None;
             }
-            if TRAY_DISPATCH_SLOT.ensure_single_dispatcher() {
-                self.owns_dispatch.store(true, Ordering::Release);
+            self.rx.lock().ok()?.try_recv().ok()
+        }
+
+        fn sync_labels(&self, _labels: &NativeTrayLabels) {}
+
+        fn set_wakeup_callback(&self, callback: Arc<dyn Fn() + Send + Sync + 'static>) -> bool {
+            if let Ok(mut slot) = self.wakeup.lock() {
+                *slot = Some(callback);
                 true
             } else {
                 false
@@ -903,32 +913,15 @@ mod win_impl {
         }
     }
 
-    impl TrayController for WinTrayController {
-        fn poll_action(&self) -> Option<TrayAction> {
-            if !self.try_claim_dispatch() {
-                return None;
-            }
-            while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-                if let TrayIconEvent::Click {
-                    button,
-                    button_state,
-                    position,
-                    ..
-                } = ev
-                    && let Some(action) =
-                        map_tray_click_event(button, button_state, position.x, position.y)
-                {
-                    return Some(action);
-                }
-            }
-            None
-        }
-
-        fn sync_labels(&self, _labels: &NativeTrayLabels) {}
-    }
-
     impl Drop for WinTrayController {
         fn drop(&mut self) {
+            if self.owns_dispatch.swap(false, Ordering::AcqRel) {
+                TrayIconEvent::set_event_handler(None::<fn(TrayIconEvent)>);
+                TRAY_DISPATCH_SLOT.release_dispatcher();
+            }
+            if let Ok(mut slot) = self.wakeup.lock() {
+                *slot = None;
+            }
             let hwnd = self.host.hwnd();
             // SAFETY: Synchronously instructs the owning lifecycle thread to drop its hosted
             // `TrayIcon` instance before releasing the single-consumer dispatch slot.
@@ -937,9 +930,6 @@ mod win_impl {
                     let _ =
                         SendMessageW(hwnd, WM_APP_DESTROY_TRAY, Some(WPARAM(0)), Some(LPARAM(0)));
                 }
-            }
-            if self.owns_dispatch.swap(false, Ordering::AcqRel) {
-                TRAY_DISPATCH_SLOT.release_dispatcher();
             }
         }
     }
@@ -972,10 +962,34 @@ mod win_impl {
                 .unwrap_or_else(|| "create tray icon on lifecycle host failed".to_owned());
             return Err(PlatformError::tray(detail));
         }
-        let owns_dispatch = AtomicBool::new(TRAY_DISPATCH_SLOT.ensure_single_dispatcher());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wakeup: TrayWakeupSlot = Arc::new(Mutex::new(None));
+        let owns_dispatch = TRAY_DISPATCH_SLOT.ensure_single_dispatcher();
+        if owns_dispatch {
+            let handler_wakeup = Arc::clone(&wakeup);
+            TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
+                if let TrayIconEvent::Click {
+                    button,
+                    button_state,
+                    position,
+                    ..
+                } = ev
+                    && let Some(action) =
+                        map_tray_click_event(button, button_state, position.x, position.y)
+                    && tx.send(action).is_ok()
+                {
+                    let cb = handler_wakeup.lock().ok().and_then(|g| g.clone());
+                    if let Some(cb) = cb {
+                        cb();
+                    }
+                }
+            }));
+        }
         Ok(Box::new(WinTrayController {
             host,
-            owns_dispatch,
+            owns_dispatch: AtomicBool::new(owns_dispatch),
+            rx: Mutex::new(rx),
+            wakeup,
         }))
     }
 }

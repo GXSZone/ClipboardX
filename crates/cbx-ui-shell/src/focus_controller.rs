@@ -9,7 +9,7 @@ use cbx_domain::{ScreenRect, WindowBlurBehavior, WindowPopupPosition};
 use cbx_platform::{PlatformBundle, cleanup_stale_temp_drag_pngs};
 use cbx_shell_fsm::{
     DEEP_IDLE_POST_TEARDOWN_TRIM_DELAY_MS, DeepIdleWindowTeardownInput, FocusInput,
-    IdleReclaimTier, MouseHoldOutcome, compute_standby_poll_interval, next_idle_reclaim_tier,
+    IdleReclaimTier, MouseHoldOutcome, next_idle_reclaim_tier,
     should_reset_idle_reclaim_on_history_change, should_run_standby_background_trim,
     should_teardown_hidden_main_window_on_deep_idle,
 };
@@ -40,38 +40,6 @@ pub(super) fn capture_caret_context(
 }
 
 impl ShellController {
-    pub(super) fn is_quiet_standby(&self, cx: &App) -> bool {
-        if self.tray_menu_window.is_some()
-            || self.context_popup_window.is_some()
-            || self.color_loupe_window.is_some()
-            || self.hover_preview_visible
-            || self.hover_preview_pending.is_some()
-            || is_blind_dragging()
-            || is_hotkey_held()
-        {
-            return false;
-        }
-        let needs_hotkey_poll = self
-            .runtime
-            .trigger_sm
-            .lock()
-            .map(|sm| sm.needs_modifier_polling())
-            .unwrap_or(false);
-        if needs_hotkey_poll {
-            return false;
-        }
-        if self.main_window_hidden {
-            return true;
-        }
-        if self.main_window_opening {
-            return false;
-        }
-        match &self.active_window {
-            None => true,
-            Some((_, view)) => view.read(cx).is_quiet_capsule_idle(),
-        }
-    }
-
     /// Standby check used by idle memory reclamation timers, ignoring passive capture-pulse
     /// feedback so background copies cannot starve 10s light / 60s deep standby reclamation.
     pub(super) fn is_quiet_standby_for_reclaim(&self, cx: &App) -> bool {
@@ -95,16 +63,6 @@ impl ShellController {
             None => true,
             Some((_, view)) => view.read(cx).is_capsule_standby_for_reclaim(),
         }
-    }
-
-    pub(super) fn recommended_poll_interval(&self, cx: &App) -> Duration {
-        let active_gesture = self.hover_preview_pending.is_some()
-            || self.hover_preview_leave_at.is_some()
-            || self.context_popup_window.is_some()
-            || self.context_popup_opening
-            || is_blind_dragging();
-        let quiet = self.is_quiet_standby(cx);
-        compute_standby_poll_interval(active_gesture, quiet, self.idle_reclaim_tier)
     }
 
     pub(super) fn enter_standby_for_config(&mut self, cx: &mut App) {

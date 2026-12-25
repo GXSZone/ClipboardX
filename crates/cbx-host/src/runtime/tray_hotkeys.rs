@@ -193,6 +193,11 @@ impl AppRuntime {
         let labels = self.current_tray_labels();
         match self.platform.desktop.create_tray(&labels) {
             Ok(svc) => {
+                let wakeup = Arc::clone(&self.ui.ui_wakeup);
+                let _ = svc.set_wakeup_callback(Arc::new(move || {
+                    crate::perf_trace::mark("tray_wakeup");
+                    trigger_ui_wakeup(&wakeup);
+                }));
                 if let Ok(mut guard) = self.tray.lock() {
                     *guard = Some(svc);
                 }

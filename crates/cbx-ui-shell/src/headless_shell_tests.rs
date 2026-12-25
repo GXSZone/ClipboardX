@@ -1,5 +1,6 @@
-//! Headless tests that drive a complete [`ShellController`] without its event pumps: each step
-//! calls `tick` and parks the executor, so launch and summon sequences replay deterministically.
+//! Headless tests that drive a complete [`ShellController`] without background wakeup pumps:
+//! each step calls `drain_and_reconcile` and parks the executor, so launch and summon sequences
+//! replay deterministically.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -14,12 +15,12 @@ use cbx_host::test_support::{IsolatedTestDir, build_test_runtime};
 use cbx_ui_core::platform_bridge::effective_blur_behavior;
 use cbx_ui_core::test_support::acquire_headless_ui_test_lock;
 
-/// Advances virtual time in small steps, ticking the controller after each one.
+/// Advances virtual time in small steps, reconciling the controller after each one.
 fn settle(ctrl: &Rc<RefCell<ShellController>>, cx: &mut TestAppContext, total_ms: u64) {
     let mut elapsed = 0;
     while elapsed < total_ms {
         cx.executor().advance_clock(Duration::from_millis(50));
-        cx.update(|cx| ctrl.borrow_mut().tick(cx));
+        cx.update(|cx| ctrl.borrow_mut().drain_and_reconcile(cx));
         cx.run_until_parked();
         elapsed += 50;
     }

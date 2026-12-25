@@ -351,4 +351,84 @@ mod tests {
         runtime.shell().shutdown_gracefully();
         runtime.history().shutdown();
     }
+
+    #[gpui_kit::test]
+    fn counterexample_quiet_standby_has_zero_periodic_scans_and_wakes_immediately_on_event(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use cbx_domain::WindowBlurBehavior;
+        use cbx_host::test_support::{IsolatedTestDir, build_test_runtime};
+        use cbx_ui_core::test_support::acquire_headless_ui_test_lock;
+
+        let _serial = acquire_headless_ui_test_lock();
+        let dir = IsolatedTestDir::new("quiet_standby_zero_periodic_scans");
+        let Some(runtime) = build_test_runtime(&dir) else {
+            return;
+        };
+        runtime.config().update_config(|c| {
+            c.portable.blur_behavior = WindowBlurBehavior::AutoHide;
+            c.portable.show_tray_icon = false;
+            c.portable.hide_capsule_in_fullscreen = false;
+        });
+
+        cx.update(gpui_kit::init);
+        let controller = cx.update(|cx| ShellController::build(std::rc::Rc::clone(&runtime), cx));
+        cx.update(|cx| {
+            let mut shell = controller.borrow_mut();
+            shell.main_window_hidden = true;
+            shell.startup_trim_at = None;
+            // Drain any initial bootstrap UI snapshot before entering steady deep standby.
+            shell.drain_and_reconcile(cx);
+            shell.quiet_idle_since = Some(Instant::now() - Duration::from_secs(120));
+            shell.standby_background_dirty_since = None;
+            shell.idle_reclaim_tier = IdleReclaimTier::DeepReclaimed;
+            shell.drain_and_reconcile(cx);
+        });
+        // Settle the one-shot startup blur-suppression deadline (400ms) first so the shell enters
+        // steady quiet standby with zero armed timers.
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+
+        let count_before_quiet = cx.read(|_| {
+            let shell = controller.borrow();
+            assert!(
+                shell.focus_wake.is_none(),
+                "steady quiet standby must not keep focus wake timers armed"
+            );
+            for kind in ShellDeadline::ALL {
+                assert_eq!(
+                    shell.deadlines.armed_for(kind),
+                    None,
+                    "steady deep standby must not leave deadline {kind:?} armed"
+                );
+            }
+            shell.reconcile_count
+        });
+        // Advance virtual clock across 5 full minutes of quiet standby: with the adaptive poll
+        // pump removed, the shell must perform zero periodic scans.
+        cx.executor().advance_clock(Duration::from_secs(300));
+        cx.run_until_parked();
+        let count_after_quiet = cx.read(|_| controller.borrow().reconcile_count);
+        assert_eq!(
+            count_after_quiet, count_before_quiet,
+            "quiet standby must trigger zero periodic shell scans"
+        );
+
+        // Delivering an explicit event wakes the shell immediately.
+        cx.update(|_| {
+            let shell = controller.borrow();
+            let _ = shell.action_tx.send(ShellAction::WakeStandby);
+            (shell.wake_drain)();
+        });
+        cx.run_until_parked();
+        let count_after_event = cx.read(|_| controller.borrow().reconcile_count);
+        assert_eq!(
+            count_after_event,
+            count_before_quiet + 1,
+            "explicit event must wake drain_and_reconcile immediately"
+        );
+
+        runtime.shell().shutdown_gracefully();
+        runtime.history().shutdown();
+    }
 }

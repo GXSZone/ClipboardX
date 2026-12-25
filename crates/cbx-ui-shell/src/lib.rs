@@ -251,6 +251,7 @@ pub struct ShellController {
     pub(crate) hover_op_gen: Rc<Cell<u64>>,
     pub(crate) mouse_hold_fsm: MouseHoldTriggerFsm,
     pub(crate) last_vault_unlocked: bool,
+    pub(crate) reconcile_count: u64,
 }
 
 impl ShellController {
@@ -607,14 +608,18 @@ impl ShellController {
         self.sync_deadlines(cx);
     }
 
-    fn tick(&mut self, cx: &mut App) {
+    /// Event-driven shell drain and reconciliation entry point; invoked only by OS/runtime wakeups
+    /// and one-shot deadline timers with zero periodic polling.
+    pub(crate) fn drain_and_reconcile(&mut self, cx: &mut App) {
+        self.reconcile_count = self.reconcile_count.wrapping_add(1);
+        cbx_host::perf_trace::mark("shell_reconcile");
         self.drain_pending_actions(cx);
 
         let cfg = self.runtime.config().snapshot_config();
-        self.handle_tick_hotkey_event(&cfg, cx);
+        self.drain_hotkey_events(&cfg, cx);
         self.sync_hotkey_release_watch(&cfg, cx);
 
-        if let Some(action) = self.runtime.poll_tray_action() {
+        while let Some(action) = self.runtime.poll_tray_action() {
             self.handle_tray_action(action, cx);
         }
 
@@ -625,17 +630,16 @@ impl ShellController {
         self.sync_deadlines(cx);
     }
 
-    /// Handles a hotkey event produced by the runtime hotkey tick and the resulting trigger outcome.
-    fn handle_tick_hotkey_event(&mut self, cfg: &AppConfig, cx: &mut App) {
-        let (hk_event, toggle_outcome) =
+    /// Drains all queued global hotkey events and applies their trigger outcomes.
+    fn drain_hotkey_events(&mut self, cfg: &AppConfig, cx: &mut App) {
+        while let (Some(ev), toggle_outcome) =
             self.runtime
                 .handle_hotkey_tick(is_panel_visible_on_target_monitor(
                     self,
                     cfg.portable.follow_cursor_monitor,
                     cx,
-                ));
-
-        if let Some(ev) = hk_event {
+                ))
+        {
             match ev {
                 HotkeyEventKind::TogglePanelPressed => match toggle_outcome {
                     TriggerOutcome::Show => {

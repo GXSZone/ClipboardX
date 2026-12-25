@@ -1,5 +1,5 @@
-//! Shell controller bootstrap: starts the adaptive event pump and opens the initial floating
-//! panel (or parks in capsule/tray standby when launched minimized).
+//! Shell controller bootstrap: starts the event-driven wakeup pump and opens the initial floating
+//! panel (or parks in capsule/tray standby when launched minimized) with zero periodic polling.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -35,8 +35,9 @@ const STARTUP_BLUR_SUPPRESS_MS: u64 = 400;
 use crate::smoke::{parse_smoke_launch_config, run_smoke_test};
 
 impl ShellController {
-    /// Launches the background adaptive event pump and opens the initial floating panel
-    /// (or parks quietly in capsule/tray standby when `--minimized` is requested at OS login).
+    /// Launches the event-driven wakeup pump, opens the initial floating panel (or parks quietly
+    /// in capsule/tray standby when `--minimized` is requested at OS login), and reconciles
+    /// initial one-shot deadlines and on-demand OS observers once.
     /// `initial_settings_tab` (from `--open-settings <tab>`) opens that settings tab directly.
     pub(crate) fn start(
         controller: &Rc<RefCell<Self>>,
@@ -46,11 +47,11 @@ impl ShellController {
     ) {
         Self::spawn_wakeup_pump(controller, cx);
         Self::open_initial_surface(controller, start_minimized, initial_settings_tab, cx);
-        Self::spawn_adaptive_tick_pump(controller, cx);
+        controller.borrow_mut().drain_and_reconcile(cx);
     }
 
-    /// Creates the controller with its UI-thread drain hook but without any event pumps, so
-    /// headless tests can drive [`Self::tick`] deterministically.
+    /// Creates the controller with its UI-thread drain hook but without background wakeup pumps, so
+    /// headless tests can drive [`Self::drain_and_reconcile`] deterministically.
     pub(crate) fn build(runtime: Rc<AppRuntime>, cx: &mut App) -> Rc<RefCell<Self>> {
         install_window_selection_copy_handler(&runtime);
         let (action_tx, action_rx) = mpsc::channel();
@@ -148,6 +149,7 @@ impl ShellController {
             hover_op_gen: Rc::new(Cell::new(0)),
             mouse_hold_fsm: MouseHoldTriggerFsm::new(),
             last_vault_unlocked: false,
+            reconcile_count: 0,
             machine: ShellMachine::new(),
         }));
         controller.borrow_mut().weak_self = Rc::downgrade(&controller);
@@ -165,7 +167,7 @@ impl ShellController {
                 .spawn(async move |cx| {
                     flag.set(false);
                     cx.update(|cx| {
-                        ctrl.borrow_mut().drain_pending_actions(cx);
+                        ctrl.borrow_mut().drain_and_reconcile(cx);
                     });
                 })
                 .detach();
@@ -212,7 +214,7 @@ impl ShellController {
                     break;
                 }
                 cx.update(|cx| {
-                    ext_wake_ctrl.borrow_mut().tick(cx);
+                    ext_wake_ctrl.borrow_mut().drain_and_reconcile(cx);
                 });
             }
         })
@@ -237,22 +239,6 @@ impl ShellController {
         } else {
             controller.borrow_mut().show_panel(cx);
         }
-    }
-
-    /// Runs [`Self::tick`] on the adaptive poll interval.
-    fn spawn_adaptive_tick_pump(controller: &Rc<RefCell<Self>>, cx: &mut App) {
-        let pump_ctrl = Rc::clone(controller);
-        cx.spawn(async move |cx| {
-            loop {
-                let interval = cx.update(|cx| pump_ctrl.borrow().recommended_poll_interval(cx));
-                cx.background_executor().timer(interval).await;
-
-                cx.update(|cx| {
-                    pump_ctrl.borrow_mut().tick(cx);
-                });
-            }
-        })
-        .detach();
     }
 }
 

@@ -173,30 +173,6 @@ fn tiered_idle_reclamation_transitions_at_10s_and_60s() {
 }
 
 #[test]
-fn standby_poll_interval_backs_off_progressively_while_idle() {
-    assert_eq!(
-        compute_standby_poll_interval(true, false, IdleReclaimTier::Active),
-        Duration::from_millis(16)
-    );
-    assert_eq!(
-        compute_standby_poll_interval(false, false, IdleReclaimTier::Active),
-        Duration::from_millis(32)
-    );
-    assert_eq!(
-        compute_standby_poll_interval(false, true, IdleReclaimTier::Active),
-        Duration::from_millis(120)
-    );
-    assert_eq!(
-        compute_standby_poll_interval(false, true, IdleReclaimTier::LightReclaimed),
-        Duration::from_millis(240)
-    );
-    assert_eq!(
-        compute_standby_poll_interval(false, true, IdleReclaimTier::DeepReclaimed),
-        Duration::from_millis(360)
-    );
-}
-
-#[test]
 fn counterexample_search_focus_rejects_panel_summon_hotkey_release_and_submodal_exit() {
     for automatic_trigger in [
         SearchFocusTrigger::PanelSummonOrRestore,

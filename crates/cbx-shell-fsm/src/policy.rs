@@ -310,26 +310,6 @@ pub fn next_idle_reclaim_tier(
     }
 }
 
-/// Adaptive event-pump interval policy that runs at 60Hz during active pointer/hotkey gestures
-/// and backs off progressively in quiet capsule/tray standby to eliminate idle CPU wakeups.
-pub fn compute_standby_poll_interval(
-    active_gesture: bool,
-    quiet_standby: bool,
-    tier: IdleReclaimTier,
-) -> Duration {
-    if active_gesture {
-        Duration::from_millis(16)
-    } else if !quiet_standby {
-        Duration::from_millis(32)
-    } else {
-        match tier {
-            IdleReclaimTier::Active => Duration::from_millis(120),
-            IdleReclaimTier::LightReclaimed => Duration::from_millis(240),
-            IdleReclaimTier::DeepReclaimed => Duration::from_millis(360),
-        }
-    }
-}
-
 #[cfg(test)]
 #[path = "policy_tests.rs"]
 mod tests;
