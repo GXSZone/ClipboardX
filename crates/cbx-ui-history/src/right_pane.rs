@@ -121,7 +121,10 @@ impl HistoryPanel {
     }
 
     pub(super) fn lock_vault_now(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.host.vault().lock_vault_session();
+        if let Err(err) = self.host.vault().lock_vault_session() {
+            tracing::warn!(error = %err, "lock_vault_now failed");
+            self.show_toast(err.to_string(), cx);
+        }
         self.selected_vault = None;
         self.revealed_vault_secret = None;
         self.vault_ui.clear_sensitive_editor(window, cx);

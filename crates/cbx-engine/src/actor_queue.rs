@@ -289,3 +289,175 @@ fn update_atomic_max(slot: &AtomicUsize, candidate: usize) {
         }
     }
 }
+
+/// Explicit receipt returned immediately by [`crate::CoreEngineActor::lock_vault_with_receipt`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultLockReceipt {
+    /// Read authorization was revoked immediately via `VaultEpoch` bump and the coalesced lock
+    /// request `request_gen` is guaranteed to execute on the single writer without requiring
+    /// extra control messages.
+    Accepted {
+        request_gen: u64,
+        control_wakeup_queued: bool,
+    },
+    /// The actor control channel was already closed; local read authorization remains revoked,
+    /// and the caller must not assume the actor executed the lock.
+    Closed { reason: String },
+}
+
+impl VaultLockReceipt {
+    /// Returns `true` when the actor accepted the coalesced lock request.
+    pub const fn is_accepted(&self) -> bool {
+        matches!(self, Self::Accepted { .. })
+    }
+}
+
+/// Lock-free observable status of the actor's coalesced vault-lock control channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultLockControlState {
+    pub desired_gen: u64,
+    pub applied_gen: u64,
+    pub real_lock_executions: u64,
+    pub last_error: Option<String>,
+    pub closed: bool,
+}
+
+/// Coalesced atomic control state ensuring high-priority lock-vault and shutdown requests never
+/// block on a saturated control channel and always converge once the writer unblocks.
+#[derive(Debug, Default)]
+pub(crate) struct PendingControlState {
+    lock_vault_desired_gen: AtomicU64,
+    lock_vault_applied_gen: AtomicU64,
+    real_lock_executions: AtomicU64,
+    lock_vault_last_error: std::sync::Mutex<Option<String>>,
+    shutdown_requested: AtomicBool,
+    actor_closed: AtomicBool,
+}
+
+impl PendingControlState {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn request_lock_vault(&self) -> u64 {
+        self.lock_vault_desired_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1)
+    }
+
+    pub(crate) fn desired_lock_gen(&self) -> u64 {
+        self.lock_vault_desired_gen.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn applied_lock_gen(&self) -> u64 {
+        self.lock_vault_applied_gen.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_lock_applied(&self, applied_up_to: u64, executed_real_lock: bool) {
+        if executed_real_lock {
+            self.real_lock_executions.fetch_add(1, Ordering::AcqRel);
+        }
+        let mut cur = self.lock_vault_applied_gen.load(Ordering::Acquire);
+        while applied_up_to > cur {
+            match self.lock_vault_applied_gen.compare_exchange_weak(
+                cur,
+                applied_up_to,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    pub(crate) fn set_lock_error(&self, err: Option<String>) {
+        if let Ok(mut slot) = self.lock_vault_last_error.lock() {
+            *slot = err;
+        }
+    }
+
+    pub(crate) fn request_shutdown(&self) {
+        self.shutdown_requested.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_shutdown_requested(&self) -> bool {
+        self.shutdown_requested.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_closed(&self) {
+        self.actor_closed.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.actor_closed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn snapshot(&self) -> VaultLockControlState {
+        VaultLockControlState {
+            desired_gen: self.desired_lock_gen(),
+            applied_gen: self.applied_lock_gen(),
+            real_lock_executions: self.real_lock_executions.load(Ordering::Acquire),
+            last_error: self
+                .lock_vault_last_error
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone()),
+            closed: self.is_closed(),
+        }
+    }
+}
+
+/// Coalesces rapid UI visibility transitions into a single lock-free generation-stamped state
+/// so summoning or hiding the panel never blocks on the single-writer engine thread.
+pub(crate) struct VisibilityCoalescer {
+    pub(crate) desired_visible: AtomicBool,
+    pub(crate) generation: AtomicU64,
+    pub(crate) queued: AtomicBool,
+}
+
+impl VisibilityCoalescer {
+    pub(crate) fn new(initial_visible: bool) -> Self {
+        Self {
+            desired_visible: AtomicBool::new(initial_visible),
+            generation: AtomicU64::new(0),
+            queued: AtomicBool::new(false),
+        }
+    }
+
+    /// Records the latest desired visibility and returns `true` when the caller should enqueue
+    /// one coalesced flush task onto the actor channel.
+    pub(crate) fn record(&self, visible: bool) -> bool {
+        self.desired_visible.store(visible, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.queued
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Drains the latest coalesced visibility state inside the single-writer engine loop.
+    pub(crate) fn drain_into(&self, engine: &mut crate::CoreEngine) {
+        loop {
+            let gen_before = self.generation.load(Ordering::Acquire);
+            let desired = self.desired_visible.load(Ordering::Acquire);
+            if let Err(err) = engine.set_ui_visible(desired) {
+                tracing::warn!(error = %err, desired, "CoreEngineActor coalesced set_ui_visible failed");
+            }
+            self.queued.store(false, Ordering::Release);
+            if self.generation.load(Ordering::Acquire) == gen_before {
+                break;
+            }
+            if self
+                .queued
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+}

@@ -309,11 +309,15 @@ impl AppRuntime {
         })
     }
 
-    /// Locks the account vault, waits for the snapshot update, and notifies UI views.
-    pub fn lock_vault_session(&self) {
-        let _ = self.engine.lock_vault();
-        let _ = self.engine.sync_barrier();
+    /// Locks the account vault non-blockingly, revoking read authorization immediately and
+    /// surfacing engine-closed errors instead of discarding terminal status.
+    pub fn lock_vault_session(&self) -> Result<(), ClipboardXError> {
+        let res = self.engine.lock_vault();
+        if let Err(ref err) = res {
+            tracing::warn!(error = %err, "lock_vault_session failed to dispatch lock request");
+        }
         self.notify_ui(UiEvent::HistoryUpdated);
+        res
     }
 
     /// Resets the encrypted vault database and notifies registered lock hooks automatically.

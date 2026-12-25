@@ -45,9 +45,18 @@ impl CoreEngine {
     }
 
     pub fn lock_vault(&mut self) -> Result<(), ClipboardXError> {
+        let needs_lock = self.vault.is_unlocked() || self.snapshot_cell.load().vault_unlocked;
+        if !needs_lock {
+            return Ok(());
+        }
         self.revocation_gate.bump_vault_epoch();
         self.vault.lock();
         self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)
+    }
+
+    /// Returns `true` when the vault DEK is currently loaded in memory.
+    pub fn is_vault_unlocked(&self) -> bool {
+        self.vault.is_unlocked()
     }
 
     pub fn reset_vault(&mut self) -> Result<(), ClipboardXError> {

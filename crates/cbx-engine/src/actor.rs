@@ -12,7 +12,7 @@ use cbx_domain::{
 };
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -27,7 +27,8 @@ use zeroize::Zeroizing;
 
 use crate::actor_queue::{
     ControlCommand, EngineQueueAccounting, EngineQueueLimits, EngineQueueMetricsSnapshot,
-    EngineTaskClass, EnqueueReject, WorkEnvelope,
+    EngineTaskClass, EnqueueReject, PendingControlState, VaultLockControlState, VaultLockReceipt,
+    VisibilityCoalescer, WorkEnvelope,
 };
 use crate::clip_ops::load_merged_plain_text;
 pub use crate::engine::{CoreEngine, EngineWakeup};
@@ -41,60 +42,6 @@ pub enum EngineCommand {
     Shutdown,
 }
 
-/// Coalesces rapid UI visibility transitions into a single lock-free generation-stamped state
-/// so summoning or hiding the panel never blocks on the single-writer engine thread.
-struct VisibilityCoalescer {
-    desired_visible: AtomicBool,
-    generation: AtomicU64,
-    queued: AtomicBool,
-}
-
-impl VisibilityCoalescer {
-    fn new(initial_visible: bool) -> Self {
-        Self {
-            desired_visible: AtomicBool::new(initial_visible),
-            generation: AtomicU64::new(0),
-            queued: AtomicBool::new(false),
-        }
-    }
-
-    /// Records the latest desired visibility and returns `true` when the caller should enqueue
-    /// one coalesced flush task onto the actor channel.
-    fn record(&self, visible: bool) -> bool {
-        self.desired_visible.store(visible, Ordering::Release);
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        self.queued
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    }
-
-    /// Drains the latest coalesced visibility state inside the single-writer engine loop.
-    fn drain_into(&self, engine: &mut CoreEngine) {
-        loop {
-            let gen_before = self.generation.load(Ordering::Acquire);
-            let desired = self.desired_visible.load(Ordering::Acquire);
-            if let Err(err) = engine.set_ui_visible(desired) {
-                tracing::warn!(error = %err, desired, "CoreEngineActor coalesced set_ui_visible failed");
-            }
-            self.queued.store(false, Ordering::Release);
-            if self.generation.load(Ordering::Acquire) == gen_before {
-                break;
-            }
-            if self
-                .queued
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                break;
-            }
-        }
-    }
-
-    fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
-    }
-}
-
 /// Background single-writer engine actor handle keeping UI threads completely decoupled
 /// from SQLite locks while offering lock-free [`SnapshotReadHandle`] reads and typed RPC helpers.
 #[derive(Clone)]
@@ -102,6 +49,7 @@ pub struct CoreEngineActor {
     control_tx: Sender<ControlCommand>,
     work_tx: Sender<WorkEnvelope>,
     accounting: Arc<EngineQueueAccounting>,
+    control_state: Arc<PendingControlState>,
     snapshot: SnapshotReadHandle,
     visibility: Arc<VisibilityCoalescer>,
     worker: Arc<Mutex<Option<JoinHandle<()>>>>,
@@ -126,10 +74,12 @@ impl CoreEngineActor {
         let snapshot = engine.snapshot_handle();
         let visibility = Arc::new(VisibilityCoalescer::new(true));
         let accounting = Arc::new(EngineQueueAccounting::new(limits));
+        let control_state = Arc::new(PendingControlState::new());
         let (control_tx, control_rx) = crossbeam_channel::bounded(limits.control_capacity.max(4));
         let (work_tx, work_rx) = crossbeam_channel::bounded(limits.work_capacity.max(1));
         let loop_visibility = Arc::clone(&visibility);
         let loop_accounting = Arc::clone(&accounting);
+        let loop_control_state = Arc::clone(&control_state);
         let handle = thread::Builder::new()
             .name("cbx-core-engine".to_owned())
             .spawn(move || {
@@ -139,6 +89,7 @@ impl CoreEngineActor {
                     work_rx,
                     loop_visibility,
                     loop_accounting,
+                    loop_control_state,
                 )
             })
             .map_err(|err| {
@@ -150,6 +101,7 @@ impl CoreEngineActor {
             control_tx,
             work_tx,
             accounting,
+            control_state,
             snapshot,
             visibility,
             worker: Arc::new(Mutex::new(Some(handle))),
@@ -236,9 +188,14 @@ impl CoreEngineActor {
             EngineCommand::Shutdown => {
                 self.accounting.mark_shutting_down();
                 self.accounting.bump_cancel_generation();
-                self.control_tx
-                    .send(ControlCommand::Shutdown)
-                    .map_err(|_| actor_closed_error())
+                self.control_state.request_shutdown();
+                match self.control_tx.try_send(ControlCommand::Shutdown) {
+                    Ok(()) | Err(crossbeam_channel::TrySendError::Full(_)) => Ok(()),
+                    Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                        self.control_state.mark_closed();
+                        Err(actor_closed_error())
+                    }
+                }
             }
         }
     }
@@ -794,17 +751,69 @@ impl CoreEngineActor {
         self.exec(move |e| e.unlock_vault_with_passphrase(&secret, cache_trusted))
     }
 
-    pub fn lock_vault(&self) -> Result<(), ClipboardXError> {
+    /// Immediately revokes vault read authorization via `VaultEpoch` bump and records a
+    /// coalesced lock-vault request without ever blocking on a saturated control channel.
+    pub fn lock_vault_with_receipt(&self) -> VaultLockReceipt {
+        // Always revoke read authorization first so stale readers are blocked even if the actor
+        // is busy or already shutting down; revoked epochs never roll back.
         self.snapshot.gate().bump_vault_epoch();
-        self.control_tx
-            .try_send(ControlCommand::LockVault)
-            .or_else(|err| match err {
-                crossbeam_channel::TrySendError::Full(cmd) => self.control_tx.send(cmd),
-                crossbeam_channel::TrySendError::Disconnected(_) => {
-                    Err(crossbeam_channel::SendError(ControlCommand::LockVault))
+        if self.control_state.is_closed() {
+            return VaultLockReceipt::Closed {
+                reason: actor_closed_error().to_string(),
+            };
+        }
+        let request_gen = self.control_state.request_lock_vault();
+        match self.control_tx.try_send(ControlCommand::LockVault) {
+            Ok(()) => {
+                if self.control_state.is_closed()
+                    && self.control_state.applied_lock_gen() < request_gen
+                {
+                    VaultLockReceipt::Closed {
+                        reason: actor_closed_error().to_string(),
+                    }
+                } else {
+                    VaultLockReceipt::Accepted {
+                        request_gen,
+                        control_wakeup_queued: true,
+                    }
                 }
-            })
-            .map_err(|_| actor_closed_error())
+            }
+            Err(crossbeam_channel::TrySendError::Full(_)) => {
+                // Control channel already contains queued control signals that will wake the
+                // actor loop, which unconditionally drains `PendingControlState` on every cycle.
+                if self.control_state.is_closed()
+                    && self.control_state.applied_lock_gen() < request_gen
+                {
+                    VaultLockReceipt::Closed {
+                        reason: actor_closed_error().to_string(),
+                    }
+                } else {
+                    VaultLockReceipt::Accepted {
+                        request_gen,
+                        control_wakeup_queued: false,
+                    }
+                }
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                self.control_state.mark_closed();
+                VaultLockReceipt::Closed {
+                    reason: actor_closed_error().to_string(),
+                }
+            }
+        }
+    }
+
+    /// Returns a lock-free snapshot of desired vs applied vault-lock generations, execution
+    /// count, last error, and actor-closed status without sending any new control message.
+    pub fn lock_vault_state(&self) -> VaultLockControlState {
+        self.control_state.snapshot()
+    }
+
+    pub fn lock_vault(&self) -> Result<(), ClipboardXError> {
+        match self.lock_vault_with_receipt() {
+            VaultLockReceipt::Accepted { .. } => Ok(()),
+            VaultLockReceipt::Closed { .. } => Err(actor_closed_error()),
+        }
     }
 
     pub fn reset_vault(&self) -> Result<(), ClipboardXError> {
@@ -1031,8 +1040,13 @@ impl CoreEngineActor {
     pub fn shutdown(&self) {
         self.accounting.mark_shutting_down();
         self.accounting.bump_cancel_generation();
-        if self.control_tx.send(ControlCommand::Shutdown).is_err() {
-            tracing::debug!("CoreEngineActor control channel already closed during shutdown");
+        self.control_state.request_shutdown();
+        match self.control_tx.try_send(ControlCommand::Shutdown) {
+            Ok(()) | Err(crossbeam_channel::TrySendError::Full(_)) => {}
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                self.control_state.mark_closed();
+                tracing::debug!("CoreEngineActor control channel already closed during shutdown");
+            }
         }
         if let Ok(mut guard) = self.worker.lock()
             && let Some(handle) = guard.take()
@@ -1040,6 +1054,7 @@ impl CoreEngineActor {
         {
             tracing::warn!("CoreEngineActor worker thread panicked during shutdown");
         }
+        self.control_state.mark_closed();
     }
 }
 
@@ -1077,11 +1092,34 @@ fn estimate_captured_event_bytes(event: &CapturedClipboardEvent) -> usize {
         .saturating_add(256)
 }
 
+fn drain_pending_lock_vault(engine: &mut CoreEngine, control_state: &PendingControlState) {
+    loop {
+        let desired = control_state.desired_lock_gen();
+        let applied = control_state.applied_lock_gen();
+        if desired <= applied {
+            break;
+        }
+        let was_unlocked =
+            engine.is_vault_unlocked() || engine.snapshot_handle().load_full().vault_unlocked;
+        if was_unlocked {
+            match engine.lock_vault() {
+                Ok(()) => control_state.set_lock_error(None),
+                Err(err) => {
+                    tracing::warn!(error = %err, "CoreEngineActor priority lock_vault failed");
+                    control_state.set_lock_error(Some(err.to_string()));
+                }
+            }
+        }
+        control_state.mark_lock_applied(desired, was_unlocked);
+    }
+}
+
 fn handle_control_command(
     engine: &mut CoreEngine,
     cmd: ControlCommand,
     visibility: &VisibilityCoalescer,
     accounting: &EngineQueueAccounting,
+    control_state: &PendingControlState,
 ) -> bool {
     match cmd {
         ControlCommand::Visibility => {
@@ -1089,9 +1127,7 @@ fn handle_control_command(
             false
         }
         ControlCommand::LockVault => {
-            if let Err(err) = engine.lock_vault() {
-                tracing::warn!(error = %err, "CoreEngineActor priority lock_vault failed");
-            }
+            drain_pending_lock_vault(engine, control_state);
             false
         }
         ControlCommand::CancelBackground => {
@@ -1105,7 +1141,10 @@ fn handle_control_command(
             }
             false
         }
-        ControlCommand::Shutdown => true,
+        ControlCommand::Shutdown => {
+            control_state.request_shutdown();
+            true
+        }
     }
 }
 
@@ -1146,11 +1185,21 @@ fn run_actor_loop(
     work_rx: Receiver<WorkEnvelope>,
     visibility: Arc<VisibilityCoalescer>,
     accounting: Arc<EngineQueueAccounting>,
+    control_state: Arc<PendingControlState>,
 ) {
     let mut shutting_down = false;
     while !shutting_down {
+        drain_pending_lock_vault(&mut engine, &control_state);
+        if control_state.is_shutdown_requested() {
+            break;
+        }
         while let Ok(ctrl) = control_rx.try_recv() {
-            if handle_control_command(&mut engine, ctrl, &visibility, &accounting) {
+            if handle_control_command(&mut engine, ctrl, &visibility, &accounting, &control_state) {
+                shutting_down = true;
+                break;
+            }
+            drain_pending_lock_vault(&mut engine, &control_state);
+            if control_state.is_shutdown_requested() {
                 shutting_down = true;
                 break;
             }
@@ -1161,26 +1210,38 @@ fn run_actor_loop(
         crossbeam_channel::select_biased! {
             recv(control_rx) -> msg => match msg {
                 Ok(ctrl) => {
-                    if handle_control_command(&mut engine, ctrl, &visibility, &accounting) {
+                    if handle_control_command(&mut engine, ctrl, &visibility, &accounting, &control_state) {
                         shutting_down = true;
                     }
+                    drain_pending_lock_vault(&mut engine, &control_state);
                 }
                 Err(_) => break,
             },
             recv(work_rx) -> msg => match msg {
-                Ok(env) => process_work_envelope(&mut engine, env, &accounting, false),
+                Ok(env) => {
+                    process_work_envelope(&mut engine, env, &accounting, false);
+                    drain_pending_lock_vault(&mut engine, &control_state);
+                }
                 Err(_) => break,
             },
+        }
+        if control_state.is_shutdown_requested() {
+            shutting_down = true;
         }
     }
 
     // Drain any already-accepted interactive writes to terminal completion while cancelling
-    // remaining background jobs and queries.
+    // remaining background jobs and queries, then apply any coalesced lock_vault request before
+    // closing the channel.
+    drain_pending_lock_vault(&mut engine, &control_state);
     while let Ok(env) = work_rx.try_recv() {
         process_work_envelope(&mut engine, env, &accounting, true);
     }
     while let Ok(ctrl) = control_rx.try_recv() {
-        handle_control_command(&mut engine, ctrl, &visibility, &accounting);
+        handle_control_command(&mut engine, ctrl, &visibility, &accounting, &control_state);
     }
+    drain_pending_lock_vault(&mut engine, &control_state);
+    accounting.mark_shutting_down();
+    control_state.mark_closed();
     engine.checkpoint_wal_passive();
 }

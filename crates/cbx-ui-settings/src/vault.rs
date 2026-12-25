@@ -304,10 +304,19 @@ impl SettingsView {
                         false,
                         s,
                         cx.listener(move |this, _, _, cx| {
-                            rt_lock.vault().lock_vault_session();
-                            let msg = cbx_config::t!("settings.vault_privacy.locked_wiped_toast")
-                                .into_owned();
-                            this.show_feedback_toast(msg, false, cx);
+                            match rt_lock.vault().lock_vault_session() {
+                                Ok(()) => {
+                                    let msg = cbx_config::t!(
+                                        "settings.vault_privacy.locked_wiped_toast"
+                                    )
+                                    .into_owned();
+                                    this.show_feedback_toast(msg, false, cx);
+                                }
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "settings lock_vault_session failed");
+                                    this.show_feedback_toast(err.to_string(), true, cx);
+                                }
+                            }
                         }),
                     )),
             )

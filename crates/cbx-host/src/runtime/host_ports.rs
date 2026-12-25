@@ -924,8 +924,8 @@ impl VaultSessionPort for AppRuntime {
     fn try_unlock_vault_trusted_session(&self) -> Result<bool, VaultFailure> {
         AppRuntime::try_unlock_vault_trusted_session(self)
     }
-    fn lock_vault_session(&self) {
-        AppRuntime::lock_vault_session(self);
+    fn lock_vault_session(&self) -> Result<(), ClipboardXError> {
+        AppRuntime::lock_vault_session(self)
     }
     fn unlock_or_init_vault_with_passphrase(&self, passphrase: &[u8]) -> Result<(), VaultFailure> {
         AppRuntime::unlock_or_init_vault_with_passphrase(self, passphrase)
