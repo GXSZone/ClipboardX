@@ -8,8 +8,8 @@ mod vault;
 use cbx_content::{detect_sensitive_credential, parse_query, redact_preview_text};
 use cbx_domain::{
     DataRevision, DeletedClipSnapshot, FIRST_SCREEN_MAX_ITEMS, FirstScreenProjection,
-    ProjectionRevision, RenderSnapshot, ViewFilterState, detect_otp_code,
-    estimate_clip_summary_bytes, project_summary_for_first_screen,
+    ProjectionRevision, QueryOutcome, QueryRequest, RenderSnapshot, ViewFilterState,
+    detect_otp_code, estimate_clip_summary_bytes, project_summary_for_first_screen,
 };
 use std::ops::BitOr;
 use std::sync::Arc;
@@ -352,6 +352,80 @@ impl CoreEngine {
             *vf = next;
             true
         })
+    }
+
+    /// Executes an explicit [`QueryRequest`] and returns a terminal [`QueryOutcome`].
+    ///
+    /// Always checks live revocation epochs before returning `Applied` and publishes a cleared
+    /// error snapshot when query evaluation fails so stale rows are never reused across filters.
+    pub fn execute_query(&mut self, request: &QueryRequest) -> QueryOutcome {
+        let pre_epochs = self.revocation_gate.current_epochs();
+        if let Some(expected_ds) = request.expected_dataset_epoch
+            && expected_ds != pre_epochs.dataset
+        {
+            return QueryOutcome::Revoked {
+                dataset_epoch: pre_epochs.dataset,
+                vault_epoch: pre_epochs.vault,
+                privacy_epoch: pre_epochs.privacy,
+            };
+        }
+        if let Some(expected_priv) = request.expected_privacy_epoch
+            && expected_priv != pre_epochs.privacy
+        {
+            return QueryOutcome::Revoked {
+                dataset_epoch: pre_epochs.dataset,
+                vault_epoch: pre_epochs.vault,
+                privacy_epoch: pre_epochs.privacy,
+            };
+        }
+
+        let current_snap = self.snapshot_cell.load_full();
+        let needs_publish = self.snapshot_dirty
+            || !current_snap.confirmed
+            || current_snap.query_error.is_some()
+            || !current_snap.matches_full_filter(&request.filter)
+            || !current_snap.matches_dataset_and_privacy(pre_epochs.dataset, pre_epochs.privacy);
+
+        self.ui_visible = true;
+        self.view_filter = request.filter.clone();
+
+        if needs_publish && let Err(err) = self.publish_snapshot() {
+            return QueryOutcome::ComputeFailed {
+                message: err.to_string(),
+            };
+        }
+
+        let post_epochs = self.revocation_gate.current_epochs();
+        if let Some(expected_ds) = request.expected_dataset_epoch
+            && expected_ds != post_epochs.dataset
+        {
+            return QueryOutcome::Revoked {
+                dataset_epoch: post_epochs.dataset,
+                vault_epoch: post_epochs.vault,
+                privacy_epoch: post_epochs.privacy,
+            };
+        }
+        if let Some(expected_priv) = request.expected_privacy_epoch
+            && expected_priv != post_epochs.privacy
+        {
+            return QueryOutcome::Revoked {
+                dataset_epoch: post_epochs.dataset,
+                vault_epoch: post_epochs.vault,
+                privacy_epoch: post_epochs.privacy,
+            };
+        }
+
+        let sanitized = self
+            .revocation_gate
+            .sanitize_render_snapshot(&self.snapshot_cell.load_full());
+        if !sanitized.confirmed || !sanitized.matches_full_filter(&request.filter) {
+            return QueryOutcome::Revoked {
+                dataset_epoch: post_epochs.dataset,
+                vault_epoch: post_epochs.vault,
+                privacy_epoch: post_epochs.privacy,
+            };
+        }
+        QueryOutcome::Applied(sanitized)
     }
 
     pub fn set_active_tab(&mut self, tab: FilterTab) -> Result<(), ClipboardXError> {
@@ -713,6 +787,7 @@ impl CoreEngine {
             active_group_id: self.view_filter.active_group_id,
             search_query: Arc::from(self.view_filter.search_query.as_str()),
             active_app: self.view_filter.active_app.as_deref().map(Arc::from),
+            query_limit: self.view_filter.limit,
             clips: Arc::from([]),
             groups: Arc::clone(&self.groups_cache),
             all_tags: Arc::clone(&self.tags_cache),
@@ -818,6 +893,7 @@ impl CoreEngine {
             active_group_id: self.view_filter.active_group_id,
             search_query: Arc::from(self.view_filter.search_query.as_str()),
             active_app: self.view_filter.active_app.as_deref().map(Arc::from),
+            query_limit: self.view_filter.limit,
             clips: Arc::from(clips),
             groups: Arc::clone(&self.groups_cache),
             all_tags: Arc::clone(&self.tags_cache),

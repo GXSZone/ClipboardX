@@ -702,7 +702,6 @@ impl SettingsView {
                             cx,
                             move || {
                                 let restored = engine.restore_all_pending_eviction()?;
-                                let _ = engine.sync_barrier();
                                 Ok::<usize, cbx_domain::ClipboardXError>(restored)
                             },
                             move |view, result, cx| {

@@ -1250,8 +1250,7 @@ fn counterexample_headless_cmd_ctrl_enter_copies_without_auto_paste_and_dismisse
     requests.borrow_mut().clear();
     vcx.update(|window, cx| {
         history.update(cx, |panel, cx| {
-            panel.focus_for_trigger(SearchFocusTrigger::ExplicitShortcut, window, cx);
-            panel.test_set_search_query("alpha-copy-dismiss", cx);
+            panel.test_set_live_search_input_focused("alpha-copy-dismiss", window, cx);
         });
     });
     redraw_headless(&mut vcx);

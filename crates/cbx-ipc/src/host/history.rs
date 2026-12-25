@@ -7,10 +7,11 @@ use std::sync::Arc;
 
 use cbx_domain::{
     BatchDeleteOutcome, BatchRestoreOutcome, CapturedClipboardEvent, CbxExportStats,
-    CbxImportStats, ClipItem, ClipItemId, ClipboardPayload, ClipboardXError, DeletedClipSnapshot,
-    DiskReclaimOutcome, DittoImportRun, FilterTab, FirstScreenProjection, GroupId,
-    PinMoveDirection, PortablePreferences, RenderSnapshot, UndoCaptureBudget, VaultEntryDraft,
-    VaultEntryId, VaultFailureKind, VaultPassphraseChangePlan, VaultSecretDetail, ViewFilterState,
+    CbxImportStats, ClipItem, ClipItemId, ClipboardPayload, ClipboardXError, DatasetEpoch,
+    DeletedClipSnapshot, DiskReclaimOutcome, DittoImportRun, FilterTab, FirstScreenProjection,
+    GroupId, PinMoveDirection, PortablePreferences, PrivacyEpoch, QueryOutcome, QueryRequest,
+    RenderSnapshot, UndoCaptureBudget, VaultEntryDraft, VaultEntryId, VaultEpoch, VaultFailureKind,
+    VaultPassphraseChangePlan, VaultSecretDetail, ViewFilterState,
 };
 
 /// Blocking access to the single history writer plus its lock-free render snapshot.
@@ -26,6 +27,35 @@ pub trait HistoryService: Send + Sync {
     fn sanitize_stale_snapshot(&self, stale: &Arc<RenderSnapshot>) -> Arc<RenderSnapshot> {
         Arc::clone(stale)
     }
+    /// Returns live `(dataset_epoch, vault_epoch, privacy_epoch)` without blocking.
+    fn live_epochs(&self) -> (DatasetEpoch, VaultEpoch, PrivacyEpoch) {
+        let snap = self.render_snapshot();
+        (snap.dataset_epoch, snap.vault_epoch, snap.privacy_epoch)
+    }
+    /// Checks whether a clip item read/paste action stamped with `(dataset, privacy)` is still
+    /// authorized by the live revocation gate.
+    fn authorize_clip_access(
+        &self,
+        _id: ClipItemId,
+        snap_dataset: DatasetEpoch,
+        snap_privacy: PrivacyEpoch,
+    ) -> bool {
+        let (dataset, _, privacy) = self.live_epochs();
+        snap_dataset == dataset && snap_privacy == privacy
+    }
+    /// Checks whether a vault entry read/autofill action stamped with `(dataset, vault)` is still
+    /// authorized by the live revocation gate.
+    fn authorize_vault_access(
+        &self,
+        _id: VaultEntryId,
+        snap_dataset: DatasetEpoch,
+        snap_vault: VaultEpoch,
+    ) -> bool {
+        let (dataset, vault, _) = self.live_epochs();
+        snap_dataset == dataset && snap_vault == vault
+    }
+    /// Executes an explicit query request and returns a terminal [`QueryOutcome`].
+    fn execute_query(&self, request: QueryRequest) -> QueryOutcome;
     /// Updates the filter that drives the published snapshot.
     fn set_filter(&self, filter: ViewFilterState) -> Result<(), ClipboardXError>;
     /// Non-blocking, generation-coalesced visibility notification for the engine.

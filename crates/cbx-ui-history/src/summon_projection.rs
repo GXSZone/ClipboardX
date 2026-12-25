@@ -6,7 +6,7 @@
 
 use std::rc::Rc;
 
-use cbx_domain::{ClipItem, ClipItemId, FilterTab, ViewFilterState};
+use cbx_domain::{ClipItem, ClipItemId, FilterTab, ProjectionRevision};
 use gpui_kit::{Context, px};
 
 use crate::preview::PreparedPreview;
@@ -55,6 +55,12 @@ impl HistoryPanel {
         if snap_matches
             && (!is_default_first_screen || !first.confirmed || snap_is_at_least_as_fresh)
         {
+            self.query_coordinator.note_projection_epochs(
+                snap.dataset_epoch,
+                snap.vault_epoch,
+                snap.privacy_epoch,
+                snap.projection_revision,
+            );
             self.groups = snap.groups.to_vec();
             let vault_unlocked = snap.vault_unlocked;
             self.vault_initialized = snap.vault_exists;
@@ -102,6 +108,12 @@ impl HistoryPanel {
             }
         } else if is_default_first_screen && first.confirmed {
             // Instant bounded first-screen safe projection (`<= 40` rows, `<= 128 KiB`).
+            self.query_coordinator.note_projection_epochs(
+                first.dataset_epoch,
+                first.vault_epoch,
+                first.privacy_epoch,
+                first.projection_revision,
+            );
             self.groups = first.groups.to_vec();
             self.vault_initialized = first.vault_exists;
             self.vault_has_passphrase = first.vault_has_passphrase;
@@ -120,6 +132,13 @@ impl HistoryPanel {
         } else {
             // No trusted confirmed projection available: show safe input-ready empty state and
             // enqueue an asynchronous engine refresh without blocking the UI thread.
+            let (ds, vault, priv_ep) = self.host.history().live_epochs();
+            self.query_coordinator.note_projection_epochs(
+                ds,
+                vault,
+                priv_ep,
+                ProjectionRevision(0),
+            );
             self.groups = Vec::new();
             self.vault_initialized = snap.vault_exists || first.vault_exists;
             self.vault_has_passphrase = snap.vault_has_passphrase || first.vault_has_passphrase;
@@ -132,16 +151,8 @@ impl HistoryPanel {
             need_async_filter = true;
         }
 
-        if need_async_filter
-            && let Err(err) = self.host.history().set_filter(ViewFilterState {
-                active_tab: tab,
-                active_group_id: group,
-                search_query: query,
-                active_app: self.host.capture().last_foreground_app_name(),
-                limit: self.fetch_limit,
-            })
-        {
-            tracing::warn!(error = %err, "nonblocking summon filter enqueue failed");
+        if need_async_filter {
+            self.schedule_single_flight_query(cx, reset_scroll, None, false);
         }
 
         self.rows = Rc::from(combined);

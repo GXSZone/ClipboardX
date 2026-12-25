@@ -218,6 +218,36 @@ impl HistoryService for EngineHistory {
     fn sanitize_stale_snapshot(&self, stale: &Arc<RenderSnapshot>) -> Arc<RenderSnapshot> {
         self.snapshot.sanitize_stale_snapshot(stale)
     }
+    fn live_epochs(
+        &self,
+    ) -> (
+        cbx_domain::DatasetEpoch,
+        cbx_domain::VaultEpoch,
+        cbx_domain::PrivacyEpoch,
+    ) {
+        self.snapshot.live_epochs()
+    }
+    fn authorize_clip_access(
+        &self,
+        id: ClipItemId,
+        snap_dataset: cbx_domain::DatasetEpoch,
+        snap_privacy: cbx_domain::PrivacyEpoch,
+    ) -> bool {
+        self.snapshot
+            .authorize_clip_access(id, snap_dataset, snap_privacy)
+    }
+    fn authorize_vault_access(
+        &self,
+        id: VaultEntryId,
+        snap_dataset: cbx_domain::DatasetEpoch,
+        snap_vault: cbx_domain::VaultEpoch,
+    ) -> bool {
+        self.snapshot
+            .authorize_vault_access(id, snap_dataset, snap_vault)
+    }
+    fn execute_query(&self, request: cbx_domain::QueryRequest) -> cbx_domain::QueryOutcome {
+        self.engine.execute_query(request)
+    }
     fn set_filter(&self, filter: ViewFilterState) -> Result<(), ClipboardXError> {
         self.engine.set_filter(filter)
     }

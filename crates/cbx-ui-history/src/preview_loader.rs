@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 #[cfg(any(test, feature = "test-support"))]
 use cbx_domain::GroupId;
-use cbx_domain::ViewFilterState;
 use cbx_domain::{ClipItem, ClipItemId, ClipKind, FilterTab, SmartSubtype};
 use cbx_ui_primitives::sync_readonly_textarea;
 use gpui_kit::{Context, ListOffset, Window, px};
@@ -22,9 +21,8 @@ use cbx_ui_core::platform_bridge::supports_trusted_vault_keyring;
 
 pub(crate) use super::preview_cache::{
     MAX_SINGLE_CACHED_ITEM_BYTES, compute_centered_scroll_top_index,
-    compute_timeline_jump_fetch_limit, filter_vault_rows_for_accounts_tab,
-    filter_vault_rows_for_all_tab, is_timeline_jump_within_fetch_ceiling, load_data_uri_image,
-    resolve_anchored_active_index, resolve_timeline_jump_target,
+    compute_timeline_jump_fetch_limit, is_timeline_jump_within_fetch_ceiling, load_data_uri_image,
+    resolve_timeline_jump_target,
 };
 use super::{
     HistoryPanel, HoverPreviewContent, HoverPreviewRequest, HoverPreviewTarget,
@@ -127,17 +125,7 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
         reset_scroll: bool,
     ) {
-        let anchor = (!reset_scroll)
-            .then(|| {
-                self.active_index
-                    .and_then(|idx| self.rows.get(idx))
-                    .and_then(|row| match row {
-                        RowEntry::Clip(summary) => Some(summary.id),
-                        RowEntry::Vault(_) => None,
-                    })
-            })
-            .flatten();
-        self.refresh_rows(cx, reset_scroll, anchor);
+        self.refresh_rows(cx, reset_scroll, None, false);
     }
 
     fn refresh_rows(
@@ -145,138 +133,17 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
         reset_scroll: bool,
         anchor: Option<ClipItemId>,
+        center_on_anchor: bool,
     ) {
-        let prev_scroll = self.list_state.logical_scroll_top();
-        let cfg = self.host.config().snapshot_config();
-        let tab = self.active_tab;
-        let query = self.search_query.clone();
-        let group = self.active_group;
-
         self.pointer_hovered_index = None;
-
         let pre_snap = self.host.history().render_snapshot();
-        if tab == FilterTab::Accounts
+        if self.active_tab == FilterTab::Accounts
             && supports_trusted_vault_keyring()
             && !pre_snap.vault_unlocked
         {
             let _ = self.host.vault().try_unlock_vault_trusted_session();
         }
-
-        let filter_result = self.host.history().set_filter(ViewFilterState {
-            active_tab: tab,
-            active_group_id: group,
-            search_query: query.clone(),
-            active_app: self.host.capture().last_foreground_app_name(),
-            limit: self.fetch_limit,
-        });
-        // Zero-I/O FIFO barrier ensuring the snapshot read below deterministically reflects any
-        // preceding `SetFilter` or `LockVault` command without scanning CAS thumbnails on disk.
-        let barrier_result = self.host.history().sync_barrier();
-
-        let snap = self.host.history().render_snapshot();
-        self.groups = snap.groups.to_vec();
-        let vault_unlocked = snap.vault_unlocked;
-        self.vault_initialized = snap.vault_exists;
-        self.vault_has_passphrase = snap.vault_has_passphrase;
-        if !vault_unlocked {
-            self.revealed_vault_secret = None;
-            self.vault_ui.reveal_password = false;
-        }
-
-        let snapshot_matches = snap.matches_query_filter(tab, group, &query);
-        self.list_invalid_regex = if snapshot_matches {
-            snap.invalid_regex.as_deref().map(str::to_owned)
-        } else {
-            None
-        };
-        self.list_query_error = if let Some(err) = snap.query_error.as_deref()
-            && snapshot_matches
-        {
-            Some(err.to_owned())
-        } else if let Err(err) = filter_result.or(barrier_result) {
-            tracing::warn!(error = %err, "refresh_items filter query failed");
-            Some(err.to_string())
-        } else if !snapshot_matches {
-            Some("snapshot filter mismatch".to_owned())
-        } else {
-            None
-        };
-
-        let mut combined = Vec::new();
-        self.first_screen_confirmed = self.list_query_error.is_none() && snap.confirmed;
-        if self.list_query_error.is_some() {
-            self.total_count = 0;
-        } else if tab == FilterTab::Accounts {
-            if vault_unlocked {
-                let filtered = filter_vault_rows_for_accounts_tab(
-                    &snap.vault_rows,
-                    self.vault_ui.active_category_tab,
-                    &query,
-                    200,
-                );
-                self.total_count = filtered.len() as u64;
-                for entry in filtered {
-                    combined.push(RowEntry::Vault(entry));
-                }
-            } else {
-                self.total_count = 0;
-            }
-        } else {
-            if tab == FilterTab::All && vault_unlocked && !query.trim().is_empty() {
-                for entry in filter_vault_rows_for_all_tab(&snap.vault_rows, &query, 5) {
-                    combined.push(RowEntry::Vault(entry));
-                }
-            }
-            for clip in snap.clips.iter() {
-                combined.push(RowEntry::Clip(Box::new(clip.clone())));
-            }
-            self.total_count = snap.total_clip_count;
-        }
-
-        self.rows = Rc::from(combined);
-        self.multi_selection.retain_in_rows(&self.rows);
-        let row_stride = self.current_list_row_stride(&cfg);
-        self.list_state
-            .reset_with_uniform_height(self.rows.len(), px(row_stride));
-        if !reset_scroll
-            && !self.rows.is_empty()
-            && (prev_scroll.item_ix > 0 || f32::from(prev_scroll.offset_in_item) > 0.5)
-        {
-            let mut clamped_scroll = prev_scroll;
-            clamped_scroll.item_ix = clamped_scroll.item_ix.min(self.rows.len() - 1);
-            self.list_state.scroll_to(clamped_scroll);
-        }
-
-        if self.rows.is_empty() {
-            self.active_index = None;
-            self.pointer_hovered_index = None;
-            self.replace_selected_item(None);
-            self.prepared_preview = None;
-            self.selected_vault = None;
-            self.revealed_vault_secret = None;
-            self.vault_ui.reveal_password = false;
-            if self.cached_image_full_res {
-                for img in self.images.drain_full_image_cache() {
-                    self.images.enqueue_evicted_gpu_image(img);
-                }
-            }
-            self.replace_cached_image(None, false);
-            self.image_viewport.reset();
-            if self.is_slim {
-                (self.on_request)(PanelRequest::HoverPreview(None));
-            }
-        } else {
-            self.active_index =
-                resolve_anchored_active_index(&self.rows, self.active_index, anchor);
-            let start = if reset_scroll {
-                self.active_index.unwrap_or(0)
-            } else {
-                0
-            };
-            self.warm_visible_thumbnails(start);
-            self.load_preview_entry();
-        }
-        cx.notify();
+        self.schedule_single_flight_query(cx, reset_scroll, anchor, center_on_anchor);
     }
 
     pub(super) fn maybe_load_more(&mut self, cx: &mut Context<'_, Self>) -> bool {
@@ -337,7 +204,7 @@ impl HistoryPanel {
 
     /// Loads image thumbnails into the shared runtime cache and precomputes the first visible
     /// `PreparedPreview` entries starting at `start` so rapid pointer sweeps hit in-memory cache.
-    fn warm_visible_thumbnails(&mut self, start: usize) {
+    pub(super) fn warm_visible_thumbnails(&mut self, start: usize) {
         let mut loaded_thumbs = 0usize;
         let mut loaded_previews = 0usize;
         for row in self.rows.get(start..).unwrap_or_default() {
@@ -969,15 +836,13 @@ impl HistoryPanel {
         self.fetch_limit = compute_timeline_jump_fetch_limit(target_pos, self.fetch_limit);
         self.active_index = None;
 
-        self.refresh_rows(cx, true, Some(id));
+        self.refresh_rows(cx, true, Some(id), true);
+        self.arm_hover_selection_deadzone(Instant::now());
+        self.focus_panel_host(window, cx);
+        true
+    }
 
-        let Some(new_idx) = self
-            .active_index
-            .filter(|&ix| matches!(self.rows.get(ix), Some(RowEntry::Clip(s)) if s.id == id))
-        else {
-            return false;
-        };
-
+    pub(super) fn center_timeline_jump_on_index(&mut self, new_idx: usize) {
         let cfg = self.host.config().snapshot_config();
         let stride = self.current_list_row_stride(&cfg).max(1.0);
         let vp_h = f32::from(self.list_state.viewport_bounds().size.height);
@@ -998,10 +863,7 @@ impl HistoryPanel {
             (self.on_request)(PanelRequest::HoverPreview(req));
             self.sync_lan_drop_shared_clip();
         }
-        cx.notify();
         self.arm_hover_selection_deadzone(Instant::now());
-        self.focus_panel_host(window, cx);
-        true
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1049,7 +911,14 @@ impl HistoryPanel {
         );
         self.search_input
             .update(cx, |s, cx| s.set_value(text.to_owned(), window, cx));
-        let _ = self.flush_pending_search(cx);
+        self.search_debounce_task = None;
+        self.pending_search_query = None;
+        self.search_query = text.to_owned();
+        self.fetch_limit = INITIAL_FETCH_LIMIT;
+        self.active_index = None;
+        self.pointer_hovered_index = None;
+        self.multi_selection.clear();
+        self.run_single_flight_query_for_test(cx, true, None, false);
     }
 
     #[cfg(any(test, feature = "test-support"))]

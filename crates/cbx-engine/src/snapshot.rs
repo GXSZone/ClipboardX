@@ -190,6 +190,7 @@ impl SnapshotRevocationGate {
             safe.active_group_id = snap.active_group_id;
             safe.search_query = Arc::clone(&snap.search_query);
             safe.active_app = snap.active_app.clone();
+            safe.query_limit = snap.query_limit;
             return Arc::new(safe);
         }
 
@@ -349,6 +350,34 @@ impl SnapshotReadHandle {
         stale: &Arc<FirstScreenProjection>,
     ) -> Arc<FirstScreenProjection> {
         self.gate.sanitize_first_screen(stale)
+    }
+
+    /// Returns the live `(dataset, vault, privacy)` epochs without locking.
+    pub fn live_epochs(&self) -> (DatasetEpoch, VaultEpoch, PrivacyEpoch) {
+        let e = self.gate.current_epochs();
+        (e.dataset, e.vault, e.privacy)
+    }
+
+    /// Verifies clip access authorization against the live revocation gate.
+    pub fn authorize_clip_access(
+        &self,
+        id: ClipItemId,
+        snap_dataset: DatasetEpoch,
+        snap_privacy: PrivacyEpoch,
+    ) -> bool {
+        self.gate
+            .authorize_clip_access(id, snap_dataset, snap_privacy)
+    }
+
+    /// Verifies vault access authorization against the live revocation gate.
+    pub fn authorize_vault_access(
+        &self,
+        id: VaultEntryId,
+        snap_dataset: DatasetEpoch,
+        snap_vault: VaultEpoch,
+    ) -> bool {
+        self.gate
+            .authorize_vault_access(id, snap_dataset, snap_vault)
     }
 
     /// Returns the shared revocation gate for immediate authorization and suppression checks.

@@ -3,7 +3,8 @@
 
 use cbx_domain::{
     BatchDeleteOutcome, BatchRestoreOutcome, CbxExportStats, CbxImportStats, DeletedClipSnapshot,
-    FirstScreenProjection, RenderSnapshot, UndoCaptureBudget, ViewFilterState,
+    FirstScreenProjection, QueryOutcome, QueryRejectReason, QueryRequest, RenderSnapshot,
+    UndoCaptureBudget, ViewFilterState,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -231,6 +232,27 @@ impl CoreEngineActor {
 
     pub fn set_filter(&self, filter: ViewFilterState) -> Result<(), ClipboardXError> {
         self.fire_logged("set_filter", move |e| e.set_filter(filter))
+    }
+
+    /// Executes a normalized [`QueryRequest`] on the single-writer engine and returns an explicit
+    /// terminal [`QueryOutcome`] distinguishing enqueue rejection from compute failure.
+    pub fn execute_query(&self, request: QueryRequest) -> QueryOutcome {
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        let send_res = self.send(EngineCommand::Task(Box::new(move |engine| {
+            let outcome = engine.execute_query(&request);
+            let _ = reply_tx.send(outcome);
+        })));
+        if send_res.is_err() {
+            return QueryOutcome::RejectedNotEnqueued {
+                reason: QueryRejectReason::EngineClosed,
+            };
+        }
+        match reply_rx.recv() {
+            Ok(outcome) => outcome,
+            Err(_) => QueryOutcome::ComputeFailed {
+                message: "history engine query channel closed before reply".to_owned(),
+            },
+        }
     }
 
     pub fn set_active_tab(&self, tab: FilterTab) -> Result<(), ClipboardXError> {

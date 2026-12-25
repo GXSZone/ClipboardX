@@ -165,6 +165,38 @@ fn production_app_forbids_cas_thumb_bytes_as_sync_barrier() {
 }
 
 #[test]
+fn ui_crates_forbid_production_sync_barrier() {
+    let root = workspace_root();
+    let mut files = Vec::new();
+    for ui_dir in [
+        "crates/cbx-ui-primitives/src",
+        "crates/cbx-ui-core/src",
+        "crates/cbx-ui-vault/src",
+        "crates/cbx-ui-history/src",
+        "crates/cbx-ui-settings/src",
+        "crates/cbx-ui-shell/src",
+    ] {
+        collect_rs_files(&root.join(ui_dir), &mut files);
+    }
+
+    for file in files {
+        let rel = file
+            .strip_prefix(&root)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel.contains("headless_") || rel.ends_with("/test_hooks.rs") {
+            continue;
+        }
+        let prod_code = strip_production_code(&fs::read_to_string(&file).unwrap_or_default());
+        assert!(
+            !prod_code.contains(".sync_barrier("),
+            "UI production code `{rel}` must never block on `sync_barrier()`; use single-flight asynchronous `execute_query` instead"
+        );
+    }
+}
+
+#[test]
 fn destructive_audit_invariants_lock_archive_gates_relaunch_and_compositor_caps() {
     let root = workspace_root();
 

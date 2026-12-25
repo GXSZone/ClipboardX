@@ -18,6 +18,7 @@ pub mod overlays;
 pub mod preview;
 pub mod preview_cache;
 pub mod preview_loader;
+mod query_scheduler;
 mod right_pane;
 mod shared_ui;
 mod shortcut_dispatch;
@@ -61,6 +62,7 @@ use crate::hover_guard::PointerDeadzoneGuard;
 use crate::lan_drop_modal::LanDropModalState;
 use crate::preview::{PreparedPreview, clamp_textarea_preview_text};
 use crate::preview_cache::{BoundedPreviewCache, ImageViewportState, search_placeholder_for_tab};
+use crate::query_scheduler::{SingleFlightQueryCoordinator, allocate_view_instance_id};
 use crate::undo::DeletedClipUndoStack;
 use cbx_client::Host;
 use cbx_ui_core::focus_driver::{focus_raw_handle, focus_text_input, focus_text_input_in_place};
@@ -298,6 +300,8 @@ pub struct HistoryPanel {
     pub(crate) search_debounce_task: Option<Task<()>>,
     pub(crate) list_invalid_regex: Option<String>,
     pub(crate) list_query_error: Option<String>,
+    pub(crate) query_coordinator: SingleFlightQueryCoordinator,
+    pub(crate) query_task: Option<Task<()>>,
     pub(crate) fetch_limit: usize,
     pub(crate) rows: Rc<[RowEntry]>,
     pub(crate) total_count: u64,
@@ -515,6 +519,8 @@ impl HistoryPanel {
             search_debounce_task: None,
             list_invalid_regex: None,
             list_query_error: None,
+            query_coordinator: SingleFlightQueryCoordinator::new(allocate_view_instance_id()),
+            query_task: None,
             fetch_limit: INITIAL_FETCH_LIMIT,
             rows: Rc::from([]),
             total_count: 0,

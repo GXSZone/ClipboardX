@@ -7,7 +7,8 @@
 use std::sync::Arc;
 
 use crate::{
-    ClipSummary, FilterTab, Group, GroupId, PendingEvictionStats, TagSummary, VaultRowMeta,
+    ClipSummary, DEFAULT_SNAPSHOT_QUERY_LIMIT, FilterTab, Group, GroupId, PendingEvictionStats,
+    TagSummary, VaultRowMeta, ViewFilterState,
 };
 
 /// Maximum number of rows allowed in the default first-screen safe projection.
@@ -56,6 +57,65 @@ pub struct DataRevision(pub u64);
 /// Highest [`DataRevision`] covered by a published read projection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct ProjectionRevision(pub u64);
+
+/// Monotonic identifier distinguishing separate UI view instances issuing asynchronous queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct ViewInstanceId(pub u64);
+
+/// Monotonic per-view sequence number identifying one logical query request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct QueryGeneration(pub u64);
+
+/// Full normalized query request sent from a view to the history engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryRequest {
+    pub view_id: ViewInstanceId,
+    pub query_gen: QueryGeneration,
+    pub filter: ViewFilterState,
+    pub expected_dataset_epoch: Option<DatasetEpoch>,
+    pub expected_privacy_epoch: Option<PrivacyEpoch>,
+}
+
+/// Explicit reason why a query request was rejected before execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryRejectReason {
+    QueueFull,
+    EngineClosed,
+    InvalidRequest,
+}
+
+impl QueryRejectReason {
+    /// Returns a concise, stable diagnostic label for UI feedback and logs.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::QueueFull => "query queue full",
+            Self::EngineClosed => "history engine unavailable",
+            Self::InvalidRequest => "invalid query request",
+        }
+    }
+}
+
+/// Explicit terminal outcome of a view query execution.
+///
+/// Distinct variants prevent coalescing enqueue rejections, compute/storage failures, stale
+/// out-of-order deliveries, and revoked epochs via `Result::or`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum QueryOutcome {
+    /// Query executed cleanly and produced a revocation-checked snapshot matching the request.
+    Applied(Arc<RenderSnapshot>),
+    /// Query was rejected before entering the engine queue (for example backpressure or shutdown).
+    RejectedNotEnqueued { reason: QueryRejectReason },
+    /// Query was enqueued and attempted execution, but storage or evaluation failed.
+    ComputeFailed { message: String },
+    /// Query completed after a newer generation superseded it for the same view.
+    Stale { superseded_by: QueryGeneration },
+    /// Dataset, vault, or privacy epoch advanced before or during query execution.
+    Revoked {
+        dataset_epoch: DatasetEpoch,
+        vault_epoch: VaultEpoch,
+        privacy_epoch: PrivacyEpoch,
+    },
+}
 
 /// Truncates `raw` to at most `max_bytes` bytes on a valid UTF-8 character boundary.
 pub fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> String {
@@ -307,6 +367,7 @@ pub struct RenderSnapshot {
     pub active_group_id: Option<GroupId>,
     pub search_query: Arc<str>,
     pub active_app: Option<Arc<str>>,
+    pub query_limit: usize,
     pub clips: Arc<[ClipSummary]>,
     pub groups: Arc<[Group]>,
     pub all_tags: Arc<[TagSummary]>,
@@ -348,6 +409,7 @@ impl RenderSnapshot {
             active_group_id: None,
             search_query: Arc::from(""),
             active_app: None,
+            query_limit: DEFAULT_SNAPSHOT_QUERY_LIMIT,
             clips: Arc::from([]),
             groups: Arc::from([]),
             all_tags: Arc::from([]),
@@ -374,6 +436,16 @@ impl RenderSnapshot {
         self.active_tab == tab
             && self.active_group_id == group_id
             && &*self.search_query == search_query
+    }
+
+    /// Returns `true` when this snapshot matches every dimension of `filter`, including source app
+    /// context and pagination `limit`.
+    pub fn matches_full_filter(&self, filter: &ViewFilterState) -> bool {
+        self.active_tab == filter.active_tab
+            && self.active_group_id == filter.active_group_id
+            && &*self.search_query == filter.search_query.as_str()
+            && self.active_app.as_deref() == filter.active_app.as_deref()
+            && self.query_limit == filter.limit
     }
 
     /// Returns `true` when the snapshot belongs to the active dataset and privacy epochs.

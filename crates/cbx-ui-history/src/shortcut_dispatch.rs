@@ -244,10 +244,22 @@ impl HistoryPanel {
                 true
             }
             ShortcutAction::CopyOnly => {
+                if !self.is_query_settled_for_activation() {
+                    return true;
+                }
+                let (applied_ds, applied_vault, applied_priv) =
+                    self.query_coordinator.applied_epochs();
                 if let Some(idx) = self.active_index {
                     match self.rows.get(idx).cloned() {
                         Some(RowEntry::Clip(summary)) => {
                             let id = summary.id;
+                            if !self.host.history().authorize_clip_access(
+                                id,
+                                applied_ds,
+                                applied_priv,
+                            ) {
+                                return true;
+                            }
                             match self.host.paste().execute_paste_with_mode(id, false, true) {
                                 Ok(()) => self.record_copied_feedback("clip".to_owned(), cx),
                                 Err(err) => {
@@ -265,6 +277,13 @@ impl HistoryPanel {
                             return true;
                         }
                         Some(RowEntry::Vault(entry)) => {
+                            if !self.host.history().authorize_vault_access(
+                                entry.id,
+                                applied_ds,
+                                applied_vault,
+                            ) {
+                                return true;
+                            }
                             if self.copy_vault_password_by_id(entry.id, cx) {
                                 self.record_copied_feedback("vault_password".to_owned(), cx);
                             }
@@ -277,16 +296,28 @@ impl HistoryPanel {
             }
             ShortcutAction::CopyOnlyAndDismiss => {
                 self.flush_pending_search(cx);
+                if !self.is_query_settled_for_activation() {
+                    return true;
+                }
                 if self.is_dual_batch_mode() {
                     if self.multi_selection.has_selection() {
                         self.execute_multi_merge_copy_only_and_dismiss("\n", cx);
                     }
                     return true;
                 }
+                let (applied_ds, applied_vault, applied_priv) =
+                    self.query_coordinator.applied_epochs();
                 if let Some(idx) = self.active_index {
                     match self.rows.get(idx).cloned() {
                         Some(RowEntry::Clip(summary)) => {
                             let id = summary.id;
+                            if !self.host.history().authorize_clip_access(
+                                id,
+                                applied_ds,
+                                applied_priv,
+                            ) {
+                                return true;
+                            }
                             match self.host.paste().execute_paste_with_mode(id, false, true) {
                                 Ok(()) => {
                                     self.record_copied_feedback("clip".to_owned(), cx);
@@ -310,6 +341,13 @@ impl HistoryPanel {
                             return true;
                         }
                         Some(RowEntry::Vault(entry)) => {
+                            if !self.host.history().authorize_vault_access(
+                                entry.id,
+                                applied_ds,
+                                applied_vault,
+                            ) {
+                                return true;
+                            }
                             if self.copy_vault_password_by_id(entry.id, cx) {
                                 self.record_copied_feedback("vault_password".to_owned(), cx);
                                 (self.on_request)(PanelRequest::AfterPaste);

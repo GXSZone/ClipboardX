@@ -20,13 +20,14 @@ impl HistoryPanel {
 
     pub fn test_switch_filter_tab(&mut self, tab: FilterTab, cx: &mut Context<'_, Self>) {
         self.switch_filter_tab(tab, cx);
+        self.run_single_flight_query_for_test(cx, true, None, false);
     }
 
     pub fn test_set_search_query(&mut self, query: &str, cx: &mut Context<'_, Self>) {
         self.search_query = query.to_owned();
         self.pending_search_query = None;
         self.search_debounce_task = None;
-        self.refresh_items(cx);
+        self.run_single_flight_query_for_test(cx, true, None, false);
     }
 
     pub fn test_first_clip_id(&self) -> Option<ClipItemId> {
@@ -144,7 +145,7 @@ impl HistoryPanel {
 
     pub fn test_set_fetch_limit(&mut self, limit: usize, cx: &mut Context<'_, Self>) {
         self.fetch_limit = limit;
-        self.refresh_items(cx);
+        self.run_single_flight_query_for_test(cx, false, None, false);
     }
 
     pub fn test_exit_batch_manage_mode(&mut self, cx: &mut Context<'_, Self>) {

@@ -160,9 +160,13 @@ impl HistoryPanel {
     }
 
     /// Flushes any pending debounced search before activating the currently highlighted entry,
-    /// locking the concrete `ClipItemId` so asynchronous `move_to_top_on_use` reorders never mis-paste.
+    /// refusing to paste stale rows while a new query is unsettled and re-checking revocation
+    /// epochs against the concrete `ClipItemId` / `VaultEntryId`.
     pub(super) fn activate_selected(&mut self, shift: bool, cx: &mut Context<'_, Self>) {
         self.flush_pending_search(cx);
+        if !self.is_query_settled_for_activation() {
+            return;
+        }
         let Some(idx) = self.active_index else {
             return;
         };
@@ -207,8 +211,20 @@ impl HistoryPanel {
     }
 
     pub(super) fn activate_row_entry(&self, row: RowEntry, shift: bool) {
+        let (applied_ds, applied_vault, applied_priv) = self.query_coordinator.applied_epochs();
         match row {
             RowEntry::Clip(summary) => {
+                if !self
+                    .host
+                    .history()
+                    .authorize_clip_access(summary.id, applied_ds, applied_priv)
+                {
+                    tracing::warn!(
+                        clip_id = summary.id.0,
+                        "blocked clip activation because item or epoch was revoked"
+                    );
+                    return;
+                }
                 if shift && summary.kind == ClipKind::Image && !summary.ocr_text.trim().is_empty() {
                     match self
                         .host
@@ -244,6 +260,17 @@ impl HistoryPanel {
                 }
             }
             RowEntry::Vault(entry) => {
+                if !self
+                    .host
+                    .history()
+                    .authorize_vault_access(entry.id, applied_ds, applied_vault)
+                {
+                    tracing::warn!(
+                        vault_id = entry.id.0,
+                        "blocked vault autofill because vault session or entry was revoked"
+                    );
+                    return;
+                }
                 let action = if shift {
                     AutofillAction::PasswordOnly
                 } else {
@@ -257,6 +284,9 @@ impl HistoryPanel {
 
     pub(super) fn activate_slot(&mut self, one_based_slot: usize, cx: &mut Context<'_, Self>) {
         self.flush_pending_search(cx);
+        if !self.is_query_settled_for_activation() {
+            return;
+        }
         let Some(idx) = one_based_slot.checked_sub(1) else {
             return;
         };
