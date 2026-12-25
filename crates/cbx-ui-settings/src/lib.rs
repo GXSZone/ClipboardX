@@ -354,6 +354,7 @@ impl SettingsView {
                 cached_usage: StorageBreakdown::default(),
                 cached_ditto_path,
                 ditto_importing: false,
+                ditto_cancel_flag: None,
             },
             appearance: AppearancePageState {
                 surface_hex_input,

@@ -15,9 +15,9 @@ mod services;
 use cbx_domain::{
     AppConfig, BatchDeleteCommand, CapturedClipboardEvent, ClipItemId, ClipboardPayload, CommandId,
     CreateTextCommand, CreateVaultEntryCommand, DatasetEpoch, DeleteVaultEntryCommand,
-    DittoImportStep, PinItemCommand, RestoreDeletedBatchCommand, SyncOpKind, UndoCaptureBudget,
-    UpdateItemTextCommand, UpdateVaultEntryCommand, VaultCategory, VaultEntryDraft, VaultEpoch,
-    WriteOutcome, WriteRejectReason,
+    DittoImportRun, DittoImportStep, PinItemCommand, RestoreDeletedBatchCommand, SyncOpKind,
+    UndoCaptureBudget, UpdateItemTextCommand, UpdateVaultEntryCommand, VaultCategory,
+    VaultEntryDraft, VaultEpoch, WriteOutcome, WriteRejectReason,
 };
 use cbx_engine::{CoreEngine, CoreEngineActor, MAX_COMMAND_RECEIPTS};
 use cbx_storage::SyncBatchEvent;
@@ -554,7 +554,7 @@ fn counterexample_ditto_batch_2_failure_preserves_batch_1_and_refuses_replay() -
     let mut job = actor.begin_ditto_import(&ditto_path)?;
 
     // Batch 0 (groups): commits cleanly.
-    let step0 = job.step_with_receipt();
+    let step0 = job.step();
     assert_eq!(step0.batch_index, 0);
     assert_eq!(step0.committed_batches, 1);
     assert!(matches!(
@@ -577,7 +577,7 @@ fn counterexample_ditto_batch_2_failure_preserves_batch_1_and_refuses_replay() -
              END;",
         )?;
     }
-    let step1 = job.step_with_receipt();
+    let step1 = job.step();
     assert_eq!(step1.batch_index, 1);
     assert_eq!(step1.committed_batches, 1);
     assert!(
@@ -588,7 +588,7 @@ fn counterexample_ditto_batch_2_failure_preserves_batch_1_and_refuses_replay() -
 
     // Batch 0 group remains committed, and calling step again rejects instead of replaying batch 0.
     assert_eq!(store.taxonomy().list_groups()?.len(), 1);
-    let replay = job.step_with_receipt();
+    let replay = job.step();
     assert!(
         matches!(replay.outcome, WriteOutcome::Rejected { .. }),
         "terminated import job must reject further steps instead of replaying batch 0"

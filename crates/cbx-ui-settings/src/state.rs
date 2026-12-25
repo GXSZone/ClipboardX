@@ -2,6 +2,8 @@
 //! IME composition checks, and sensitive password inputs share a single source of truth.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use cbx_domain::HotkeyCaptureSubscription;
 use cbx_domain::WebDavSyncStatusRecord;
@@ -143,6 +145,7 @@ pub(super) struct StoragePageState {
     pub(super) cached_usage: StorageBreakdown,
     pub(super) cached_ditto_path: Option<PathBuf>,
     pub(super) ditto_importing: bool,
+    pub(super) ditto_cancel_flag: Option<Arc<AtomicBool>>,
 }
 
 impl StoragePageState {

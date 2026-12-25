@@ -845,6 +845,35 @@ impl ClipRepo<'_> {
         Ok(self.import_item_returning_id(rec, opts)?.1)
     }
 
+    /// Inserts or merges a batch of archived records inside a single atomic `IMMEDIATE`
+    /// transaction so a mid-batch failure rolls back the entire batch with zero partial writes.
+    /// Returns `(imported_count, skipped_duplicates)`.
+    pub fn import_items_batch_with_options(
+        &self,
+        items: &[(NewClipRecord, ImportClipOptions<'_>)],
+    ) -> Result<(usize, usize), StorageError> {
+        if items.is_empty() {
+            return Ok((0, 0));
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| StorageError::database(format!("import batch tx failed: {err}")))?;
+        let mut imported = 0usize;
+        let mut skipped_duplicates = 0usize;
+        for (rec, opts) in items {
+            let (_, inserted) = self.import_item_returning_id_tx(&tx, rec, opts)?;
+            if inserted {
+                imported += 1;
+            } else {
+                skipped_duplicates += 1;
+            }
+        }
+        tx.commit()
+            .map_err(|err| StorageError::database(format!("import batch commit: {err}")))?;
+        Ok((imported, skipped_duplicates))
+    }
+
     fn resurrect_imported_tombstone_tx(
         tx: &Transaction<'_>,
         id: i64,
@@ -930,12 +959,24 @@ impl ClipRepo<'_> {
         rec: &NewClipRecord,
         opts: &ImportClipOptions<'_>,
     ) -> Result<(ClipItemId, bool), StorageError> {
-        let effective_formats = resolve_effective_formats(rec);
-        let hlc = self.next_hlc_sortable(rec.timestamp_ms);
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| StorageError::database(format!("import tx failed: {err}")))?;
+        let res = self.import_item_returning_id_tx(&tx, rec, opts)?;
+        tx.commit()
+            .map_err(|err| StorageError::database(format!("import commit: {err}")))?;
+        Ok(res)
+    }
+
+    fn import_item_returning_id_tx(
+        &self,
+        tx: &Transaction<'_>,
+        rec: &NewClipRecord,
+        opts: &ImportClipOptions<'_>,
+    ) -> Result<(ClipItemId, bool), StorageError> {
+        let effective_formats = resolve_effective_formats(rec);
+        let hlc = self.next_hlc_sortable(rec.timestamp_ms);
 
         let existing: Option<(i64, String, String, String, String, Option<i64>)> = tx
             .query_row(
@@ -966,7 +1007,7 @@ impl ClipRepo<'_> {
 
             if ClipLifecycleState::parse(&lifecycle_raw) == ClipLifecycleState::Tombstone {
                 Self::resurrect_imported_tombstone_tx(
-                    &tx,
+                    tx,
                     id,
                     &sync_uuid,
                     rec,
@@ -974,8 +1015,6 @@ impl ClipRepo<'_> {
                     &effective_formats,
                     &hlc,
                 )?;
-                tx.commit()
-                    .map_err(|err| StorageError::database(format!("import commit: {err}")))?;
                 return Ok((ClipItemId(id), true));
             }
 
@@ -992,9 +1031,9 @@ impl ClipRepo<'_> {
                 &cur_ocr
             };
             let next_pin_order =
-                shift_pin_neighbors(&tx, cur_pin_order, cur_pin_order.or(opts.pin_order))?;
-            merge_missing_item_formats_tx(&tx, id, &effective_formats)?;
-            let added_tags = attach_import_tags_tx(&tx, id, opts.tags, rec.timestamp_ms)?;
+                shift_pin_neighbors(tx, cur_pin_order, cur_pin_order.or(opts.pin_order))?;
+            merge_missing_item_formats_tx(tx, id, &effective_formats)?;
+            let added_tags = attach_import_tags_tx(tx, id, opts.tags, rec.timestamp_ms)?;
             if was_pending
                 || added_tags
                 || opts.derived_text.is_some()
@@ -1024,7 +1063,7 @@ impl ClipRepo<'_> {
                 .map_err(|err| StorageError::database(format!("import merge failed: {err}")))?;
                 let payload = json!({ "field": "import_merge" }).to_string();
                 append_sync_oplog_tx(
-                    &tx,
+                    tx,
                     &sync_uuid,
                     SyncOpKind::Metadata,
                     &hlc,
@@ -1032,8 +1071,6 @@ impl ClipRepo<'_> {
                     rec.timestamp_ms,
                 )?;
             }
-            tx.commit()
-                .map_err(|err| StorageError::database(format!("import merge commit: {err}")))?;
             return Ok((ClipItemId(id), was_pending));
         }
 
@@ -1070,7 +1107,7 @@ impl ClipRepo<'_> {
                 rec.source_app_name,
                 rec.source_app_id,
                 i64::from(opts.is_favorite),
-                shift_pin_neighbors(&tx, None, opts.pin_order)?,
+                shift_pin_neighbors(tx, None, opts.pin_order)?,
                 opts.group_id.map(|g| g.0),
                 rec.byte_size as i64,
                 opts.created_at_ms,
@@ -1082,19 +1119,17 @@ impl ClipRepo<'_> {
         .map_err(|err| StorageError::database(format!("import insert failed: {err}")))?;
 
         let id = tx.last_insert_rowid();
-        replace_item_formats_tx(&tx, id, &effective_formats)?;
-        attach_import_tags_tx(&tx, id, opts.tags, rec.timestamp_ms)?;
+        replace_item_formats_tx(tx, id, &effective_formats)?;
+        attach_import_tags_tx(tx, id, opts.tags, rec.timestamp_ms)?;
         let payload = json!({ "content_hash": rec.content_hash }).to_string();
         append_sync_oplog_tx(
-            &tx,
+            tx,
             &sync_uuid,
             SyncOpKind::Upsert,
             &hlc,
             &payload,
             rec.timestamp_ms,
         )?;
-        tx.commit()
-            .map_err(|err| StorageError::database(format!("import insert commit: {err}")))?;
 
         Ok((ClipItemId(id), true))
     }

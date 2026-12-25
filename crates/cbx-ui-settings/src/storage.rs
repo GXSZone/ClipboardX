@@ -901,6 +901,24 @@ impl SettingsView {
                         .flex()
                         .items_center()
                         .gap(px(spx(s, 5.0)))
+                        .when(is_importing, |row| {
+                            row.child(card_action_btn(
+                                "settings-ditto-cancel-import",
+                                &t!("settings.storage.ditto_import_cancel_btn"),
+                                25.0,
+                                8.0,
+                                9.5,
+                                palette.accent_red_soft,
+                                palette.accent_red,
+                                bold_weight,
+                                false,
+                                false,
+                                s,
+                                cx.listener(|this, _, _, cx| {
+                                    this.cancel_ditto_import(cx);
+                                }),
+                            ))
+                        })
                         .when_some(detected_ditto, |row, path| {
                             row.child(card_action_btn(
                                 "settings-ditto-quick-import",

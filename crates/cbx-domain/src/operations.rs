@@ -332,21 +332,36 @@ pub struct DittoImportStats {
     pub skipped_unsupported: usize,
 }
 
-/// Outcome of one [`DittoImportRun::step`].
+/// Outcome of one [`DittoImportRun::step`] or [`DittoImportRun::cancel`] batch receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DittoImportStep {
-    /// `processed` of `total` source clips are done.
+    /// One bounded batch has been committed; explicitly distinguishes scanned/processed source
+    /// rows from actual persisted commitments and remaining source rows.
     Progress {
         processed: usize,
         total: usize,
+        remaining: usize,
+        committed_items: usize,
+        committed_groups: usize,
+        skipped_duplicates: usize,
+        skipped_unsupported: usize,
     },
+    /// All source batches completed and projections were reconciled (or marked pending).
     Finished(DittoImportStats),
+    /// Import was cancelled cleanly between batches; all prior committed batches remain durable.
+    Cancelled {
+        stats: DittoImportStats,
+        processed: usize,
+        total: usize,
+        remaining: usize,
+    },
 }
 
-/// Incremental Ditto import: each step does a bounded amount of work so the history writer
-/// stays available to other requests between steps.
+/// Incremental Ditto import: every step commits one bounded batch through the single writer and
+/// returns an authoritative [`crate::BatchCommitStepReceipt`].
 pub trait DittoImportRun: Send {
-    fn step(&mut self) -> Result<DittoImportStep, crate::ClipboardXError>;
+    fn step(&mut self) -> crate::BatchCommitStepReceipt<DittoImportStep>;
+    fn cancel(&mut self) -> crate::BatchCommitStepReceipt<DittoImportStep>;
 }
 /// Structured classification for vault unlock, initialization, and passphrase-rotation failures.
 #[derive(Debug, Clone, PartialEq, Eq)]
