@@ -5,13 +5,16 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cbx_domain::{CapturedClipboardEvent, ClipItemId, ClipboardPayload, ClipboardXError};
-use cbx_domain::{SyncDirection, SyncRunReport};
+use cbx_domain::{
+    CapturedClipboardEvent, ClipItemId, ClipboardPayload, ClipboardXError, CommandId, StorageError,
+    SyncApplyReceipt, SyncDirection, SyncRunReport, WriteOutcome,
+};
 use cbx_storage::{CachedDerivedSyncKey, sha256_hex};
 use cbx_sync::{
-    E2eeSyncCoordinator, LanDropIngestError, LanReceivedItem, SyncError, SyncNetworkPhaseResult,
-    SyncRuntimeCache, SyncTransport, WebDavSyncProcessLock, WebDavTransport,
-    compute_sync_scope_hash, load_persisted_sync_cache, save_persisted_sync_cache,
+    E2eeSyncCoordinator, LanDropIngestError, LanReceivedItem, SyncCommitPlan, SyncError,
+    SyncNetworkPhaseResult, SyncPlanCommitOutcome, SyncRuntimeCache, SyncTransport,
+    WebDavSyncProcessLock, WebDavTransport, compute_sync_scope_hash, load_persisted_sync_cache,
+    save_persisted_sync_cache,
 };
 use zeroize::Zeroizing;
 
@@ -110,26 +113,77 @@ impl CoreEngine {
         Ok(())
     }
 
+    /// Commits a Stage-2 [`SyncCommitPlan`] through the single-writer
+    /// [`CoreEngine::execute_sync_apply_batch`] receipt boundary so every pulled peer batch is
+    /// partitioned, projection-reconciled, and watermark-gated against gaps.
+    pub fn commit_sync_plan(
+        &mut self,
+        plan: SyncCommitPlan,
+    ) -> Result<SyncPlanCommitOutcome, SyncError> {
+        let store = self.store().clone();
+        let ds = self.revocation_gate().current_epochs().dataset;
+        E2eeSyncCoordinator::commit_remote_stage_with_applier(&store, plan, |batch| {
+            if batch.events.is_empty() {
+                return Ok(SyncApplyReceipt::default());
+            }
+            let outcome = self.execute_sync_apply_batch(CommandId::next(), Some(ds), &batch.events);
+            match outcome {
+                WriteOutcome::Committed { value, .. }
+                | WriteOutcome::CommittedProjectionPending { value, .. } => Ok(value),
+                WriteOutcome::NotCommitted { reason, .. }
+                | WriteOutcome::UnknownOutcome { reason, .. } => {
+                    Err(SyncError::Storage(StorageError::database(reason)))
+                }
+                WriteOutcome::Rejected { reason, .. } => Err(SyncError::Storage(
+                    StorageError::database(format!("sync batch rejected: {reason:?}")),
+                )),
+            }
+        })
+    }
+
     /// Executes one bidirectional E2EE synchronization cycle against an abstract [`SyncTransport`],
-    /// automatically rehydrating [`crate::HotIndex`] and publishing a fresh [`cbx_domain::RenderSnapshot`]
-    /// whenever `pulled_events > 0`.
+    /// routing every pulled batch through [`CoreEngine::execute_sync_apply_batch`].
     pub fn sync_with_transport(
         &mut self,
         transport: &dyn SyncTransport,
         e2ee_passphrase: &[u8],
     ) -> Result<SyncRunReport, ClipboardXError> {
-        let device_name = self.config().local.sync_device_name.trim();
-        let report = E2eeSyncCoordinator::sync_once_with_device_name(
-            self.store(),
+        let now_ms = now_unix_ms();
+        let device_name = self.config().local.sync_device_name.trim().to_owned();
+        let device_opt = (!device_name.is_empty()).then_some(device_name.as_str());
+        let snapshot =
+            E2eeSyncCoordinator::prepare_local_snapshot(self.store(), device_opt, false)?;
+        let plan = match E2eeSyncCoordinator::execute_network_stage(
+            &snapshot,
             transport,
             e2ee_passphrase,
-            now_unix_ms(),
-            (!device_name.is_empty()).then_some(device_name),
-        )?;
-        if report.pulled_events > 0 {
-            self.reload_from_storage()?;
+            now_ms,
+        )? {
+            SyncNetworkPhaseResult::ReadyToCommit(plan) => plan,
+            SyncNetworkPhaseResult::NeedsFullRescan => {
+                let reset_snapshot =
+                    E2eeSyncCoordinator::prepare_local_snapshot(self.store(), device_opt, true)?;
+                match E2eeSyncCoordinator::execute_network_stage(
+                    &reset_snapshot,
+                    transport,
+                    e2ee_passphrase,
+                    now_ms,
+                )? {
+                    SyncNetworkPhaseResult::ReadyToCommit(plan) => plan,
+                    SyncNetworkPhaseResult::NeedsFullRescan => {
+                        return Err(SyncError::Transport(
+                            "remote sync repository reset unexpectedly during rescan".to_owned(),
+                        )
+                        .into());
+                    }
+                }
+            }
+        };
+        let outcome = self.commit_sync_plan(plan)?;
+        if let Some(err) = outcome.first_error {
+            return Err(SyncError::Storage(StorageError::database(err)).into());
         }
-        Ok(report)
+        Ok(outcome.report)
     }
 
     /// Executes one bidirectional E2EE synchronization cycle over WebDAV, automatically
@@ -279,14 +333,11 @@ impl CoreEngineActor {
             }
         };
 
-        let commit_now = now_unix_ms();
-        self.exec(move |e| {
-            let report = E2eeSyncCoordinator::commit_remote_stage(e.store(), plan, commit_now)?;
-            if report.pulled_events > 0 {
-                e.reload_from_storage()?;
-            }
-            Ok(report)
-        })
+        let outcome = self.exec(move |e| Ok(e.commit_sync_plan(plan)?))?;
+        if let Some(err) = outcome.first_error {
+            return Err(SyncError::Storage(StorageError::database(err)).into());
+        }
+        Ok(outcome.report)
     }
 
     /// Runs bidirectional E2EE WebDAV synchronization using the non-blocking three-stage pipeline
@@ -420,38 +471,82 @@ impl CoreEngineActor {
         } else {
             None
         };
-        let _ = save_persisted_sync_cache(opts.data_dir, &runtime_cache.persisted);
-        self.lock_sync_session().cache = Some(runtime_cache);
 
         let needs_sqlite_commit = plan.repo_reset
             || plan.pushed_watermark_seq.is_some()
             || !plan.pulled_batches.is_empty()
             || snapshot.stored_repo_epoch != plan.repo_epoch;
 
-        let report = if needs_sqlite_commit {
-            let commit_now = now_unix_ms();
-            self.exec(move |e| {
-                let report = E2eeSyncCoordinator::commit_remote_stage(e.store(), plan, commit_now)?;
-                if report.pulled_events > 0 {
-                    e.reload_from_storage()?;
+        let commit_outcome = if needs_sqlite_commit {
+            match self.exec(move |e| Ok(e.commit_sync_plan(plan))) {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(err)) => {
+                    runtime_cache.persisted.node_fingerprints.clear();
+                    if let Err(cache_err) =
+                        save_persisted_sync_cache(opts.data_dir, &runtime_cache.persisted)
+                    {
+                        tracing::warn!(
+                            error = %cache_err,
+                            "failed to persist invalidated WebDAV sync cache"
+                        );
+                    }
+                    self.lock_sync_session().cache = Some(runtime_cache);
+                    return Err(err);
                 }
-                Ok(report)
-            })
-            .map_err(|err| SyncError::Transport(err.to_string()))?
+                Err(err) => {
+                    runtime_cache.persisted.node_fingerprints.clear();
+                    if let Err(cache_err) =
+                        save_persisted_sync_cache(opts.data_dir, &runtime_cache.persisted)
+                    {
+                        tracing::warn!(
+                            error = %cache_err,
+                            "failed to persist invalidated WebDAV sync cache"
+                        );
+                    }
+                    self.lock_sync_session().cache = Some(runtime_cache);
+                    return Err(SyncError::Transport(err.to_string()));
+                }
+            }
         } else {
-            SyncRunReport {
-                pushed_events: plan.pushed_events,
-                pulled_events: 0,
-                pushed_blobs: plan.pushed_blobs,
-                pulled_blobs: plan.pulled_blobs,
+            SyncPlanCommitOutcome {
+                report: SyncRunReport {
+                    pushed_events: plan.pushed_events,
+                    pulled_events: 0,
+                    pushed_blobs: plan.pushed_blobs,
+                    pulled_blobs: plan.pulled_blobs,
+                },
+                batch_summaries: Vec::new(),
+                failed_peers: std::collections::BTreeSet::new(),
+                first_error: None,
             }
         };
 
+        // Invalidate cached peer ETag fingerprints for any peer whose local batch apply or
+        // watermark confirmation failed so the next sync re-fetches and completes the suffix.
+        for failed_peer in &commit_outcome.failed_peers {
+            runtime_cache
+                .persisted
+                .node_fingerprints
+                .remove(failed_peer);
+        }
+        let _ = save_persisted_sync_cache(opts.data_dir, &runtime_cache.persisted);
+        self.lock_sync_session().cache = Some(runtime_cache);
+
+        if let Some(err) = commit_outcome.first_error {
+            return Err(SyncError::Storage(StorageError::database(err)));
+        }
+
         Ok(WebDavSyncExecutionResult {
-            report,
+            report: commit_outcome.report,
             updated_derived_key,
             skipped_busy: false,
         })
+    }
+
+    /// Returns how many times remote synchronization batches passed through the authoritative
+    /// [`CoreEngine::execute_sync_apply_batch`] boundary on this actor.
+    pub fn sync_apply_batch_hits(&self) -> Result<u64, ClipboardXError> {
+        self.exec(|e| Ok(e.sync_apply_batch_hits()))
     }
 
     /// Ingests a mobile text or PNG image delivered via LAN Quick Drop (`source_app_name = Some("LAN Quick Drop")`)

@@ -4,7 +4,7 @@
 //! dual-channel peer node discovery (encrypted `manifest.cxs` + WebDAV `PROPFIND` over `nodes/`),
 //! CAS blob deduplication & encryption (`blobs/<sha256>.cxb`), and causal HLC oplog batch push/pull.
 
-use cbx_domain::{SyncDirection, SyncRunReport};
+use cbx_domain::{SyncApplyReceipt, SyncDirection, SyncRunReport};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -17,8 +17,11 @@ use crate::e2ee::{E2eeMasterKey, open_e2ee_payload, seal_e2ee_payload};
 use crate::error::SyncError;
 use crate::webdav::{ConditionalGetResult, SyncTransport};
 
+#[path = "engine_commit.rs"]
+mod engine_commit;
 #[path = "engine_repo.rs"]
 mod engine_repo;
+pub use engine_commit::{PeerBatchCommitSummary, SyncPlanCommitOutcome};
 pub(crate) use engine_repo::bootstrap_or_verify_repository;
 use engine_repo::{
     compact_local_batches_if_needed, compute_repo_epoch, discover_known_nodes_from_root_manifest,
@@ -451,70 +454,28 @@ impl E2eeSyncCoordinator {
         ))
     }
 
-    /// Stage 3 (fast local SQLite commit, zero network I/O): advances only the snapshotted pushed
-    /// watermark (preserving any local mutations captured while Stage 2 was in flight), applies
-    /// decrypted peer batches in causal HLC order, and updates peer watermarks.
+    /// Stage 3 (fast local SQLite commit, zero network I/O) driven by a caller-supplied
+    /// authoritative batch applier (for example `CoreEngine::execute_sync_apply_batch`).
+    pub fn commit_remote_stage_with_applier<F>(
+        store: &HistoryStore,
+        plan: SyncCommitPlan,
+        apply_batch: F,
+    ) -> Result<SyncPlanCommitOutcome, SyncError>
+    where
+        F: FnMut(&PulledPeerBatch) -> Result<SyncApplyReceipt, SyncError>,
+    {
+        engine_commit::commit_remote_stage_with_applier(store, plan, apply_batch)
+    }
+
+    /// Stage 3 (fast local SQLite commit, zero network I/O) using direct store event application
+    /// for standalone protocol tests; engine/host callers route through
+    /// [`Self::commit_remote_stage_with_applier`].
     pub fn commit_remote_stage(
         store: &HistoryStore,
         plan: SyncCommitPlan,
         now_ms: i64,
     ) -> Result<SyncRunReport, SyncError> {
-        let repo_epoch_key = format!("{LOCAL_REPO_SALT_WATERMARK_PREFIX}current");
-        store
-            .sync_oplog()
-            .set_sync_watermark(&repo_epoch_key, plan.repo_epoch)?;
-
-        if plan.repo_reset {
-            let existing_peers = store
-                .sync_oplog()
-                .list_sync_watermarks_with_prefix(REMOTE_PEER_WATERMARK_PREFIX)?;
-            for peer_id in existing_peers.keys() {
-                let wm_key = format!("{REMOTE_PEER_WATERMARK_PREFIX}{peer_id}");
-                store.sync_oplog().set_sync_watermark(&wm_key, 0)?;
-            }
-            store.sync_oplog().set_sync_watermark(
-                LOCAL_PUSHED_WATERMARK_KEY,
-                plan.pushed_watermark_seq.unwrap_or(0),
-            )?;
-        } else if let Some(pushed_seq) = plan.pushed_watermark_seq {
-            let current_pushed = store
-                .sync_oplog()
-                .get_sync_watermark(LOCAL_PUSHED_WATERMARK_KEY)?;
-            if pushed_seq > current_pushed {
-                store
-                    .sync_oplog()
-                    .set_sync_watermark(LOCAL_PUSHED_WATERMARK_KEY, pushed_seq)?;
-            }
-        }
-
-        let mut pulled_events = 0usize;
-        for batch in plan.pulled_batches {
-            for ev in &batch.events {
-                if store.sync_oplog().apply_remote_sync_event(ev, now_ms)? {
-                    pulled_events += 1;
-                }
-            }
-            let wm_key = format!("{REMOTE_PEER_WATERMARK_PREFIX}{}", batch.peer_node_id);
-            let current_peer_seq = store.sync_oplog().get_sync_watermark(&wm_key)?;
-            if batch.max_seq > current_peer_seq || plan.repo_reset {
-                store
-                    .sync_oplog()
-                    .set_sync_watermark(&wm_key, batch.max_seq)?;
-            }
-        }
-
-        if plan.replayed_group_clocks {
-            store
-                .sync_oplog()
-                .set_sync_watermark(GROUP_CLOCK_REPLAY_PENDING_KEY, 0)?;
-        }
-
-        Ok(SyncRunReport {
-            pushed_events: plan.pushed_events,
-            pulled_events,
-            pushed_blobs: plan.pushed_blobs,
-            pulled_blobs: plan.pulled_blobs,
-        })
+        engine_commit::commit_remote_stage_direct(store, plan, now_ms)
     }
 }
 

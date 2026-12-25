@@ -152,6 +152,6 @@ pub use write_receipt::{
     BatchCommitStepReceipt, BatchDeleteCommand, CommandId, CreateTextCommand,
     CreateVaultEntryCommand, DeleteItemCommand, DeleteItemSummary, DeleteVaultEntryCommand,
     PinItemCommand, ProjectionHealth, ProjectionPendingKind, RestoreDeletedBatchCommand,
-    SyncApplyReceipt, UpdateItemTextCommand, UpdateVaultEntryCommand, WriteOutcome,
-    WriteRejectReason,
+    SyncApplyReceipt, SyncEventApplyOutcome, SyncEventApplyStatus, UpdateItemTextCommand,
+    UpdateVaultEntryCommand, WriteOutcome, WriteRejectReason,
 };

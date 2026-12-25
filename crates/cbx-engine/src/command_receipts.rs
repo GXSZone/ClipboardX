@@ -98,7 +98,20 @@ pub(crate) fn estimated_receipt_bytes(receipt: &StoredCommandReceipt) -> usize {
         StoredCommandReceipt::UpdateVault(out) | StoredCommandReceipt::DeleteVault(out) => {
             estimated_write_outcome_bytes(out)
         }
-        StoredCommandReceipt::SyncApply(out) => estimated_write_outcome_bytes(out),
+        StoredCommandReceipt::SyncApply(out) => {
+            let extra = out.value().map_or(0, |v| {
+                v.items.iter().fold(0usize, |acc, item| {
+                    let reason_len = match &item.status {
+                        cbx_domain::SyncEventApplyStatus::Failed { reason } => reason.len(),
+                        _ => 0,
+                    };
+                    acc.saturating_add(std::mem::size_of_val(item))
+                        .saturating_add(item.sync_uuid.len())
+                        .saturating_add(reason_len)
+                })
+            });
+            estimated_write_outcome_bytes(out).saturating_add(extra)
+        }
     };
     entry_overhead.saturating_add(payload)
 }

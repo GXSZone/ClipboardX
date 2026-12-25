@@ -29,8 +29,8 @@ pub use e2ee::{
     seal_e2ee_payload,
 };
 pub use engine::{
-    E2eeSyncCoordinator, LocalSyncSnapshot, PulledPeerBatch, StagedPushBatch, SyncCommitPlan,
-    SyncNetworkPhaseResult,
+    E2eeSyncCoordinator, LocalSyncSnapshot, PeerBatchCommitSummary, PulledPeerBatch,
+    StagedPushBatch, SyncCommitPlan, SyncNetworkPhaseResult, SyncPlanCommitOutcome,
 };
 pub use error::SyncError;
 pub use lan_drop::{

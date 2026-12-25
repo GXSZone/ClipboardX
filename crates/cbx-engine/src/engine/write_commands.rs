@@ -964,14 +964,16 @@ impl CoreEngine {
         outcome
     }
 
-    /// Applies a batch of remote synchronization events under [`WriteOutcome`], keeping dataset
-    /// epoch validation, bounded deduplication, and explicit projection-pending separation.
+    /// Applies a batch of remote synchronization events under [`WriteOutcome`], enforcing dataset
+    /// epoch validation, bounded deduplication, per-event partitioned outcomes, and strict
+    /// separation between business partial failures and post-commit projection rebuild lag.
     pub fn execute_sync_apply_batch(
         &mut self,
         command_id: CommandId,
         expected_dataset_epoch: Option<DatasetEpoch>,
         events: &[SyncBatchEvent],
     ) -> WriteOutcome<SyncApplyReceipt> {
+        self.sync_apply_batch_hits = self.sync_apply_batch_hits.saturating_add(1);
         if let Some(StoredCommandReceipt::SyncApply(cached)) = self.command_receipts.get(command_id)
         {
             return cached.clone();
@@ -995,52 +997,81 @@ impl CoreEngine {
         }
 
         let now_ms = current_unix_ms();
-        let mut applied_ops = 0usize;
-        let mut skipped_ops = 0usize;
-        for ev in events {
+        let mut items: Vec<cbx_domain::SyncEventApplyOutcome> = Vec::with_capacity(events.len());
+        let mut halted_error: Option<String> = None;
+
+        for (index, ev) in events.iter().enumerate() {
+            if halted_error.is_some() {
+                items.push(cbx_domain::SyncEventApplyOutcome {
+                    index,
+                    sync_uuid: ev.sync_uuid.clone(),
+                    status: cbx_domain::SyncEventApplyStatus::NotExecuted,
+                });
+                continue;
+            }
             match self.store.sync_oplog().apply_remote_sync_event(ev, now_ms) {
-                Ok(true) => applied_ops += 1,
-                Ok(false) => skipped_ops += 1,
+                Ok(true) => items.push(cbx_domain::SyncEventApplyOutcome {
+                    index,
+                    sync_uuid: ev.sync_uuid.clone(),
+                    status: cbx_domain::SyncEventApplyStatus::Applied,
+                }),
+                Ok(false) => items.push(cbx_domain::SyncEventApplyOutcome {
+                    index,
+                    sync_uuid: ev.sync_uuid.clone(),
+                    status: cbx_domain::SyncEventApplyStatus::SkippedIdempotent,
+                }),
                 Err(err) => {
-                    if applied_ops == 0 {
-                        let outcome = WriteOutcome::NotCommitted {
-                            command_id,
-                            reason: err.to_string(),
-                        };
-                        self.command_receipts
-                            .record(command_id, StoredCommandReceipt::SyncApply(outcome.clone()));
-                        return outcome;
-                    }
-                    // Partial batch committed earlier events; reload projections so read models
-                    // match SQLite and return CommittedProjectionPending with the exact count.
-                    self.advance_data_revision();
-                    let outcome = WriteOutcome::CommittedProjectionPending {
-                        command_id,
-                        data_revision: DataRevision(self.data_revision),
-                        pending: cbx_domain::ProjectionPendingKind::HotIndexReload,
-                        error: err.to_string(),
-                        cleanup_warning: None,
-                        value: SyncApplyReceipt {
-                            applied_ops,
-                            skipped_ops,
-                        },
-                    };
-                    self.command_receipts
-                        .record(command_id, StoredCommandReceipt::SyncApply(outcome.clone()));
-                    return outcome;
+                    let msg = err.to_string();
+                    halted_error = Some(msg.clone());
+                    items.push(cbx_domain::SyncEventApplyOutcome {
+                        index,
+                        sync_uuid: ev.sync_uuid.clone(),
+                        status: cbx_domain::SyncEventApplyStatus::Failed { reason: msg },
+                    });
                 }
             }
         }
 
-        self.advance_data_revision();
-        let outcome = self.finish_committed_outcome(
+        let receipt = SyncApplyReceipt::from_items(items);
+        debug_assert_eq!(receipt.total_accounted(), events.len());
+
+        // First-event failure with zero confirmed prefix committed nothing.
+        if receipt.contiguous_confirmed_len == 0
+            && let Some(reason) = halted_error
+        {
+            let outcome = WriteOutcome::NotCommitted {
+                command_id,
+                reason: format!(
+                    "event 1/{} failed (0 applied, 0 skipped, {} failed, {} not_executed): {reason}",
+                    events.len(),
+                    receipt.failed_ops,
+                    receipt.not_executed_ops
+                ),
+            };
+            self.command_receipts
+                .record(command_id, StoredCommandReceipt::SyncApply(outcome.clone()));
+            return outcome;
+        }
+
+        if receipt.applied_ops > 0 {
+            self.advance_data_revision();
+            // Refresh projections so the committed prefix is visible immediately; any business
+            // failure stays recorded inside `receipt` rather than masquerading as projection lag.
+            let outcome =
+                self.finish_committed_outcome(command_id, MutationEffects::ALL_STORAGE, receipt);
+            self.command_receipts
+                .record(command_id, StoredCommandReceipt::SyncApply(outcome.clone()));
+            return outcome;
+        }
+
+        // Prefix consisted solely of idempotent skips (with or without a trailing business error).
+        let outcome = WriteOutcome::Committed {
             command_id,
-            MutationEffects::ALL_STORAGE,
-            SyncApplyReceipt {
-                applied_ops,
-                skipped_ops,
-            },
-        );
+            data_revision: DataRevision(self.data_revision),
+            projection_revision: cbx_domain::ProjectionRevision(self.revision),
+            cleanup_warning: None,
+            value: receipt,
+        };
         self.command_receipts
             .record(command_id, StoredCommandReceipt::SyncApply(outcome.clone()));
         outcome

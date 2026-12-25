@@ -238,10 +238,9 @@ pub fn spawn_engine_actor_with_limits(
 }
 
 /// Executes a single headless E2EE WebDAV synchronization cycle (`--sync-webdav-once`) without
-/// initializing GPUI or loading the encrypted credential vault.
-///
-/// Reuses persisted `<data_dir>/webdav_sync_cache.json` and sealed Argon2id-derived keys from
-/// [`OsSecretStore`] under the exclusive `<data_dir>/webdav_sync.lock` RAII guard.
+/// initializing GPUI, routing all remote batch applications through the authoritative
+/// [`CoreEngineActor::sync_webdav_with_options`] -> [`CoreEngine::execute_sync_apply_batch`]
+/// pipeline.
 pub fn run_webdav_sync_once_headless(
     paths: &AppPaths,
     config: &AppConfig,
@@ -254,17 +253,15 @@ pub fn run_webdav_sync_once_headless(
         return Ok(None);
     }
 
-    let Some(_process_lock) = cbx_sync::WebDavSyncProcessLock::try_acquire(&paths.data_dir)? else {
-        return Ok(None);
-    };
-
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
 
-    let secret_store =
-        OsSecretStore::with_policy(caps.secret_store_policy, paths.data_dir.as_path());
+    let secret_store = Arc::new(OsSecretStore::with_policy(
+        caps.secret_store_policy,
+        paths.data_dir.as_path(),
+    ));
     let Some((webdav_password, e2ee_passphrase, cached_key)) = secret_store
         .load_sync_credentials_with_cache()
         .map_err(cbx_sync::SyncError::Storage)?
@@ -279,49 +276,55 @@ pub fn run_webdav_sync_once_headless(
         Arc::new(BlobStore::new(paths.blobs_dir.clone()).map_err(cbx_sync::SyncError::Storage)?);
     let history_store =
         HistoryStore::open(&paths.history_db_path, blobs).map_err(cbx_sync::SyncError::Storage)?;
+    let vault_store = VaultStore::new(paths.vault_db_path.clone());
+    let vault = VaultService::new(
+        vault_store,
+        Arc::clone(&secret_store) as Arc<dyn cbx_domain::SecretStore>,
+    );
+    let engine = CoreEngine::new(history_store, vault, config.clone()).map_err(|err| {
+        cbx_sync::SyncError::Storage(cbx_domain::StorageError::database(err.to_string()))
+    })?;
+    let actor = CoreEngineActor::spawn(engine).map_err(|err| {
+        cbx_sync::SyncError::Storage(cbx_domain::StorageError::database(err.to_string()))
+    })?;
+
     let remote_dir = if config.local.webdav_remote_dir.trim().is_empty() {
-        "ClipboardX-Sync"
+        "ClipboardX-Sync".to_owned()
     } else {
-        config.local.webdav_remote_dir.trim()
+        config.local.webdav_remote_dir.trim().to_owned()
     };
-    let transport = cbx_sync::WebDavTransport::new(
-        endpoint,
-        config.local.webdav_username.trim(),
-        webdav_password,
+
+    let exec_res = actor.sync_webdav_with_options(cbx_engine::WebDavSyncOptions {
+        endpoint_url: endpoint.to_owned(),
+        username: config.local.webdav_username.trim().to_owned(),
+        password: webdav_password,
         remote_dir,
-    )?;
-
-    let scope_hash = cbx_sync::compute_sync_scope_hash(endpoint, remote_dir);
-    let persisted_cache = cbx_sync::load_persisted_sync_cache(&paths.data_dir, &scope_hash);
-    let mut runtime_cache = cbx_sync::SyncRuntimeCache::from_persisted(
-        persisted_cache,
-        &scope_hash,
-        cached_key.as_ref(),
-    );
-
-    let device_name = config.local.sync_device_name.trim();
-    let result = cbx_sync::E2eeSyncCoordinator::sync_once_cached(
-        &history_store,
-        &transport,
-        &e2ee_passphrase,
-        now_ms,
-        (!device_name.is_empty()).then_some(device_name),
+        e2ee_passphrase,
         direction,
-        &mut runtime_cache,
-    );
-    let _ = cbx_sync::save_persisted_sync_cache(&paths.data_dir, &runtime_cache.persisted);
-    if runtime_cache.derived_key_updated
-        && let Some(new_key) = runtime_cache.export_derived_key()
-    {
-        let _ = secret_store.update_cached_sync_derived_key(Some(&new_key));
-    }
+        data_dir: &paths.data_dir,
+        seeded_derived_key: cached_key,
+    });
+    actor.shutdown();
+
+    let report_res = match exec_res {
+        Ok(exec) => {
+            if let Some(ref new_key) = exec.updated_derived_key {
+                let _ = secret_store.update_cached_sync_derived_key(Some(new_key));
+            }
+            if exec.skipped_busy {
+                return Ok(None);
+            }
+            Ok(exec.report)
+        }
+        Err(err) => Err(err),
+    };
 
     let status_outcome = cbx_sync::persist_webdav_sync_outcome(
         &paths.data_dir,
         None,
         now_ms,
         trigger,
-        result.as_ref().copied(),
+        report_res.as_ref().copied(),
     );
     if let Some(ref persist_err) = status_outcome.persist_error {
         tracing::warn!(
@@ -329,7 +332,7 @@ pub fn run_webdav_sync_once_headless(
             "failed to persist background WebDAV sync status record"
         );
     }
-    result.map(Some)
+    report_res.map(Some)
 }
 
 #[cfg(test)]

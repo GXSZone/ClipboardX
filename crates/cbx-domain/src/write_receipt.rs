@@ -506,9 +506,101 @@ pub struct BatchCommitStepReceipt<T> {
     pub outcome: WriteOutcome<T>,
 }
 
-/// Summary receipt returned after applying one batch of remote synchronization operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Per-event disposition inside a synchronized remote batch so business partial failures,
+/// idempotent skips, and trailing unexecuted events are strictly separated from projection lag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncEventApplyStatus {
+    /// Event produced a new or updated local record, tombstone, or group state change.
+    Applied,
+    /// Event was already present or causally superseded; confirmed idempotently skipped.
+    SkippedIdempotent,
+    /// Event failed validation or storage persistence; execution halted at this gap.
+    Failed { reason: String },
+    /// Event followed a failed event and was not executed so watermarks never cross a gap.
+    NotExecuted,
+}
+
+/// Per-event audit record for one event submitted to remote sync batch application.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncEventApplyOutcome {
+    pub index: usize,
+    pub sync_uuid: String,
+    pub status: SyncEventApplyStatus,
+}
+
+/// Partitioned receipt returned after applying one batch of remote synchronization operations.
+///
+/// Tracks mutually exclusive counts across applied, idempotently skipped, failed, and
+/// not-executed events plus `contiguous_confirmed_len`: peer watermarks may advance only when
+/// `all_confirmed()` holds (`failed_ops == 0 && not_executed_ops == 0`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SyncApplyReceipt {
     pub applied_ops: usize,
     pub skipped_ops: usize,
+    pub failed_ops: usize,
+    pub not_executed_ops: usize,
+    pub contiguous_confirmed_len: usize,
+    pub items: Vec<SyncEventApplyOutcome>,
+}
+
+impl SyncApplyReceipt {
+    /// Builds a validated summary receipt from per-event outcomes in submission order.
+    pub fn from_items(items: Vec<SyncEventApplyOutcome>) -> Self {
+        let mut applied_ops = 0usize;
+        let mut skipped_ops = 0usize;
+        let mut failed_ops = 0usize;
+        let mut not_executed_ops = 0usize;
+        let mut contiguous_confirmed_len = 0usize;
+        let mut saw_gap = false;
+
+        for item in &items {
+            match item.status {
+                SyncEventApplyStatus::Applied => {
+                    applied_ops += 1;
+                    if !saw_gap {
+                        contiguous_confirmed_len += 1;
+                    }
+                }
+                SyncEventApplyStatus::SkippedIdempotent => {
+                    skipped_ops += 1;
+                    if !saw_gap {
+                        contiguous_confirmed_len += 1;
+                    }
+                }
+                SyncEventApplyStatus::Failed { .. } => {
+                    failed_ops += 1;
+                    saw_gap = true;
+                }
+                SyncEventApplyStatus::NotExecuted => {
+                    not_executed_ops += 1;
+                    saw_gap = true;
+                }
+            }
+        }
+
+        Self {
+            applied_ops,
+            skipped_ops,
+            failed_ops,
+            not_executed_ops,
+            contiguous_confirmed_len,
+            items,
+        }
+    }
+
+    /// Returns `true` when at least one event failed validation or persistence.
+    pub const fn has_failures(&self) -> bool {
+        self.failed_ops > 0
+    }
+
+    /// Returns `true` iff every submitted event was confirmed (`Applied` or `SkippedIdempotent`)
+    /// with zero failed or unexecuted suffix, making it safe to advance the peer watermark.
+    pub const fn all_confirmed(&self) -> bool {
+        self.failed_ops == 0 && self.not_executed_ops == 0
+    }
+
+    /// Total events accounted for across all mutually exclusive status buckets.
+    pub const fn total_accounted(&self) -> usize {
+        self.applied_ops + self.skipped_ops + self.failed_ops + self.not_executed_ops
+    }
 }

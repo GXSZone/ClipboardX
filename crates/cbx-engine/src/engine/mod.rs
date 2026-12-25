@@ -99,6 +99,7 @@ pub struct CoreEngine {
     pub(super) revision: u64,
     pub(super) command_receipts: CommandReceiptStore,
     pub(super) projection_tracker: ProjectionRebuildTracker,
+    pub(super) sync_apply_batch_hits: u64,
     pub(super) wakeup: Option<EngineWakeup>,
 }
 
@@ -170,6 +171,7 @@ impl CoreEngine {
             revision: 0,
             command_receipts: CommandReceiptStore::new(),
             projection_tracker: ProjectionRebuildTracker::default(),
+            sync_apply_batch_hits: 0,
             wakeup,
         };
         engine.publish_snapshot()?;
@@ -245,6 +247,12 @@ impl CoreEngine {
 
     pub fn set_wakeup(&mut self, wakeup: Option<EngineWakeup>) {
         self.wakeup = wakeup;
+    }
+
+    /// Returns how many times remote synchronization batches have been applied through the
+    /// authoritative [`CoreEngine::execute_sync_apply_batch`] receipt boundary.
+    pub const fn sync_apply_batch_hits(&self) -> u64 {
+        self.sync_apply_batch_hits
     }
 
     /// Executes a hybrid hot/cold clip summary query without mutating engine state.
