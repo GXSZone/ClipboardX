@@ -886,9 +886,9 @@ fn property_undo_capture_budget_enforces_item_and_aggregate_byte_ceilings() -> T
     let rev1 = engine.snapshot_handle().load().revision;
     assert_eq!(rev1, rev0 + 1);
 
-    let (restored_n, first_id) = engine.restore_deleted_items_batch(&snaps)?;
-    assert_eq!(restored_n, 12);
-    assert!(first_id.is_some());
+    let restore_report = engine.restore_deleted_items_batch(&snaps)?;
+    assert_eq!(restore_report.restored_count, 12);
+    assert!(restore_report.first_restored_id.is_some());
     let rev2 = engine.snapshot_handle().load().revision;
     assert_eq!(rev2, rev1 + 1);
     engine.verify_hot_index_matches_sqlite()?;

@@ -5,8 +5,8 @@ use cbx_domain::{
     BatchDeleteCommand, BatchDeleteOutcome, BatchDeleteSummary, BatchRestoreOutcome, ClipItemId,
     ClipboardXError, CommandId, CreateTextCommand, CreateVaultEntryCommand, DataRevision,
     DatasetEpoch, DeleteVaultEntryCommand, PinItemCommand, RestoreDeletedBatchCommand,
-    StorageError, SyncApplyReceipt, UpdateItemTextCommand, UpdateVaultEntryCommand, VaultEntryId,
-    VaultEpoch, WriteOutcome, WriteRejectReason,
+    RestoreItemOutcome, RestoreItemStatus, StorageError, SyncApplyReceipt, UpdateItemTextCommand,
+    UpdateVaultEntryCommand, VaultEntryId, VaultEpoch, WriteOutcome, WriteRejectReason,
 };
 use cbx_storage::SyncBatchEvent;
 
@@ -524,8 +524,16 @@ impl CoreEngine {
         summary_outcome.map_value(|s| (s.deleted_count, snapshots_once.take().unwrap_or_default()))
     }
 
-    /// Restores deleted snapshots under [`WriteOutcome`], refusing stale undo snapshots that
-    /// cross a dataset switch or would overwrite a newer active modification to the same item.
+    /// Restores deleted snapshots under a partitioned per-item [`BatchRestoreOutcome`] contract:
+    ///
+    /// - Every snapshot is verified against authoritative active storage before writing; database
+    ///   read errors are recorded as [`RestoreItemStatus::Failed`] and never treated as absent.
+    /// - Items with a newer active version are recorded as [`RestoreItemStatus::SkippedNewerVersion`]
+    ///   and never overwritten; items already restored by another operation or prior retry are
+    ///   recorded as [`RestoreItemStatus::AlreadyRestored`] without duplicate writes.
+    /// - If verification or persistence fails mid-batch, execution halts immediately and marks all
+    ///   remaining items [`RestoreItemStatus::NotExecuted`] so the three sets (succeeded, failed,
+    ///   not-executed) are mutually exclusive and cover every submitted item.
     pub fn execute_restore_deleted_batch(
         &mut self,
         cmd: RestoreDeletedBatchCommand,
@@ -560,56 +568,119 @@ impl CoreEngine {
             return outcome;
         }
 
-        // Guard against stale undo overwriting a newer active version of any target item.
-        for snap in &cmd.snapshots {
-            if let Ok(live_item) = self.store.clips().get_item(snap.item.summary.id)
-                && live_item.summary.updated_at_ms > snap.item.summary.updated_at_ms
-            {
-                let outcome = WriteOutcome::Rejected {
-                    command_id: cmd.command_id,
-                    reason: WriteRejectReason::VersionConflict {
-                        expected_updated_at_ms: snap.item.summary.updated_at_ms,
-                        actual_updated_at_ms: live_item.summary.updated_at_ms,
-                    },
-                };
-                self.command_receipts.record(
-                    cmd.command_id,
-                    StoredCommandReceipt::RestoreBatch(outcome.clone()),
-                );
-                return outcome;
-            }
-        }
-
-        let mut restored_ids = Vec::new();
+        let total_items = cmd.snapshots.len();
+        let mut item_outcomes: Vec<RestoreItemOutcome> = Vec::with_capacity(total_items);
+        let mut restored_ids: Vec<ClipItemId> = Vec::new();
         let mut any_pinned = false;
-        for snap in &cmd.snapshots {
+        let mut halted_reason: Option<String> = None;
+
+        for (idx, snap) in cmd.snapshots.iter().enumerate() {
+            let original_id = snap.item.summary.id;
+            let content_hash = snap.item.summary.content_hash.clone();
+            if halted_reason.is_some() {
+                item_outcomes.push(RestoreItemOutcome {
+                    original_id,
+                    content_hash,
+                    status: RestoreItemStatus::NotExecuted,
+                });
+                continue;
+            }
+
+            // Authoritative pre-check: read errors MUST NOT be treated as missing rows.
+            match self
+                .store
+                .clips()
+                .lookup_active_item_for_restore(original_id, &content_hash)
+            {
+                Err(read_err) => {
+                    let msg = read_err.to_string();
+                    halted_reason = Some(msg.clone());
+                    item_outcomes.push(RestoreItemOutcome {
+                        original_id,
+                        content_hash,
+                        status: RestoreItemStatus::Failed { reason: msg },
+                    });
+                    continue;
+                }
+                Ok(Some((existing_id, actual_updated_at_ms))) => {
+                    if actual_updated_at_ms > snap.item.summary.updated_at_ms {
+                        item_outcomes.push(RestoreItemOutcome {
+                            original_id,
+                            content_hash,
+                            status: RestoreItemStatus::SkippedNewerVersion {
+                                existing_id,
+                                expected_updated_at_ms: snap.item.summary.updated_at_ms,
+                                actual_updated_at_ms,
+                            },
+                        });
+                    } else {
+                        item_outcomes.push(RestoreItemOutcome {
+                            original_id,
+                            content_hash,
+                            status: RestoreItemStatus::AlreadyRestored { existing_id },
+                        });
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+            }
+
             match clip_ops::restore_deleted_item(&self.store, snap) {
                 Ok(Some(id)) => {
                     restored_ids.push(id);
                     any_pinned |= snap.item.summary.pin_order.is_some();
+                    item_outcomes.push(RestoreItemOutcome {
+                        original_id,
+                        content_hash,
+                        status: RestoreItemStatus::Restored { restored_id: id },
+                    });
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    let reason = format!(
+                        "restore returned no active item id for item {}/{}",
+                        idx + 1,
+                        total_items
+                    );
+                    halted_reason = Some(reason.clone());
+                    item_outcomes.push(RestoreItemOutcome {
+                        original_id,
+                        content_hash,
+                        status: RestoreItemStatus::Failed { reason },
+                    });
+                }
                 Err(err) => {
-                    if restored_ids.is_empty() {
-                        let outcome = WriteOutcome::NotCommitted {
-                            command_id: cmd.command_id,
-                            reason: err.to_string(),
-                        };
-                        self.command_receipts.record(
-                            cmd.command_id,
-                            StoredCommandReceipt::RestoreBatch(outcome.clone()),
-                        );
-                        return outcome;
-                    }
-                    break;
+                    let msg = err.to_string();
+                    halted_reason = Some(msg.clone());
+                    item_outcomes.push(RestoreItemOutcome {
+                        original_id,
+                        content_hash,
+                        status: RestoreItemStatus::Failed { reason: msg },
+                    });
                 }
             }
         }
 
-        if restored_ids.is_empty() {
+        let report = BatchRestoreOutcome::from_items(item_outcomes);
+        debug_assert_eq!(report.total_accounted(), total_items);
+
+        // Single-item pure version conflict preserves direct `Rejected::VersionConflict`.
+        if total_items == 1
+            && let Some(RestoreItemOutcome {
+                status:
+                    RestoreItemStatus::SkippedNewerVersion {
+                        expected_updated_at_ms,
+                        actual_updated_at_ms,
+                        ..
+                    },
+                ..
+            }) = report.items.first()
+        {
             let outcome = WriteOutcome::Rejected {
                 command_id: cmd.command_id,
-                reason: WriteRejectReason::NotFound,
+                reason: WriteRejectReason::VersionConflict {
+                    expected_updated_at_ms: *expected_updated_at_ms,
+                    actual_updated_at_ms: *actual_updated_at_ms,
+                },
             };
             self.command_receipts.record(
                 cmd.command_id,
@@ -618,38 +689,74 @@ impl CoreEngine {
             return outcome;
         }
 
-        let summary_val: BatchRestoreOutcome = (restored_ids.len(), restored_ids.last().copied());
-        self.revocation_gate.unsuppress_clips(&restored_ids);
-        self.advance_data_revision();
-        for &id in &restored_ids {
-            if let Err(err) = self.upsert_hot_item_from_storage(id) {
-                self.snapshot_dirty = true;
-                self.projection_tracker.mark_pending(
-                    cbx_domain::ProjectionPendingKind::HotIndexReload,
-                    err.to_string(),
-                );
-                let outcome = WriteOutcome::CommittedProjectionPending {
-                    command_id: cmd.command_id,
-                    data_revision: DataRevision(self.data_revision),
-                    pending: cbx_domain::ProjectionPendingKind::HotIndexReload,
-                    error: err.to_string(),
-                    cleanup_warning: None,
-                    value: summary_val,
-                };
-                self.command_receipts.record(
-                    cmd.command_id,
-                    StoredCommandReceipt::RestoreBatch(outcome.clone()),
-                );
-                return outcome;
+        // First-item failure with zero restored/reconciled prefix means zero writes committed.
+        if report.restored_count == 0
+            && report.already_restored_count == 0
+            && report.skipped_conflict_count == 0
+            && let Some(reason) = halted_reason
+        {
+            let outcome = WriteOutcome::NotCommitted {
+                command_id: cmd.command_id,
+                reason: format!(
+                    "item 1/{total_items} failed (0 restored, {} failed, {} not_executed): {reason}",
+                    report.failed_count, report.not_executed_count
+                ),
+            };
+            self.command_receipts.record(
+                cmd.command_id,
+                StoredCommandReceipt::RestoreBatch(outcome.clone()),
+            );
+            return outcome;
+        }
+
+        if !restored_ids.is_empty() {
+            self.revocation_gate.unsuppress_clips(&restored_ids);
+            self.advance_data_revision();
+            for &id in &restored_ids {
+                if let Err(err) = self.upsert_hot_item_from_storage(id) {
+                    self.snapshot_dirty = true;
+                    self.projection_tracker.mark_pending(
+                        cbx_domain::ProjectionPendingKind::HotIndexReload,
+                        err.to_string(),
+                    );
+                    let outcome = WriteOutcome::CommittedProjectionPending {
+                        command_id: cmd.command_id,
+                        data_revision: DataRevision(self.data_revision),
+                        pending: cbx_domain::ProjectionPendingKind::HotIndexReload,
+                        error: err.to_string(),
+                        cleanup_warning: None,
+                        value: report,
+                    };
+                    self.command_receipts.record(
+                        cmd.command_id,
+                        StoredCommandReceipt::RestoreBatch(outcome.clone()),
+                    );
+                    return outcome;
+                }
             }
+            let mut effects = MutationEffects::TOTAL_COUNT
+                | MutationEffects::TAGS_AND_EVICTION
+                | MutationEffects::SNAPSHOT;
+            if any_pinned {
+                effects = effects | MutationEffects::PIN_ORDERS;
+            }
+            let outcome = self.finish_committed_outcome(cmd.command_id, effects, report);
+            self.command_receipts.record(
+                cmd.command_id,
+                StoredCommandReceipt::RestoreBatch(outcome.clone()),
+            );
+            return outcome;
         }
-        let mut effects = MutationEffects::TOTAL_COUNT
-            | MutationEffects::TAGS_AND_EVICTION
-            | MutationEffects::SNAPSHOT;
-        if any_pinned {
-            effects = effects | MutationEffects::PIN_ORDERS;
-        }
-        let outcome = self.finish_committed_outcome(cmd.command_id, effects, summary_val);
+
+        // All items were already restored or skipped as newer versions without new DB writes:
+        // return an honest Committed outcome carrying the exact per-item partition.
+        let outcome = WriteOutcome::Committed {
+            command_id: cmd.command_id,
+            data_revision: DataRevision(self.data_revision),
+            projection_revision: self.snapshot_handle().load().projection_revision,
+            cleanup_warning: None,
+            value: report,
+        };
         self.command_receipts.record(
             cmd.command_id,
             StoredCommandReceipt::RestoreBatch(outcome.clone()),

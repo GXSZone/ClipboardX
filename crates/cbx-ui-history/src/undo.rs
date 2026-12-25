@@ -182,7 +182,55 @@ impl DeletedClipUndoStack {
         true
     }
 
+    /// Borrows the most recent non-expired deletion batch authorized under `live_epochs` without
+    /// discarding it before the authoritative restore receipt settles.
+    pub(crate) fn peek_valid_at(
+        &mut self,
+        now: Instant,
+        live_epochs: UndoAuthEpochs,
+    ) -> Option<&UndoBatch> {
+        self.prune_and_invalidate_at(now, live_epochs);
+        self.entries.back()
+    }
+
+    /// Reconciles the top pending undo batch against a terminal restore outcome:
+    /// - Removes the batch when `remaining_items` is empty.
+    /// - Replaces the top batch in place with only the uncompleted `remaining_items` (keeping its
+    ///   original `deleted_at` and `auth_epochs` and updating `resident_bytes` accurately) so
+    ///   subsequent retries re-attempt only remaining eligible items without replaying completed ones.
+    pub(crate) fn reconcile_top_after_restore(
+        &mut self,
+        original_deleted_at: Instant,
+        remaining_items: Vec<DeletedClipSnapshot>,
+        now: Instant,
+        live_epochs: UndoAuthEpochs,
+    ) {
+        self.prune_and_invalidate_at(now, live_epochs);
+        let Some(top) = self.entries.back() else {
+            return;
+        };
+        if top.deleted_at != original_deleted_at {
+            return;
+        }
+        if let Some(removed) = self.entries.pop_back() {
+            self.resident_bytes = self.resident_bytes.saturating_sub(removed.total_bytes);
+        }
+        if !remaining_items.is_empty() {
+            let trimmed = UndoBatch::new(remaining_items, original_deleted_at, live_epochs);
+            if !trimmed.is_expired_at(now, self.budget.ttl)
+                && trimmed.total_bytes <= self.budget.max_single_batch_bytes
+                && self.resident_bytes.saturating_add(trimmed.total_bytes)
+                    <= self.budget.max_total_bytes
+            {
+                self.resident_bytes = self.resident_bytes.saturating_add(trimmed.total_bytes);
+                self.peak_bytes = self.peak_bytes.max(self.resident_bytes);
+                self.entries.push_back(trimmed);
+            }
+        }
+    }
+
     /// Pops the most recent non-expired deletion batch authorized under `live_epochs`.
+    #[cfg(test)]
     pub(crate) fn pop_valid_at(
         &mut self,
         now: Instant,
@@ -389,5 +437,43 @@ mod tests {
         let restored = valid_stack.pop_valid_at(t0 + Duration::from_secs(2), EPOCHS_A);
         assert_eq!(restored.map(|b| b.items[0].item.summary.id.0), Some(8));
         assert_eq!(valid_stack.resident_bytes(), 0);
+    }
+
+    #[test]
+    fn counterexample_undo_stack_retains_only_remaining_items_after_partial_restore() {
+        let mut stack = DeletedClipUndoStack::new();
+        let t0 = Instant::now();
+        let items = vec![
+            sample_snapshot(1, "a"),
+            sample_snapshot(2, "b"),
+            sample_snapshot(3, "c"),
+            sample_snapshot(4, "d"),
+        ];
+        assert!(stack.push_at(UndoBatch::new(items.clone(), t0, EPOCHS_A), t0));
+        let full_bytes = stack.resident_bytes();
+
+        // Peeking preserves the batch while the restore command is in flight.
+        let peeked = stack.peek_valid_at(t0 + Duration::from_secs(1), EPOCHS_A);
+        assert_eq!(peeked.map(|b| b.items.len()), Some(4));
+
+        // Partial restore completed items 1 & 2, leaving items 3 & 4 for follow-up retry.
+        stack.reconcile_top_after_restore(
+            t0,
+            vec![items[2].clone(), items[3].clone()],
+            t0 + Duration::from_secs(2),
+            EPOCHS_A,
+        );
+        assert_eq!(stack.len(), 1);
+        assert!(stack.resident_bytes() < full_bytes);
+        let remaining_ids: Vec<i64> = stack
+            .peek_valid_at(t0 + Duration::from_secs(3), EPOCHS_A)
+            .map(|b| b.items.iter().map(|s| s.item.summary.id.0).collect())
+            .unwrap_or_default();
+        assert_eq!(remaining_ids, vec![3, 4]);
+
+        // Completing the remaining items clears the batch and resets resident bytes to zero.
+        stack.reconcile_top_after_restore(t0, Vec::new(), t0 + Duration::from_secs(4), EPOCHS_A);
+        assert_eq!(stack.len(), 0);
+        assert_eq!(stack.resident_bytes(), 0);
     }
 }

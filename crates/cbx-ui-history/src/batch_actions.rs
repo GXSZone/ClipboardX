@@ -523,23 +523,29 @@ impl HistoryPanel {
         );
     }
 
-    /// Restores the most recent non-expired deletion batch asynchronously in a single engine batch
-    /// command, refreshes the history list, and selects the restored entry.
+    /// Restores the most recent non-expired deletion batch asynchronously under the partitioned
+    /// [`cbx_domain::BatchRestoreOutcome`] contract, retaining any failed or not-executed items on
+    /// the undo stack for follow-up retry while preventing concurrent duplicate submissions.
     pub(super) fn undo_last_delete(&mut self, cx: &mut Context<'_, Self>) {
+        if self.undo_restore_in_flight {
+            return;
+        }
         let now = Instant::now();
         let live_epochs = self.host.history().live_epochs();
-        let Some(batch) = self.undo_stack.pop_valid_at(now, live_epochs) else {
+        let Some(peeked) = self.undo_stack.peek_valid_at(now, live_epochs) else {
             self.toast_banner = None;
             cx.notify();
             return;
         };
+        let batch_deleted_at = peeked.deleted_at;
+        let submitted_snapshots: Vec<_> = peeked.items.iter().rev().cloned().collect();
+        self.undo_restore_in_flight = true;
         self.toast_banner = None;
         cx.notify();
 
-        let reversed_snapshots: Vec<_> = batch.items.into_iter().rev().collect();
         let engine = self.host.history();
-        let (dataset_epoch, _, _) = engine.live_epochs();
-        let cmd = cbx_domain::RestoreDeletedBatchCommand::new(reversed_snapshots)
+        let (dataset_epoch, _, _) = live_epochs;
+        let cmd = cbx_domain::RestoreDeletedBatchCommand::new(submitted_snapshots.clone())
             .with_dataset_epoch(dataset_epoch);
         cx.spawn(async move |this, cx| {
             let outcome = cx
@@ -552,43 +558,94 @@ impl HistoryPanel {
                     out
                 })
                 .await;
-            let _ = this.update(cx, |panel, cx| match outcome {
-                cbx_domain::WriteOutcome::Committed {
-                    value: (restored_count, restored_first),
-                    ..
-                }
-                | cbx_domain::WriteOutcome::CommittedProjectionPending {
-                    value: (restored_count, restored_first),
-                    ..
-                } => {
-                    panel.item_cache.clear();
-                    panel.refresh_items(cx);
-                    if let Some(restored_id) = restored_first {
-                        panel.select_clip_by_id(restored_id, cx);
-                    }
-                    if restored_count > 0 {
-                        let msg = if restored_count == 1 {
-                            cbx_config::t!("toast.undo_restored_single").to_string()
-                        } else {
-                            cbx_config::t!("toast.undo_restored_batch", count = restored_count)
+            let _ = this.update(cx, |panel, cx| {
+                panel.undo_restore_in_flight = false;
+                let settle_now = Instant::now();
+                let settle_epochs = panel.host.history().live_epochs();
+                match outcome {
+                    cbx_domain::WriteOutcome::Committed { value: report, .. }
+                    | cbx_domain::WriteOutcome::CommittedProjectionPending {
+                        value: report, ..
+                    } => {
+                        let remaining_indices = report.remaining_indices();
+                        let remaining_in_stack_order: Vec<_> = remaining_indices
+                            .into_iter()
+                            .rev()
+                            .filter_map(|idx| submitted_snapshots.get(idx).cloned())
+                            .collect();
+                        let remaining_count = remaining_in_stack_order.len();
+                        panel.undo_stack.reconcile_top_after_restore(
+                            batch_deleted_at,
+                            remaining_in_stack_order,
+                            settle_now,
+                            settle_epochs,
+                        );
+                        panel.item_cache.clear();
+                        panel.refresh_items(cx);
+                        if let Some(restored_id) = report.first_restored_id {
+                            panel.select_clip_by_id(restored_id, cx);
+                        }
+                        let completed = report.restored_count + report.already_restored_count;
+                        if remaining_count > 0 {
+                            let is_zh = cbx_config::i18n::current_locale()
+                                .to_ascii_lowercase()
+                                .starts_with("zh");
+                            let msg = if is_zh {
+                                format!(
+                                    "已恢复 {completed} 项，剩余 {remaining_count} 项未完成，可再次撤销重试"
+                                )
+                            } else {
+                                format!(
+                                    "Restored {completed} item(s); {remaining_count} remaining — undo again to retry"
+                                )
+                            };
+                            panel.show_undo_toast(msg, cx);
+                        } else if report.restored_count > 0 {
+                            let msg = if report.restored_count == 1 {
+                                cbx_config::t!("toast.undo_restored_single").to_string()
+                            } else {
+                                cbx_config::t!(
+                                    "toast.undo_restored_batch",
+                                    count = report.restored_count
+                                )
                                 .to_string()
-                        };
-                        panel.show_toast(msg, cx);
+                            };
+                            panel.show_toast(msg, cx);
+                        } else if report.skipped_conflict_count > 0 {
+                            let is_zh = cbx_config::i18n::current_locale()
+                                .to_ascii_lowercase()
+                                .starts_with("zh");
+                            panel.show_toast(
+                                if is_zh {
+                                    "目标条目已存在更新版本，未覆盖".to_owned()
+                                } else {
+                                    "Newer version already exists; undo skipped".to_owned()
+                                },
+                                cx,
+                            );
+                        }
+                    }
+                    cbx_domain::WriteOutcome::Rejected { reason, .. } => {
+                        tracing::warn!(reason = %reason.description(), "restore deleted clip batch rejected");
+                        panel.undo_stack.reconcile_top_after_restore(
+                            batch_deleted_at,
+                            Vec::new(),
+                            settle_now,
+                            settle_epochs,
+                        );
+                        panel.show_toast(reason.description(), cx);
+                    }
+                    cbx_domain::WriteOutcome::NotCommitted { reason, .. } => {
+                        tracing::warn!(reason = %reason, "restore deleted clip batch rolled back; retaining batch for retry");
+                        panel.show_undo_toast(reason, cx);
+                    }
+                    cbx_domain::WriteOutcome::UnknownOutcome { reason, .. } => {
+                        tracing::warn!(reason = %reason, "restore deleted clip batch unknown outcome; retaining batch for reconciliation");
+                        panel.show_undo_toast(reason, cx);
+                        panel.refresh_items(cx);
                     }
                 }
-                cbx_domain::WriteOutcome::Rejected { reason, .. } => {
-                    tracing::warn!(reason = %reason.description(), "restore deleted clip batch rejected");
-                    panel.show_toast(reason.description(), cx);
-                }
-                cbx_domain::WriteOutcome::NotCommitted { reason, .. } => {
-                    tracing::warn!(reason = %reason, "restore deleted clip batch rolled back");
-                    panel.show_toast(reason, cx);
-                }
-                cbx_domain::WriteOutcome::UnknownOutcome { reason, .. } => {
-                    tracing::warn!(reason = %reason, "restore deleted clip batch unknown outcome; reconciling");
-                    panel.show_toast(reason, cx);
-                    panel.refresh_items(cx);
-                }
+                cx.notify();
             });
         })
         .detach();

@@ -80,7 +80,20 @@ pub(crate) fn estimated_receipt_bytes(receipt: &StoredCommandReceipt) -> usize {
         }
         StoredCommandReceipt::PinItem(out) => estimated_write_outcome_bytes(out),
         StoredCommandReceipt::BatchDelete(out) => estimated_write_outcome_bytes(out),
-        StoredCommandReceipt::RestoreBatch(out) => estimated_write_outcome_bytes(out),
+        StoredCommandReceipt::RestoreBatch(out) => {
+            let extra = out.value().map_or(0, |v| {
+                v.items.iter().fold(0usize, |acc, item| {
+                    let reason_len = match &item.status {
+                        cbx_domain::RestoreItemStatus::Failed { reason } => reason.len(),
+                        _ => 0,
+                    };
+                    acc.saturating_add(std::mem::size_of_val(item))
+                        .saturating_add(item.content_hash.len())
+                        .saturating_add(reason_len)
+                })
+            });
+            estimated_write_outcome_bytes(out).saturating_add(extra)
+        }
         StoredCommandReceipt::CreateVault(out) => estimated_write_outcome_bytes(out),
         StoredCommandReceipt::UpdateVault(out) | StoredCommandReceipt::DeleteVault(out) => {
             estimated_write_outcome_bytes(out)

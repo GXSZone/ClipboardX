@@ -726,6 +726,38 @@ impl ClipRepo<'_> {
         Ok(item)
     }
 
+    /// Looks up whether an active clip matching `id` or `content_hash` already exists in storage,
+    /// returning `Ok(Some((live_id, updated_at_ms)))` when present, `Ok(None)` when absent, and
+    /// propagating any database read failure as `Err` so read errors are never misclassified as
+    /// absent rows.
+    pub fn lookup_active_item_for_restore(
+        &self,
+        id: ClipItemId,
+        content_hash: &str,
+    ) -> Result<Option<(ClipItemId, i64)>, StorageError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, updated_at
+                 FROM clip_items
+                 WHERE lifecycle_state = 'active' AND (id = ?1 OR content_hash = ?2)
+                 ORDER BY updated_at DESC, id DESC
+                 LIMIT 1",
+            )
+            .map_err(|err| {
+                StorageError::database(format!(
+                    "prepare lookup_active_item_for_restore failed: {err}"
+                ))
+            })?;
+        stmt.query_row(params![id.0, content_hash], |r| {
+            Ok((ClipItemId(r.get::<_, i64>(0)?), r.get::<_, i64>(1)?))
+        })
+        .optional()
+        .map_err(|err| {
+            StorageError::database(format!("lookup_active_item_for_restore failed: {err}"))
+        })
+    }
+
     /// Returns distinct thumbnail blob hashes currently referenced by active `clip_items`.
     pub fn distinct_thumb_refs(&self) -> Result<Vec<String>, StorageError> {
         let conn = self.lock_conn()?;

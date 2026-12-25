@@ -153,7 +153,129 @@ pub struct BatchDeleteSummary {
 }
 
 pub type BatchDeleteOutcome = (usize, Vec<DeletedClipSnapshot>);
-pub type BatchRestoreOutcome = (usize, Option<ClipItemId>);
+
+/// Per-item terminal disposition under partitioned batch undo restoration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreItemStatus {
+    /// Newly restored or resurrected into active history with its live [`ClipItemId`].
+    Restored { restored_id: ClipItemId },
+    /// Already active in storage (restored by another operation or an earlier retry).
+    AlreadyRestored { existing_id: ClipItemId },
+    /// Skipped because an active version newer than the snapshot exists; never overwritten.
+    SkippedNewerVersion {
+        existing_id: ClipItemId,
+        expected_updated_at_ms: i64,
+        actual_updated_at_ms: i64,
+    },
+    /// Verification read or storage write failed for this item; retained for retry/reconciliation.
+    Failed { reason: String },
+    /// Not attempted because an earlier item failed; explicitly retained for retry.
+    NotExecuted,
+}
+
+impl RestoreItemStatus {
+    /// Returns `true` when this item still requires retry or reconciliation and must stay on the
+    /// undo stack.
+    pub const fn is_remaining(&self) -> bool {
+        matches!(self, Self::Failed { .. } | Self::NotExecuted)
+    }
+}
+
+/// Per-item audit record for one snapshot submitted to batch undo restoration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreItemOutcome {
+    pub original_id: ClipItemId,
+    pub content_hash: String,
+    pub status: RestoreItemStatus,
+}
+
+/// Partitioned batch undo restoration outcome guaranteeing mutually exclusive and exhaustive
+/// per-item accounting across restored, already-present, version-conflicted, failed, and
+/// not-executed snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BatchRestoreOutcome {
+    pub restored_count: usize,
+    pub already_restored_count: usize,
+    pub skipped_conflict_count: usize,
+    pub failed_count: usize,
+    pub not_executed_count: usize,
+    pub first_restored_id: Option<ClipItemId>,
+    pub items: Vec<RestoreItemOutcome>,
+}
+
+impl BatchRestoreOutcome {
+    /// Builds a validated outcome summary from per-item outcomes in submission order.
+    pub fn from_items(items: Vec<RestoreItemOutcome>) -> Self {
+        let mut restored_count = 0usize;
+        let mut already_restored_count = 0usize;
+        let mut skipped_conflict_count = 0usize;
+        let mut failed_count = 0usize;
+        let mut not_executed_count = 0usize;
+        let mut first_restored_id = None;
+        for entry in &items {
+            match entry.status {
+                RestoreItemStatus::Restored { restored_id } => {
+                    restored_count += 1;
+                    if first_restored_id.is_none() {
+                        first_restored_id = Some(restored_id);
+                    }
+                }
+                RestoreItemStatus::AlreadyRestored { existing_id } => {
+                    already_restored_count += 1;
+                    if first_restored_id.is_none() {
+                        first_restored_id = Some(existing_id);
+                    }
+                }
+                RestoreItemStatus::SkippedNewerVersion { .. } => {
+                    skipped_conflict_count += 1;
+                }
+                RestoreItemStatus::Failed { .. } => {
+                    failed_count += 1;
+                }
+                RestoreItemStatus::NotExecuted => {
+                    not_executed_count += 1;
+                }
+            }
+        }
+        Self {
+            restored_count,
+            already_restored_count,
+            skipped_conflict_count,
+            failed_count,
+            not_executed_count,
+            first_restored_id,
+            items,
+        }
+    }
+
+    /// Returns `true` when at least one item failed verification or persistence.
+    pub const fn has_failures(&self) -> bool {
+        self.failed_count > 0
+    }
+
+    /// Returns `true` when any failed or not-executed items remain eligible for follow-up retry.
+    pub const fn has_remaining(&self) -> bool {
+        self.failed_count > 0 || self.not_executed_count > 0
+    }
+
+    /// Returns indices into the submitted snapshot slice for items that remain uncompleted.
+    pub fn remaining_indices(&self) -> Vec<usize> {
+        self.items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| item.status.is_remaining().then_some(idx))
+            .collect()
+    }
+
+    /// Total number of items accounted for across all mutually exclusive status buckets.
+    pub const fn total_accounted(&self) -> usize {
+        self.restored_count
+            + self.already_restored_count
+            + self.skipped_conflict_count
+            + self.failed_count
+            + self.not_executed_count
+    }
+}
 /// Active UI filter criteria driving [`CoreEngine`] snapshot materialization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewFilterState {

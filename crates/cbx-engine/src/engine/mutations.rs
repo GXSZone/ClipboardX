@@ -528,64 +528,23 @@ impl CoreEngine {
         Ok((deleted, snapshots))
     }
 
-    /// Restores a batch of deleted clip snapshots and publishes a single [`RenderSnapshot`] update.
+    /// Restores a batch of deleted clip snapshots through the partitioned checked batch-restore
+    /// executor and publishes a single [`RenderSnapshot`] update.
     pub fn restore_deleted_items_batch(
         &mut self,
         snapshots: &[DeletedClipSnapshot],
-    ) -> Result<(usize, Option<ClipItemId>), ClipboardXError> {
-        let mut restored_first = None;
-        let mut restored_count = 0usize;
-        let mut any_top_pinned = false;
-        let mut failure: Option<ClipboardXError> = None;
-        for snap in snapshots {
-            match clip_ops::restore_deleted_item(&self.store, snap) {
-                Ok(Some(id)) => {
-                    restored_count += 1;
-                    self.revocation_gate.unsuppress_clips(&[id]);
-                    if restored_first.is_none() {
-                        restored_first = Some(id);
-                    }
-                    any_top_pinned |= snap.item.summary.pin_order.is_some();
-                    if let Err(err) = self.upsert_hot_item_from_storage(id) {
-                        // Keep iterating so already-restored rows stay consistent with SQLite;
-                        // the full effect refresh below reconciles the hot index and snapshot.
-                        failure.get_or_insert(err);
-                    }
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    // A later snapshot failed after earlier rows were already committed. Record
-                    // the error but still refresh derived state for the committed prefix.
-                    failure.get_or_insert(err);
-                    break;
-                }
-            }
-        }
-        if restored_count > 0 {
-            let mut effects = MutationEffects::TOTAL_COUNT
-                | MutationEffects::TAGS_AND_EVICTION
-                | MutationEffects::SNAPSHOT;
-            if any_top_pinned {
-                effects = effects | MutationEffects::PIN_ORDERS;
-            }
-            // Partial failures may have skipped per-item hot-index upserts; force a full reload
-            // so hot queries and the published snapshot never diverge from committed SQLite rows.
-            if failure.is_some() {
-                effects = effects | MutationEffects::HOT_RELOAD;
-            }
-            if let Err(refresh_err) = self.apply_effects(effects) {
-                tracing::warn!(
-                    error = %refresh_err,
-                    restored_count,
-                    "post-restore cache refresh failed; snapshot marked dirty"
-                );
-                self.snapshot_dirty = true;
-                let _ = self.publish_snapshot();
-            }
-        }
-        match failure {
-            Some(err) => Err(err),
-            None => Ok((restored_count, restored_first)),
+    ) -> Result<cbx_domain::BatchRestoreOutcome, ClipboardXError> {
+        let cmd = cbx_domain::RestoreDeletedBatchCommand::new(snapshots.to_vec());
+        match self.execute_restore_deleted_batch(cmd) {
+            WriteOutcome::Committed { value, .. }
+            | WriteOutcome::CommittedProjectionPending { value, .. } => Ok(value),
+            WriteOutcome::Rejected { reason, .. } => Err(ClipboardXError::Storage(
+                cbx_domain::StorageError::database(reason.description()),
+            )),
+            WriteOutcome::NotCommitted { reason, .. }
+            | WriteOutcome::UnknownOutcome { reason, .. } => Err(ClipboardXError::Storage(
+                cbx_domain::StorageError::database(reason),
+            )),
         }
     }
 

@@ -93,7 +93,8 @@ pub use operations::{
     BatchDeleteSummary, BatchRestoreOutcome, CbxExportStats, CbxImportStats, CheckedActivationKind,
     ClipVersionFingerprint, DEFAULT_SNAPSHOT_QUERY_LIMIT, DeletedClipSnapshot, DittoImportRun,
     DittoImportStats, DittoImportStep, MIN_LEGACY_AEAD_PASSPHRASE_BYTES, NewFormatRecord,
-    UndoCaptureBudget, VaultFailureKind, VaultPassphraseChangePlan, ViewFilterState,
+    RestoreItemOutcome, RestoreItemStatus, UndoCaptureBudget, VaultFailureKind,
+    VaultPassphraseChangePlan, ViewFilterState,
 };
 pub use quick_paste::{
     QUICK_PASTE_SLOT_COUNT, QUICK_PASTE_SLOT_MAX, QUICK_PASTE_SLOT_MIN, QuickPasteHotkeyPrefix,
