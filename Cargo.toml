@@ -25,7 +25,7 @@ members = [
     "crates/cbx-ipc",
     "crates/cbx-client",
 
-    # Lean UI primitives, pure-safe UI crates, non-UI runtime/host infrastructure, zero-GPU daemon layer, and desktop application host
+    # Lean UI primitives, pure-safe UI crates, single-process host runtime, and desktop composition root
     "crates/cbx-ui-primitives",
     "crates/cbx-ui-core",
     "crates/cbx-ui-vault",

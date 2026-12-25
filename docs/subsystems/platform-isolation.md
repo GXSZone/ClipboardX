@@ -13,7 +13,7 @@
    - `cbx-domain` 仅保留便携领域类型（含 `WindowRole` 与 `WAYLAND_DESKTOP_APP_ID`）；OS 原生窗口句柄 `NativeWindowHandle`、按键注入来源分类 `KeyInjectionKind` 与 Wayland `app_id` 解析策略 `wayland_window_app_id()` 归属 `cbx-platform-shared::window_identity`。
 2. **跨端共享层（`crates/platform/cbx-platform-shared`）**
    - 承载 8 大正交能力 Trait 与跨端共享算法：`window_frame`、`window_identity`、`window_focus`、`display`、`clipboard`、`input`、`drag`、`desktop`、`system` & `audio_cue`。
-   - 可选单平台扩展 Trait（`WinVTakeover`、`DaemonPump`、`NativeCapsuleFactory`、`AtomicCurtainOps`）提供诚实默认实现，避免 Wayland 等受限后端堆砌空壳样板。
+   - 可选单平台扩展 Trait（`WinVTakeover`、`AtomicCurtainOps`）提供诚实默认实现，避免 Wayland 等受限后端堆砌空壳样板。
    - 托盘资源由 `BRAND_TRAY_ICON_PNG`（彩色）与 `BRAND_TRAY_TEMPLATE_PNG`（模板）统一提供：macOS 菜单栏用模板图标，Windows/Linux 托盘与 macOS 小胶囊用彩色图标。
 3. **三端物理隔离单包层（`crates/platform/cbx-platform-{win,macos,linux}`）**
    - 全仓唯一允许 `unsafe_code` 的区域，每块 `unsafe` 必附 `// SAFETY:`；三端互不依赖。

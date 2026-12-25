@@ -102,25 +102,11 @@ impl ShellController {
             || self.hover_preview_leave_at.is_some()
             || self.context_popup_window.is_some()
             || self.context_popup_opening
-            || self.mouse_hold_active
+            || self.mouse_hold_fsm.is_holding()
             || is_blind_dragging()
             || is_hotkey_held();
         let quiet = self.is_quiet_standby(cx);
-        let base = compute_standby_poll_interval(active_gesture, quiet, self.idle_reclaim_tier);
-        if !active_gesture
-            && self
-                .runtime
-                .config()
-                .snapshot_config()
-                .portable
-                .mouse_trigger_button
-                .is_enabled()
-            && !self.is_full_panel_visible(cx)
-        {
-            base.min(Duration::from_millis(60))
-        } else {
-            base
-        }
+        compute_standby_poll_interval(active_gesture, quiet, self.idle_reclaim_tier)
     }
 
     pub(super) fn enter_standby_for_config(&mut self, cx: &mut App) {
@@ -437,69 +423,66 @@ impl ShellController {
             .execute_quick_paste_slot(slot, target_override);
     }
 
-    pub(super) fn poll_mouse_hold_trigger(
+    /// Feeds desktop pointer button press/release events into [`MouseHoldTriggerFsm`] so mouse-hold
+    /// summon runs purely on platform events + one-shot deadline timers without 60ms idle polling.
+    pub(crate) fn handle_mouse_hold_pointer_event(
         &mut self,
-        cfg: &cbx_domain::AppConfig,
-        now: Instant,
-        cx: &mut App,
+        event: cbx_platform_shared::PointerButtonEvent,
+        cx: &App,
     ) {
-        if !cfg.portable.mouse_trigger_button.is_enabled() {
-            if self.mouse_hold_active {
-                self.mouse_hold_active = false;
+        let cfg = self.runtime.config().snapshot_config();
+        let Some(trigger_button) =
+            cbx_platform_shared::PointerButton::for_trigger(cfg.portable.mouse_trigger_button)
+        else {
+            self.mouse_hold_fsm.reset();
+            return;
+        };
+        if event.button != trigger_button {
+            if event.pressed {
+                self.mouse_hold_fsm.cancel();
             }
-            self.mouse_hold_fsm.reset();
             return;
         }
-
-        let button_down = self
-            .runtime
-            .platform
-            .input
-            .is_mouse_trigger_button_down(cfg.portable.mouse_trigger_button);
-        if !button_down && !self.mouse_hold_active {
-            self.mouse_hold_fsm.reset();
+        if !event.pressed {
+            self.mouse_hold_fsm.released();
             return;
         }
-
         let other_or_panel_active = self.is_full_panel_visible(cx)
             || self.tray_menu_window.is_some()
             || self.runtime.platform.input.is_left_mouse_button_down();
-        let cursor_pos = if button_down {
-            self.runtime.platform.display.cursor_screen_pos()
-        } else {
-            None
-        };
-        let scale = if button_down {
-            self.estimated_target_scale(
-                self.runtime.platform.display.cursor_monitor_work_area(),
-                cx,
+        let scale = self
+            .estimated_target_scale(self.runtime.platform.display.cursor_monitor_work_area(), cx);
+        if self
+            .mouse_hold_fsm
+            .pressed(
+                event.position,
+                event.occurred_at,
+                cfg.portable.mouse_hold_threshold_ms,
+                scale,
+                other_or_panel_active,
             )
-        } else {
-            1.0
-        };
-        let now_ms = now
-            .saturating_duration_since(self.mouse_hold_epoch)
-            .as_millis() as u64;
+            .is_some()
+        {
+            self.quiet_idle_since = None;
+        }
+    }
 
-        match self.mouse_hold_fsm.tick(
-            button_down,
-            other_or_panel_active,
-            cursor_pos,
-            now_ms,
-            cfg.portable.mouse_hold_threshold_ms,
-            scale,
-        ) {
-            MouseHoldOutcome::Idle => {
-                self.mouse_hold_active = false;
-            }
-            MouseHoldOutcome::Holding => {
-                self.mouse_hold_active = true;
-                self.quiet_idle_since = None;
-            }
-            MouseHoldOutcome::SummonAtCursor { cursor_x, cursor_y } => {
-                self.mouse_hold_active = false;
-                self.summon_panel_at_cursor((cursor_x, cursor_y), cx);
-            }
+    /// Evaluates the armed mouse-hold deadline when its one-shot timer fires.
+    pub(crate) fn on_mouse_hold_deadline(&mut self, now: Instant, cx: &mut App) {
+        let cfg = self.runtime.config().snapshot_config();
+        if !cfg.portable.mouse_trigger_button.is_enabled() {
+            self.mouse_hold_fsm.reset();
+            return;
+        }
+        let other_or_panel_active = self.is_full_panel_visible(cx)
+            || self.tray_menu_window.is_some()
+            || self.runtime.platform.input.is_left_mouse_button_down();
+        let cursor_pos = self.runtime.platform.display.cursor_screen_pos();
+        if let MouseHoldOutcome::SummonAtCursor { cursor_x, cursor_y } = self
+            .mouse_hold_fsm
+            .deadline(now, cursor_pos, other_or_panel_active)
+        {
+            self.summon_panel_at_cursor((cursor_x, cursor_y), cx);
         }
     }
 }

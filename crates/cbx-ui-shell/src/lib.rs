@@ -229,8 +229,6 @@ pub struct ShellController {
     pub(crate) window_focus_gen: Rc<Cell<u64>>,
     pub(crate) hover_op_gen: Rc<Cell<u64>>,
     pub(crate) mouse_hold_fsm: MouseHoldTriggerFsm,
-    pub(crate) mouse_hold_epoch: Instant,
-    pub(crate) mouse_hold_active: bool,
     pub(crate) last_vault_unlocked: bool,
 }
 
@@ -561,7 +559,11 @@ impl ShellController {
         let now = Instant::now();
         let cfg = self.runtime.config().snapshot_config();
         self.sync_fullscreen_capsule_visibility(&cfg, now, cx);
-        self.poll_mouse_hold_trigger(&cfg, now, cx);
+        if self.mouse_hold_fsm.is_holding()
+            && let Some(pos) = self.runtime.platform.display.cursor_screen_pos()
+        {
+            let _ = self.mouse_hold_fsm.moved(pos);
+        }
 
         self.poll_shell_windows_on_tick(now, cx);
         self.handle_tick_hotkey_event(&cfg, cx);

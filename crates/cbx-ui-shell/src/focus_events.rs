@@ -185,6 +185,7 @@ impl ShellController {
     }
 
     pub(crate) fn on_pointer_button(&mut self, event: PointerButtonEvent, cx: &mut App) {
+        self.handle_mouse_hold_pointer_event(event, cx);
         if event.pressed {
             let press = self.locate_pointer_press(cx);
             let in_capsule = self.focus_facts.is_some_and(|facts| facts.stage.in_capsule);
@@ -488,15 +489,24 @@ impl ShellController {
     }
 
     /// Installs the desktop pointer watch only while a press can change a decision: a visible
-    /// full panel, an open menu, or a blind drag that may end outside the window.
-    fn sync_pointer_watch(&mut self) {
+    /// full panel, an open menu, a blind drag that may end outside the window, or an enabled
+    /// mouse-button hold summon trigger.
+    pub(crate) fn sync_pointer_watch(&mut self) {
+        let mouse_trigger_enabled = self
+            .runtime
+            .config()
+            .snapshot_config()
+            .portable
+            .mouse_trigger_button
+            .is_enabled();
         let panel_open = !self.main_window_hidden
             && self.active_window.is_some()
             && !self.focus_facts.is_some_and(|facts| facts.stage.in_capsule);
         let needed = panel_open
             || self.tray_menu_window.is_some()
             || self.context_popup_window.is_some()
-            || is_blind_dragging();
+            || is_blind_dragging()
+            || mouse_trigger_enabled;
         if needed == self.pointer_watch_armed {
             return;
         }

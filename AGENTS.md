@@ -63,7 +63,7 @@ crates/
 - `cbx-updater`：仅依赖 `cbx-domain` + `cbx-platform-shared`。
 - `cbx-sync`：仅依赖 `cbx-domain`、`cbx-config`、`cbx-storage`。
 - `cbx-engine`：仅依赖 `cbx-domain`、`cbx-config`、`cbx-content`、`cbx-storage`（及可选 `cbx-sync`）。
-- `cbx-ui-core`：依赖 `cbx-config`、`cbx-content`、`cbx-domain`、`cbx-ipc`、`cbx-platform-shared`、`cbx-host`（平台桥，P5 移除）、`cbx-shell-fsm`、`cbx-ui-primitives`；持有 UI 侧图片缓存 `ImageRegistry`。
+- `cbx-ui-core`：依赖 `cbx-config`、`cbx-content`、`cbx-domain`、`cbx-ipc`、`cbx-platform-shared`、`cbx-host`（平台桥）、`cbx-shell-fsm`、`cbx-ui-primitives`；持有 UI 侧图片缓存 `ImageRegistry`。
 - `cbx-ui-vault`、`cbx-ui-settings`：仅依赖 `cbx-client`、`cbx-config`、`cbx-content`、`cbx-domain`、`cbx-ipc`、`cbx-shell-fsm`、`cbx-ui-core`、`cbx-ui-primitives`（视图白名单）；`cbx-ui-history` 另可依赖 `cbx-ui-vault` 与 `cbx-platform-shared`（路径与图片探测）。视图经 `cbx_client::Host` 访问宿主，严禁依赖 runtime/engine/storage/sync/ocr/updater/daemon/OS 平台 crate。
 - `cbx-ui-shell`：依赖 `cbx-client`、`cbx-config`、`cbx-content`、`cbx-ipc`、`cbx-domain`、`cbx-platform`、`cbx-platform-shared`、`cbx-host`、`cbx-shell-fsm`、`cbx-ui-core`、`cbx-ui-history`、`cbx-ui-primitives`、`cbx-ui-settings`、`cbx-ui-vault`。
 - `cbx-host`：依赖 `cbx-domain`、`cbx-config`、`cbx-content`、`cbx-platform`、`cbx-platform-shared`、`cbx-storage`、`cbx-ocr`、`cbx-updater`、`cbx-sync`、`cbx-engine`、`cbx-shell-fsm`、`cbx-ipc`；严禁依赖 `gpui-kit`、任何 UI crate、`image` 或 `mimalloc`。除 `cbx-host` 与数据/服务层自身的边外，任何 crate 都不得依赖 `cbx-engine`、`cbx-storage`、`cbx-sync`、`cbx-ocr`、`cbx-updater`。
@@ -86,7 +86,7 @@ crates/
 ## 4. 代码质量门禁（Rust 2024）
 
 - **工具链与 Lint**：`edition = "2024"`、`rust-version = "1.94"`；生产代码严禁 `unwrap` / `expect` / `panic` / `todo` / `unimplemented` 与任何 `#[allow(clippy::*)]`。
-- **内存与隐私安全**：全仓仅 `crates/platform/cbx-platform-{win,macos,linux}` 允许 `unsafe` 且每块必附 `// SAFETY:`，其余 22 个 Crate 强制 `#![forbid(unsafe_code)]`；密钥字节统一用 `zeroize::Zeroizing<...>`，剪贴板写回/还原用 RAII Guard；`tracing` 日志严禁输出剪贴板明文、账号、密码或窗口标题。
+- **内存与隐私安全**：全仓仅 `crates/platform/cbx-platform-{win,macos,linux}` 允许 `unsafe` 且每块必附 `// SAFETY:`，其余 21 个 Crate 强制 `#![forbid(unsafe_code)]`；密钥字节统一用 `zeroize::Zeroizing<...>`，剪贴板写回/还原用 RAII Guard；`tracing` 日志严禁输出剪贴板明文、账号、密码或窗口标题。
 - **提交前强门禁**：
   ```powershell
   cargo fmt --all -- --check

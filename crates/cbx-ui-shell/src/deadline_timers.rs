@@ -24,14 +24,16 @@ pub(crate) enum ShellDeadline {
     TrayRetry,
     StartupTrim,
     SupervisorRetry,
+    MouseHold,
 }
 
 impl ShellDeadline {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::IdleReclaim,
         Self::TrayRetry,
         Self::StartupTrim,
         Self::SupervisorRetry,
+        Self::MouseHold,
     ];
 
     const fn slot(self) -> usize {
@@ -40,6 +42,7 @@ impl ShellDeadline {
             Self::TrayRetry => 1,
             Self::StartupTrim => 2,
             Self::SupervisorRetry => 3,
+            Self::MouseHold => 4,
         }
     }
 }
@@ -47,7 +50,7 @@ impl ShellDeadline {
 /// Pending housekeeping timers and the instant each was armed for.
 #[derive(Default)]
 pub(crate) struct DeadlineTimers {
-    slots: [Option<(Instant, Task<()>)>; 4],
+    slots: [Option<(Instant, Task<()>)>; 5],
 }
 
 impl DeadlineTimers {
@@ -78,15 +81,15 @@ pub(crate) fn idle_reclaim_due(
 }
 
 impl ShellController {
-    /// Brings every housekeeping timer in line with the current shell state.
+    /// Brings every housekeeping timer and desktop pointer watch in line with current shell state.
     pub(crate) fn sync_deadlines(&mut self, cx: &mut App) {
         let now = Instant::now();
-        let show_tray = self
-            .runtime
-            .config()
-            .snapshot_config()
-            .portable
-            .show_tray_icon;
+        let cfg = self.runtime.config().snapshot_config();
+        let show_tray = cfg.portable.show_tray_icon;
+        if !cfg.portable.mouse_trigger_button.is_enabled() {
+            self.mouse_hold_fsm.reset();
+        }
+        self.sync_pointer_watch();
         self.sync_tray_visibility_and_retry(show_tray, now, cx);
         self.advance_idle_reclaim_state(now, cx);
         for kind in ShellDeadline::ALL {
@@ -115,6 +118,7 @@ impl ShellController {
                         .unwrap_or(now + SUPERVISOR_RETRY_INTERVAL)
                 })
             }
+            ShellDeadline::MouseHold => self.mouse_hold_fsm.pending_deadline(),
         }
     }
 
@@ -157,6 +161,9 @@ impl ShellController {
             }
             ShellDeadline::SupervisorRetry => {
                 self.runtime.poll_background_supervisors();
+            }
+            ShellDeadline::MouseHold => {
+                self.on_mouse_hold_deadline(now, cx);
             }
         }
     }

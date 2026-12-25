@@ -143,8 +143,6 @@ impl ShellController {
             window_focus_gen: Rc::new(Cell::new(0)),
             hover_op_gen: Rc::new(Cell::new(0)),
             mouse_hold_fsm: MouseHoldTriggerFsm::new(),
-            mouse_hold_epoch: Instant::now(),
-            mouse_hold_active: false,
             last_vault_unlocked: false,
             machine: ShellMachine::new(),
         }));
