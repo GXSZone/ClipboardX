@@ -1,12 +1,19 @@
 //! Paste, copy and the sequential paste queue.
 use cbx_domain::{
-    AutofillAction, ClipItemId, ClipboardPayload, ClipboardXError, PlatformError,
-    QuickPasteTargetOverride, VaultEntryId,
+    ActivationOutcome, ActivationPrecondition, AutofillAction, CheckedActivationKind, ClipItemId,
+    ClipboardPayload, ClipboardXError, PlatformError, QuickPasteTargetOverride, VaultEntryId,
 };
 use cbx_shell_fsm::{PasteQueueSnapshot, QueueAdvanceOutcome};
 
 /// Writes to the clipboard, pastes into the remembered target and drives the paste queue.
 pub trait PastePort {
+    /// Verifies authorization epochs, persisted item version, and foreground target immediately
+    /// before executing any clipboard write, usage commit, or Stage-2 synthetic keystroke.
+    fn execute_checked_activation(
+        &self,
+        kind: CheckedActivationKind,
+        precondition: ActivationPrecondition,
+    ) -> ActivationOutcome;
     /// Pastes `id` (plain text when `shift_held` and the config say so), or only copies it.
     fn execute_paste(
         &self,

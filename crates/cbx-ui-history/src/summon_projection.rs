@@ -37,6 +37,8 @@ impl HistoryPanel {
         let group = full_filter.active_group_id;
 
         self.pointer_hovered_index = None;
+        self.pressed_clip_intent = None;
+        self.row_icon_drag = None;
         self.cancel_all_async_cold_loads();
 
         let history = self.host.history();

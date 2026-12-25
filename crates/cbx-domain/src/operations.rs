@@ -1,7 +1,9 @@
 //! Inputs and results of history, vault and archive operations shared by the engine, the host
 //! and the UI.
 use crate::{
-    ClipItem, ClipItemId, ClipboardXError, FilterTab, FormatTier, GroupId, OsKind, StorageError,
+    AutofillAction, ClipItem, ClipItemId, ClipSummary, ClipboardXError, DatasetEpoch, FilterTab,
+    ForegroundWindowToken, FormatTier, GroupId, OsKind, PrivacyEpoch, StorageError, VaultEntryId,
+    VaultEpoch,
 };
 
 /// Input representation row persisted inside `item_formats` (`1:N` per logical clip item).
@@ -199,3 +201,94 @@ pub struct VaultPassphraseChangePlan {
 }
 /// Legacy minimum accepted only when opening data written before the stricter policy.
 pub const MIN_LEGACY_AEAD_PASSPHRASE_BYTES: usize = 4;
+
+/// Persisted clip identity and version fingerprint preventing cross-dataset ID reuse or
+/// stale-version activation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipVersionFingerprint {
+    pub id: ClipItemId,
+    pub updated_at_ms: i64,
+    pub content_hash: String,
+}
+
+impl ClipVersionFingerprint {
+    /// Captures the version fingerprint from a displayed [`ClipSummary`].
+    pub fn from_summary(summary: &ClipSummary) -> Self {
+        Self {
+            id: summary.id,
+            updated_at_ms: summary.updated_at_ms,
+            content_hash: summary.content_hash.clone(),
+        }
+    }
+
+    /// Returns `true` when `summary` carries the exact same persisted identity and version.
+    pub fn matches_summary(&self, summary: &ClipSummary) -> bool {
+        self.id == summary.id
+            && self.updated_at_ms == summary.updated_at_ms
+            && self.content_hash == summary.content_hash
+    }
+}
+
+/// Activation action kind routed through the unified checked activation pipeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckedActivationKind {
+    /// Regular or Shift-inverted paste (or copy-only) of a persisted clip item.
+    Clip {
+        version: ClipVersionFingerprint,
+        shift_held: bool,
+        explicit_plain: Option<bool>,
+        copy_only: bool,
+    },
+    /// Extracted image OCR plain-text paste or copy-only bound to its source clip version.
+    ClipOcrText {
+        version: ClipVersionFingerprint,
+        ocr_text: String,
+        copy_only: bool,
+    },
+    /// Encrypted vault entry autofill bound to its entry version and active vault session epoch.
+    VaultAutofill {
+        id: VaultEntryId,
+        updated_at_ms: i64,
+        action: AutofillAction,
+    },
+}
+
+/// Authorization and target preconditions verified before any external clipboard write, usage
+/// commit, or synthetic keystroke injection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivationPrecondition {
+    pub dataset_epoch: DatasetEpoch,
+    pub vault_epoch: VaultEpoch,
+    pub privacy_epoch: PrivacyEpoch,
+    pub expected_foreground: Option<ForegroundWindowToken>,
+}
+
+/// Structured reason an activation intent was cancelled before performing any external side effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivationCancelReason {
+    QueryUnsettled,
+    ViewOrQueryGenerationMismatch,
+    ItemMissingFromCurrentView,
+    ItemVersionMismatch,
+    AuthorizationRevoked,
+    ForegroundTargetChanged,
+}
+
+/// Receipt returned by unified checked activation distinguishing pre-write cancellation from
+/// already-executed external side effects (which must never be auto-replayed or misreported).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivationOutcome {
+    /// Preconditions held and the clipboard write (and optional Stage-2 paste enqueue) ran.
+    Executed { stage2_enqueued: bool },
+    /// Precondition failed prior to any clipboard write, usage commit, or keystroke injection.
+    CancelledBeforeWrite { reason: ActivationCancelReason },
+    /// External write failed before committing usage or dispatching Stage-2.
+    FailedBeforeWrite { error: String },
+}
+
+impl ActivationOutcome {
+    /// Returns `true` when the external side effect actually executed.
+    pub const fn is_executed(&self) -> bool {
+        matches!(self, Self::Executed { .. })
+    }
+}

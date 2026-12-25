@@ -481,7 +481,10 @@ mod regression_tests {
 
                 // Mouse click activation by ID for revoked `doomed_id` must be rejected.
                 let before_click = after_paste_count.get();
-                p.activate_clip_by_id(doomed_id, false, cx);
+                assert!(
+                    p.capture_clip_intent_for_id(doomed_id).is_none(),
+                    "suppressed clip ID must not produce an activation intent"
+                );
                 assert_eq!(
                     after_paste_count.get(),
                     before_click,

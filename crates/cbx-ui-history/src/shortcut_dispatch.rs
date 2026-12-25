@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use cbx_domain::AutofillAction;
-use cbx_domain::{ClipKind, ClipboardPayload, FilterTab, PinMoveDirection, ShortcutAction};
+use cbx_domain::{ClipKind, FilterTab, PinMoveDirection, ShortcutAction};
 use cbx_shell_fsm::SearchFocusTrigger;
 use gpui_kit::{Context, Window};
 
@@ -247,32 +247,19 @@ impl HistoryPanel {
                 if !self.is_query_settled_for_activation() {
                     return true;
                 }
-                let (applied_ds, applied_vault, applied_priv) =
+                let (applied_ds, applied_vault, _applied_priv) =
                     self.query_coordinator.applied_epochs();
                 if let Some(idx) = self.active_index {
                     match self.rows.get(idx).cloned() {
                         Some(RowEntry::Clip(summary)) => {
-                            let id = summary.id;
-                            if !self.host.history().authorize_clip_access(
-                                id,
-                                applied_ds,
-                                applied_priv,
-                            ) {
-                                return true;
-                            }
-                            match self.host.paste().execute_paste_with_mode(id, false, true) {
-                                Ok(()) => self.record_copied_feedback("clip".to_owned(), cx),
-                                Err(err) => {
-                                    tracing::warn!(error = %err, "shortcut copy-only failed");
-                                    self.show_toast(
-                                        cbx_config::t!(
-                                            "preview.copy_failed_toast",
-                                            error = err.to_string()
-                                        )
-                                        .into_owned(),
-                                        cx,
-                                    );
-                                }
+                            if let Some(intent) = self.capture_clip_intent_for_id(summary.id) {
+                                let _ = self.activate_captured_clip_intent(
+                                    intent,
+                                    false,
+                                    Some(false),
+                                    true,
+                                    cx,
+                                );
                             }
                             return true;
                         }
@@ -360,23 +347,32 @@ impl HistoryPanel {
                 false
             }
             ShortcutAction::CopyOcrText => {
+                if !self.is_query_settled_for_activation() {
+                    return true;
+                }
                 if let Some(idx) = self.active_index
-                    && let Some(RowEntry::Clip(summary)) = self.rows.get(idx)
+                    && let Some(RowEntry::Clip(summary)) = self.rows.get(idx).cloned()
                     && !summary.ocr_text.trim().is_empty()
+                    && let Some(intent) = self.capture_clip_intent_for_id(summary.id)
                 {
-                    let payload = ClipboardPayload::Text {
-                        plain: summary.ocr_text.trim().to_owned(),
-                    };
-                    match self.host.paste().write_clipboard_with_copy_cue(&payload) {
-                        Ok(()) => self.record_copied_feedback("ocr".to_owned(), cx),
-                        Err(err) => {
-                            tracing::warn!(error = %err, "shortcut copy OCR text failed");
+                    let outcome = self.host.paste().execute_checked_activation(
+                        cbx_domain::CheckedActivationKind::ClipOcrText {
+                            version: intent.version,
+                            ocr_text: summary.ocr_text.trim().to_owned(),
+                            copy_only: true,
+                        },
+                        intent.precondition,
+                    );
+                    match outcome {
+                        cbx_domain::ActivationOutcome::Executed { .. } => {
+                            self.record_copied_feedback("ocr".to_owned(), cx);
+                        }
+                        cbx_domain::ActivationOutcome::CancelledBeforeWrite { .. } => {}
+                        cbx_domain::ActivationOutcome::FailedBeforeWrite { error } => {
+                            tracing::warn!(error = %error, "shortcut copy OCR text failed");
                             self.show_toast(
-                                cbx_config::t!(
-                                    "preview.copy_failed_toast",
-                                    error = err.to_string()
-                                )
-                                .into_owned(),
+                                cbx_config::t!("preview.copy_failed_toast", error = error)
+                                    .into_owned(),
                                 cx,
                             );
                         }
@@ -385,13 +381,14 @@ impl HistoryPanel {
                 true
             }
             ShortcutAction::PasteVaultUsername => {
+                if !self.is_query_settled_for_activation() {
+                    return true;
+                }
                 if let Some(idx) = self.active_index
-                    && let Some(RowEntry::Vault(entry)) = self.rows.get(idx)
+                    && let Some(RowEntry::Vault(entry)) = self.rows.get(idx).cloned()
                 {
-                    self.host
-                        .paste()
-                        .execute_vault_autofill(entry.id, AutofillAction::UsernameOnly);
-                    (self.on_request)(PanelRequest::AfterPaste);
+                    let _ =
+                        self.activate_vault_entry_checked(&entry, AutofillAction::UsernameOnly, cx);
                 }
                 true
             }

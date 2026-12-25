@@ -1,0 +1,669 @@
+//! Headless GPUI and host-runtime tests verifying unified activation intent validation across
+//! mouse click, drag-fallback click, Enter, numeric quick-paste shortcuts, OCR/plain-text
+//! branches, and host-side pre-write/pre-injection precondition checks.
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use cbx_domain::{
+        ActivationCancelReason, ActivationOutcome, ActivationPrecondition, AutofillAction,
+        CapturedClipboardEvent, CheckedActivationKind, ClipItemId, ClipVersionFingerprint,
+        ClipboardPayload, ClipboardXError, CommandId, DeleteItemCommand, ForegroundWindowToken,
+        PlatformError, QuickPasteTargetOverride, VaultEntryId,
+    };
+    use cbx_host::runtime::AppRuntime;
+    use cbx_host::test_support::{IsolatedTestDir, ingest_text};
+    use cbx_ipc::host::{
+        CapturePort, ConfigPort, DataPort, DesktopPort, HistoryService, HostPorts, HotkeyPort,
+        OcrPort, PastePort, ShellPort, SyncPort, UpdatePort, VaultSessionPort,
+    };
+    use cbx_shell_fsm::{PasteQueueSnapshot, QueueAdvanceOutcome};
+    use cbx_ui_core::image_registry::ImageRegistry;
+    use cbx_ui_core::test_support::acquire_headless_ui_test_lock;
+    use gpui_kit::{AppContext, Entity, VisualTestContext, px, size};
+
+    use crate::{HistoryPanel, PanelRequest, RowEntry, RowIconDragState};
+
+    struct MockCapture {
+        target: Arc<Mutex<Option<ForegroundWindowToken>>>,
+        app: Arc<Mutex<Option<String>>>,
+    }
+
+    impl CapturePort for MockCapture {
+        fn toggle_pause(&self) -> bool {
+            false
+        }
+        fn is_paused(&self) -> bool {
+            false
+        }
+        fn ignore_next_copy(&self) {}
+        fn is_ignore_next_copy_armed(&self) -> bool {
+            false
+        }
+        fn remember_foreground_window(&self) {}
+        fn current_foreground_target(&self) -> Option<ForegroundWindowToken> {
+            self.target.lock().ok().and_then(|g| *g)
+        }
+        fn last_foreground_app_name(&self) -> Option<String> {
+            self.app.lock().ok().and_then(|g| g.clone())
+        }
+    }
+
+    struct SpyPaste {
+        checked_calls: Arc<Mutex<Vec<(CheckedActivationKind, ActivationPrecondition)>>>,
+        legacy_clip_pastes: Arc<Mutex<Vec<(ClipItemId, bool, bool)>>>,
+        usage_commits: Arc<Mutex<Vec<ClipItemId>>>,
+    }
+
+    impl PastePort for SpyPaste {
+        fn execute_checked_activation(
+            &self,
+            kind: CheckedActivationKind,
+            precondition: ActivationPrecondition,
+        ) -> ActivationOutcome {
+            if let Ok(mut g) = self.checked_calls.lock() {
+                g.push((kind, precondition));
+            }
+            ActivationOutcome::Executed {
+                stage2_enqueued: true,
+            }
+        }
+        fn execute_paste(
+            &self,
+            id: ClipItemId,
+            shift_held: bool,
+            copy_only: bool,
+        ) -> Result<(), ClipboardXError> {
+            if let Ok(mut g) = self.legacy_clip_pastes.lock() {
+                g.push((id, shift_held, copy_only));
+            }
+            Ok(())
+        }
+        fn execute_paste_with_mode(
+            &self,
+            id: ClipItemId,
+            effective_plain: bool,
+            copy_only: bool,
+        ) -> Result<(), ClipboardXError> {
+            if let Ok(mut g) = self.legacy_clip_pastes.lock() {
+                g.push((id, effective_plain, copy_only));
+            }
+            Ok(())
+        }
+        fn execute_raw_text_paste(&self, _plain: String) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn execute_raw_text_copy_only(&self, _plain: String) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn write_clipboard_with_copy_cue(
+            &self,
+            _payload: &ClipboardPayload,
+        ) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn write_vault_secret_to_clipboard(&self, _secret: &str) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn execute_vault_autofill(&self, _id: VaultEntryId, _action: AutofillAction) {}
+        fn execute_quick_paste_slot(
+            &self,
+            _slot: u8,
+            _target_override: Option<QuickPasteTargetOverride>,
+        ) {
+        }
+        fn dispatch_pending_auto_paste(&self, _session: u64) {}
+        fn discard_pending_auto_paste(&self) {}
+        fn publish_input_session(&self, _session: u64) {}
+        fn restore_foreground_now(&self) {}
+        fn emit_paste_sound_cue_if_enabled(&self) {}
+        fn commit_clip_usage(&self, id: ClipItemId) {
+            if let Ok(mut g) = self.usage_commits.lock() {
+                g.push(id);
+            }
+        }
+        fn paste_queue_snapshot(&self) -> PasteQueueSnapshot {
+            PasteQueueSnapshot::default()
+        }
+        fn reconcile_paste_queue(&self) {}
+        fn advance_sequential_paste_queue(&self) -> Result<QueueAdvanceOutcome, ClipboardXError> {
+            Ok(QueueAdvanceOutcome::Empty)
+        }
+        fn toggle_sequential_queue_recording(&self) -> bool {
+            false
+        }
+        fn clear_sequential_paste_queue(&self) {}
+        fn enqueue_sequential_paste(&self, _ordered_ids: Vec<ClipItemId>) -> usize {
+            0
+        }
+        fn notify_clip_deleted_for_queue(&self, _id: ClipItemId) {}
+    }
+
+    struct SpyHostPorts {
+        runtime: Rc<AppRuntime>,
+        capture: MockCapture,
+        paste: SpyPaste,
+    }
+
+    impl HostPorts for SpyHostPorts {
+        fn updates(&self) -> &dyn UpdatePort {
+            self.runtime.updates()
+        }
+        fn ocr(&self) -> &dyn OcrPort {
+            self.runtime.ocr()
+        }
+        fn config(&self) -> &dyn ConfigPort {
+            self.runtime.config()
+        }
+        fn capture(&self) -> &dyn CapturePort {
+            &self.capture
+        }
+        fn paste(&self) -> &dyn PastePort {
+            &self.paste
+        }
+        fn sync(&self) -> &dyn SyncPort {
+            self.runtime.sync()
+        }
+        fn hotkeys(&self) -> &dyn HotkeyPort {
+            self.runtime.hotkeys()
+        }
+        fn data(&self) -> &dyn DataPort {
+            self.runtime.data()
+        }
+        fn vault(&self) -> &dyn VaultSessionPort {
+            self.runtime.vault()
+        }
+        fn shell(&self) -> &dyn ShellPort {
+            self.runtime.shell()
+        }
+        fn history(&self) -> Arc<dyn HistoryService> {
+            self.runtime.history()
+        }
+        fn desktop(&self) -> Arc<dyn DesktopPort> {
+            self.runtime.desktop()
+        }
+    }
+
+    fn synthetic_png_bytes() -> Vec<u8> {
+        vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x64, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89,
+            0x99, 0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60,
+            0x82,
+        ]
+    }
+
+    type CheckedCallLog = Arc<Mutex<Vec<(CheckedActivationKind, ActivationPrecondition)>>>;
+    type LegacyPasteLog = Arc<Mutex<Vec<(ClipItemId, bool, bool)>>>;
+
+    fn open_spy_panel(
+        cx: &mut gpui_kit::TestAppContext,
+        runtime: &Rc<AppRuntime>,
+        target: &Arc<Mutex<Option<ForegroundWindowToken>>>,
+        checked_calls: &CheckedCallLog,
+        legacy_pastes: &LegacyPasteLog,
+        after_paste_count: &Arc<AtomicUsize>,
+    ) -> (VisualTestContext, Entity<HistoryPanel>) {
+        let ports: Rc<dyn HostPorts> = Rc::new(SpyHostPorts {
+            runtime: runtime.clone(),
+            capture: MockCapture {
+                target: Arc::clone(target),
+                app: Arc::new(Mutex::new(Some("Notes".to_owned()))),
+            },
+            paste: SpyPaste {
+                checked_calls: Arc::clone(checked_calls),
+                legacy_clip_pastes: Arc::clone(legacy_pastes),
+                usage_commits: Arc::new(Mutex::new(Vec::new())),
+            },
+        });
+        let slot: Rc<RefCell<Option<Entity<HistoryPanel>>>> = Rc::new(RefCell::new(None));
+        let capture = Rc::clone(&slot);
+        let after_paste_cb = Arc::clone(after_paste_count);
+        let handle = cx.open_window(size(px(860.0), px(560.0)), move |window, cx| {
+            let panel = cx.new(|cx| {
+                HistoryPanel::new(
+                    cbx_client::Host::new(Rc::clone(&ports)),
+                    Rc::new(ImageRegistry::new(ports.history(), ports.desktop())),
+                    Rc::new(move |req| {
+                        if matches!(req, PanelRequest::AfterPaste) {
+                            after_paste_cb.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }),
+                    window,
+                    cx,
+                )
+            });
+            *capture.borrow_mut() = Some(panel.clone());
+            cbx_ui_primitives::BorderlessWindowRoot::new(panel, window, cx)
+        });
+        let vcx = VisualTestContext::from_window(handle.into(), cx);
+        let Some(panel) = slot.borrow().clone() else {
+            panic!("panel missing");
+        };
+        (vcx, panel)
+    }
+
+    #[gpui_kit::test]
+    fn rev06_a_pointer_press_to_release_blocks_query_change_deletion_and_cross_dataset_id_reuse(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let _lock = acquire_headless_ui_test_lock();
+        cx.update(gpui_kit::init);
+        let dir = IsolatedTestDir::new("rev06_a_press_release");
+        let root = dir.path();
+        let paths = cbx_config::AppPaths::from_root_with_meta(
+            root.clone(),
+            root,
+            cbx_config::DataDirSource::Portable,
+        );
+        let Ok(runtime) = AppRuntime::new_for_headless_ui_test_with_paths(paths) else {
+            panic!("failed to construct headless runtime");
+        };
+        ingest_text(&runtime, "alpha-only-clip", "Notes", 1_700_000_001_000);
+        ingest_text(&runtime, "beta-only-clip", "Notes", 1_700_000_002_000);
+
+        let target = Arc::new(Mutex::new(Some(ForegroundWindowToken(1001))));
+        let checked_calls = Arc::new(Mutex::new(Vec::new()));
+        let legacy_pastes = Arc::new(Mutex::new(Vec::new()));
+        let after_paste = Arc::new(AtomicUsize::new(0));
+        let (mut vcx, panel) = open_spy_panel(
+            cx,
+            &runtime,
+            &target,
+            &checked_calls,
+            &legacy_pastes,
+            &after_paste,
+        );
+        vcx.run_until_parked();
+
+        // 1. Capture intent at pointer-down on alpha, switch query to "beta", then release.
+        let alpha_intent = vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                let alpha_id = p
+                    .rows
+                    .iter()
+                    .find_map(|r| match r {
+                        RowEntry::Clip(s) if s.preview_text.contains("alpha") => Some(s.id),
+                        _ => None,
+                    })
+                    .expect("alpha clip present");
+                let intent = p.capture_clip_intent_for_id(alpha_id).expect("intent");
+                p.search_input
+                    .update(cx, |s, cx| s.set_value("beta".to_owned(), window, cx));
+                p.test_set_search_query("beta", cx);
+                let out1 = p.activate_captured_clip_intent(intent.clone(), false, None, false, cx);
+                assert_eq!(
+                    out1,
+                    ActivationOutcome::CancelledBeforeWrite {
+                        reason: ActivationCancelReason::ViewOrQueryGenerationMismatch
+                    }
+                );
+                // Attempting to capture a new intent for missing row must return None (zero bypass).
+                assert!(p.capture_clip_intent_for_id(alpha_id).is_none());
+                intent
+            })
+        });
+
+        // 2. Capture intent on beta, delete beta before release.
+        vcx.update(|_, cx| {
+            panel.update(cx, |p, cx| {
+                let beta_id = p.test_first_clip_id().expect("beta clip present");
+                let beta_intent = p.capture_clip_intent_for_id(beta_id).expect("beta intent");
+                let del = p.host.history().execute_delete_item(DeleteItemCommand {
+                    command_id: CommandId(906_001),
+                    id: beta_id,
+                    expected_dataset_epoch: None,
+                    expected_updated_at_ms: None,
+                });
+                assert!(del.is_committed());
+                let out2 = p.activate_captured_clip_intent(beta_intent, false, None, false, cx);
+                assert_eq!(
+                    out2,
+                    ActivationOutcome::CancelledBeforeWrite {
+                        reason: ActivationCancelReason::AuthorizationRevoked
+                    }
+                );
+            });
+        });
+
+        // 3. Cross-dataset reuse of identical ClipItemId: open a brand-new dataset/panel whose
+        //    first clip reuses the exact same `ClipItemId(1)` as `alpha_intent`, then attempt to
+        //    replay `alpha_intent` on the new panel/dataset.
+        let dir2 = IsolatedTestDir::new("rev06_a_dataset_b");
+        let root2 = dir2.path();
+        let paths2 = cbx_config::AppPaths::from_root_with_meta(
+            root2.clone(),
+            root2,
+            cbx_config::DataDirSource::Portable,
+        );
+        let Ok(runtime2) = AppRuntime::new_for_headless_ui_test_with_paths(paths2) else {
+            panic!("failed to construct second runtime");
+        };
+        ingest_text(
+            &runtime2,
+            "completely-different-dataset-b-secret",
+            "Notes",
+            1_700_000_009_000,
+        );
+        let (mut vcx2, panel2) = open_spy_panel(
+            cx,
+            &runtime2,
+            &target,
+            &checked_calls,
+            &legacy_pastes,
+            &after_paste,
+        );
+        vcx2.run_until_parked();
+        vcx2.update(|_, cx| {
+            panel2.update(cx, |p2, cx| {
+                assert_eq!(p2.test_first_clip_id(), Some(alpha_intent.version.id));
+                let out3 =
+                    p2.activate_captured_clip_intent(alpha_intent.clone(), false, None, false, cx);
+                assert!(matches!(
+                    out3,
+                    ActivationOutcome::CancelledBeforeWrite { .. }
+                ));
+            });
+        });
+
+        assert!(checked_calls.lock().map(|g| g.is_empty()).unwrap_or(false));
+        assert!(legacy_pastes.lock().map(|g| g.is_empty()).unwrap_or(false));
+        assert_eq!(after_paste.load(Ordering::Acquire), 0);
+
+        runtime.history().shutdown();
+        runtime2.history().shutdown();
+    }
+
+    #[gpui_kit::test]
+    fn rev06_b_enter_slot_click_drag_fallback_and_ocr_enforce_version_auth_and_target(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let _lock = acquire_headless_ui_test_lock();
+        cx.update(gpui_kit::init);
+        let dir = IsolatedTestDir::new("rev06_b_all_entries");
+        let root = dir.path();
+        let paths = cbx_config::AppPaths::from_root_with_meta(
+            root.clone(),
+            root,
+            cbx_config::DataDirSource::Portable,
+        );
+        let Ok(runtime) = AppRuntime::new_for_headless_ui_test_with_paths(paths) else {
+            panic!("failed to construct headless runtime");
+        };
+        ingest_text(&runtime, "plain-entry-v1", "Notes", 1_700_000_001_000);
+        let img_id = runtime
+            .history()
+            .ingest_event(CapturedClipboardEvent {
+                payload: ClipboardPayload::Image {
+                    png_bytes: synthetic_png_bytes(),
+                    width: 1,
+                    height: 1,
+                },
+                source_app_name: Some("Notes".to_owned()),
+                source_app_id: None,
+                source_window_title: None,
+                captured_at_ms: 1_700_000_002_000,
+                native_formats: Vec::new(),
+            })
+            .expect("ingest image")
+            .expect("image id");
+        runtime
+            .engine
+            .update_ocr_text(img_id, "OCR-TOKEN-9988")
+            .expect("ocr");
+
+        let target = Arc::new(Mutex::new(Some(ForegroundWindowToken(1001))));
+        let checked_calls = Arc::new(Mutex::new(Vec::new()));
+        let legacy_pastes = Arc::new(Mutex::new(Vec::new()));
+        let after_paste = Arc::new(AtomicUsize::new(0));
+        let (mut vcx, panel) = open_spy_panel(
+            cx,
+            &runtime,
+            &target,
+            &checked_calls,
+            &legacy_pastes,
+            &after_paste,
+        );
+        vcx.run_until_parked();
+
+        // 1. Capture intent before foreground switches, then change foreground target to 2002;
+        //    click and drag-fallback must cancel before write.
+        let img_intent = vcx.read(|cx| {
+            panel
+                .read(cx)
+                .capture_clip_intent_for_id(img_id)
+                .expect("img intent")
+        });
+        if let Ok(mut t) = target.lock() {
+            *t = Some(ForegroundWindowToken(2002));
+        }
+        vcx.update(|_, cx| {
+            panel.update(cx, |p, cx| {
+                let click_out =
+                    p.activate_captured_clip_intent(img_intent.clone(), false, None, false, cx);
+                assert_eq!(
+                    click_out,
+                    ActivationOutcome::CancelledBeforeWrite {
+                        reason: ActivationCancelReason::ForegroundTargetChanged
+                    }
+                );
+                // Drag-fallback with stale target intent must also cancel with zero side effects.
+                p.row_icon_drag = Some(RowIconDragState {
+                    item_id: img_id,
+                    intent: img_intent.clone(),
+                    source_row_index: 0,
+                    is_top_pinned: false,
+                    start_pos: gpui_kit::point(px(10.0), px(10.0)),
+                    active: false,
+                    target_pinned_index: None,
+                });
+                let drag = p.row_icon_drag.take().expect("drag state");
+                let drag_out = p.activate_captured_clip_intent(drag.intent, false, None, false, cx);
+                assert_eq!(
+                    drag_out,
+                    ActivationOutcome::CancelledBeforeWrite {
+                        reason: ActivationCancelReason::ForegroundTargetChanged
+                    }
+                );
+            });
+        });
+        assert!(checked_calls.lock().map(|g| g.is_empty()).unwrap_or(false));
+
+        // 2. Restore target 1001, mutate item version, verify old intent rejected by ItemVersionMismatch.
+        if let Ok(mut t) = target.lock() {
+            *t = Some(ForegroundWindowToken(1001));
+        }
+        let mut stale_version_intent = img_intent.clone();
+        stale_version_intent.version.content_hash = "mutated-hash".to_owned();
+        vcx.update(|_, cx| {
+            panel.update(cx, |p, cx| {
+                let ver_out =
+                    p.activate_captured_clip_intent(stale_version_intent, false, None, false, cx);
+                assert_eq!(
+                    ver_out,
+                    ActivationOutcome::CancelledBeforeWrite {
+                        reason: ActivationCancelReason::ItemVersionMismatch
+                    }
+                );
+            });
+        });
+
+        // 3. Normal paths: Enter (Shift on image -> OCR branch), numeric slot 2 (plain text),
+        //    click, and drag-fallback each execute exactly once through checked activation.
+        vcx.update(|_, cx| {
+            panel.update(cx, |p, cx| {
+                p.select_index(0, cx);
+                // Enter with Shift on image clip with OCR -> ClipOcrText branch.
+                p.activate_selected(true, cx);
+                // Numeric quick-paste slot 2 -> plain clip branch.
+                p.activate_slot(2, cx);
+                // Valid pointer click on slot 1.
+                let fresh_intent = p.capture_clip_intent_for_id(img_id).expect("fresh intent");
+                let click_ok =
+                    p.activate_captured_clip_intent(fresh_intent.clone(), false, None, false, cx);
+                assert!(click_ok.is_executed());
+                // Valid drag-fallback click.
+                let drag_ok = p.activate_captured_clip_intent(fresh_intent, false, None, false, cx);
+                assert!(drag_ok.is_executed());
+            });
+        });
+
+        let calls = checked_calls.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(calls.len(), 4);
+        assert!(matches!(
+            calls[0].0,
+            CheckedActivationKind::ClipOcrText { ref ocr_text, copy_only: false, .. } if ocr_text == "OCR-TOKEN-9988"
+        ));
+        assert!(matches!(
+            calls[1].0,
+            CheckedActivationKind::Clip {
+                copy_only: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            calls[2].0,
+            CheckedActivationKind::Clip {
+                version: ClipVersionFingerprint { id, .. },
+                ..
+            } if id == img_id
+        ));
+        assert!(matches!(
+            calls[3].0,
+            CheckedActivationKind::Clip {
+                version: ClipVersionFingerprint { id, .. },
+                ..
+            } if id == img_id
+        ));
+        assert_eq!(after_paste.load(Ordering::Acquire), 4);
+        assert!(legacy_pastes.lock().map(|g| g.is_empty()).unwrap_or(false));
+
+        runtime.history().shutdown();
+    }
+
+    #[test]
+    fn rev06_c_host_pre_write_revocation_cancels_cleanly_and_committed_write_never_replays() {
+        let dir = IsolatedTestDir::new("rev06_c_host_precondition");
+        let root = dir.path();
+        let paths = cbx_config::AppPaths::from_root_with_meta(
+            root.clone(),
+            root,
+            cbx_config::DataDirSource::Portable,
+        );
+        let Ok(runtime) = AppRuntime::new_for_headless_ui_test_with_paths(paths) else {
+            panic!("failed to construct headless runtime");
+        };
+        ingest_text(&runtime, "host-checked-payload", "Notes", 1_700_000_001_000);
+        let snap = runtime.history().render_snapshot();
+        let summary = snap.clips[0].clone();
+        let version = ClipVersionFingerprint::from_summary(&summary);
+        let (ds, vault, priv_ep) = runtime.history().live_epochs();
+
+        // 1. Pre-write revocation: delete clip after authorization capture but before host
+        //    executes clipboard write -> CancelledBeforeWrite with zero clipboard/usage side effect.
+        let del = runtime.history().execute_delete_item(DeleteItemCommand {
+            command_id: CommandId(906_002),
+            id: summary.id,
+            expected_dataset_epoch: None,
+            expected_updated_at_ms: None,
+        });
+        assert!(del.is_committed());
+
+        let cancelled = runtime.execute_checked_activation(
+            CheckedActivationKind::Clip {
+                version: version.clone(),
+                shift_held: false,
+                explicit_plain: Some(true),
+                copy_only: true,
+            },
+            ActivationPrecondition {
+                dataset_epoch: ds,
+                vault_epoch: vault,
+                privacy_epoch: priv_ep,
+                expected_foreground: None,
+            },
+        );
+        assert_eq!(
+            cancelled,
+            ActivationOutcome::CancelledBeforeWrite {
+                reason: ActivationCancelReason::AuthorizationRevoked
+            }
+        );
+
+        // 2. Valid activation on a fresh clip: executes once, commits usage, and a subsequent
+        //    revocation/stale replay neither falsely claims the earlier execution did not occur
+        //    nor auto-replays a second write.
+        ingest_text(
+            &runtime,
+            "host-committed-payload-v2",
+            "Notes",
+            1_700_000_005_000,
+        );
+        let snap2 = runtime.history().render_snapshot();
+        let sum2 = snap2
+            .clips
+            .iter()
+            .find(|c| c.preview_text.contains("host-committed-payload-v2"))
+            .expect("second clip present")
+            .clone();
+        let ver2 = ClipVersionFingerprint::from_summary(&sum2);
+        let (ds2, vault2, priv2) = runtime.history().live_epochs();
+
+        // Simulate committed copy-only checked activation.
+        let first = runtime.execute_checked_activation(
+            CheckedActivationKind::Clip {
+                version: ver2.clone(),
+                shift_held: false,
+                explicit_plain: Some(true),
+                copy_only: true,
+            },
+            ActivationPrecondition {
+                dataset_epoch: ds2,
+                vault_epoch: vault2,
+                privacy_epoch: priv2,
+                expected_foreground: None,
+            },
+        );
+        assert!(
+            matches!(
+                first,
+                ActivationOutcome::Executed {
+                    stage2_enqueued: false
+                }
+            ),
+            "valid checked activation must execute once and report Executed honestly: {first:?}"
+        );
+
+        // Now bump privacy epoch (late revocation after side effect already committed):
+        // replaying the old precondition must cancel without auto-replaying a second write.
+        runtime.engine.revocation_gate().bump_privacy_epoch();
+        let late_replay = runtime.execute_checked_activation(
+            CheckedActivationKind::Clip {
+                version: ver2,
+                shift_held: false,
+                explicit_plain: Some(true),
+                copy_only: true,
+            },
+            ActivationPrecondition {
+                dataset_epoch: ds2,
+                vault_epoch: vault2,
+                privacy_epoch: priv2,
+                expected_foreground: None,
+            },
+        );
+        assert_eq!(
+            late_replay,
+            ActivationOutcome::CancelledBeforeWrite {
+                reason: ActivationCancelReason::AuthorizationRevoked
+            }
+        );
+
+        runtime.history().shutdown();
+    }
+}

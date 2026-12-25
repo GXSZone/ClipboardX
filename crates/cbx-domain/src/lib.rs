@@ -89,10 +89,11 @@ pub use lan_drop::{DEFAULT_LAN_DROP_TTL_SECS, LanDropConfig, LanSharedClip};
 pub use native_drag::{NativeDragBadgeVisual, NativeDragData, NativeDragOutcome};
 pub use ocr_plugin::{InstalledOcrPlugin, OcrPluginManifest, OcrPluginProtocol};
 pub use operations::{
-    BatchDeleteOutcome, BatchRestoreOutcome, CbxExportStats, CbxImportStats,
-    DEFAULT_SNAPSHOT_QUERY_LIMIT, DeletedClipSnapshot, DittoImportRun, DittoImportStats,
-    DittoImportStep, MIN_LEGACY_AEAD_PASSPHRASE_BYTES, NewFormatRecord, UndoCaptureBudget,
-    VaultFailureKind, VaultPassphraseChangePlan, ViewFilterState,
+    ActivationCancelReason, ActivationOutcome, ActivationPrecondition, BatchDeleteOutcome,
+    BatchRestoreOutcome, CbxExportStats, CbxImportStats, CheckedActivationKind,
+    ClipVersionFingerprint, DEFAULT_SNAPSHOT_QUERY_LIMIT, DeletedClipSnapshot, DittoImportRun,
+    DittoImportStats, DittoImportStep, MIN_LEGACY_AEAD_PASSPHRASE_BYTES, NewFormatRecord,
+    UndoCaptureBudget, VaultFailureKind, VaultPassphraseChangePlan, ViewFilterState,
 };
 pub use quick_paste::{
     QUICK_PASTE_SLOT_COUNT, QUICK_PASTE_SLOT_MAX, QUICK_PASTE_SLOT_MIN, QuickPasteHotkeyPrefix,

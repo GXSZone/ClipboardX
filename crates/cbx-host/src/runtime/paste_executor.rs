@@ -8,7 +8,8 @@ use std::sync::mpsc::Sender;
 
 use cbx_domain::AutofillAction;
 use cbx_domain::{
-    AppConfig, AppPasteFormatMode, ClipItemId, ClipboardPayload, ClipboardXError,
+    ActivationCancelReason, ActivationOutcome, ActivationPrecondition, AppConfig,
+    AppPasteFormatMode, CheckedActivationKind, ClipItemId, ClipboardPayload, ClipboardXError,
     ForegroundWindowToken, PasteActionMode, PlatformError, SoundCue, VaultEntryId,
 };
 use cbx_engine::CoreEngineActor;
@@ -326,6 +327,242 @@ impl AppRuntime {
             cfg.portable.paste_plain_text_by_default,
             shift_held,
         )
+    }
+
+    /// Unified precondition-checked activation entry shared by keyboard Enter, numeric shortcuts,
+    /// mouse clicks, drag-fallback clicks, context menus, OCR paste, and vault autofill.
+    ///
+    /// Re-verifies revocation epochs, single-item suppression, persisted item version, and
+    /// remembered foreground target immediately before any external clipboard write or Stage-2
+    /// paste dispatch. Once the external write succeeds, returns [`ActivationOutcome::Executed`]
+    /// and never auto-replays or claims non-execution on later revocation.
+    pub fn execute_checked_activation(
+        &self,
+        kind: CheckedActivationKind,
+        precondition: ActivationPrecondition,
+    ) -> ActivationOutcome {
+        let gate = self.engine.revocation_gate();
+        let copy_only = matches!(
+            kind,
+            CheckedActivationKind::Clip {
+                copy_only: true,
+                ..
+            } | CheckedActivationKind::ClipOcrText {
+                copy_only: true,
+                ..
+            }
+        );
+
+        let verify_foreground = || -> bool {
+            copy_only
+                || precondition.expected_foreground.is_none()
+                || self.current_foreground_target() == precondition.expected_foreground
+        };
+
+        if !verify_foreground() {
+            return ActivationOutcome::CancelledBeforeWrite {
+                reason: ActivationCancelReason::ForegroundTargetChanged,
+            };
+        }
+
+        match kind {
+            CheckedActivationKind::Clip {
+                version,
+                shift_held,
+                explicit_plain,
+                copy_only,
+            } => {
+                if !gate.authorize_clip_access(
+                    version.id,
+                    precondition.dataset_epoch,
+                    precondition.privacy_epoch,
+                ) {
+                    return ActivationOutcome::CancelledBeforeWrite {
+                        reason: ActivationCancelReason::AuthorizationRevoked,
+                    };
+                }
+                let loaded = match self.engine.load_cold_clip(version.id) {
+                    Ok(item) => item,
+                    Err(_) => {
+                        return ActivationOutcome::CancelledBeforeWrite {
+                            reason: ActivationCancelReason::ItemMissingFromCurrentView,
+                        };
+                    }
+                };
+                if !version.matches_summary(&loaded.summary) {
+                    return ActivationOutcome::CancelledBeforeWrite {
+                        reason: ActivationCancelReason::ItemVersionMismatch,
+                    };
+                }
+                let cfg = self.snapshot_config();
+                let effective_plain = explicit_plain.unwrap_or_else(|| {
+                    self.resolve_effective_paste_plain(&cfg, shift_held, copy_only)
+                });
+                let mut batch = match self.engine.load_write_batch(
+                    version.id,
+                    effective_plain,
+                    Some(self.cached_capabilities.os_kind()),
+                ) {
+                    Ok(batch) => batch,
+                    Err(err) => {
+                        return ActivationOutcome::FailedBeforeWrite {
+                            error: err.to_string(),
+                        };
+                    }
+                };
+                attach_dual_channel_staged_image(
+                    &mut batch,
+                    cfg.portable.dual_channel_image_paste,
+                    effective_plain,
+                    &self.paths.data_dir.join("paste_staging"),
+                );
+
+                // Final re-check immediately before external clipboard write.
+                if !gate.authorize_clip_access(
+                    version.id,
+                    precondition.dataset_epoch,
+                    precondition.privacy_epoch,
+                ) {
+                    return ActivationOutcome::CancelledBeforeWrite {
+                        reason: ActivationCancelReason::AuthorizationRevoked,
+                    };
+                }
+                if !verify_foreground() {
+                    return ActivationOutcome::CancelledBeforeWrite {
+                        reason: ActivationCancelReason::ForegroundTargetChanged,
+                    };
+                }
+
+                if let Err(err) = self.write_clipboard_batch_checked(&batch) {
+                    return ActivationOutcome::FailedBeforeWrite {
+                        error: err.to_string(),
+                    };
+                }
+
+                // External clipboard write has now committed: record usage and enqueue Stage-2
+                // without ever auto-replaying or misreporting as cancelled.
+                self.commit_clip_usage(version.id);
+                self.emit_paste_or_copy_sound_cue(&cfg, copy_only);
+                let stage2_enqueued = !copy_only && verify_foreground() && {
+                    self.handle_auto_paste_dispatch(
+                        false,
+                        cfg.portable.paste_mode,
+                        "checked auto-paste",
+                    );
+                    self.ui
+                        .pending_auto_paste
+                        .lock()
+                        .ok()
+                        .is_some_and(|g| g.is_some())
+                };
+                ActivationOutcome::Executed { stage2_enqueued }
+            }
+            CheckedActivationKind::ClipOcrText {
+                version,
+                ocr_text,
+                copy_only,
+            } => {
+                if !gate.authorize_clip_access(
+                    version.id,
+                    precondition.dataset_epoch,
+                    precondition.privacy_epoch,
+                ) {
+                    return ActivationOutcome::CancelledBeforeWrite {
+                        reason: ActivationCancelReason::AuthorizationRevoked,
+                    };
+                }
+                let loaded = match self.engine.load_cold_clip(version.id) {
+                    Ok(item) => item,
+                    Err(_) => {
+                        return ActivationOutcome::CancelledBeforeWrite {
+                            reason: ActivationCancelReason::ItemMissingFromCurrentView,
+                        };
+                    }
+                };
+                if !version.matches_summary(&loaded.summary) {
+                    return ActivationOutcome::CancelledBeforeWrite {
+                        reason: ActivationCancelReason::ItemVersionMismatch,
+                    };
+                }
+                let text = ocr_text.trim().to_owned();
+                if text.is_empty() {
+                    return ActivationOutcome::CancelledBeforeWrite {
+                        reason: ActivationCancelReason::ItemVersionMismatch,
+                    };
+                }
+                if !gate.authorize_clip_access(
+                    version.id,
+                    precondition.dataset_epoch,
+                    precondition.privacy_epoch,
+                ) {
+                    return ActivationOutcome::CancelledBeforeWrite {
+                        reason: ActivationCancelReason::AuthorizationRevoked,
+                    };
+                }
+                if !verify_foreground() {
+                    return ActivationOutcome::CancelledBeforeWrite {
+                        reason: ActivationCancelReason::ForegroundTargetChanged,
+                    };
+                }
+                let write_res = if copy_only {
+                    self.execute_raw_text_copy_only(text)
+                } else {
+                    self.execute_raw_text_paste(text)
+                };
+                match write_res {
+                    Ok(()) => {
+                        if !copy_only {
+                            self.commit_clip_usage(version.id);
+                        }
+                        let stage2_enqueued = !copy_only
+                            && self
+                                .ui
+                                .pending_auto_paste
+                                .lock()
+                                .ok()
+                                .is_some_and(|g| g.is_some());
+                        ActivationOutcome::Executed { stage2_enqueued }
+                    }
+                    Err(err) => ActivationOutcome::FailedBeforeWrite {
+                        error: err.to_string(),
+                    },
+                }
+            }
+            CheckedActivationKind::VaultAutofill {
+                id,
+                updated_at_ms,
+                action,
+            } => {
+                if !gate.authorize_vault_access(
+                    id,
+                    precondition.dataset_epoch,
+                    precondition.vault_epoch,
+                ) {
+                    return ActivationOutcome::CancelledBeforeWrite {
+                        reason: ActivationCancelReason::AuthorizationRevoked,
+                    };
+                }
+                let snap = self.engine.current_snapshot();
+                let matching_meta = snap
+                    .vault_rows
+                    .iter()
+                    .find(|v| v.id == id && v.updated_at_ms == updated_at_ms);
+                if matching_meta.is_none() {
+                    return ActivationOutcome::CancelledBeforeWrite {
+                        reason: ActivationCancelReason::ItemVersionMismatch,
+                    };
+                }
+                if !verify_foreground() {
+                    return ActivationOutcome::CancelledBeforeWrite {
+                        reason: ActivationCancelReason::ForegroundTargetChanged,
+                    };
+                }
+                self.execute_vault_autofill(id, action);
+                ActivationOutcome::Executed {
+                    stage2_enqueued: true,
+                }
+            }
+        }
     }
 
     /// Writes `id`'s payload to the OS clipboard respecting per-application paste rules, the global

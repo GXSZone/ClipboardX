@@ -112,6 +112,16 @@ impl SingleFlightQueryCoordinator {
         self.applied_filter.as_ref()
     }
 
+    /// Returns the currently applied monotonic query generation.
+    pub(crate) const fn applied_generation(&self) -> QueryGeneration {
+        self.applied_gen
+    }
+
+    /// Returns the process-unique view instance identifier owning this coordinator.
+    pub(crate) const fn view_id(&self) -> ViewInstanceId {
+        self.view_id
+    }
+
     /// Returns the `(dataset, vault, privacy)` epochs of the currently rendered snapshot.
     pub(crate) const fn applied_epochs(&self) -> (DatasetEpoch, VaultEpoch, PrivacyEpoch) {
         (
@@ -621,6 +631,8 @@ impl HistoryPanel {
         let query = self.search_query.clone();
 
         self.pointer_hovered_index = None;
+        self.pressed_clip_intent = None;
+        self.row_icon_drag = None;
         self.groups = snap.groups.to_vec();
         let vault_unlocked = vault_authorized;
         self.vault_initialized = snap.vault_exists;
@@ -732,6 +744,8 @@ impl HistoryPanel {
         self.rows = Rc::from([]);
         self.multi_selection.clear();
         self.item_cache.clear();
+        self.pressed_clip_intent = None;
+        self.row_icon_drag = None;
         self.cancel_all_async_cold_loads();
         let row_stride = self.current_list_row_stride(&cfg);
         self.list_state.reset_with_uniform_height(0, px(row_stride));

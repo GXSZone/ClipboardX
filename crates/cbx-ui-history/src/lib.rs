@@ -5,6 +5,8 @@
 
 mod actions;
 #[cfg(test)]
+mod activation_intent_tests;
+#[cfg(test)]
 mod async_cold_load_tests;
 mod async_preview;
 mod batch_actions;
@@ -113,9 +115,22 @@ pub enum RowEntry {
     Vault(VaultRowMeta),
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Immutable activation intent captured at pointer-down / shortcut trigger time, binding
+/// stable clip identity, persisted version fingerprint, view/query generation, authorization
+/// epochs, and remembered foreground target so mid-flight list/dataset/target changes never
+/// resolve by row index or cross-dataset ID reuse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CapturedClipIntent {
+    pub(crate) version: cbx_domain::ClipVersionFingerprint,
+    pub(crate) view_id: cbx_domain::ViewInstanceId,
+    pub(crate) query_gen: cbx_domain::QueryGeneration,
+    pub(crate) precondition: cbx_domain::ActivationPrecondition,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct RowIconDragState {
     pub(crate) item_id: ClipItemId,
+    pub(crate) intent: CapturedClipIntent,
     pub(crate) source_row_index: usize,
     pub(crate) is_top_pinned: bool,
     pub(crate) start_pos: Point<Pixels>,
@@ -314,7 +329,7 @@ pub struct HistoryPanel {
     pub(crate) active_index: Option<usize>,
     pub(crate) pointer_hovered_index: Option<usize>,
     pub(crate) hover_deadzone: PointerDeadzoneGuard,
-    pub(crate) pressed_clip_id: Option<ClipItemId>,
+    pub(crate) pressed_clip_intent: Option<CapturedClipIntent>,
     pub(crate) multi_selection: MultiSelection,
     pub(crate) undo_stack: DeletedClipUndoStack,
     pub(crate) row_icon_drag: Option<RowIconDragState>,
@@ -547,7 +562,7 @@ impl HistoryPanel {
             active_index: None,
             pointer_hovered_index: None,
             hover_deadzone: PointerDeadzoneGuard::new(),
-            pressed_clip_id: None,
+            pressed_clip_intent: None,
             multi_selection: MultiSelection::new(),
             undo_stack: DeletedClipUndoStack::new(),
             row_icon_drag: None,

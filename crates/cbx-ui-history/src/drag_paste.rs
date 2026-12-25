@@ -479,7 +479,7 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) {
         self.row_icon_drag = None;
-        self.pressed_clip_id = None;
+        self.pressed_clip_intent = None;
         (self.on_request)(PanelRequest::HoverPreview(None));
         let history = self.host.history();
         let expected_epochs = history.live_epochs();
@@ -617,7 +617,7 @@ impl HistoryPanel {
         _window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some(mut drag) = self.row_icon_drag else {
+        let Some(mut drag) = self.row_icon_drag.clone() else {
             return;
         };
         if ev.pressed_button != Some(MouseButton::Left) {
@@ -632,7 +632,7 @@ impl HistoryPanel {
                 return;
             }
             drag.active = true;
-            self.pressed_clip_id = None;
+            self.pressed_clip_intent = None;
             (self.on_request)(PanelRequest::HoverPreview(None));
         }
 
@@ -671,7 +671,14 @@ impl HistoryPanel {
             return;
         };
         if !drag.active {
-            self.activate_clip_by_id(drag.item_id, ev.modifiers.shift, cx);
+            self.pressed_clip_intent = None;
+            let _ = self.activate_captured_clip_intent(
+                drag.intent,
+                ev.modifiers.shift,
+                None,
+                false,
+                cx,
+            );
             return;
         }
 

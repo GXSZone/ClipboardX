@@ -148,11 +148,11 @@ fn build_clip_row_actions(
         move |clip_id, row_ix, toggle_multi, shift_held, cx: &mut App| {
             let _ = weak_press.update(cx, |panel, cx| {
                 if panel.is_slim || panel.active_tab == cbx_domain::FilterTab::Accounts {
-                    panel.pressed_clip_id = Some(clip_id);
+                    panel.pressed_clip_intent = panel.capture_clip_intent_for_id(clip_id);
                     return;
                 }
                 if panel.is_dual_batch_mode() {
-                    panel.pressed_clip_id = None;
+                    panel.pressed_clip_intent = None;
                     if shift_held {
                         panel.multi_selection.extend_click_range(
                             &panel.rows,
@@ -165,13 +165,13 @@ fn build_clip_row_actions(
                     panel.select_index(row_ix, cx);
                     cx.notify();
                 } else if toggle_multi {
-                    panel.pressed_clip_id = None;
+                    panel.pressed_clip_intent = None;
                     panel.batch_manage_mode = true;
                     panel.multi_selection.toggle(clip_id, row_ix);
                     panel.select_index(row_ix, cx);
                     cx.notify();
                 } else {
-                    panel.pressed_clip_id = Some(clip_id);
+                    panel.pressed_clip_intent = panel.capture_clip_intent_for_id(clip_id);
                 }
             });
         },
@@ -180,12 +180,15 @@ fn build_clip_row_actions(
     let weak_act = list_weak.clone();
     let on_activate: ClipActivateCb = Rc::new(move |clip_id, shift_held, cx: &mut App| {
         let _ = weak_act.update(cx, |panel, cx| {
-            let pressed = panel.pressed_clip_id.take();
-            if !should_activate_pressed_clip(pressed, clip_id) {
+            let pressed = panel.pressed_clip_intent.take();
+            let Some(intent) = pressed else {
+                return;
+            };
+            if !should_activate_pressed_clip(Some(intent.version.id), clip_id) {
                 return;
             }
             panel.multi_selection.clear();
-            panel.activate_clip_by_id(clip_id, shift_held, cx);
+            let _ = panel.activate_captured_clip_intent(intent, shift_held, None, false, cx);
         });
     });
 
@@ -196,8 +199,12 @@ fn build_clip_row_actions(
                 if panel.native_drag_in_flight.load(Ordering::Acquire) {
                     return;
                 }
+                let Some(intent) = panel.capture_clip_intent_for_id(clip_id) else {
+                    return;
+                };
                 panel.row_icon_drag = Some(RowIconDragState {
                     item_id: clip_id,
+                    intent,
                     source_row_index: row_ix,
                     is_top_pinned,
                     start_pos: pos,
@@ -211,7 +218,7 @@ fn build_clip_row_actions(
     let weak_pin = list_weak.clone();
     let on_toggle_pin: ClipPinToggleCb = Rc::new(move |clip_id, cur_pinned, cx: &mut App| {
         let _ = weak_pin.update(cx, |panel, cx| {
-            panel.pressed_clip_id = None;
+            panel.pressed_clip_intent = None;
             panel.toggle_top_pin_and_follow(clip_id, cur_pinned, cx);
         });
     });
@@ -219,7 +226,7 @@ fn build_clip_row_actions(
     let weak_fav = list_weak.clone();
     let on_toggle_fav: ClipFavToggleCb = Rc::new(move |clip_id, cx: &mut App| {
         let _ = weak_fav.update(cx, |panel, cx| {
-            panel.pressed_clip_id = None;
+            panel.pressed_clip_intent = None;
             panel.toggle_favorite_and_notify(clip_id, cx);
         });
     });
@@ -227,7 +234,7 @@ fn build_clip_row_actions(
     let weak_tag = list_weak.clone();
     let on_click_tag: RowTagClickCb = Rc::new(move |tag_name, win, cx: &mut App| {
         let _ = weak_tag.update(cx, |panel, cx| {
-            panel.pressed_clip_id = None;
+            panel.pressed_clip_intent = None;
             panel.toggle_tag_search_filter(&tag_name, Some(win), cx);
         });
     });
@@ -458,7 +465,10 @@ impl HistoryPanel {
         let search_query_for_list = self.search_query.clone();
         let mask_sensitive_for_list = ctx.mask_sensitive;
         let batch_mode_for_list = !slim_visual && !is_accounts && self.is_dual_batch_mode();
-        let active_row_drag = self.row_icon_drag;
+        let active_row_drag = self
+            .row_icon_drag
+            .as_ref()
+            .map(|d| (d.item_id, d.active, d.is_top_pinned, d.target_pinned_index));
         let multi_sel_snapshot = self.multi_selection.clone();
         let list_palette = ctx.palette.clone();
         let list_weak = cx.weak_entity();
@@ -515,21 +525,26 @@ impl HistoryPanel {
                             .find(|g| g.id == gid)
                             .map(|g| g.name.as_str())
                     });
-                    let is_drag_source = active_row_drag.is_some_and(|d| d.item_id == summary.id);
-                    let is_pin_drop_target = active_row_drag.is_some_and(|d| {
-                        d.active
-                            && d.is_top_pinned
-                            && summary.is_top_pinned()
-                            && d.item_id != summary.id
-                            && d.target_pinned_index.is_some_and(|t| {
-                                rows_snapshot
-                                    .iter()
-                                    .take(ix)
-                                    .filter(|r| matches!(r, RowEntry::Clip(s) if s.is_top_pinned()))
-                                    .count()
-                                    == t
-                            })
-                    });
+                    let is_drag_source =
+                        active_row_drag.is_some_and(|(id, _, _, _)| id == summary.id);
+                    let is_pin_drop_target = active_row_drag.is_some_and(
+                        |(id, active, is_top_pinned, target_pinned_index)| {
+                            active
+                                && is_top_pinned
+                                && summary.is_top_pinned()
+                                && id != summary.id
+                                && target_pinned_index.is_some_and(|t| {
+                                    rows_snapshot
+                                        .iter()
+                                        .take(ix)
+                                        .filter(
+                                            |r| matches!(r, RowEntry::Clip(s) if s.is_top_pinned()),
+                                        )
+                                        .count()
+                                        == t
+                                })
+                        },
+                    );
                     let is_multi_selected = multi_sel_snapshot.contains(summary.id);
                     render_clip_row(
                         ClipRowProps {

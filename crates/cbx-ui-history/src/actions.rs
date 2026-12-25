@@ -159,9 +159,172 @@ impl HistoryPanel {
         true
     }
 
+    /// Captures an immutable activation intent for `clip_id` from the current settled view,
+    /// binding its persisted version fingerprint, view/query generation, authorization epochs,
+    /// and remembered foreground target.
+    pub(crate) fn capture_clip_intent_for_id(
+        &self,
+        clip_id: ClipItemId,
+    ) -> Option<crate::CapturedClipIntent> {
+        if !self.is_query_settled_for_activation() {
+            return None;
+        }
+        let summary = self.rows.iter().find_map(|row| match row {
+            RowEntry::Clip(s) if s.id == clip_id => Some(s),
+            _ => None,
+        })?;
+        let (applied_ds, applied_vault, applied_priv) = self.query_coordinator.applied_epochs();
+        if !self
+            .host
+            .history()
+            .authorize_clip_access(clip_id, applied_ds, applied_priv)
+        {
+            return None;
+        }
+        Some(crate::CapturedClipIntent {
+            version: cbx_domain::ClipVersionFingerprint::from_summary(summary),
+            view_id: self.query_coordinator.view_id(),
+            query_gen: self.query_coordinator.applied_generation(),
+            precondition: cbx_domain::ActivationPrecondition {
+                dataset_epoch: applied_ds,
+                vault_epoch: applied_vault,
+                privacy_epoch: applied_priv,
+                expected_foreground: self.host.capture().current_foreground_target(),
+            },
+        })
+    }
+
+    /// Unified activation pipeline for mouse clicks, drag-fallback clicks, keyboard Enter,
+    /// numeric shortcuts, context-menu paste/copy, and OCR text activation.
+    ///
+    /// Rejects stale query generations, missing rows, persisted version mismatches (including
+    /// cross-dataset ID reuse), revoked authorization epochs, and foreground target changes
+    /// before performing any external write, usage commit, or dismissal.
+    pub(crate) fn activate_captured_clip_intent(
+        &mut self,
+        intent: crate::CapturedClipIntent,
+        shift: bool,
+        explicit_plain: Option<bool>,
+        copy_only: bool,
+        cx: &mut Context<'_, Self>,
+    ) -> cbx_domain::ActivationOutcome {
+        self.flush_pending_search(cx);
+        if !self.is_query_settled_for_activation() {
+            return cbx_domain::ActivationOutcome::CancelledBeforeWrite {
+                reason: cbx_domain::ActivationCancelReason::QueryUnsettled,
+            };
+        }
+        if intent.view_id != self.query_coordinator.view_id()
+            || intent.query_gen != self.query_coordinator.applied_generation()
+        {
+            return cbx_domain::ActivationOutcome::CancelledBeforeWrite {
+                reason: cbx_domain::ActivationCancelReason::ViewOrQueryGenerationMismatch,
+            };
+        }
+        let Some((cur_idx, summary)) =
+            self.rows
+                .iter()
+                .enumerate()
+                .find_map(|(idx, row)| match row {
+                    RowEntry::Clip(s) if s.id == intent.version.id => Some((idx, s.clone())),
+                    _ => None,
+                })
+        else {
+            return cbx_domain::ActivationOutcome::CancelledBeforeWrite {
+                reason: cbx_domain::ActivationCancelReason::ItemMissingFromCurrentView,
+            };
+        };
+        if !intent.version.matches_summary(&summary) {
+            return cbx_domain::ActivationOutcome::CancelledBeforeWrite {
+                reason: cbx_domain::ActivationCancelReason::ItemVersionMismatch,
+            };
+        }
+        let history = self.host.history();
+        let (live_ds, _live_vault, live_priv) = history.live_epochs();
+        if live_ds != intent.precondition.dataset_epoch
+            || live_priv != intent.precondition.privacy_epoch
+            || !history.authorize_clip_access(
+                summary.id,
+                intent.precondition.dataset_epoch,
+                intent.precondition.privacy_epoch,
+            )
+        {
+            tracing::warn!(
+                clip_id = summary.id.0,
+                "blocked clip activation because item or epoch was revoked"
+            );
+            return cbx_domain::ActivationOutcome::CancelledBeforeWrite {
+                reason: cbx_domain::ActivationCancelReason::AuthorizationRevoked,
+            };
+        }
+        if !copy_only
+            && intent.precondition.expected_foreground.is_some()
+            && self.host.capture().current_foreground_target()
+                != intent.precondition.expected_foreground
+        {
+            return cbx_domain::ActivationOutcome::CancelledBeforeWrite {
+                reason: cbx_domain::ActivationCancelReason::ForegroundTargetChanged,
+            };
+        }
+
+        self.select_index(cur_idx, cx);
+
+        let kind = if shift
+            && explicit_plain.is_none()
+            && summary.kind == ClipKind::Image
+            && !summary.ocr_text.trim().is_empty()
+        {
+            cbx_domain::CheckedActivationKind::ClipOcrText {
+                version: intent.version,
+                ocr_text: summary.ocr_text.trim().to_owned(),
+                copy_only,
+            }
+        } else {
+            cbx_domain::CheckedActivationKind::Clip {
+                version: intent.version,
+                shift_held: shift,
+                explicit_plain,
+                copy_only,
+            }
+        };
+
+        let outcome = self
+            .host
+            .paste()
+            .execute_checked_activation(kind, intent.precondition);
+        match &outcome {
+            cbx_domain::ActivationOutcome::Executed { .. } => {
+                if copy_only {
+                    self.record_copied_feedback("clip".to_owned(), cx);
+                } else {
+                    (self.on_request)(PanelRequest::AfterPaste);
+                }
+            }
+            cbx_domain::ActivationOutcome::CancelledBeforeWrite { reason } => {
+                tracing::debug!(
+                    clip_id = summary.id.0,
+                    ?reason,
+                    "clip activation cancelled before external write"
+                );
+            }
+            cbx_domain::ActivationOutcome::FailedBeforeWrite { error } => {
+                tracing::warn!(
+                    clip_id = summary.id.0,
+                    error = %error,
+                    "checked clip activation failed before commit"
+                );
+                self.show_toast(
+                    cbx_config::t!("preview.copy_failed_toast", error = error).into_owned(),
+                    cx,
+                );
+            }
+        }
+        outcome
+    }
+
     /// Flushes any pending debounced search before activating the currently highlighted entry,
-    /// refusing to paste stale rows while a new query is unsettled and re-checking revocation
-    /// epochs against the concrete `ClipItemId` / `VaultEntryId`.
+    /// refusing to paste stale rows while a new query is unsettled and routing through the
+    /// unified checked activation pipeline.
     pub(super) fn activate_selected(&mut self, shift: bool, cx: &mut Context<'_, Self>) {
         self.flush_pending_search(cx);
         if !self.is_query_settled_for_activation() {
@@ -173,125 +336,108 @@ impl HistoryPanel {
         let Some(row) = self.rows.get(idx).cloned() else {
             return;
         };
-        self.activate_row_entry(row, shift);
+        self.activate_row_entry(row, shift, cx);
     }
 
-    /// Activates a specific clip locked by `ClipItemId` (never re-indexing into a shifting row list).
-    pub(super) fn activate_clip_by_id(
+    pub(super) fn activate_row_entry(
         &mut self,
-        clip_id: ClipItemId,
+        row: RowEntry,
         shift: bool,
         cx: &mut Context<'_, Self>,
     ) {
-        self.flush_pending_search(cx);
-        let matched = self
-            .rows
-            .iter()
-            .enumerate()
-            .find_map(|(idx, row)| match row {
-                RowEntry::Clip(summary) if summary.id == clip_id => Some((idx, summary.clone())),
-                _ => None,
-            });
-        if let Some((cur_idx, summary)) = matched {
-            self.select_index(cur_idx, cx);
-            self.activate_row_entry(RowEntry::Clip(summary), shift);
-            return;
-        }
-        let (applied_ds, _applied_vault, applied_priv) = self.query_coordinator.applied_epochs();
-        if !self
-            .host
-            .history()
-            .authorize_clip_access(clip_id, applied_ds, applied_priv)
-        {
-            tracing::warn!(
-                clip_id = clip_id.0,
-                "blocked clip activation by id because item or epoch was revoked"
-            );
-            return;
-        }
-        match self.host.paste().execute_paste(clip_id, shift, false) {
-            Ok(()) => (self.on_request)(PanelRequest::AfterPaste),
-            Err(err) => {
-                tracing::warn!(error = %err, "clip activation by id failed");
-                self.show_toast(
-                    cbx_config::t!("preview.copy_failed_toast", error = err.to_string())
-                        .into_owned(),
-                    cx,
-                );
-            }
-        }
-    }
-
-    pub(super) fn activate_row_entry(&self, row: RowEntry, shift: bool) {
-        let (applied_ds, applied_vault, applied_priv) = self.query_coordinator.applied_epochs();
         match row {
             RowEntry::Clip(summary) => {
-                if !self
-                    .host
-                    .history()
-                    .authorize_clip_access(summary.id, applied_ds, applied_priv)
-                {
-                    tracing::warn!(
-                        clip_id = summary.id.0,
-                        "blocked clip activation because item or epoch was revoked"
-                    );
+                let Some(intent) = self.capture_clip_intent_for_id(summary.id) else {
+                    return;
+                };
+                if !intent.version.matches_summary(&summary) {
                     return;
                 }
-                if shift && summary.kind == ClipKind::Image && !summary.ocr_text.trim().is_empty() {
-                    match self
-                        .host
-                        .paste()
-                        .execute_raw_text_paste(summary.ocr_text.trim().to_owned())
-                    {
-                        Ok(()) => {
-                            self.host.paste().commit_clip_usage(summary.id);
-                            (self.on_request)(PanelRequest::AfterPaste);
-                        }
-                        Err(err) => {
-                            tracing::warn!(error = %err, "image OCR text paste failed");
-                            self.host.shell().push_toast(
-                                cbx_config::t!(
-                                    "preview.copy_failed_toast",
-                                    error = err.to_string()
-                                )
-                                .into_owned(),
-                            );
-                        }
-                    }
-                    return;
-                }
-                match self.host.paste().execute_paste(summary.id, shift, false) {
-                    Ok(()) => (self.on_request)(PanelRequest::AfterPaste),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "paste execution failed");
-                        self.host.shell().push_toast(
-                            cbx_config::t!("preview.copy_failed_toast", error = err.to_string())
-                                .into_owned(),
-                        );
-                    }
-                }
+                let _ = self.activate_captured_clip_intent(intent, shift, None, false, cx);
             }
             RowEntry::Vault(entry) => {
-                if !self
-                    .host
-                    .history()
-                    .authorize_vault_access(entry.id, applied_ds, applied_vault)
-                {
-                    tracing::warn!(
-                        vault_id = entry.id.0,
-                        "blocked vault autofill because vault session or entry was revoked"
-                    );
-                    return;
-                }
                 let action = if shift {
                     AutofillAction::PasswordOnly
                 } else {
                     AutofillAction::FullSequence
                 };
-                self.host.paste().execute_vault_autofill(entry.id, action);
-                (self.on_request)(PanelRequest::AfterPaste);
+                let _ = self.activate_vault_entry_checked(&entry, action, cx);
             }
         }
+    }
+
+    /// Executes a precondition-checked vault autofill intent tied to the entry's version, active
+    /// vault session epoch, and remembered foreground target.
+    pub(crate) fn activate_vault_entry_checked(
+        &mut self,
+        entry: &cbx_domain::VaultRowMeta,
+        action: AutofillAction,
+        cx: &mut Context<'_, Self>,
+    ) -> cbx_domain::ActivationOutcome {
+        if !self.is_query_settled_for_activation() {
+            return cbx_domain::ActivationOutcome::CancelledBeforeWrite {
+                reason: cbx_domain::ActivationCancelReason::QueryUnsettled,
+            };
+        }
+        let (applied_ds, applied_vault, applied_priv) = self.query_coordinator.applied_epochs();
+        let history = self.host.history();
+        let (live_ds, live_vault, _live_priv) = history.live_epochs();
+        if live_ds != applied_ds
+            || live_vault != applied_vault
+            || !history.authorize_vault_access(entry.id, applied_ds, applied_vault)
+        {
+            tracing::warn!(
+                vault_id = entry.id.0,
+                "blocked vault autofill because vault session or entry was revoked"
+            );
+            return cbx_domain::ActivationOutcome::CancelledBeforeWrite {
+                reason: cbx_domain::ActivationCancelReason::AuthorizationRevoked,
+            };
+        }
+        let still_present = self.rows.iter().any(|row| {
+            matches!(
+                row,
+                RowEntry::Vault(v) if v.id == entry.id && v.updated_at_ms == entry.updated_at_ms
+            )
+        });
+        if !still_present {
+            return cbx_domain::ActivationOutcome::CancelledBeforeWrite {
+                reason: cbx_domain::ActivationCancelReason::ItemMissingFromCurrentView,
+            };
+        }
+        let precondition = cbx_domain::ActivationPrecondition {
+            dataset_epoch: applied_ds,
+            vault_epoch: applied_vault,
+            privacy_epoch: applied_priv,
+            expected_foreground: self.host.capture().current_foreground_target(),
+        };
+        let outcome = self.host.paste().execute_checked_activation(
+            cbx_domain::CheckedActivationKind::VaultAutofill {
+                id: entry.id,
+                updated_at_ms: entry.updated_at_ms,
+                action,
+            },
+            precondition,
+        );
+        match &outcome {
+            cbx_domain::ActivationOutcome::Executed { .. } => {
+                (self.on_request)(PanelRequest::AfterPaste);
+            }
+            cbx_domain::ActivationOutcome::CancelledBeforeWrite { reason } => {
+                tracing::debug!(
+                    vault_id = entry.id.0,
+                    ?reason,
+                    "vault autofill cancelled before external side effect"
+                );
+            }
+            cbx_domain::ActivationOutcome::FailedBeforeWrite { error } => {
+                self.show_toast(
+                    cbx_config::t!("preview.copy_failed_toast", error = error).into_owned(),
+                    cx,
+                );
+            }
+        }
+        outcome
     }
 
     pub(super) fn activate_slot(&mut self, one_based_slot: usize, cx: &mut Context<'_, Self>) {
@@ -305,7 +451,7 @@ impl HistoryPanel {
         let Some(row) = self.rows.get(idx).cloned() else {
             return;
         };
-        self.activate_row_entry(row, false);
+        self.activate_row_entry(row, false, cx);
     }
 
     pub(super) fn execute_context_menu_action(
@@ -316,37 +462,22 @@ impl HistoryPanel {
     ) {
         match action {
             ContextMenuAction::ClipPaste { id, plain } => {
-                let res = if plain {
-                    self.host.paste().execute_paste_with_mode(id, true, false)
-                } else {
-                    self.host.paste().execute_paste(id, false, false)
+                let Some(intent) = self.capture_clip_intent_for_id(id) else {
+                    return;
                 };
-                match res {
-                    Ok(()) => (self.on_request)(PanelRequest::AfterPaste),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "context menu clip paste failed");
-                        self.show_toast(
-                            cbx_config::t!("preview.copy_failed_toast", error = err.to_string())
-                                .into_owned(),
-                            cx,
-                        );
-                    }
-                }
+                let _ = self.activate_captured_clip_intent(
+                    intent,
+                    false,
+                    plain.then_some(true),
+                    false,
+                    cx,
+                );
             }
             ContextMenuAction::ClipCopyOnly(id) => {
-                match self.host.paste().execute_paste_with_mode(id, false, true) {
-                    Ok(()) => {
-                        self.record_copied_feedback("clip".to_owned(), cx);
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "context menu copy-only failed");
-                        self.show_toast(
-                            cbx_config::t!("preview.copy_failed_toast", error = err.to_string())
-                                .into_owned(),
-                            cx,
-                        );
-                    }
-                }
+                let Some(intent) = self.capture_clip_intent_for_id(id) else {
+                    return;
+                };
+                let _ = self.activate_captured_clip_intent(intent, false, Some(false), true, cx);
             }
             ContextMenuAction::ClipCopyFilePaths(id) => {
                 self.copy_file_paths_for_clip(id, cx);

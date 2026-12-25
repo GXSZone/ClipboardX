@@ -588,6 +588,13 @@ impl CapturePort for AppRuntime {
 }
 
 impl PastePort for AppRuntime {
+    fn execute_checked_activation(
+        &self,
+        kind: cbx_domain::CheckedActivationKind,
+        precondition: cbx_domain::ActivationPrecondition,
+    ) -> cbx_domain::ActivationOutcome {
+        AppRuntime::execute_checked_activation(self, kind, precondition)
+    }
     fn execute_paste(
         &self,
         id: ClipItemId,
