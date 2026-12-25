@@ -248,7 +248,7 @@ fn composition_blocks_keys_paste_and_summon() {
         session,
         gained: true,
     });
-    let _ = s.step(InputEvent::ImeStarted);
+    let _ = s.step(InputEvent::ImeStarted { session });
     assert_eq!(s.phase(), InputPhase::Composing { session });
     assert!(key(&mut s, PassivePanelKeyEvent::TypeToSearch('n')).is_empty());
     assert!(
@@ -265,7 +265,7 @@ fn composition_blocks_keys_paste_and_summon() {
         })
         .is_empty()
     );
-    let _ = s.step(InputEvent::ImeEnded);
+    let _ = s.step(InputEvent::ImeEnded { session });
     assert_eq!(s.phase(), InputPhase::Editing { session });
 }
 
@@ -398,11 +398,41 @@ fn counterexample_ime_started_before_text_input_settled_enters_composing() {
     let session = s.current_session();
     let _ = key(&mut s, PassivePanelKeyEvent::TextInputHandoff);
     let _ = focus(&mut s);
-    let _ = s.step(InputEvent::ImeStarted);
+    let _ = s.step(InputEvent::ImeStarted { session });
     let _ = key(&mut s, PassivePanelKeyEvent::TextInputSettled);
     assert_eq!(
         s.phase(),
         InputPhase::Composing { session },
         "IME composition started during hand-off drain must carry into Composing once settled"
     );
+}
+
+#[test]
+fn counterexample_stale_ime_events_are_ignored_across_sessions() {
+    let mut s = shown_passive();
+    let session_a = s.current_session();
+    let _ = s.step(InputEvent::Hide);
+    let _ = s.step(InputEvent::Summon {
+        kind: SummonKind::Active,
+        anchor: Some(ForegroundWindowToken(99)),
+    });
+    let session_b = s.current_session();
+    let _ = s.step(InputEvent::Shown { session: session_b });
+    let _ = s.step(InputEvent::OwnFocus {
+        session: session_b,
+        gained: true,
+    });
+    assert_eq!(s.phase(), InputPhase::Editing { session: session_b });
+    assert!(
+        s.step(InputEvent::ImeStarted { session: session_a })
+            .is_empty()
+    );
+    assert_eq!(s.phase(), InputPhase::Editing { session: session_b });
+    let _ = s.step(InputEvent::ImeStarted { session: session_b });
+    assert_eq!(s.phase(), InputPhase::Composing { session: session_b });
+    assert!(
+        s.step(InputEvent::ImeEnded { session: session_a })
+            .is_empty()
+    );
+    assert_eq!(s.phase(), InputPhase::Composing { session: session_b });
 }

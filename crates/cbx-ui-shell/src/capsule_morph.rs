@@ -788,12 +788,11 @@ impl AppWorkspaceView {
         let opening_settings = self.page == ActivePage::Settings;
         let use_passive_key_hook =
             !opening_settings && static_capabilities().supports_passive_overlay_key_hook();
-        if summon {
-            (self.on_action)(ShellAction::ExpandSummon(expand_summon_kind(
-                opening_settings,
-                from_hover,
-            )));
-        }
+        let summon_kind = summon.then(|| expand_summon_kind(opening_settings, from_hover));
+        (self.on_action)(ShellAction::CapsuleExpandStarted {
+            summon_kind,
+            geom_token,
+        });
         let shown_sink = Rc::clone(&self.on_action);
         if opening_settings {
             request_active_input_promotion();
@@ -923,7 +922,7 @@ impl AppWorkspaceView {
                         .window_frame
                         .show_main_window_passive_key(keep_topmost);
                 }
-                shown_sink(ShellAction::WindowShown);
+                shown_sink(ShellAction::CapsuleExpandShown(geom_token));
             }
         }));
     }

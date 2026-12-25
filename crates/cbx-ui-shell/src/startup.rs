@@ -127,6 +127,7 @@ impl ShellController {
                 foreground_window_capture: cbx_ui_core::platform_bridge::static_capabilities()
                     .foreground_window_capture,
             }),
+            pending_capsule_expand: None,
             passive_epoch: 0,
             paste_decision: None,
             suppress_focus_expand_until: None,

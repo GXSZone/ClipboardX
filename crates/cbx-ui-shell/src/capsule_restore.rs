@@ -93,15 +93,13 @@ impl AppWorkspaceView {
             self.hover_expanded_panel = true;
         }
         if summon {
-            // The window never left the screen: the reopened panel is shown as soon as the new
-            // session starts.
-            (self.on_action)(ShellAction::ExpandSummon(
+            // The window never left the screen: bind summon and immediate visibility atomically.
+            (self.on_action)(ShellAction::ExpandSummonImmediate(
                 crate::capsule_morph::expand_summon_kind(
                     self.page == ActivePage::Settings,
                     from_hover,
                 ),
             ));
-            (self.on_action)(ShellAction::WindowShown);
         }
         self.shell_morph = Some(
             ShellMorphAnim::new(

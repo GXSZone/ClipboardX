@@ -103,16 +103,18 @@ impl ShellController {
         }
     }
 
-    /// The main window is on screen for the current session: bind passive capture to it and
-    /// deliver keys captured while it was appearing.
-    pub(crate) fn on_main_window_shown(&mut self, cx: &mut App) {
+    /// The main window is on screen for `session`: ignore stale presentations from older
+    /// summons; otherwise bind passive capture and deliver pre-show keys.
+    pub(crate) fn on_main_window_shown(&mut self, session: SessionId, cx: &mut App) {
+        if !self.input.admits(session) {
+            return;
+        }
         if self.input.is_capture_armed() && self.passive_epoch != 0 {
             self.runtime
                 .platform
                 .input
                 .commit_passive_overlay_visible(self.passive_epoch, self.main_native_handle);
         }
-        let session = self.input.current_session();
         self.run_input(InputEvent::Shown { session }, cx);
     }
 
@@ -174,13 +176,16 @@ impl ShellController {
         self.run_input(event, cx);
     }
 
-    /// Schedules placement and show of the main window and reports back once it ran.
+    /// Schedules placement and show of the main window and reports back stamped with the active
+    /// summon session id so a late presentation callback from a hidden session never advances a
+    /// newer summon.
     pub(crate) fn schedule_presentation(
         &self,
         placement: Option<MainWindowPlacement>,
         action: Option<MainWindowShowAction>,
         cx: &mut App,
     ) {
+        let session = self.input.current_session();
         let tx = self.action_tx.clone();
         let wake = Rc::clone(&self.wake_drain);
         schedule_main_window_placement(
@@ -189,7 +194,7 @@ impl ShellController {
             placement,
             action,
             Some(Box::new(move |_| {
-                if tx.send(ShellAction::WindowShown).is_ok() {
+                if tx.send(ShellAction::WindowShown(session)).is_ok() {
                     wake();
                 }
             })),
@@ -238,8 +243,11 @@ impl ShellController {
     fn run_input_effect(&mut self, effect: InputEffect, cx: &mut App) -> Option<InputEvent> {
         let platform = Arc::clone(&self.runtime.platform);
         match effect {
-            // The summon and hide paths present and remove the window themselves.
-            InputEffect::Show { .. } | InputEffect::Hide { .. } => None,
+            InputEffect::Show { .. } => None,
+            InputEffect::Hide { .. } => {
+                self.pending_capsule_expand = None;
+                None
+            }
             InputEffect::ArmPassiveCapture { .. } => {
                 self.passive_epoch = sync_passive_overlay_for_summon(&platform, true);
                 None

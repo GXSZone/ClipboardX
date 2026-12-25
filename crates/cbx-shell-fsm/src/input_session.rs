@@ -127,10 +127,10 @@ pub enum InputEvent {
     Promote,
     /// The OS refused to activate the panel.
     ActivationFailed { session: SessionId },
-    /// IME composition opened inside the panel.
-    ImeStarted,
-    /// IME composition committed or cancelled.
-    ImeEnded,
+    /// IME composition opened inside the panel during `session`.
+    ImeStarted { session: SessionId },
+    /// IME composition committed or cancelled during `session`.
+    ImeEnded { session: SessionId },
     /// Leave the panel visible but hand all input to the external app.
     Yield,
     /// Paste the selected entry into the external target.
@@ -357,13 +357,13 @@ impl InputSession {
                     }
                 }
             }
-            InputEvent::ImeStarted => {
+            InputEvent::ImeStarted { session } if self.admits(session) => {
                 self.ime_composing = true;
                 if let InputPhase::Editing { session } = self.phase {
                     self.phase = InputPhase::Composing { session };
                 }
             }
-            InputEvent::ImeEnded => {
+            InputEvent::ImeEnded { session } if self.admits(session) => {
                 self.ime_composing = false;
                 if let InputPhase::Composing { session } = self.phase {
                     self.phase = InputPhase::Editing { session };
@@ -393,6 +393,8 @@ impl InputSession {
             | InputEvent::OwnFocus { .. }
             | InputEvent::PassiveKey { .. }
             | InputEvent::ActivationFailed { .. }
+            | InputEvent::ImeStarted { .. }
+            | InputEvent::ImeEnded { .. }
             | InputEvent::ForegroundRestored { .. } => {}
         }
         fx
@@ -451,6 +453,7 @@ impl InputSession {
         self.disarm(fx);
         self.pre_show.clear();
         self.clear_handoff();
+        self.ime_composing = false;
         self.session = self.session.wrapping_add(1).max(1);
         self.anchor = anchor;
         let passive = kind != SummonKind::Active;

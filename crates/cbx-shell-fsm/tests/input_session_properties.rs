@@ -33,8 +33,8 @@ enum Op {
     Key(bool, u8),
     Promote,
     ActivationFailed(bool),
-    ImeStarted,
-    ImeEnded,
+    ImeStarted(bool),
+    ImeEnded(bool),
     Yield,
     Paste(bool, bool),
     ForegroundRestored(bool, bool),
@@ -55,8 +55,8 @@ fn arb_op() -> impl Strategy<Value = Op> {
         6 => (arb_stale(), 0u8..8).prop_map(|(a, k)| Op::Key(a, k)),
         2 => Just(Op::Promote),
         1 => arb_stale().prop_map(Op::ActivationFailed),
-        1 => Just(Op::ImeStarted),
-        1 => Just(Op::ImeEnded),
+        1 => arb_stale().prop_map(Op::ImeStarted),
+        1 => arb_stale().prop_map(Op::ImeEnded),
         1 => Just(Op::Yield),
         1 => (any::<bool>(), any::<bool>()).prop_map(|(a, b)| Op::Paste(a, b)),
         2 => (arb_stale(), any::<bool>()).prop_map(|(a, b)| Op::ForegroundRestored(a, b)),
@@ -126,8 +126,14 @@ fn materialize(op: Op, session: &InputSession) -> (InputEvent, bool) {
             let (session, s) = pick(stale);
             (InputEvent::ActivationFailed { session }, s)
         }
-        Op::ImeStarted => (InputEvent::ImeStarted, false),
-        Op::ImeEnded => (InputEvent::ImeEnded, false),
+        Op::ImeStarted(stale) => {
+            let (session, s) = pick(stale);
+            (InputEvent::ImeStarted { session }, s)
+        }
+        Op::ImeEnded(stale) => {
+            let (session, s) = pick(stale);
+            (InputEvent::ImeEnded { session }, s)
+        }
         Op::Yield => (InputEvent::Yield, false),
         Op::Paste(sensitive, keep_visible) => (
             InputEvent::Paste {

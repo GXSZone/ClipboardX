@@ -114,12 +114,19 @@ pub(crate) enum ShellAction {
     ContextPopupDismissed,
     TrayMenuDismissed,
     ColorLoupeFinished(crate::color_loupe::ColorLoupeOutcome),
-    /// The view expanded the panel on its own (capsule hover, reopen during collapse).
-    ExpandSummon(cbx_shell_fsm::SummonKind),
+    /// The view expanded the panel immediately from a still-visible collapsing morph.
+    ExpandSummonImmediate(cbx_shell_fsm::SummonKind),
+    /// The view started an asynchronous expand from capsule standby with geometry generation `geom_token`.
+    CapsuleExpandStarted {
+        summon_kind: Option<cbx_shell_fsm::SummonKind>,
+        geom_token: u64,
+    },
+    /// The asynchronous capsule expand for `geom_token` finished presenting.
+    CapsuleExpandShown(u64),
     /// A session event raised by the view.
     Input(cbx_shell_fsm::InputEvent),
-    /// The main window finished showing.
-    WindowShown,
+    /// The main window finished showing for the captured summon session.
+    WindowShown(cbx_shell_fsm::SessionId),
     /// The main window gained or lost OS keyboard focus.
     OwnFocusChanged(bool),
     /// The activation requested for this session has run.
@@ -211,6 +218,8 @@ pub struct ShellController {
     pub(crate) deadlines: deadline_timers::DeadlineTimers,
     pub(crate) awaiting_initial_focus: bool,
     pub(crate) input: InputSession,
+    /// Maps an in-flight asynchronous capsule expand `geom_token` to the session it belongs to.
+    pub(crate) pending_capsule_expand: Option<(u64, cbx_shell_fsm::SessionId)>,
     /// Platform passive-capture epoch of the session currently armed (`0` = none).
     pub(crate) passive_epoch: u64,
     /// Paste decision taken by the input session during the current paste hand-off.
@@ -488,10 +497,11 @@ impl ShellController {
                     self.start_color_loupe_picker(cx);
                 }
                 ShellAction::Panel(PanelRequest::ImeComposition(composing)) => {
+                    let session = self.input.current_session();
                     let event = if composing {
-                        InputEvent::ImeStarted
+                        InputEvent::ImeStarted { session }
                     } else {
-                        InputEvent::ImeEnded
+                        InputEvent::ImeEnded { session }
                     };
                     self.run_input(event, cx);
                 }
@@ -532,12 +542,34 @@ impl ShellController {
                         self.quiet_idle_since = None;
                     }
                 }
-                ShellAction::ExpandSummon(kind) => {
+                ShellAction::ExpandSummonImmediate(kind) => {
+                    self.pending_capsule_expand = None;
                     self.queue_focus(FocusInput::PanelExpanded);
                     self.summon_input(kind, cx);
+                    let session = self.input.current_session();
+                    self.on_main_window_shown(session, cx);
+                }
+                ShellAction::CapsuleExpandStarted {
+                    summon_kind,
+                    geom_token,
+                } => {
+                    if let Some(kind) = summon_kind {
+                        self.queue_focus(FocusInput::PanelExpanded);
+                        self.summon_input(kind, cx);
+                    }
+                    let session = self.input.current_session();
+                    self.pending_capsule_expand = Some((geom_token, session));
+                }
+                ShellAction::CapsuleExpandShown(geom_token) => {
+                    if let Some((expected_token, session)) = self.pending_capsule_expand
+                        && expected_token == geom_token
+                    {
+                        self.pending_capsule_expand = None;
+                        self.on_main_window_shown(session, cx);
+                    }
                 }
                 ShellAction::Input(event) => self.run_input(event, cx),
-                ShellAction::WindowShown => self.on_main_window_shown(cx),
+                ShellAction::WindowShown(session) => self.on_main_window_shown(session, cx),
                 ShellAction::OwnFocusChanged(gained) => self.on_own_focus_changed(gained, cx),
                 ShellAction::ActivationSettled(session) => self.on_activation_settled(session, cx),
                 ShellAction::FocusFactsChanged => {}
