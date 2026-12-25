@@ -386,13 +386,10 @@ impl Watch {
     }
 
     fn window_is_own(&self, window: c_ulong) -> bool {
-        if window == 0 {
+        let Some(handle) = x11_window_handle(window) else {
             return false;
-        }
-        if global_window_roles()
-            .role_of(NativeWindowHandle::X11(window as u64))
-            .is_some()
-        {
+        };
+        if global_window_roles().role_of(handle.raw_token()).is_some() {
             return true;
         }
         self.window_property(window, self.pid_atom, XA_CARDINAL)
@@ -600,6 +597,14 @@ fn run(watch: Watch, mut raw_buttons_armed: bool) {
     }
 }
 
+/// Converts a raw X11 `Window` ID into a [`NativeWindowHandle`] only when it is non-zero and fits
+/// in the 32-bit XID wire range, preventing high-bit truncation false positives on 64-bit `c_ulong`.
+fn x11_window_handle(window: c_ulong) -> Option<NativeWindowHandle> {
+    u32::try_from(window)
+        .ok()
+        .and_then(NativeWindowHandle::from_x11_window)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -613,6 +618,57 @@ mod tests {
         assert_eq!(button_for_detail(9), Some(PointerButton::Forward));
         for wheel in 4..=7 {
             assert_eq!(button_for_detail(wheel), None);
+        }
+    }
+
+    #[test]
+    fn property_x11_window_handle_roundtrips_valid_xids_and_rejects_out_of_range() {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        assert_eq!(x11_window_handle(0), None);
+        for xid in [1u32, 0x0000_002A, 0x0420_0007, u32::MAX] {
+            let handle = x11_window_handle(c_ulong::from(xid));
+            assert_eq!(handle, NativeWindowHandle::from_x11_window(xid));
+            assert_eq!(
+                handle.map(NativeWindowHandle::raw_token),
+                Some(xid as usize)
+            );
+        }
+
+        for _ in 0..256 {
+            let raw = next_u64();
+            let low32 = (raw as u32).max(1);
+            let valid = x11_window_handle(c_ulong::from(low32));
+            assert_eq!(
+                valid.map(NativeWindowHandle::raw_token),
+                Some(low32 as usize)
+            );
+
+            #[cfg(target_pointer_width = "64")]
+            {
+                let high = ((raw >> 32).max(1)) << 32;
+                let overflowed = (high | u64::from(low32)) as c_ulong;
+                assert_eq!(x11_window_handle(overflowed), None);
+            }
+        }
+    }
+
+    #[test]
+    fn counterexample_x11_window_handle_rejects_zero_and_truncated_high_bits() {
+        assert_eq!(x11_window_handle(0), None);
+        let registered = NativeWindowHandle::from_x11_window(0x0400_0010);
+        assert_eq!(x11_window_handle(0x0400_0010), registered);
+
+        #[cfg(target_pointer_width = "64")]
+        {
+            let spoofing_high_bits: c_ulong = (1u64 << 32) | 0x0400_0010;
+            assert_eq!(x11_window_handle(spoofing_high_bits), None);
         }
     }
 }
