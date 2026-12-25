@@ -33,7 +33,9 @@ pub use actor::{CoreEngineActor, EngineCommand};
 pub use actor_queue::{
     ENGINE_CONTROL_QUEUE_CAPACITY, ENGINE_WORK_QUEUE_CAPACITY, ENGINE_WORK_QUEUE_MAX_BYTES,
     EngineQueueLimits, EngineQueueMetricsSnapshot, EngineTaskClass, VaultLockControlState,
-    VaultLockReceipt, VisibilityControlState, VisibilityUpdateReceipt,
+    VaultLockReceipt, VisibilityControlState, VisibilityUpdateReceipt, estimate_batch_delete_bytes,
+    estimate_create_text_bytes, estimate_restore_batch_bytes, estimate_sync_batch_events_bytes,
+    estimate_update_item_text_bytes, estimate_vault_draft_bytes,
 };
 pub use archive::{CbxArchive, merge_imported_preferences_for_os};
 pub use cbx_storage::detect_default_ditto_db_path;

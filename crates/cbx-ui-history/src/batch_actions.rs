@@ -659,75 +659,139 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) {
         if self.vault_ui.confirm_delete_id == Some(id) {
+            if self.vault_ui.delete_in_flight_id == Some(id) {
+                return;
+            }
             self.vault_ui.confirm_delete_id = None;
             self.vault_delete_confirm_task = None;
+            self.vault_ui.delete_in_flight_id = Some(id);
             let (dataset_epoch, vault_epoch, _) = self.host.history().live_epochs();
+            let session_id = self.vault_ui.editor_session_id;
             let cmd = cbx_domain::DeleteVaultEntryCommand::new(id)
                 .with_epochs(dataset_epoch, vault_epoch);
-            match self.host.history().execute_delete_vault_entry(cmd) {
-                cbx_domain::WriteOutcome::Committed { .. } => {}
-                cbx_domain::WriteOutcome::CommittedProjectionPending { pending, error, .. } => {
-                    tracing::warn!(
-                        ?pending,
-                        error = %error,
-                        vault_entry_id = id.0,
-                        "vault delete committed with pending projection refresh; rebuilding"
-                    );
-                    let history = self.host.history();
-                    cx.spawn(async move |weak, cx| {
-                        let _ = cx
-                            .background_executor()
-                            .spawn(async move { history.rebuild_projections() })
-                            .await;
-                        let _ = weak.update(cx, |panel, cx| panel.refresh_items(cx));
-                    })
-                    .detach();
-                }
-                cbx_domain::WriteOutcome::Rejected { reason, .. } => {
-                    tracing::warn!(reason = %reason.description(), "delete vault entry rejected");
-                    self.show_toast(
-                        cbx_config::t!(
-                            "settings.about.diag_action_failed_toast",
-                            error = reason.description()
-                        )
-                        .into_owned(),
-                        cx,
-                    );
-                    cx.notify();
-                    return;
-                }
-                cbx_domain::WriteOutcome::NotCommitted { reason, .. } => {
-                    tracing::warn!(reason = %reason, "delete vault entry failed");
-                    self.show_toast(
-                        cbx_config::t!("settings.about.diag_action_failed_toast", error = reason)
-                            .into_owned(),
-                        cx,
-                    );
-                    cx.notify();
-                    return;
-                }
-                cbx_domain::WriteOutcome::UnknownOutcome { reason, .. } => {
-                    tracing::warn!(
-                        reason = %reason,
-                        "delete vault entry outcome unknown; refreshing view without replaying"
-                    );
-                    self.show_toast(
-                        cbx_config::t!("settings.about.diag_action_failed_toast", error = reason)
-                            .into_owned(),
-                        cx,
-                    );
-                    self.refresh_items(cx);
-                    return;
-                }
-            }
-            if self
-                .revealed_vault_secret
-                .as_ref()
-                .is_some_and(|(vid, _)| *vid == id)
-            {
-                self.revealed_vault_secret = None;
-            }
-            self.refresh_items(cx);
+            let history = self.host.history();
+            cx.notify();
+
+            cx.spawn(async move |weak, cx| {
+                let outcome = cx
+                    .background_executor()
+                    .spawn(async move { history.execute_delete_vault_entry(cmd) })
+                    .await;
+                let _ = weak.update(cx, |panel, cx| {
+                    if panel.vault_ui.delete_in_flight_id == Some(id) {
+                        panel.vault_ui.delete_in_flight_id = None;
+                    }
+                    let (live_ds, live_vault, _) = panel.host.history().live_epochs();
+                    let auth_still_valid = live_ds == dataset_epoch && live_vault == vault_epoch;
+                    if !auth_still_valid {
+                        // Vault locked or dataset switched before reply arrived: never revive
+                        // stale vault surfaces; still rebuild projections if commit succeeded.
+                        if let cbx_domain::WriteOutcome::CommittedProjectionPending {
+                            pending,
+                            error,
+                            ..
+                        } = &outcome
+                        {
+                            tracing::warn!(
+                                ?pending,
+                                error = %error,
+                                vault_entry_id = id.0,
+                                "vault delete committed with pending projection after auth change; rebuilding"
+                            );
+                            let rebuild_history = panel.host.history();
+                            cx.spawn(async move |weak, cx| {
+                                let _ = cx
+                                    .background_executor()
+                                    .spawn(async move { rebuild_history.rebuild_projections() })
+                                    .await;
+                                let _ = weak.update(cx, |panel, cx| panel.refresh_items(cx));
+                            })
+                            .detach();
+                        }
+                        return;
+                    }
+
+                    match outcome {
+                        cbx_domain::WriteOutcome::Committed { .. } => {}
+                        cbx_domain::WriteOutcome::CommittedProjectionPending {
+                            pending,
+                            error,
+                            ..
+                        } => {
+                            tracing::warn!(
+                                ?pending,
+                                error = %error,
+                                vault_entry_id = id.0,
+                                "vault delete committed with pending projection refresh; rebuilding"
+                            );
+                            let rebuild_history = panel.host.history();
+                            cx.spawn(async move |weak, cx| {
+                                let _ = cx
+                                    .background_executor()
+                                    .spawn(async move { rebuild_history.rebuild_projections() })
+                                    .await;
+                                let _ = weak.update(cx, |panel, cx| panel.refresh_items(cx));
+                            })
+                            .detach();
+                        }
+                        cbx_domain::WriteOutcome::Rejected { reason, .. } => {
+                            tracing::warn!(reason = %reason.description(), "delete vault entry rejected");
+                            if panel.vault_ui.editor_session_id == session_id {
+                                panel.show_toast(
+                                    cbx_config::t!(
+                                        "settings.about.diag_action_failed_toast",
+                                        error = reason.description()
+                                    )
+                                    .into_owned(),
+                                    cx,
+                                );
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        cbx_domain::WriteOutcome::NotCommitted { reason, .. } => {
+                            tracing::warn!(reason = %reason, "delete vault entry failed");
+                            if panel.vault_ui.editor_session_id == session_id {
+                                panel.show_toast(
+                                    cbx_config::t!(
+                                        "settings.about.diag_action_failed_toast",
+                                        error = reason
+                                    )
+                                    .into_owned(),
+                                    cx,
+                                );
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        cbx_domain::WriteOutcome::UnknownOutcome { reason, .. } => {
+                            tracing::warn!(
+                                reason = %reason,
+                                "delete vault entry outcome unknown; refreshing view without replaying"
+                            );
+                            panel.show_toast(
+                                cbx_config::t!(
+                                    "settings.about.diag_action_failed_toast",
+                                    error = reason
+                                )
+                                .into_owned(),
+                                cx,
+                            );
+                            panel.refresh_items(cx);
+                            return;
+                        }
+                    }
+                    if panel
+                        .revealed_vault_secret
+                        .as_ref()
+                        .is_some_and(|(vid, _)| *vid == id)
+                    {
+                        panel.revealed_vault_secret = None;
+                    }
+                    panel.refresh_items(cx);
+                });
+            })
+            .detach();
         } else {
             self.vault_ui.confirm_delete_id = Some(id);
             cx.notify();

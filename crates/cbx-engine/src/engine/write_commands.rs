@@ -844,6 +844,64 @@ impl CoreEngine {
             );
             return outcome;
         }
+        if let Some(expected_updated_at_ms) = cmd.expected_updated_at_ms {
+            let live_updated_at_ms = match self.vault.list_row_metas("") {
+                Ok(rows) => rows
+                    .into_iter()
+                    .find(|r| r.id == cmd.id)
+                    .map(|r| r.updated_at_ms),
+                Err(ClipboardXError::Storage(StorageError::VaultLocked)) => {
+                    let outcome = WriteOutcome::Rejected {
+                        command_id: cmd.command_id,
+                        reason: WriteRejectReason::Unauthorized,
+                    };
+                    self.command_receipts.record(
+                        cmd.command_id,
+                        StoredCommandReceipt::UpdateVault(outcome.clone()),
+                    );
+                    return outcome;
+                }
+                Err(err) => {
+                    let outcome = WriteOutcome::NotCommitted {
+                        command_id: cmd.command_id,
+                        reason: err.to_string(),
+                    };
+                    self.command_receipts.record(
+                        cmd.command_id,
+                        StoredCommandReceipt::UpdateVault(outcome.clone()),
+                    );
+                    return outcome;
+                }
+            };
+            match live_updated_at_ms {
+                None => {
+                    let outcome = WriteOutcome::Rejected {
+                        command_id: cmd.command_id,
+                        reason: WriteRejectReason::NotFound,
+                    };
+                    self.command_receipts.record(
+                        cmd.command_id,
+                        StoredCommandReceipt::UpdateVault(outcome.clone()),
+                    );
+                    return outcome;
+                }
+                Some(actual_updated_at_ms) if actual_updated_at_ms != expected_updated_at_ms => {
+                    let outcome = WriteOutcome::Rejected {
+                        command_id: cmd.command_id,
+                        reason: WriteRejectReason::VersionConflict {
+                            expected_updated_at_ms,
+                            actual_updated_at_ms,
+                        },
+                    };
+                    self.command_receipts.record(
+                        cmd.command_id,
+                        StoredCommandReceipt::UpdateVault(outcome.clone()),
+                    );
+                    return outcome;
+                }
+                Some(_) => {}
+            }
+        }
         let res = self.vault.update_entry(cmd.id, &cmd.draft);
         self.sync_snapshot_if_vault_locked(&res);
         match res {

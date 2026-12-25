@@ -300,6 +300,9 @@ impl HistoryPanel {
     }
 
     pub(super) fn save_vault_editor(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.vault_ui.save_in_flight {
+            return;
+        }
         let draft = self.vault_ui.read_draft(cx);
         if draft.title.trim().is_empty() || draft.username.trim().is_empty() {
             let is_zh = cbx_config::i18n::current_locale()
@@ -315,108 +318,123 @@ impl HistoryPanel {
         }
 
         let (dataset_epoch, vault_epoch, _) = self.host.history().live_epochs();
-        let outcome: cbx_domain::WriteOutcome<()> = if let Some(id) = self.vault_ui.editing_id {
-            let cmd = cbx_domain::UpdateVaultEntryCommand::new(id, draft)
-                .with_epochs(dataset_epoch, vault_epoch);
-            self.host.history().execute_update_vault_entry(cmd)
-        } else {
-            let cmd = cbx_domain::CreateVaultEntryCommand::new(draft)
-                .with_epochs(dataset_epoch, vault_epoch);
-            match self.host.history().execute_create_vault_entry(cmd) {
-                cbx_domain::WriteOutcome::Committed {
-                    command_id,
-                    data_revision,
-                    projection_revision,
-                    cleanup_warning,
-                    ..
-                } => cbx_domain::WriteOutcome::Committed {
-                    command_id,
-                    data_revision,
-                    projection_revision,
-                    cleanup_warning,
-                    value: (),
-                },
-                cbx_domain::WriteOutcome::CommittedProjectionPending {
-                    command_id,
-                    data_revision,
-                    pending,
-                    error,
-                    cleanup_warning,
-                    ..
-                } => cbx_domain::WriteOutcome::CommittedProjectionPending {
-                    command_id,
-                    data_revision,
-                    pending,
-                    error,
-                    cleanup_warning,
-                    value: (),
-                },
-                cbx_domain::WriteOutcome::Rejected { command_id, reason } => {
-                    cbx_domain::WriteOutcome::Rejected { command_id, reason }
-                }
-                cbx_domain::WriteOutcome::NotCommitted { command_id, reason } => {
-                    cbx_domain::WriteOutcome::NotCommitted { command_id, reason }
-                }
-                cbx_domain::WriteOutcome::UnknownOutcome { command_id, reason } => {
-                    cbx_domain::WriteOutcome::UnknownOutcome { command_id, reason }
-                }
-            }
-        };
+        let session_id = self.vault_ui.editor_session_id;
+        let editing_id = self.vault_ui.editing_id;
+        let expected_updated_at_ms = self.vault_ui.editing_updated_at_ms;
+        self.vault_ui.save_in_flight = true;
+        self.vault_ui.editor_error = None;
+        cx.notify();
 
-        match outcome {
-            cbx_domain::WriteOutcome::Committed { .. } => {
-                self.vault_ui.editor_open = false;
-                self.vault_ui.editing_id = None;
-                self.vault_ui.editor_error = None;
-                self.revealed_vault_secret = None;
-                self.vault_ui.reveal_password = false;
-                self.focus_for_trigger(
-                    cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
-                    window,
-                    cx,
-                );
-                self.refresh_items(cx);
-            }
-            cbx_domain::WriteOutcome::CommittedProjectionPending { pending, error, .. } => {
-                tracing::warn!(
-                    ?pending,
-                    error = %error,
-                    "vault editor save committed with pending projection refresh; rebuilding"
-                );
-                self.vault_ui.editor_open = false;
-                self.vault_ui.editing_id = None;
-                self.vault_ui.editor_error = None;
-                self.revealed_vault_secret = None;
-                self.vault_ui.reveal_password = false;
-                self.focus_for_trigger(
-                    cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
-                    window,
-                    cx,
-                );
-                let history = self.host.history();
-                cx.spawn(async move |weak, cx| {
-                    let _ = cx
-                        .background_executor()
-                        .spawn(async move { history.rebuild_projections() })
-                        .await;
-                    let _ = weak.update(cx, |panel, cx| panel.refresh_items(cx));
+        let history = self.host.history();
+        cx.spawn_in(window, async move |weak, cx| {
+            let outcome: cbx_domain::WriteOutcome<()> = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(id) = editing_id {
+                        let mut cmd = cbx_domain::UpdateVaultEntryCommand::new(id, draft)
+                            .with_epochs(dataset_epoch, vault_epoch);
+                        if let Some(ts) = expected_updated_at_ms {
+                            cmd = cmd.with_expected_updated_at_ms(ts);
+                        }
+                        history.execute_update_vault_entry(cmd)
+                    } else {
+                        let cmd = cbx_domain::CreateVaultEntryCommand::new(draft)
+                            .with_epochs(dataset_epoch, vault_epoch);
+                        history.execute_create_vault_entry(cmd).map_value(|_| ())
+                    }
                 })
-                .detach();
-            }
-            cbx_domain::WriteOutcome::Rejected { reason, .. } => {
-                self.vault_ui.editor_error = Some(reason.description());
-                cx.notify();
-            }
-            cbx_domain::WriteOutcome::NotCommitted { reason, .. } => {
-                self.vault_ui.editor_error = Some(reason);
-                cx.notify();
-            }
-            cbx_domain::WriteOutcome::UnknownOutcome { reason, .. } => {
-                self.vault_ui.editor_error = Some(reason);
-                self.refresh_items(cx);
-                cx.notify();
-            }
-        }
+                .await;
+
+            let _ = weak.update_in(cx, |panel, window, cx| {
+                let (live_ds, live_vault, _) = panel.host.history().live_epochs();
+                let auth_still_valid = live_ds == dataset_epoch && live_vault == vault_epoch;
+                let session_still_active =
+                    panel.vault_ui.editor_session_id == session_id && panel.vault_ui.editor_open;
+
+                if !auth_still_valid || !session_still_active {
+                    // Late result after cancel, vault lock, dataset switch, or a newer edit session:
+                    // never resurrect the closed editor, never clear a newer session, and never
+                    // misreport an already-committed mutation as cancelled.
+                    if let cbx_domain::WriteOutcome::CommittedProjectionPending {
+                        pending,
+                        error,
+                        ..
+                    } = &outcome
+                    {
+                        tracing::warn!(
+                            ?pending,
+                            error = %error,
+                            "background vault save committed with pending projection after session change; rebuilding"
+                        );
+                        let rebuild_history = panel.host.history();
+                        cx.spawn(async move |weak, cx| {
+                            let _ = cx
+                                .background_executor()
+                                .spawn(async move { rebuild_history.rebuild_projections() })
+                                .await;
+                            let _ = weak.update(cx, |panel, cx| panel.refresh_items(cx));
+                        })
+                        .detach();
+                    } else if outcome.is_committed() && auth_still_valid {
+                        panel.refresh_items(cx);
+                    }
+                    return;
+                }
+
+                panel.vault_ui.save_in_flight = false;
+                match outcome {
+                    cbx_domain::WriteOutcome::Committed { .. } => {
+                        panel.vault_ui.clear_sensitive_editor(window, cx);
+                        panel.revealed_vault_secret = None;
+                        panel.focus_for_trigger(
+                            cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
+                            window,
+                            cx,
+                        );
+                        panel.refresh_items(cx);
+                    }
+                    cbx_domain::WriteOutcome::CommittedProjectionPending {
+                        pending, error, ..
+                    } => {
+                        tracing::warn!(
+                            ?pending,
+                            error = %error,
+                            "vault editor save committed with pending projection refresh; rebuilding"
+                        );
+                        panel.vault_ui.clear_sensitive_editor(window, cx);
+                        panel.revealed_vault_secret = None;
+                        panel.focus_for_trigger(
+                            cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
+                            window,
+                            cx,
+                        );
+                        let rebuild_history = panel.host.history();
+                        cx.spawn(async move |weak, cx| {
+                            let _ = cx
+                                .background_executor()
+                                .spawn(async move { rebuild_history.rebuild_projections() })
+                                .await;
+                            let _ = weak.update(cx, |panel, cx| panel.refresh_items(cx));
+                        })
+                        .detach();
+                    }
+                    cbx_domain::WriteOutcome::Rejected { reason, .. } => {
+                        panel.vault_ui.editor_error = Some(reason.description());
+                        cx.notify();
+                    }
+                    cbx_domain::WriteOutcome::NotCommitted { reason, .. } => {
+                        panel.vault_ui.editor_error = Some(reason);
+                        cx.notify();
+                    }
+                    cbx_domain::WriteOutcome::UnknownOutcome { reason, .. } => {
+                        panel.vault_ui.editor_error = Some(reason);
+                        panel.refresh_items(cx);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     #[expect(
@@ -1015,19 +1033,34 @@ impl HistoryPanel {
                 }
             }
             VaultAction::ToggleEntrySubmit(id) => {
-                if let Err(err) = self.host.history().toggle_vault_auto_submit(id) {
-                    tracing::warn!(error = %err, "toggle vault auto-submit failed");
-                    self.show_toast(
-                        cbx_config::t!(
-                            "settings.about.diag_action_failed_toast",
-                            error = err.to_string()
-                        )
-                        .into_owned(),
-                        cx,
-                    );
-                    return;
-                }
-                self.refresh_items(cx);
+                let (dataset_epoch, vault_epoch, _) = self.host.history().live_epochs();
+                let history = self.host.history();
+                cx.spawn(async move |weak, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { history.toggle_vault_auto_submit(id) })
+                        .await;
+                    let _ = weak.update(cx, |panel, cx| {
+                        let (live_ds, live_vault, _) = panel.host.history().live_epochs();
+                        if live_ds != dataset_epoch || live_vault != vault_epoch {
+                            return;
+                        }
+                        if let Err(err) = res {
+                            tracing::warn!(error = %err, "toggle vault auto-submit failed");
+                            panel.show_toast(
+                                cbx_config::t!(
+                                    "settings.about.diag_action_failed_toast",
+                                    error = err.to_string()
+                                )
+                                .into_owned(),
+                                cx,
+                            );
+                            return;
+                        }
+                        panel.refresh_items(cx);
+                    });
+                })
+                .detach();
             }
             VaultAction::EditEntry(id) => {
                 let row_opt = self

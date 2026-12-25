@@ -36,6 +36,8 @@ mod test_hooks;
 mod toolbox_popover;
 mod topbar_tooltips;
 mod undo;
+#[cfg(test)]
+mod vault_async_write_tests;
 
 use std::cell::RefCell;
 use std::rc::Rc;

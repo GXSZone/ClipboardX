@@ -40,6 +40,10 @@ pub struct VaultUiState {
     pub note_input: Entity<InputState>,
     pub editor_open: bool,
     pub editing_id: Option<VaultEntryId>,
+    pub editing_updated_at_ms: Option<i64>,
+    pub editor_session_id: u64,
+    pub save_in_flight: bool,
+    pub delete_in_flight_id: Option<VaultEntryId>,
     pub editor_category: VaultCategory,
     pub active_category_tab: VaultFilterTab,
     pub editor_auto_submit: bool,
@@ -128,6 +132,10 @@ impl VaultUiState {
             note_input,
             editor_open: false,
             editing_id: None,
+            editing_updated_at_ms: None,
+            editor_session_id: 0,
+            save_in_flight: false,
+            delete_in_flight_id: None,
             editor_category: VaultCategory::Common,
             active_category_tab: VaultFilterTab::All,
             editor_auto_submit: true,
@@ -159,8 +167,11 @@ impl VaultUiState {
 
     /// Resets and opens the inline editor for creating a new vault entry.
     pub fn open_new(&mut self, window: &mut Window, cx: &mut App) {
+        self.editor_session_id = self.editor_session_id.wrapping_add(1);
+        self.save_in_flight = false;
         self.editor_open = true;
         self.editing_id = None;
+        self.editing_updated_at_ms = None;
         self.editor_category = default_category_for_tab(self.active_category_tab);
         self.editor_auto_submit = true;
         self.editor_error = None;
@@ -191,8 +202,11 @@ impl VaultUiState {
         window: &mut Window,
         cx: &mut App,
     ) {
+        self.editor_session_id = self.editor_session_id.wrapping_add(1);
+        self.save_in_flight = false;
         self.editor_open = true;
         self.editing_id = Some(row.id);
+        self.editing_updated_at_ms = Some(row.updated_at_ms);
         self.editor_category = row.category;
         self.editor_auto_submit = row.auto_submit;
         self.editor_error = None;
@@ -251,8 +265,12 @@ impl VaultUiState {
     /// Clears every sensitive credential editor field (including unlock passphrase, URL, and TOTP
     /// secret) and resets editor/reveal state whenever the vault locks or an edit is cancelled.
     pub fn clear_sensitive_editor(&mut self, window: &mut Window, cx: &mut App) {
+        self.editor_session_id = self.editor_session_id.wrapping_add(1);
+        self.save_in_flight = false;
+        self.delete_in_flight_id = None;
         self.editor_open = false;
         self.editing_id = None;
+        self.editing_updated_at_ms = None;
         self.editor_category = VaultCategory::Common;
         self.editor_error = None;
         self.reveal_password = false;

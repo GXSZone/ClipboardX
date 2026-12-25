@@ -528,83 +528,78 @@ impl CoreEngineActor {
         self.exec_write_outcome(cmd.command_id, 256, move |e| e.execute_delete_item(cmd))
     }
 
-    /// Executes a checked text-item creation command under [`WriteOutcome`].
     pub fn execute_create_text(&self, cmd: CreateTextCommand) -> WriteOutcome<ClipItemId> {
-        let bytes = cmd
-            .text
-            .len()
-            .saturating_add(cmd.alias.len())
-            .saturating_add(256);
+        let bytes = crate::actor_queue::estimate_create_text_bytes(&cmd);
         self.exec_write_outcome(cmd.command_id, bytes, move |e| e.execute_create_text(cmd))
     }
 
-    /// Executes a checked text-item update command under [`WriteOutcome`].
     pub fn execute_update_item_text(&self, cmd: UpdateItemTextCommand) -> WriteOutcome<ClipItemId> {
-        let bytes = cmd.new_text.len().saturating_add(256);
+        let bytes = crate::actor_queue::estimate_update_item_text_bytes(&cmd);
         self.exec_write_outcome(cmd.command_id, bytes, move |e| {
             e.execute_update_item_text(cmd)
         })
     }
 
-    /// Executes a checked pin/unpin command under [`WriteOutcome`].
     pub fn execute_pin_item(&self, cmd: PinItemCommand) -> WriteOutcome<Option<i64>> {
-        self.exec_write_outcome(cmd.command_id, 256, move |e| e.execute_pin_item(cmd))
+        self.exec_write_outcome(
+            cmd.command_id,
+            std::mem::size_of::<PinItemCommand>(),
+            move |e| e.execute_pin_item(cmd),
+        )
     }
 
-    /// Executes an atomic single-transaction batch deletion command under [`WriteOutcome`].
     pub fn execute_delete_items_batch(
         &self,
         cmd: BatchDeleteCommand,
     ) -> WriteOutcome<BatchDeleteOutcome> {
-        let bytes = cmd.ids.len().saturating_mul(16).saturating_add(256);
+        let bytes = crate::actor_queue::estimate_batch_delete_bytes(&cmd);
         self.exec_write_outcome(cmd.command_id, bytes, move |e| {
             e.execute_delete_items_batch(cmd)
         })
     }
 
-    /// Executes a checked undo-restore batch command under [`WriteOutcome`].
     pub fn execute_restore_deleted_batch(
         &self,
         cmd: RestoreDeletedBatchCommand,
     ) -> WriteOutcome<BatchRestoreOutcome> {
-        let bytes = cmd.snapshots.len().saturating_mul(1024).saturating_add(256);
+        let bytes = crate::actor_queue::estimate_restore_batch_bytes(&cmd);
         self.exec_write_outcome(cmd.command_id, bytes, move |e| {
             e.execute_restore_deleted_batch(cmd)
         })
     }
 
-    /// Executes a checked encrypted vault entry creation command under [`WriteOutcome`].
     pub fn execute_create_vault_entry(
         &self,
         cmd: CreateVaultEntryCommand,
     ) -> WriteOutcome<VaultEntryId> {
-        self.exec_write_outcome(cmd.command_id, 512, move |e| {
+        let bytes = crate::actor_queue::estimate_vault_draft_bytes(&cmd.draft);
+        self.exec_write_outcome(cmd.command_id, bytes, move |e| {
             e.execute_create_vault_entry(cmd)
         })
     }
 
-    /// Executes a checked encrypted vault entry update command under [`WriteOutcome`].
     pub fn execute_update_vault_entry(&self, cmd: UpdateVaultEntryCommand) -> WriteOutcome<()> {
-        self.exec_write_outcome(cmd.command_id, 512, move |e| {
+        let bytes = crate::actor_queue::estimate_vault_draft_bytes(&cmd.draft);
+        self.exec_write_outcome(cmd.command_id, bytes, move |e| {
             e.execute_update_vault_entry(cmd)
         })
     }
 
-    /// Executes a checked encrypted vault entry deletion command under [`WriteOutcome`].
     pub fn execute_delete_vault_entry(&self, cmd: DeleteVaultEntryCommand) -> WriteOutcome<()> {
-        self.exec_write_outcome(cmd.command_id, 256, move |e| {
-            e.execute_delete_vault_entry(cmd)
-        })
+        self.exec_write_outcome(
+            cmd.command_id,
+            std::mem::size_of::<DeleteVaultEntryCommand>(),
+            move |e| e.execute_delete_vault_entry(cmd),
+        )
     }
 
-    /// Executes a remote sync apply batch under [`WriteOutcome`].
     pub fn execute_sync_apply_batch(
         &self,
         command_id: CommandId,
         expected_dataset_epoch: Option<DatasetEpoch>,
         events: Vec<cbx_storage::SyncBatchEvent>,
     ) -> WriteOutcome<SyncApplyReceipt> {
-        let bytes = events.len().saturating_mul(512).saturating_add(256);
+        let bytes = crate::actor_queue::estimate_sync_batch_events_bytes(&events);
         self.exec_write_outcome(command_id, bytes, move |e| {
             e.execute_sync_apply_batch(command_id, expected_dataset_epoch, &events)
         })
@@ -1190,7 +1185,7 @@ fn process_work_envelope(
     accounting: &EngineQueueAccounting,
     draining_for_shutdown: bool,
 ) {
-    accounting.on_dequeue(envelope.estimated_bytes);
+    let _byte_guard = accounting.on_dequeue_for_execution(envelope.estimated_bytes);
     match envelope.class {
         EngineTaskClass::BackgroundWork => {
             if draining_for_shutdown || envelope.cancel_gen < accounting.current_cancel_generation()

@@ -3,9 +3,134 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use cbx_domain::{
+    BatchDeleteCommand, CreateTextCommand, RestoreDeletedBatchCommand, UpdateItemTextCommand,
+    VaultEntryDraft,
+};
+use cbx_storage::SyncBatchEvent;
 use crossbeam_channel::{Sender, TrySendError};
 
 use crate::engine::CoreEngine;
+
+#[inline]
+fn checked_acc(total: usize, add: usize) -> usize {
+    total.saturating_add(add)
+}
+
+/// Conservative byte cost of a [`CreateTextCommand`] including command envelope and string buffers.
+pub fn estimate_create_text_bytes(cmd: &CreateTextCommand) -> usize {
+    let mut total = std::mem::size_of::<CreateTextCommand>();
+    total = checked_acc(total, cmd.text.len());
+    checked_acc(total, cmd.alias.len())
+}
+
+/// Conservative byte cost of an [`UpdateItemTextCommand`].
+pub fn estimate_update_item_text_bytes(cmd: &UpdateItemTextCommand) -> usize {
+    checked_acc(
+        std::mem::size_of::<UpdateItemTextCommand>(),
+        cmd.new_text.len(),
+    )
+}
+
+/// Conservative byte cost of a [`BatchDeleteCommand`].
+pub fn estimate_batch_delete_bytes(cmd: &BatchDeleteCommand) -> usize {
+    let ids_bytes = cmd
+        .ids
+        .len()
+        .saturating_mul(std::mem::size_of::<cbx_domain::ClipItemId>());
+    checked_acc(std::mem::size_of::<BatchDeleteCommand>(), ids_bytes)
+}
+
+/// Conservative byte cost of a [`RestoreDeletedBatchCommand`], covering every snapshot's nested
+/// text, tags, inline formats, canonical/native format blobs, and PNG thumbnail bytes.
+pub fn estimate_restore_batch_bytes(cmd: &RestoreDeletedBatchCommand) -> usize {
+    let mut total = std::mem::size_of::<RestoreDeletedBatchCommand>();
+    for snap in &cmd.snapshots {
+        total = checked_acc(total, snap.estimated_bytes());
+    }
+    total
+}
+
+/// Conservative byte cost of a [`VaultEntryDraft`] covering all credential string fields.
+pub fn estimate_vault_draft_bytes(draft: &VaultEntryDraft) -> usize {
+    let mut total = std::mem::size_of::<VaultEntryDraft>();
+    for len in [
+        draft.title.len(),
+        draft.username.len(),
+        draft.password.len(),
+        draft.login_url.len(),
+        draft.totp_secret.len(),
+        draft.note.len(),
+    ] {
+        total = checked_acc(total, len);
+    }
+    total
+}
+
+/// Conservative byte cost of a slice of [`SyncBatchEvent`]s covering envelopes, metadata strings,
+/// tag vectors, inline format payloads, blob references, and group operations.
+pub fn estimate_sync_batch_events_bytes(events: &[SyncBatchEvent]) -> usize {
+    let mut total = std::mem::size_of::<Vec<SyncBatchEvent>>();
+    for ev in events {
+        total = checked_acc(total, std::mem::size_of::<SyncBatchEvent>());
+        total = checked_acc(total, ev.sync_uuid.len());
+        total = checked_acc(total, ev.hlc_clock.len());
+        if let Some(clip) = &ev.clip {
+            total = checked_acc(total, std::mem::size_of::<cbx_storage::SyncClipEnvelope>());
+            for len in [
+                clip.content_hash.len(),
+                clip.detected_lang.as_ref().map_or(0, String::len),
+                clip.preview_text.len(),
+                clip.search_text.len(),
+                clip.pinyin_index.len(),
+                clip.ocr_text.len(),
+                clip.alias.len(),
+                clip.derived_text.as_ref().map_or(0, String::len),
+                clip.group_name.as_ref().map_or(0, String::len),
+                clip.meta_json.len(),
+            ] {
+                total = checked_acc(total, len);
+            }
+            for tag in &clip.tags {
+                total = checked_acc(total, std::mem::size_of::<String>());
+                total = checked_acc(total, tag.len());
+            }
+            for fmt in &clip.formats {
+                total = checked_acc(total, std::mem::size_of::<cbx_storage::SyncFormatPayload>());
+                total = checked_acc(total, fmt.format_name.len());
+                total = checked_acc(total, fmt.inline_data.as_ref().map_or(0, Vec::len));
+                total = checked_acc(total, fmt.blob_hash.as_ref().map_or(0, String::len));
+            }
+        }
+        if let Some(group_op) = &ev.group_op {
+            total = checked_acc(total, std::mem::size_of::<cbx_storage::SyncGroupOp>());
+            match group_op {
+                cbx_storage::SyncGroupOp::Create { name }
+                | cbx_storage::SyncGroupOp::Delete { name } => {
+                    total = checked_acc(total, name.len());
+                }
+                cbx_storage::SyncGroupOp::Rename { from_name, to_name } => {
+                    total = checked_acc(total, from_name.len());
+                    total = checked_acc(total, to_name.len());
+                }
+            }
+        }
+    }
+    total
+}
+
+/// RAII lease holding an in-flight task's reserved payload bytes until the task finishes executing
+/// or is dropped on cancellation/shutdown, ensuring every reservation is released exactly once.
+pub(crate) struct InFlightByteGuard<'a> {
+    accounting: &'a EngineQueueAccounting,
+    cost: usize,
+}
+
+impl Drop for InFlightByteGuard<'_> {
+    fn drop(&mut self) {
+        self.accounting.release_bytes(self.cost);
+    }
+}
 
 /// Default capacity of the priority control channel (visibility, vault lock, cancel, shutdown).
 pub const ENGINE_CONTROL_QUEUE_CAPACITY: usize = 64;
@@ -201,10 +326,15 @@ impl EngineQueueAccounting {
         }
     }
 
-    /// Releases accounting counters when a work envelope is popped by the engine loop.
-    pub(crate) fn on_dequeue(&self, estimated_bytes: usize) {
+    /// Decrements queued task depth when popped by the engine loop and returns an RAII
+    /// [`InFlightByteGuard`] that retains the reserved byte budget until the task finishes
+    /// executing or is dropped on cancellation/shutdown.
+    pub(crate) fn on_dequeue_for_execution(&self, estimated_bytes: usize) -> InFlightByteGuard<'_> {
         self.work_depth.fetch_sub(1, Ordering::AcqRel);
-        self.release_bytes(estimated_bytes);
+        InFlightByteGuard {
+            accounting: self,
+            cost: estimated_bytes,
+        }
     }
 
     pub(crate) fn snapshot(&self) -> EngineQueueMetricsSnapshot {
@@ -252,9 +382,14 @@ impl EngineQueueAccounting {
             return true;
         }
         let max_bytes = self.limits.work_max_bytes;
+        if cost == usize::MAX || cost > max_bytes {
+            return false;
+        }
         let mut cur = self.work_bytes.load(Ordering::Acquire);
         loop {
-            let next = cur.saturating_add(cost);
+            let Some(next) = cur.checked_add(cost) else {
+                return false;
+            };
             if next > max_bytes {
                 return false;
             }
@@ -818,5 +953,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn counterexample_byte_budget_rejects_overflow_and_releases_once_on_drop() {
+        let accounting = EngineQueueAccounting::new(EngineQueueLimits {
+            control_capacity: 4,
+            work_capacity: 4,
+            work_max_bytes: usize::MAX,
+        });
+        assert!(accounting.try_reserve_bytes(1024));
+        // cur (1024) + usize::MAX overflows checked_add -> MUST be rejected even when max_bytes == usize::MAX.
+        assert!(!accounting.try_reserve_bytes(usize::MAX));
+        assert!(!accounting.try_reserve_bytes(usize::MAX - 512));
+        assert_eq!(accounting.snapshot().work_current_bytes, 1024);
+        accounting.release_bytes(1024);
+        assert_eq!(accounting.snapshot().work_current_bytes, 0);
+
+        // Verify RAII guard releases reserved bytes strictly on drop.
+        let (tx, rx) = crossbeam_channel::bounded(4);
+        accounting
+            .try_enqueue(
+                &tx,
+                WorkEnvelope {
+                    class: EngineTaskClass::InteractiveWrite,
+                    estimated_bytes: 2048,
+                    cancel_gen: 0,
+                    task: Box::new(|_| {}),
+                },
+            )
+            .expect("enqueue");
+        assert_eq!(accounting.snapshot().work_current_depth, 1);
+        assert_eq!(accounting.snapshot().work_current_bytes, 2048);
+        let env = rx.recv().expect("recv");
+        {
+            let _guard = accounting.on_dequeue_for_execution(env.estimated_bytes);
+            assert_eq!(accounting.snapshot().work_current_depth, 0);
+            assert_eq!(accounting.snapshot().work_current_bytes, 2048);
+        }
+        assert_eq!(accounting.snapshot().work_current_bytes, 0);
     }
 }

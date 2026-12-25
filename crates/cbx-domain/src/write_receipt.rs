@@ -443,12 +443,13 @@ impl CreateVaultEntryCommand {
     }
 }
 
-/// Checked vault entry update command carrying dataset and vault authorization epochs.
+/// Checked vault entry update command carrying dataset/vault epochs and optional row version.
 #[derive(Debug, Clone)]
 pub struct UpdateVaultEntryCommand {
     pub command_id: CommandId,
     pub expected_dataset_epoch: Option<DatasetEpoch>,
     pub expected_vault_epoch: Option<VaultEpoch>,
+    pub expected_updated_at_ms: Option<i64>,
     pub id: VaultEntryId,
     pub draft: VaultEntryDraft,
 }
@@ -459,6 +460,7 @@ impl UpdateVaultEntryCommand {
             command_id: CommandId::next(),
             expected_dataset_epoch: None,
             expected_vault_epoch: None,
+            expected_updated_at_ms: None,
             id,
             draft,
         }
@@ -467,6 +469,11 @@ impl UpdateVaultEntryCommand {
     pub const fn with_epochs(mut self, dataset: DatasetEpoch, vault: VaultEpoch) -> Self {
         self.expected_dataset_epoch = Some(dataset);
         self.expected_vault_epoch = Some(vault);
+        self
+    }
+
+    pub const fn with_expected_updated_at_ms(mut self, updated_at_ms: i64) -> Self {
+        self.expected_updated_at_ms = Some(updated_at_ms);
         self
     }
 }
