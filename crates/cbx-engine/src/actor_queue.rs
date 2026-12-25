@@ -408,56 +408,415 @@ impl PendingControlState {
     }
 }
 
-/// Coalesces rapid UI visibility transitions into a single lock-free generation-stamped state
-/// so summoning or hiding the panel never blocks on the single-writer engine thread.
+/// Explicit receipt returned immediately by [`crate::CoreEngineActor::set_ui_visible_with_receipt`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VisibilityUpdateReceipt {
+    /// The latest desired visibility generation was recorded atomically and will converge on
+    /// the single-writer actor without requiring any subsequent notification.
+    Accepted {
+        desired_gen: u64,
+        desired_visible: bool,
+        control_wakeup_queued: bool,
+    },
+    /// The actor control channel was already closed; the latest desired generation was recorded
+    /// locally, and the caller must not assume the actor applied it.
+    Closed {
+        desired_gen: u64,
+        desired_visible: bool,
+        reason: String,
+    },
+}
+
+impl VisibilityUpdateReceipt {
+    /// Returns `true` when the actor accepted the coalesced visibility update.
+    pub const fn is_accepted(&self) -> bool {
+        matches!(self, Self::Accepted { .. })
+    }
+}
+
+/// Lock-free, side-effect-free snapshot of the actor's coalesced visibility control state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisibilityControlState {
+    pub desired_visible: bool,
+    pub desired_gen: u64,
+    pub applied_visible: bool,
+    pub applied_gen: u64,
+    pub engine_visible: bool,
+    pub apply_executions: u64,
+    pub loop_wakeups: u64,
+    pub last_error: Option<String>,
+    pub closed: bool,
+}
+
+#[inline]
+const fn pack_visibility(generation: u64, visible: bool) -> u64 {
+    (generation << 1) | (visible as u64)
+}
+
+#[inline]
+const fn unpack_visibility(packed: u64) -> (u64, bool) {
+    (packed >> 1, (packed & 1) != 0)
+}
+
+/// Coalesces rapid UI visibility transitions into a single linearizable generation-stamped
+/// atomic state so summoning or hiding the panel never blocks on the single-writer engine
+/// thread and never drops the final transition under control-channel saturation or
+/// producer/consumer wakeup-flag interleavings.
 pub(crate) struct VisibilityCoalescer {
-    pub(crate) desired_visible: AtomicBool,
-    pub(crate) generation: AtomicU64,
-    pub(crate) queued: AtomicBool,
+    packed_desired: AtomicU64,
+    packed_applied: AtomicU64,
+    engine_visible: AtomicBool,
+    wakeup_queued: AtomicBool,
+    apply_executions: AtomicU64,
+    loop_wakeups: AtomicU64,
+    last_error: std::sync::Mutex<Option<String>>,
+    closed: AtomicBool,
 }
 
 impl VisibilityCoalescer {
     pub(crate) fn new(initial_visible: bool) -> Self {
+        let initial = pack_visibility(0, initial_visible);
         Self {
-            desired_visible: AtomicBool::new(initial_visible),
-            generation: AtomicU64::new(0),
-            queued: AtomicBool::new(false),
+            packed_desired: AtomicU64::new(initial),
+            packed_applied: AtomicU64::new(initial),
+            engine_visible: AtomicBool::new(initial_visible),
+            wakeup_queued: AtomicBool::new(false),
+            apply_executions: AtomicU64::new(0),
+            loop_wakeups: AtomicU64::new(0),
+            last_error: std::sync::Mutex::new(None),
+            closed: AtomicBool::new(false),
         }
     }
 
-    /// Records the latest desired visibility and returns `true` when the caller should enqueue
-    /// one coalesced flush task onto the actor channel.
-    pub(crate) fn record(&self, visible: bool) -> bool {
-        self.desired_visible.store(visible, Ordering::Release);
-        self.generation.fetch_add(1, Ordering::AcqRel);
-        self.queued
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+    /// Atomically advances the desired visibility generation with `visible` and returns
+    /// `(desired_gen, should_send_wakeup)`.
+    ///
+    /// Uses `SeqCst` ordering paired with the consumer's clear-then-recheck sequence in
+    /// [`Self::drain_into`] so no concurrent transition can be lost between reading the desired
+    /// state and clearing `wakeup_queued`.
+    pub(crate) fn record_desired(&self, visible: bool) -> (u64, bool) {
+        let mut cur = self.packed_desired.load(Ordering::SeqCst);
+        let desired_gen = loop {
+            let (cur_gen, _) = unpack_visibility(cur);
+            let next_gen = cur_gen.saturating_add(1);
+            let next_packed = pack_visibility(next_gen, visible);
+            match self.packed_desired.compare_exchange_weak(
+                cur,
+                next_packed,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break next_gen,
+                Err(observed) => cur = observed,
+            }
+        };
+        let should_wake = self
+            .wakeup_queued
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        (desired_gen, should_wake)
     }
 
-    /// Drains the latest coalesced visibility state inside the single-writer engine loop.
-    pub(crate) fn drain_into(&self, engine: &mut crate::CoreEngine) {
-        loop {
-            let gen_before = self.generation.load(Ordering::Acquire);
-            let desired = self.desired_visible.load(Ordering::Acquire);
-            if let Err(err) = engine.set_ui_visible(desired) {
-                tracing::warn!(error = %err, desired, "CoreEngineActor coalesced set_ui_visible failed");
+    /// Atomically records `visible`, attempts a non-blocking control-channel wakeup when needed,
+    /// and returns an explicit receipt distinguishing acceptance from a closed actor.
+    pub(crate) fn notify_control(
+        &self,
+        visible: bool,
+        control_tx: &Sender<ControlCommand>,
+        control_state: &PendingControlState,
+        closed_reason: impl FnOnce() -> String,
+    ) -> VisibilityUpdateReceipt {
+        let (desired_gen, should_wake) = self.record_desired(visible);
+        if self.is_closed() || control_state.is_closed() {
+            self.clear_wakeup_queued();
+            return VisibilityUpdateReceipt::Closed {
+                desired_gen,
+                desired_visible: visible,
+                reason: closed_reason(),
+            };
+        }
+        if !should_wake {
+            if self.is_closed() && self.applied_generation() < desired_gen {
+                return VisibilityUpdateReceipt::Closed {
+                    desired_gen,
+                    desired_visible: visible,
+                    reason: closed_reason(),
+                };
             }
-            self.queued.store(false, Ordering::Release);
-            if self.generation.load(Ordering::Acquire) == gen_before {
+            return VisibilityUpdateReceipt::Accepted {
+                desired_gen,
+                desired_visible: visible,
+                control_wakeup_queued: false,
+            };
+        }
+        match control_tx.try_send(ControlCommand::Visibility) {
+            Ok(()) => {
+                if self.is_closed() && self.applied_generation() < desired_gen {
+                    VisibilityUpdateReceipt::Closed {
+                        desired_gen,
+                        desired_visible: visible,
+                        reason: closed_reason(),
+                    }
+                } else {
+                    VisibilityUpdateReceipt::Accepted {
+                        desired_gen,
+                        desired_visible: visible,
+                        control_wakeup_queued: true,
+                    }
+                }
+            }
+            Err(TrySendError::Full(_)) => {
+                // Control channel already holds queued control signals that will wake the actor
+                // loop, which unconditionally drains coalesced visibility on every cycle.
+                self.clear_wakeup_queued();
+                if self.is_closed() && self.applied_generation() < desired_gen {
+                    VisibilityUpdateReceipt::Closed {
+                        desired_gen,
+                        desired_visible: visible,
+                        reason: closed_reason(),
+                    }
+                } else {
+                    VisibilityUpdateReceipt::Accepted {
+                        desired_gen,
+                        desired_visible: visible,
+                        control_wakeup_queued: false,
+                    }
+                }
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                self.clear_wakeup_queued();
+                self.mark_closed();
+                control_state.mark_closed();
+                VisibilityUpdateReceipt::Closed {
+                    desired_gen,
+                    desired_visible: visible,
+                    reason: closed_reason(),
+                }
+            }
+        }
+    }
+
+    /// Clears `wakeup_queued` after a non-blocking control send failed because the channel was
+    /// full or disconnected; existing queued control commands will still trigger `drain_into`.
+    pub(crate) fn clear_wakeup_queued(&self) {
+        self.wakeup_queued.store(false, Ordering::SeqCst);
+    }
+
+    /// Drains the latest coalesced visibility generation into `engine` inside the single-writer
+    /// actor loop until `applied_gen == desired_gen` and `wakeup_queued` is cleanly released.
+    pub(crate) fn drain_into(&self, engine: &mut crate::CoreEngine) {
+        self.drain_with_apply(
+            |desired| {
+                let res = engine.set_ui_visible(desired);
+                (res, engine.is_ui_visible())
+            },
+            || {},
+            || {},
+        );
+    }
+
+    fn drain_with_apply<F, H1, H2>(
+        &self,
+        mut apply_fn: F,
+        mut after_read_hook: H1,
+        mut after_clear_hook: H2,
+    ) where
+        F: FnMut(bool) -> (Result<(), cbx_domain::ClipboardXError>, bool),
+        H1: FnMut(),
+        H2: FnMut(),
+    {
+        let initial_desired_gen = unpack_visibility(self.packed_desired.load(Ordering::SeqCst)).0;
+        let initial_applied_gen = unpack_visibility(self.packed_applied.load(Ordering::Acquire)).0;
+        if initial_desired_gen <= initial_applied_gen && !self.wakeup_queued.load(Ordering::SeqCst)
+        {
+            return;
+        }
+
+        loop {
+            let desired_packed = self.packed_desired.load(Ordering::SeqCst);
+            let (desired_gen, desired_visible) = unpack_visibility(desired_packed);
+            after_read_hook();
+
+            let applied_gen = unpack_visibility(self.packed_applied.load(Ordering::Acquire)).0;
+            if desired_gen > applied_gen {
+                let (res, actual_visible) = apply_fn(desired_visible);
+                match res {
+                    Ok(()) => self.set_last_error(None),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            desired = desired_visible,
+                            desired_gen,
+                            "CoreEngineActor coalesced set_ui_visible failed"
+                        );
+                        self.set_last_error(Some(err.to_string()));
+                    }
+                }
+                self.apply_executions.fetch_add(1, Ordering::AcqRel);
+                self.engine_visible.store(actual_visible, Ordering::Release);
+                self.packed_applied.store(
+                    pack_visibility(desired_gen, desired_visible),
+                    Ordering::Release,
+                );
+            }
+
+            self.wakeup_queued.store(false, Ordering::SeqCst);
+            after_clear_hook();
+
+            let recheck_gen = unpack_visibility(self.packed_desired.load(Ordering::SeqCst)).0;
+            let current_applied_gen =
+                unpack_visibility(self.packed_applied.load(Ordering::Acquire)).0;
+            if recheck_gen <= current_applied_gen {
                 break;
             }
             if self
-                .queued
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .wakeup_queued
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                 .is_err()
             {
-                break;
+                // Another producer already claimed the wakeup slot while we loop to apply the
+                // newer generation directly; any follow-up control wakeup will be a no-op.
             }
         }
     }
 
+    pub(crate) fn sync_engine_visible(&self, visible: bool) {
+        self.engine_visible.store(visible, Ordering::Release);
+    }
+
+    pub(crate) fn record_loop_wakeup(&self) {
+        self.loop_wakeups.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn mark_closed(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     pub(crate) fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+        unpack_visibility(self.packed_desired.load(Ordering::Acquire)).0
+    }
+
+    pub(crate) fn applied_generation(&self) -> u64 {
+        unpack_visibility(self.packed_applied.load(Ordering::Acquire)).0
+    }
+
+    pub(crate) fn snapshot(&self) -> VisibilityControlState {
+        let (desired_gen, desired_visible) =
+            unpack_visibility(self.packed_desired.load(Ordering::Acquire));
+        let (applied_gen, applied_visible) =
+            unpack_visibility(self.packed_applied.load(Ordering::Acquire));
+        VisibilityControlState {
+            desired_visible,
+            desired_gen,
+            applied_visible,
+            applied_gen,
+            engine_visible: self.engine_visible.load(Ordering::Acquire),
+            apply_executions: self.apply_executions.load(Ordering::Acquire),
+            loop_wakeups: self.loop_wakeups.load(Ordering::Acquire),
+            last_error: self.last_error.lock().ok().and_then(|slot| slot.clone()),
+            closed: self.is_closed(),
+        }
+    }
+
+    fn set_last_error(&self, err: Option<String>) {
+        if let Ok(mut slot) = self.last_error.lock() {
+            *slot = err;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalescer_interleaving_around_read_and_clear_always_converges_to_final_state() {
+        let sequences: &[&[bool]] = &[
+            &[false],
+            &[true],
+            &[false, true],
+            &[true, false],
+            &[false, true, false],
+            &[true, false, true],
+            &[false, false, true, true],
+            &[true, true, false, false],
+        ];
+
+        for &initial in &[false, true] {
+            for &after_read_seq in sequences {
+                for &after_clear_seq in sequences {
+                    let coalescer = VisibilityCoalescer::new(initial);
+                    let mut engine_visible = initial;
+                    let mut observed_history = Vec::new();
+                    let _ = coalescer.record_desired(!initial);
+
+                    let mut read_injected = false;
+                    let mut clear_injected = false;
+                    let expected_final = std::cell::Cell::new(!initial);
+                    let extra_wakeup_claimed = std::cell::Cell::new(false);
+
+                    coalescer.drain_with_apply(
+                        |desired| {
+                            engine_visible = desired;
+                            observed_history.push(desired);
+                            (Ok(()), engine_visible)
+                        },
+                        || {
+                            if !read_injected {
+                                read_injected = true;
+                                for &v in after_read_seq {
+                                    let (_, wake) = coalescer.record_desired(v);
+                                    if wake {
+                                        extra_wakeup_claimed.set(true);
+                                    }
+                                    expected_final.set(v);
+                                }
+                            }
+                        },
+                        || {
+                            if !clear_injected {
+                                clear_injected = true;
+                                for &v in after_clear_seq {
+                                    let (_, wake) = coalescer.record_desired(v);
+                                    if wake {
+                                        extra_wakeup_claimed.set(true);
+                                    }
+                                    expected_final.set(v);
+                                }
+                            }
+                        },
+                    );
+
+                    let expected = expected_final.get();
+                    // Even if an extra control wakeup arrives later, draining again must be an
+                    // idempotent no-op with zero state regression.
+                    let state_before_noop = coalescer.snapshot();
+                    assert_eq!(state_before_noop.applied_gen, state_before_noop.desired_gen);
+                    assert_eq!(state_before_noop.applied_visible, expected);
+                    assert_eq!(state_before_noop.engine_visible, expected);
+                    assert_eq!(engine_visible, expected);
+
+                    let apply_count_before = state_before_noop.apply_executions;
+                    if extra_wakeup_claimed.get() {
+                        coalescer.drain_with_apply(
+                            |desired| {
+                                engine_visible = desired;
+                                (Ok(()), engine_visible)
+                            },
+                            || {},
+                            || {},
+                        );
+                    }
+                    let state_after_noop = coalescer.snapshot();
+                    assert_eq!(state_after_noop.apply_executions, apply_count_before);
+                    assert_eq!(state_after_noop.engine_visible, expected);
+                    assert_eq!(state_after_noop.applied_gen, state_after_noop.desired_gen);
+                }
+            }
+        }
     }
 }

@@ -12,7 +12,6 @@ use cbx_domain::{
 };
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -28,7 +27,7 @@ use zeroize::Zeroizing;
 use crate::actor_queue::{
     ControlCommand, EngineQueueAccounting, EngineQueueLimits, EngineQueueMetricsSnapshot,
     EngineTaskClass, EnqueueReject, PendingControlState, VaultLockControlState, VaultLockReceipt,
-    VisibilityCoalescer, WorkEnvelope,
+    VisibilityCoalescer, VisibilityControlState, VisibilityUpdateReceipt, WorkEnvelope,
 };
 use crate::clip_ops::load_merged_plain_text;
 pub use crate::engine::{CoreEngine, EngineWakeup};
@@ -72,7 +71,7 @@ impl CoreEngineActor {
         limits: EngineQueueLimits,
     ) -> Result<Self, ClipboardXError> {
         let snapshot = engine.snapshot_handle();
-        let visibility = Arc::new(VisibilityCoalescer::new(true));
+        let visibility = Arc::new(VisibilityCoalescer::new(engine.is_ui_visible()));
         let accounting = Arc::new(EngineQueueAccounting::new(limits));
         let control_state = Arc::new(PendingControlState::new());
         let (control_tx, control_rx) = crossbeam_channel::bounded(limits.control_capacity.max(4));
@@ -706,18 +705,32 @@ impl CoreEngineActor {
     }
 
     /// Non-blocking generation-coalesced UI visibility notification delivered on the priority
+    /// control channel with an explicit receipt distinguishing acceptance from a closed actor.
+    pub fn set_ui_visible_with_receipt(&self, visible: bool) -> VisibilityUpdateReceipt {
+        self.visibility
+            .notify_control(visible, &self.control_tx, &self.control_state, || {
+                actor_closed_error().to_string()
+            })
+    }
+
+    /// Non-blocking generation-coalesced UI visibility notification delivered on the priority
     /// control channel so heavy work backlogs never stall show/hide visibility updates.
     pub fn set_ui_visible(&self, visible: bool) {
-        if !self.visibility.record(visible) {
-            return;
-        }
-        if self
-            .control_tx
-            .try_send(ControlCommand::Visibility)
-            .is_err()
+        if let VisibilityUpdateReceipt::Closed { reason, .. } =
+            self.set_ui_visible_with_receipt(visible)
         {
-            self.visibility.queued.store(false, Ordering::Release);
+            tracing::debug!(
+                visible,
+                reason = %reason,
+                "CoreEngineActor visibility update observed closed actor"
+            );
         }
+    }
+
+    /// Returns a lock-free, side-effect-free snapshot of desired vs applied visibility
+    /// generations, actual engine visibility, and loop wakeup count without sending any message.
+    pub fn visibility_state(&self) -> VisibilityControlState {
+        self.visibility.snapshot()
     }
 
     /// Returns the monotonic visibility notification generation recorded on this actor handle.
@@ -1054,6 +1067,7 @@ impl CoreEngineActor {
         {
             tracing::warn!("CoreEngineActor worker thread panicked during shutdown");
         }
+        self.visibility.mark_closed();
         self.control_state.mark_closed();
     }
 }
@@ -1179,6 +1193,16 @@ fn process_work_envelope(
     }
 }
 
+fn drain_pending_controls(
+    engine: &mut CoreEngine,
+    visibility: &VisibilityCoalescer,
+    control_state: &PendingControlState,
+) {
+    drain_pending_lock_vault(engine, control_state);
+    visibility.drain_into(engine);
+    visibility.sync_engine_visible(engine.is_ui_visible());
+}
+
 fn run_actor_loop(
     mut engine: CoreEngine,
     control_rx: Receiver<ControlCommand>,
@@ -1189,7 +1213,7 @@ fn run_actor_loop(
 ) {
     let mut shutting_down = false;
     while !shutting_down {
-        drain_pending_lock_vault(&mut engine, &control_state);
+        drain_pending_controls(&mut engine, &visibility, &control_state);
         if control_state.is_shutdown_requested() {
             break;
         }
@@ -1198,7 +1222,7 @@ fn run_actor_loop(
                 shutting_down = true;
                 break;
             }
-            drain_pending_lock_vault(&mut engine, &control_state);
+            drain_pending_controls(&mut engine, &visibility, &control_state);
             if control_state.is_shutdown_requested() {
                 shutting_down = true;
                 break;
@@ -1210,17 +1234,19 @@ fn run_actor_loop(
         crossbeam_channel::select_biased! {
             recv(control_rx) -> msg => match msg {
                 Ok(ctrl) => {
+                    visibility.record_loop_wakeup();
                     if handle_control_command(&mut engine, ctrl, &visibility, &accounting, &control_state) {
                         shutting_down = true;
                     }
-                    drain_pending_lock_vault(&mut engine, &control_state);
+                    drain_pending_controls(&mut engine, &visibility, &control_state);
                 }
                 Err(_) => break,
             },
             recv(work_rx) -> msg => match msg {
                 Ok(env) => {
+                    visibility.record_loop_wakeup();
                     process_work_envelope(&mut engine, env, &accounting, false);
-                    drain_pending_lock_vault(&mut engine, &control_state);
+                    drain_pending_controls(&mut engine, &visibility, &control_state);
                 }
                 Err(_) => break,
             },
@@ -1231,17 +1257,18 @@ fn run_actor_loop(
     }
 
     // Drain any already-accepted interactive writes to terminal completion while cancelling
-    // remaining background jobs and queries, then apply any coalesced lock_vault request before
-    // closing the channel.
-    drain_pending_lock_vault(&mut engine, &control_state);
+    // remaining background jobs and queries, then apply any coalesced lock_vault and visibility
+    // updates before marking the actor closed.
+    drain_pending_controls(&mut engine, &visibility, &control_state);
     while let Ok(env) = work_rx.try_recv() {
         process_work_envelope(&mut engine, env, &accounting, true);
     }
     while let Ok(ctrl) = control_rx.try_recv() {
         handle_control_command(&mut engine, ctrl, &visibility, &accounting, &control_state);
     }
-    drain_pending_lock_vault(&mut engine, &control_state);
+    drain_pending_controls(&mut engine, &visibility, &control_state);
     accounting.mark_shutting_down();
+    visibility.mark_closed();
     control_state.mark_closed();
     engine.checkpoint_wal_passive();
 }

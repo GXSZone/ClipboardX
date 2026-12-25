@@ -33,7 +33,7 @@ pub use actor::{CoreEngineActor, EngineCommand};
 pub use actor_queue::{
     ENGINE_CONTROL_QUEUE_CAPACITY, ENGINE_WORK_QUEUE_CAPACITY, ENGINE_WORK_QUEUE_MAX_BYTES,
     EngineQueueLimits, EngineQueueMetricsSnapshot, EngineTaskClass, VaultLockControlState,
-    VaultLockReceipt,
+    VaultLockReceipt, VisibilityControlState, VisibilityUpdateReceipt,
 };
 pub use archive::{CbxArchive, merge_imported_preferences_for_os};
 pub use cbx_storage::detect_default_ditto_db_path;

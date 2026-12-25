@@ -192,6 +192,11 @@ impl CoreEngine {
         Ok(())
     }
 
+    /// Returns whether the single-writer engine currently treats the UI panel as visible.
+    pub const fn is_ui_visible(&self) -> bool {
+        self.ui_visible
+    }
+
     /// Returns a lock-free [`SnapshotReadHandle`] for UI consumers.
     pub fn snapshot_handle(&self) -> SnapshotReadHandle {
         SnapshotReadHandle::new(
