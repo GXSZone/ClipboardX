@@ -5,12 +5,11 @@
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use cbx_domain::{ForegroundWindowToken, HotkeyKeyDecision, PassivePanelKeyEvent, ShortcutAction};
 use cbx_shell_fsm::{
-    ACTIVE_INPUT_PROMOTION_BLUR_SUPPRESS_MS, InputEffect, InputEvent, InputPhase, KeyStroke,
-    PanelFocusMode, PasteKind, SessionId, SummonKind, resolve_visible_panel_topmost,
+    FocusInput, InputEffect, InputEvent, InputPhase, KeyStroke, PanelFocusMode, PasteKind,
+    SessionId, SummonKind, resolve_visible_panel_topmost,
 };
 use cbx_ui_history::HistoryPanel;
 use cbx_ui_primitives::{handle_hotkey_key_down, take_active_input_promotion_request};
@@ -124,6 +123,9 @@ impl ShellController {
                 .platform
                 .window_focus
                 .is_own_process_foreground();
+        if gained {
+            self.awaiting_initial_focus = false;
+        }
         let session = self.input.current_session();
         self.run_input(InputEvent::OwnFocus { session, gained }, cx);
     }
@@ -317,11 +319,8 @@ impl ShellController {
         if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
             sm.mark_interacted();
         }
-        self.blur_started_at = None;
         self.awaiting_initial_focus = false;
-        self.last_window_focused = true;
-        self.suppress_blur_until =
-            Some(Instant::now() + Duration::from_millis(ACTIVE_INPUT_PROMOTION_BLUR_SUPPRESS_MS));
+        self.queue_focus(FocusInput::ActivationRequested);
 
         let mut is_favorite = false;
         let mut on_settings = false;

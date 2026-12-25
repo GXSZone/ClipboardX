@@ -82,7 +82,6 @@ impl Render for AppWorkspaceView {
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, _| {
                     this.hover_open_task = None;
-                    this.capsule_collapse_task = None;
                     this.drag_velocity.reset();
                     if let Some(pos) = this.runtime.platform.display.cursor_screen_pos() {
                         this.drag_velocity.record(pos, Instant::now());
@@ -475,7 +474,6 @@ impl AppWorkspaceView {
     ) {
         let now = Instant::now();
         if hovered {
-            self.capsule_collapse_task = None;
             if self.stage == FloatingStage::MiniCapsuleIdle {
                 self.runtime.capture().remember_foreground_window();
                 (self.on_action)(ShellAction::WakeStandby);
@@ -543,9 +541,6 @@ impl AppWorkspaceView {
             self.suppress_hover_until_leave = false;
             self.hover_left_at = Some(now);
             self.hover_entered_at = None;
-            if self.hover_expanded_panel {
-                self.arm_delayed_capsule_collapse(window, cx);
-            }
             cx.notify();
         }
     }

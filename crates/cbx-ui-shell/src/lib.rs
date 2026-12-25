@@ -11,7 +11,7 @@ pub mod color_loupe;
 pub mod context_popup;
 mod effect_executor;
 mod focus_controller;
-mod focus_poll;
+mod focus_events;
 #[cfg(test)]
 mod headless_context_menu_tests;
 #[cfg(test)]
@@ -53,12 +53,13 @@ pub use cbx_ui_core::platform_bridge::window_shadow_margin;
 pub use workspace_view::AppWorkspaceView;
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
-use cbx_shell_fsm::{InputEvent, InputSession};
+use cbx_shell_fsm::{FocusInput, InputEvent, InputSession, ShellFocusPolicy};
 
 use cbx_domain::{AppConfig, HotkeyEventKind, LayoutSpec, SettingsTab, WindowRole};
 use cbx_platform::TriggerOutcome;
@@ -121,6 +122,16 @@ pub(crate) enum ShellAction {
     OwnFocusChanged(bool),
     /// The activation requested for this session has run.
     ActivationSettled(cbx_shell_fsm::SessionId),
+    /// View or history state read by the focus policy may have changed.
+    FocusFactsChanged,
+    /// The OS foreground window changed.
+    Foreground(cbx_platform_shared::ForegroundChange),
+    /// A desktop pointer button was pressed or released.
+    PointerButton(cbx_platform_shared::PointerButtonEvent),
+    /// The focus policy's wake-up armed for this instant fired.
+    FocusWake(Instant),
+    /// The main window's native size-move loop ended.
+    ResizeSettled,
 }
 
 /// Coordinates the single resident borderless floating window, custom shadow hit-test passthrough,
@@ -178,18 +189,27 @@ pub struct ShellController {
     pin_close_rx: mpsc::Receiver<u64>,
     pub(crate) pin_close_tx: mpsc::Sender<u64>,
     pub(crate) wake_drain: Rc<dyn Fn()>,
-    pub(crate) last_window_focused: bool,
-    pub(crate) last_any_mouse_down: bool,
+    /// Wakes the controller from platform threads.
+    pub(crate) remote_wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Decides when the panel and its menus close; see [`ShellFocusPolicy`].
+    pub(crate) focus: ShellFocusPolicy,
+    /// Focus facts last sent to the policy.
+    pub(crate) focus_facts: Option<focus_events::FocusFacts>,
+    /// Lifecycle inputs waiting for the next focus pump, with the instant they happened.
+    pub(crate) focus_queue: VecDeque<(Instant, FocusInput)>,
+    /// Focus facts may have changed since the last pump.
+    pub(crate) focus_dirty: bool,
+    pub(crate) focus_pumping: bool,
+    /// The policy's pending wake-up and the timer task that delivers it.
+    pub(crate) focus_wake: Option<(Instant, gpui_kit::Task<()>)>,
+    pub(crate) pointer_watch_armed: bool,
     pub(crate) awaiting_initial_focus: bool,
     pub(crate) input: InputSession,
     /// Platform passive-capture epoch of the session currently armed (`0` = none).
     pub(crate) passive_epoch: u64,
     /// Paste decision taken by the input session during the current paste hand-off.
     pub(crate) paste_decision: Option<input_executor::PasteDecision>,
-    pub(crate) panel_opened_at: Option<Instant>,
-    pub(crate) blur_started_at: Option<Instant>,
     pub(crate) suppress_focus_expand_until: Option<Instant>,
-    pub(crate) suppress_blur_until: Option<Instant>,
     pub(crate) quiet_idle_since: Option<Instant>,
     pub(crate) standby_background_dirty_since: Option<Instant>,
     pub(crate) idle_reclaim_tier: IdleReclaimTier,
@@ -353,11 +373,9 @@ impl ShellController {
             .platform
             .window_frame
             .set_main_window_no_activate_click(false);
-        self.last_window_focused = false;
         self.last_applied_topmost = None;
         self.awaiting_initial_focus = false;
-        self.panel_opened_at = None;
-        self.blur_started_at = None;
+        self.queue_focus(FocusInput::PanelHidden);
         self.runtime.history().set_ui_visible(false);
         if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
             sm.mark_hidden();
@@ -389,6 +407,7 @@ impl ShellController {
         }
 
         while let Ok(act) = self.action_rx.try_recv() {
+            self.focus_dirty = true;
             match act {
                 ShellAction::Panel(PanelRequest::HideWindow) => {
                     self.close_hover_preview(cx);
@@ -506,14 +525,23 @@ impl ShellController {
                         self.quiet_idle_since = None;
                     }
                 }
-                ShellAction::ExpandSummon(kind) => self.summon_input(kind, cx),
+                ShellAction::ExpandSummon(kind) => {
+                    self.queue_focus(FocusInput::PanelExpanded);
+                    self.summon_input(kind, cx);
+                }
                 ShellAction::Input(event) => self.run_input(event, cx),
                 ShellAction::WindowShown => self.on_main_window_shown(cx),
                 ShellAction::OwnFocusChanged(gained) => self.on_own_focus_changed(gained, cx),
                 ShellAction::ActivationSettled(session) => self.on_activation_settled(session, cx),
+                ShellAction::FocusFactsChanged => {}
+                ShellAction::Foreground(change) => self.on_foreground_changed(change),
+                ShellAction::PointerButton(event) => self.on_pointer_button(event, cx),
+                ShellAction::FocusWake(armed_for) => self.on_focus_wake(armed_for),
+                ShellAction::ResizeSettled => self.commit_pending_window_dimensions(cx),
             }
         }
         self.drain_passive_overlay_keys(cx);
+        self.pump_focus(cx);
     }
 
     fn tick(&mut self, cx: &mut App) {
@@ -538,6 +566,7 @@ impl ShellController {
         if self.apply_tick_ui_events(&cfg, cx) {
             return;
         }
+        self.pump_focus(cx);
 
         let now = Instant::now();
         if let Some(trim_due) = self.startup_trim_at
@@ -550,7 +579,8 @@ impl ShellController {
         self.advance_idle_reclaim_state(now, cx);
     }
 
-    /// Polls tray/context/hover/focus window lifecycles unless quiet standby skips polling.
+    /// Follows the pointer over the context menu, hover preview and panel unless quiet standby
+    /// skips it.
     fn poll_shell_windows_on_tick(&mut self, now: Instant, cx: &mut App) {
         let skip_window_polling = self.is_quiet_standby(cx)
             && self.idle_reclaim_tier != IdleReclaimTier::Active
@@ -562,12 +592,9 @@ impl ShellController {
             && !is_blind_dragging();
 
         if !skip_window_polling {
-            self.poll_tray_menu_focus(cx);
-            self.poll_external_context_menu_focus(cx);
+            self.poll_context_menu_hover(cx);
             self.poll_hover_preview_lifecycle(now, cx);
-            self.poll_focus_and_docking(cx);
-        } else {
-            self.runtime.capture().remember_foreground_window();
+            self.poll_pointer_hover(now, cx);
         }
     }
 
@@ -775,12 +802,7 @@ impl ShellController {
                     }
                 });
                 if res.is_err() {
-                    self.active_window = None;
-                    self.main_window_hidden = false;
-                    self.unbind_main_window_handle();
-                    if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
-                        sm.mark_hidden();
-                    }
+                    self.forget_lost_main_window(cx);
                 }
             }
             if history_changed {

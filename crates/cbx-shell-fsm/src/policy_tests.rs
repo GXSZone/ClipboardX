@@ -112,24 +112,7 @@ fn focus_policies_follow_strict_os_foreground_focus_capability() {
     assert!(!is_panel_initially_focused_for(&strict, false, false));
     assert!(is_panel_initially_focused_for(&merged_linux, false, false));
     assert!(!is_panel_initially_focused_for(&merged_linux, false, true));
-
-    assert!(!needs_window_active_poll_for(&strict, false, false, true));
-    assert!(needs_window_active_poll_for(&strict, false, false, false));
-    assert!(needs_window_active_poll_for(
-        &merged_mac,
-        false,
-        false,
-        true
-    ));
-
-    assert!(!resolve_panel_focus_for(&strict, false, true, true));
-    assert!(resolve_panel_focus_for(&strict, true, false, false));
-    assert!(resolve_panel_focus_for(&merged_linux, false, true, false));
-    assert!(resolve_panel_focus_for(&merged_mac, false, false, true));
-
-    assert!(!should_poll_hover_preview_activation_for(&strict));
-    assert!(should_poll_hover_preview_activation_for(&merged_mac));
-    assert!(should_poll_hover_preview_activation_for(&merged_linux));
+    assert!(is_panel_initially_focused_for(&merged_mac, false, false));
 }
 
 #[test]
@@ -142,8 +125,7 @@ fn custom_capability_toggles_drive_policy_independently_of_os_family() {
     assert_eq!(primary_shortcut_modifier_label_for(&synthetic), "Cmd");
     assert_eq!(platform_meta_key_label_for(&synthetic), "Cmd");
     assert!(should_remember_window_on_launch_for(&synthetic));
-    assert!(!resolve_panel_focus_for(&synthetic, false, true, true));
-    assert!(!should_poll_hover_preview_activation_for(&synthetic));
+    assert!(!is_panel_initially_focused_for(&synthetic, false, false));
 }
 
 #[test]
@@ -164,14 +146,6 @@ fn borderless_wayland_decoration_policy_scopes_strictly_to_native_wayland() {
     for other in ["X11", "headless", "", "Windows", "macOS", "wayland"] {
         assert!(!uses_wayland_client_decorations(other));
     }
-}
-
-#[test]
-fn blur_dismiss_respects_settings_and_exemption_guards() {
-    assert!(should_dismiss_on_blur(false, false));
-    assert!(!should_dismiss_on_blur(true, false));
-    assert!(!should_dismiss_on_blur(false, true));
-    assert!(!should_dismiss_on_blur(true, true));
 }
 
 #[test]
@@ -255,7 +229,7 @@ fn counterexample_search_focus_rejects_panel_summon_hotkey_release_and_submodal_
 }
 
 #[test]
-fn counterexample_capsule_hover_expand_still_collapses_on_pointer_leave_after_passive_os_focus() {
+fn counterexample_passive_os_focus_never_locks_a_hover_expanded_panel() {
     // Reproduces the exact user-reported deadlock:
     // 1. Mini-capsule expands on hover (`hover_expanded = true`).
     // 2. An owned popup closes or residual OS foreground lands on ClipboardX, without the user
@@ -272,46 +246,16 @@ fn counterexample_capsule_hover_expand_still_collapses_on_pointer_leave_after_pa
         "passive OS foreground without explicit search/editor/settings/pin must not lock hover-expanded panel"
     );
 
-    let delay = Duration::from_millis(260);
-    assert!(!should_collapse_hover_expanded_panel(
-        HoverExpandedCollapseInput {
-            lock: unlocked,
-            already_closing: false,
-            pointer_over_any_surface: false,
-            elapsed_since_leave: Some(Duration::from_millis(259)),
-            collapse_delay: delay,
-        }
-    ));
-    assert!(should_collapse_hover_expanded_panel(
-        HoverExpandedCollapseInput {
-            lock: unlocked,
-            already_closing: false,
-            pointer_over_any_surface: false,
-            elapsed_since_leave: Some(delay),
-            collapse_delay: delay,
-        }
-    ));
-
-    // Once the user explicitly clicks the search box, pointer-leave auto-collapse pauses so
-    // typing is never interrupted mid-sentence.
+    // Once the user explicitly clicks the search box, the hover expansion is locked open.
     let search_locked = HoverExpandLockState {
         search_focused: true,
         ..unlocked
     };
     assert!(should_promote_hover_expanded_to_focused(search_locked));
-    assert!(!should_collapse_hover_expanded_panel(
-        HoverExpandedCollapseInput {
-            lock: search_locked,
-            already_closing: false,
-            pointer_over_any_surface: false,
-            elapsed_since_leave: Some(Duration::from_millis(800)),
-            collapse_delay: delay,
-        }
-    ));
 }
 
 #[test]
-fn property_hover_expanded_collapse_and_search_focus_gate_invariants() {
+fn property_hover_expand_lock_and_search_focus_gate_invariants() {
     let triggers = [
         SearchFocusTrigger::ExplicitPointerClick,
         SearchFocusTrigger::ExplicitShortcut,
@@ -330,15 +274,12 @@ fn property_hover_expanded_collapse_and_search_focus_gate_invariants() {
         }
     }
 
-    let collapse_delay = Duration::from_millis(240);
-    for mask in 0u32..128 {
+    for mask in 0u32..32 {
         let hover_expanded = (mask & 1) != 0;
         let search_focused = (mask & 2) != 0;
         let editing_inline = (mask & 4) != 0;
         let on_settings = (mask & 8) != 0;
         let window_pinned = (mask & 16) != 0;
-        let already_closing = (mask & 32) != 0;
-        let pointer_over = (mask & 64) != 0;
 
         let lock = HoverExpandLockState {
             hover_expanded,
@@ -350,274 +291,16 @@ fn property_hover_expanded_collapse_and_search_focus_gate_invariants() {
         let promoted = should_promote_hover_expanded_to_focused(lock);
         let any_user_lock = search_focused || editing_inline || on_settings || window_pinned;
         assert_eq!(promoted, hover_expanded && any_user_lock);
-
-        for elapsed_opt in [
-            None,
-            Some(Duration::from_millis(0)),
-            Some(Duration::from_millis(239)),
-            Some(Duration::from_millis(240)),
-            Some(Duration::from_millis(600)),
-        ] {
-            let collapse = should_collapse_hover_expanded_panel(HoverExpandedCollapseInput {
-                lock,
-                already_closing,
-                pointer_over_any_surface: pointer_over,
-                elapsed_since_leave: elapsed_opt,
-                collapse_delay,
-            });
-            let expected = hover_expanded
-                && !any_user_lock
-                && !already_closing
-                && !pointer_over
-                && elapsed_opt.is_some_and(|d| d >= collapse_delay);
-            assert_eq!(collapse, expected);
-        }
     }
 }
 
 #[test]
-fn counterexample_orphaned_unfocused_full_panel_after_screen_capture_still_dismisses_on_outside_click()
- {
-    // Reproduces the exact WeChat Alt+A screenshot bug where a non-hover full panel ended up
-    // visible without OS foreground focus (`last_window_focused == false`) and without
-    // `awaiting_initial_focus`, leaving outside mouse clicks unable to collapse it back into
-    // the mini-capsule.
-    let orphaned_idle = UnfocusedPanelDismissInput {
-        in_capsule: false,
-        closing_to_idle: false,
-        hover_expanded: false,
-        blur_exempt: false,
-        on_settings: false,
-        in_open_blur_suppress_window: false,
-        last_window_focused: false,
-        blur_debounce_elapsed: false,
-        clicked_outside: false,
-        outside_click_grace_elapsed: true,
-    };
-    assert_eq!(
-        evaluate_unfocused_panel_dismiss(orphaned_idle),
-        UnfocusedDismissDecision::KeepOpen
-    );
-
-    let clicked_elsewhere = UnfocusedPanelDismissInput {
-        clicked_outside: true,
-        ..orphaned_idle
-    };
-    assert_eq!(
-        evaluate_unfocused_panel_dismiss(clicked_elsewhere),
-        UnfocusedDismissDecision::DismissNow,
-        "clicking outside an unfocused non-exempt full panel must always collapse it to standby"
-    );
-
-    // Hover-expanded panels also collapse immediately on an explicit outside click while
-    // staying open during passive pointer browsing.
-    let hover_browsing = UnfocusedPanelDismissInput {
-        hover_expanded: true,
-        clicked_outside: false,
-        ..orphaned_idle
-    };
-    assert_eq!(
-        evaluate_unfocused_panel_dismiss(hover_browsing),
-        UnfocusedDismissDecision::KeepOpen
-    );
-    assert_eq!(
-        evaluate_unfocused_panel_dismiss(UnfocusedPanelDismissInput {
-            clicked_outside: true,
-            ..hover_browsing
-        }),
-        UnfocusedDismissDecision::DismissNow
-    );
-}
-
-#[test]
-fn property_unfocused_panel_dismiss_has_zero_outside_click_deadlock_states() {
-    for mask in 0u32..1024 {
-        let input = UnfocusedPanelDismissInput {
-            in_capsule: (mask & 1) != 0,
-            closing_to_idle: (mask & 2) != 0,
-            hover_expanded: (mask & 4) != 0,
-            blur_exempt: (mask & 8) != 0,
-            on_settings: (mask & 16) != 0,
-            in_open_blur_suppress_window: (mask & 32) != 0,
-            last_window_focused: (mask & 64) != 0,
-            blur_debounce_elapsed: (mask & 128) != 0,
-            clicked_outside: (mask & 256) != 0,
-            outside_click_grace_elapsed: (mask & 512) != 0,
-        };
-        let decision = evaluate_unfocused_panel_dismiss(input);
-
-        if input.blur_exempt || input.on_settings {
-            assert_eq!(decision, UnfocusedDismissDecision::ExemptResetFocus);
-            continue;
-        }
-        if input.in_capsule || input.closing_to_idle || input.in_open_blur_suppress_window {
-            assert_eq!(decision, UnfocusedDismissDecision::KeepOpen);
-            continue;
-        }
-
-        // Core anti-deadlock invariant: any visible, non-closing, non-exempt history panel
-        // past its open guards MUST dismiss immediately when the user clicks outside.
-        if input.clicked_outside && input.outside_click_grace_elapsed {
-            assert_eq!(
-                decision,
-                UnfocusedDismissDecision::DismissNow,
-                "deadlock detected for outside click state {input:?}"
-            );
-        }
-    }
-}
-
-#[test]
-fn counterexample_idea_search_everywhere_summon_starts_in_passive_overlay_and_stays_open_while_anchor_lives()
- {
+fn summons_start_passive_and_settings_starts_active() {
     assert_eq!(
         initial_panel_focus_mode(false),
         PanelFocusMode::PassiveOverlay
     );
     assert_eq!(initial_panel_focus_mode(true), PanelFocusMode::ActiveInput);
-
-    // While IDEA's Search Everywhere remains the foreground anchor, the passive overlay stays
-    // open without stealing focus, then dismisses on outside click or external window switch.
-    let steady = PassiveOverlayPollInput {
-        in_capsule: false,
-        closing_to_idle: false,
-        hover_expanded: false,
-        window_pinned: false,
-        transient_blur_exempt: false,
-        on_settings: false,
-        in_open_blur_suppress_window: false,
-        clicked_outside: false,
-        outside_click_grace_elapsed: true,
-        has_anchor_target: true,
-        anchor_still_foreground: true,
-        anchor_switch_grace_elapsed: true,
-    };
-    assert_eq!(
-        evaluate_passive_overlay_poll(steady),
-        PassiveOverlayPollDecision::KeepPassiveHooked
-    );
-
-    assert_eq!(
-        evaluate_passive_overlay_poll(PassiveOverlayPollInput {
-            clicked_outside: true,
-            ..steady
-        }),
-        PassiveOverlayPollDecision::DismissToStandby
-    );
-    assert_eq!(
-        evaluate_passive_overlay_poll(PassiveOverlayPollInput {
-            anchor_still_foreground: false,
-            ..steady
-        }),
-        PassiveOverlayPollDecision::DismissToStandby
-    );
-}
-
-#[test]
-fn property_passive_overlay_poll_never_enters_unpinned_split_brain_and_honors_exemptions() {
-    for mask in 0u32..4096 {
-        let input = PassiveOverlayPollInput {
-            in_capsule: (mask & 1) != 0,
-            closing_to_idle: (mask & 2) != 0,
-            hover_expanded: (mask & 4) != 0,
-            window_pinned: (mask & 8) != 0,
-            transient_blur_exempt: (mask & 16) != 0,
-            on_settings: (mask & 32) != 0,
-            in_open_blur_suppress_window: (mask & 64) != 0,
-            clicked_outside: (mask & 128) != 0,
-            outside_click_grace_elapsed: (mask & 256) != 0,
-            has_anchor_target: (mask & 512) != 0,
-            anchor_still_foreground: (mask & 1024) != 0,
-            anchor_switch_grace_elapsed: (mask & 2048) != 0,
-        };
-        let decision = evaluate_passive_overlay_poll(input);
-
-        // Axiom: unpinned panels can NEVER yield to PinnedBystander (no split-brain leak).
-        if !input.window_pinned {
-            assert_ne!(
-                decision,
-                PassiveOverlayPollDecision::YieldPinnedToBystander,
-                "unpinned panel must never release passive hook while remaining visible: {input:?}"
-            );
-        }
-
-        // Transient exemptions (held summon chord, context menu, resize, modal) must retain
-        // passive keyboard authority instead of disarming into a dead unfocused state.
-        if input.transient_blur_exempt
-            || input.on_settings
-            || input.in_capsule
-            || input.closing_to_idle
-            || input.in_open_blur_suppress_window
-        {
-            assert_eq!(
-                decision,
-                PassiveOverlayPollDecision::KeepPassiveHooked,
-                "transiently exempt or suppressed state must retain passive hook: {input:?}"
-            );
-            continue;
-        }
-        if input.clicked_outside && input.outside_click_grace_elapsed {
-            let expected = if input.window_pinned {
-                PassiveOverlayPollDecision::YieldPinnedToBystander
-            } else {
-                PassiveOverlayPollDecision::DismissToStandby
-            };
-            assert_eq!(decision, expected, "outside click mismatch: {input:?}");
-        }
-    }
-}
-
-#[test]
-fn counterexample_issue63_transient_exemption_keeps_hook_while_explicit_pin_enters_bystander() {
-    let base = PassiveOverlayPollInput {
-        in_capsule: false,
-        closing_to_idle: false,
-        hover_expanded: false,
-        window_pinned: false,
-        transient_blur_exempt: true,
-        on_settings: false,
-        in_open_blur_suppress_window: false,
-        clicked_outside: false,
-        outside_click_grace_elapsed: true,
-        has_anchor_target: true,
-        anchor_still_foreground: false,
-        anchor_switch_grace_elapsed: true,
-    };
-    // Issue #63 split-brain prevention: transient exemption + transient foreground child change
-    // must KEEP passive keyboard hook armed, never disarming silently!
-    assert_eq!(
-        evaluate_passive_overlay_poll(base),
-        PassiveOverlayPollDecision::KeepPassiveHooked
-    );
-
-    let pinned_steady = PassiveOverlayPollInput {
-        window_pinned: true,
-        transient_blur_exempt: false,
-        anchor_still_foreground: true,
-        ..base
-    };
-    assert_eq!(
-        evaluate_passive_overlay_poll(pinned_steady),
-        PassiveOverlayPollDecision::KeepPassiveHooked
-    );
-
-    let outside_click = PassiveOverlayPollInput {
-        clicked_outside: true,
-        ..pinned_steady
-    };
-    assert_eq!(
-        evaluate_passive_overlay_poll(outside_click),
-        PassiveOverlayPollDecision::YieldPinnedToBystander
-    );
-
-    let external_window_switch = PassiveOverlayPollInput {
-        anchor_still_foreground: false,
-        ..pinned_steady
-    };
-    assert_eq!(
-        evaluate_passive_overlay_poll(external_window_switch),
-        PassiveOverlayPollDecision::YieldPinnedToBystander
-    );
 }
 
 #[test]
@@ -659,56 +342,6 @@ fn property_visible_panel_topmost_invariants() {
 }
 
 #[test]
-fn counterexample_passive_overlay_unfocused_tick_preserves_batch_mode_and_popovers() {
-    // Summoned dual-pane panel resting in PassiveOverlay has `now_focused == false` by design.
-    // Periodic 30ms focus polls must never dismiss batch mode or popovers while the user
-    // interacts inside the panel and the external anchor window has not changed.
-    let passive_steady = TransientPopoverPollInput {
-        in_capsule: false,
-        closing_to_idle: false,
-        hover_expanded: false,
-        focus_mode: PanelFocusMode::PassiveOverlay,
-        passive_hook_supported: true,
-        now_focused: false,
-        last_window_focused: false,
-        in_open_blur_suppress_window: false,
-        clicked_outside: false,
-        has_anchor_target: true,
-        anchor_still_foreground: true,
-        anchor_switch_grace_elapsed: true,
-    };
-    assert!(!should_dismiss_transient_popovers_on_poll(passive_steady));
-
-    // Clicking outside the panel immediately closes transient popovers.
-    assert!(should_dismiss_transient_popovers_on_poll(
-        TransientPopoverPollInput {
-            clicked_outside: true,
-            ..passive_steady
-        }
-    ));
-
-    // Switching to a different external foreground window closes transient popovers.
-    assert!(should_dismiss_transient_popovers_on_poll(
-        TransientPopoverPollInput {
-            anchor_still_foreground: false,
-            ..passive_steady
-        }
-    ));
-
-    // During asynchronous promotion from PassiveOverlay -> ActiveInput (`last_window_focused`
-    // armed while `now_focused` has not settled yet), the promotion blur-suppression window
-    // prevents premature dismissal of newly opened input modals (such as batch group creation).
-    assert!(!should_dismiss_transient_popovers_on_poll(
-        TransientPopoverPollInput {
-            focus_mode: PanelFocusMode::ActiveInput,
-            last_window_focused: true,
-            in_open_blur_suppress_window: true,
-            ..passive_steady
-        }
-    ));
-}
-
-#[test]
 fn counterexample_blind_drag_native_fallback_avoids_toolkit_move_on_macos_windows_and_x11() {
     use cbx_domain::ClipboardWatchMode;
 
@@ -736,58 +369,6 @@ fn counterexample_blind_drag_native_fallback_avoids_toolkit_move_on_macos_window
     assert!(should_use_toolkit_window_move_for_blind_drag(
         &PlatformCapabilities::linux_wayland(false, ClipboardWatchMode::Unavailable)
     ));
-}
-
-#[test]
-fn property_transient_popover_poll_dismissal_invariants() {
-    for mask in 0u16..(1u16 << 12) {
-        let input = TransientPopoverPollInput {
-            in_capsule: (mask & (1 << 0)) != 0,
-            closing_to_idle: (mask & (1 << 1)) != 0,
-            hover_expanded: (mask & (1 << 2)) != 0,
-            focus_mode: if (mask & (1 << 3)) != 0 {
-                PanelFocusMode::ActiveInput
-            } else {
-                PanelFocusMode::PassiveOverlay
-            },
-            passive_hook_supported: (mask & (1 << 4)) != 0,
-            now_focused: (mask & (1 << 5)) != 0,
-            last_window_focused: (mask & (1 << 6)) != 0,
-            in_open_blur_suppress_window: (mask & (1 << 7)) != 0,
-            clicked_outside: (mask & (1 << 8)) != 0,
-            has_anchor_target: (mask & (1 << 9)) != 0,
-            anchor_still_foreground: (mask & (1 << 10)) != 0,
-            anchor_switch_grace_elapsed: (mask & (1 << 11)) != 0,
-        };
-        let dismiss = should_dismiss_transient_popovers_on_poll(input);
-
-        if input.in_capsule || input.closing_to_idle {
-            assert!(!dismiss);
-            continue;
-        }
-        if input.clicked_outside {
-            assert!(dismiss);
-            continue;
-        }
-        if input.now_focused || input.in_open_blur_suppress_window {
-            assert!(!dismiss);
-            continue;
-        }
-        if input.hover_expanded {
-            assert!(!dismiss);
-            continue;
-        }
-        if matches!(input.focus_mode, PanelFocusMode::PassiveOverlay)
-            && input.passive_hook_supported
-        {
-            let expected = input.has_anchor_target
-                && input.anchor_switch_grace_elapsed
-                && !input.anchor_still_foreground;
-            assert_eq!(dismiss, expected);
-        } else {
-            assert_eq!(dismiss, input.last_window_focused);
-        }
-    }
 }
 
 proptest::proptest! {

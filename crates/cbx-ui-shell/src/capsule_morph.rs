@@ -7,10 +7,9 @@ use std::time::{Duration, Instant};
 
 use cbx_domain::{AppConfig, CapsuleExpandTrigger, LayoutSpec, SettingsTab};
 use cbx_shell_fsm::{
-    DOCK_MARGIN_LOGICAL, HoverExpandLockState, HoverExpandedCollapseInput, ScreenRect,
-    SearchFocusTrigger, compute_capsule_collapse_plan, compute_resting_capsule_bounds,
-    compute_slim_collapse_target, migrate_capsule_placement_to_monitor,
-    should_collapse_hover_expanded_panel, should_promote_hover_expanded_to_focused,
+    DOCK_MARGIN_LOGICAL, HoverExpandLockState, ScreenRect, SearchFocusTrigger,
+    compute_capsule_collapse_plan, compute_resting_capsule_bounds, compute_slim_collapse_target,
+    migrate_capsule_placement_to_monitor, should_promote_hover_expanded_to_focused,
 };
 use cbx_shell_fsm::{InputEvent, SummonKind};
 use cbx_ui_primitives::{
@@ -91,8 +90,7 @@ impl AppWorkspaceView {
         }
     }
 
-    /// Updates hover dwell timers and drives configurable pointer-leave collapse delays
-    /// (`capsule_collapse_delay_ms`) and hover-triggered panel expansion.
+    /// Updates hover dwell timers and drives hover-triggered expansion of the docked capsule.
     pub fn tick_capsule_hover(
         &mut self,
         now: Instant,
@@ -109,7 +107,6 @@ impl AppWorkspaceView {
         {
             self.is_pointer_over = over;
             if over {
-                self.capsule_collapse_task = None;
                 if !self.suppress_hover_until_leave {
                     self.hover_entered_at = Some(now);
                     self.hover_left_at = None;
@@ -142,14 +139,6 @@ impl AppWorkspaceView {
             return left_window;
         }
 
-        let collapse_delay = Duration::from_millis(
-            self.runtime
-                .config()
-                .snapshot_config()
-                .portable
-                .capsule_collapse_delay_ms,
-        );
-
         match self.stage {
             FloatingStage::MiniCapsuleIdle => {
                 if self.capsule_expand_trigger == CapsuleExpandTrigger::Hover
@@ -162,22 +151,14 @@ impl AppWorkspaceView {
                     self.restore_full_panel(true, true, true, window, cx);
                 }
             }
+            // The shell's focus policy decides when a hover-expanded panel collapses; the view
+            // only commits it to a regular panel once the user locks it open.
             FloatingStage::FullPanel => {
-                let already_closing = self.shell_morph.is_some_and(|m| m.is_closing_to_idle());
-                let lock = self.hover_expand_lock_state(window, cx);
-                if should_promote_hover_expanded_to_focused(lock) {
+                if should_promote_hover_expanded_to_focused(
+                    self.hover_expand_lock_state(window, cx),
+                ) {
                     self.hover_expanded_panel = false;
                     self.is_focused = true;
-                } else if should_collapse_hover_expanded_panel(HoverExpandedCollapseInput {
-                    lock,
-                    already_closing,
-                    pointer_over_any_surface: self.is_pointer_over,
-                    elapsed_since_leave: self
-                        .hover_left_at
-                        .map(|left| now.saturating_duration_since(left)),
-                    collapse_delay,
-                }) {
-                    self.enter_mini_capsule_idle(window, cx);
                 }
             }
         }
@@ -209,7 +190,6 @@ impl AppWorkspaceView {
         self.suppress_hover_until_leave = self.is_pointer_over;
         self.capsule_hover_pop_start = None;
         (self.on_action)(ShellAction::Input(InputEvent::Hide));
-        self.capsule_collapse_task = None;
         self.page_transition = None;
         let prev_morph = self.shell_morph;
         let _ = self.cancel_pending_geometry();
@@ -426,7 +406,6 @@ impl AppWorkspaceView {
         self.geom_gen = self.geom_gen.wrapping_add(1);
         let geom_token = self.geom_gen;
         self.hover_open_task = None;
-        self.capsule_collapse_task = None;
         self.hover_expanded_panel = false;
         self.is_focused = false;
         self.pending_stage_transition = true;
@@ -776,7 +755,6 @@ impl AppWorkspaceView {
         self.hover_left_at = None;
         self.capsule_hover_pop_start = None;
         self.capsule_scale_spring = None;
-        self.capsule_collapse_task = None;
 
         if self.try_morph_reopen_full_panel(allow_expand, from_hover, summon, now, window, cx) {
             return;

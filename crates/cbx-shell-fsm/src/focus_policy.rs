@@ -18,11 +18,18 @@
 use std::time::{Duration, Instant};
 
 use crate::fsm::{BLUR_DEBOUNCE_MS, FOREGROUND_LOCK_CLICK_GRACE_MS};
-use crate::menu_policy::{TRAY_MENU_FOCUS_BLUR_GRACE_MS, TRAY_MENU_OUTSIDE_CLICK_GRACE_MS};
 use crate::policy::{
     ACTIVE_INPUT_PROMOTION_BLUR_SUPPRESS_MS, PASSIVE_OVERLAY_ANCHOR_SWITCH_GRACE_MS,
     PASSIVE_OVERLAY_OUTSIDE_CLICK_GRACE_MS, PanelFocusMode,
 };
+
+/// Grace period (milliseconds) before an outside press closes a freshly opened menu, so the
+/// press or release that opened it never closes it.
+pub const TRAY_MENU_OUTSIDE_CLICK_GRACE_MS: u64 = 80;
+
+/// Grace period (milliseconds) before losing activation closes a freshly opened menu, while the
+/// OS settles foreground activation.
+pub const TRAY_MENU_FOCUS_BLUR_GRACE_MS: u64 = 220;
 
 /// Upper bound on deadlines replayed or simulated for one input. Every step strictly advances
 /// time and a session holds only a handful of deadlines, so the bound is never reached in
@@ -105,8 +112,11 @@ pub enum FocusInput {
         has_anchor: bool,
         focused: bool,
     },
-    /// The panel parked as the docked capsule; the window stays on screen.
+    /// The panel is parking as the docked capsule; the window stays on screen.
     PanelParked,
+    /// The parked panel expanded again on its own (capsule hover or click, reopening while
+    /// the collapse ran).
+    PanelExpanded,
     /// The main window is hidden.
     PanelHidden,
     Stage(PanelStage),
@@ -183,6 +193,9 @@ struct Visible {
     epoch: Instant,
     /// A dismissal was issued; the panel stays silent until it is presented again.
     dismissed: bool,
+    /// Parking as the capsule; until it expands again, the collapse geometry is not a panel
+    /// the user can dismiss.
+    parked: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -269,6 +282,12 @@ impl ShellFocusPolicy {
         }
     }
 
+    /// Whether the panel held focus at the latest evaluation (a blur is still within its
+    /// debounce, or focus has not been lost since).
+    pub const fn had_focus(&self) -> bool {
+        self.last_window_focused
+    }
+
     /// Instant of the wake-up the shell should currently have armed.
     pub const fn pending_wake(&self) -> Option<Instant> {
         self.wake
@@ -323,6 +342,7 @@ impl ShellFocusPolicy {
                 self.present(Some(Visible {
                     epoch: eval_at,
                     dismissed: false,
+                    parked: false,
                 }));
             }
             FocusInput::PanelParked => {
@@ -330,7 +350,17 @@ impl ShellFocusPolicy {
                 self.present(Some(Visible {
                     epoch: eval_at,
                     dismissed: false,
+                    parked: true,
                 }));
+            }
+            FocusInput::PanelExpanded => {
+                if self.visible.is_some() {
+                    self.present(Some(Visible {
+                        epoch: eval_at,
+                        dismissed: false,
+                        parked: false,
+                    }));
+                }
             }
             FocusInput::PanelHidden => {
                 self.clear_focus_bookkeeping();
@@ -556,6 +586,11 @@ impl ShellFocusPolicy {
             return;
         }
         if ex.blind_dragging {
+            return;
+        }
+        // Between the collapse morph and the capsule geometry settling, the panel is on its way
+        // into standby; a decision here would restart the collapse.
+        if visible.parked && self.stage.transition_pending && !self.stage.in_capsule {
             return;
         }
         if self.track_hover(at, self.pointer_over) {

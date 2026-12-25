@@ -156,10 +156,9 @@ impl ShellController {
     /// Creates the resident floating window directly parked in non-activating `MiniCapsuleIdle`
     /// standby (used for `--minimized` login autostart and Wayland fullscreen capsule remapping).
     pub(super) fn park_initial_capsule_standby(&mut self, cx: &mut App) {
-        self.last_window_focused = false;
         self.last_applied_topmost = None;
         self.awaiting_initial_focus = false;
-        self.panel_opened_at = None;
+        self.queue_focus(cbx_shell_fsm::FocusInput::PanelParked);
         self.suppress_focus_expand_until = Some(Instant::now() + Duration::from_millis(800));
         if self.active_window.is_some() {
             self.restore_capsule_from_fullscreen(cx);
@@ -233,11 +232,9 @@ impl ShellController {
             .platform
             .window_frame
             .set_main_window_no_activate_click(false);
-        self.last_window_focused = false;
         self.last_applied_topmost = None;
         self.awaiting_initial_focus = false;
-        self.panel_opened_at = None;
-        self.blur_started_at = None;
+        self.queue_focus(cbx_shell_fsm::FocusInput::PanelHidden);
         if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
             sm.mark_hidden();
         }

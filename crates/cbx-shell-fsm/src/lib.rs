@@ -10,7 +10,6 @@ pub mod focus_stack;
 pub mod fsm;
 pub mod hover_corridor;
 pub mod input_session;
-pub mod menu_policy;
 pub mod mouse_hold;
 pub mod paste_queue;
 pub mod policy;
@@ -35,7 +34,8 @@ pub use dock_geometry::{
 };
 pub use focus_policy::{
     FocusEffect, FocusInput, FocusPolicyCaps, FocusSurface, PanelExemptions, PanelStage,
-    PointerPress, ShellFocusPolicy,
+    PointerPress, ShellFocusPolicy, TRAY_MENU_FOCUS_BLUR_GRACE_MS,
+    TRAY_MENU_OUTSIDE_CLICK_GRACE_MS,
 };
 pub use focus_stack::{EscResolution, FocusStack, FocusTarget};
 pub use fsm::{
@@ -58,21 +58,14 @@ pub use input_session::{
 pub use mouse_hold::{MOUSE_HOLD_MAX_DRIFT_LOGICAL_PX, MouseHoldOutcome, MouseHoldTriggerFsm};
 pub use paste_queue::{PasteQueueSnapshot, QueueAdvanceOutcome, SequentialPasteQueue};
 pub use policy::{
-    ACTIVE_INPUT_PROMOTION_BLUR_SUPPRESS_MS, ExternalContextMenuCloseInput, HoverExpandLockState,
-    HoverExpandedCollapseInput, IDLE_DEEP_RECLAIM_SECS, IDLE_LIGHT_RECLAIM_SECS, IdleReclaimTier,
-    MAIN_PANEL_WAYLAND_APP_ID, PASSIVE_OVERLAY_ANCHOR_SWITCH_GRACE_MS,
-    PASSIVE_OVERLAY_OUTSIDE_CLICK_GRACE_MS, PanelFocusMode, PassiveOverlayPollDecision,
-    PassiveOverlayPollInput, SearchFocusTrigger, TRAY_MENU_FOCUS_BLUR_GRACE_MS,
-    TRAY_MENU_OUTSIDE_CLICK_GRACE_MS, TransientPopoverPollInput, UnfocusedDismissDecision,
-    UnfocusedPanelDismissInput, compute_standby_poll_interval, evaluate_passive_overlay_poll,
-    evaluate_unfocused_panel_dismiss, hover_popup_canvas_size_for, hover_popup_shadow_margin_for,
-    initial_panel_focus_mode, is_panel_initially_focused_for, merge_panel_cursor_coverage,
-    needs_window_active_poll_for, next_idle_reclaim_tier, platform_meta_key_label_for,
-    primary_shortcut_modifier_label_for, resolve_main_panel_app_id, resolve_panel_focus_for,
-    resolve_visible_panel_topmost, should_close_external_context_menu, should_close_tray_menu,
-    should_collapse_hover_expanded_panel, should_dismiss_on_blur,
-    should_dismiss_transient_popovers_on_poll, should_focus_search_input,
-    should_poll_hover_preview_activation_for, should_promote_hover_expanded_to_focused,
+    ACTIVE_INPUT_PROMOTION_BLUR_SUPPRESS_MS, HoverExpandLockState, IDLE_DEEP_RECLAIM_SECS,
+    IDLE_LIGHT_RECLAIM_SECS, IdleReclaimTier, MAIN_PANEL_WAYLAND_APP_ID,
+    PASSIVE_OVERLAY_ANCHOR_SWITCH_GRACE_MS, PASSIVE_OVERLAY_OUTSIDE_CLICK_GRACE_MS, PanelFocusMode,
+    SearchFocusTrigger, compute_standby_poll_interval, hover_popup_canvas_size_for,
+    hover_popup_shadow_margin_for, initial_panel_focus_mode, is_panel_initially_focused_for,
+    merge_panel_cursor_coverage, next_idle_reclaim_tier, platform_meta_key_label_for,
+    primary_shortcut_modifier_label_for, resolve_main_panel_app_id, resolve_visible_panel_topmost,
+    should_focus_search_input, should_promote_hover_expanded_to_focused,
     should_remember_window_on_launch_for, should_restore_main_focus_from_hover_preview,
     should_use_toolkit_window_move_for_blind_drag, uses_custom_hover_popup_shadow_for,
     uses_fixed_hover_popup_canvas_for, uses_wayland_client_decorations,

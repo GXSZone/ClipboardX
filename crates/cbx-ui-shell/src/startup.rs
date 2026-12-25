@@ -2,13 +2,14 @@
 //! panel (or parks in capsule/tray standby when launched minimized).
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::io::Write;
 use std::process::ExitCode;
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use cbx_shell_fsm::{InputSession, SessionPolicy};
+use cbx_shell_fsm::{FocusInput, InputSession, SessionPolicy, ShellFocusPolicy};
 
 use cbx_config::AppPaths;
 use cbx_domain::{SettingsTab, WindowBlurBehavior};
@@ -27,6 +28,10 @@ use cbx_host::runtime::AppRuntime;
 use cbx_ui_core::platform_bridge::{effective_blur_behavior, global_platform_bundle};
 
 use super::{ShellAction, ShellController};
+use crate::focus_events::focus_policy_caps;
+
+/// Focus loss right after launch is the launcher handing over the foreground, not the user.
+const STARTUP_BLUR_SUPPRESS_MS: u64 = 400;
 use crate::smoke::{parse_smoke_launch_config, run_smoke_test};
 
 impl ShellController {
@@ -101,8 +106,19 @@ impl ShellController {
             pin_close_rx,
             pin_close_tx,
             wake_drain: Rc::new(|| {}),
-            last_window_focused: false,
-            last_any_mouse_down: false,
+            remote_wake: None,
+            focus: ShellFocusPolicy::new(focus_policy_caps(), Instant::now()),
+            focus_facts: None,
+            focus_queue: VecDeque::from([(
+                Instant::now(),
+                FocusInput::BlurSuppressedUntil(
+                    Instant::now() + Duration::from_millis(STARTUP_BLUR_SUPPRESS_MS),
+                ),
+            )]),
+            focus_dirty: true,
+            focus_pumping: false,
+            focus_wake: None,
+            pointer_watch_armed: false,
             awaiting_initial_focus: false,
             input: InputSession::new(SessionPolicy {
                 passive_capture: cbx_ui_core::platform_bridge::static_capabilities()
@@ -110,10 +126,7 @@ impl ShellController {
             }),
             passive_epoch: 0,
             paste_decision: None,
-            panel_opened_at: None,
-            blur_started_at: None,
             suppress_focus_expand_until: None,
-            suppress_blur_until: Some(Instant::now() + Duration::from_millis(400)),
             quiet_idle_since: None,
             standby_background_dirty_since: None,
             idle_reclaim_tier: IdleReclaimTier::Active,
@@ -168,6 +181,12 @@ impl ShellController {
             let _ = bg_signal.try_send(());
         }));
         let passive_wake_tx = controller.borrow().action_tx.clone();
+        let remote_signal = ext_wake_tx.clone();
+        controller
+            .borrow_mut()
+            .install_focus_event_sources(Arc::new(move || {
+                let _ = remote_signal.try_send(());
+            }));
         let passive_signal = ext_wake_tx;
         runtime_for_wake
             .platform

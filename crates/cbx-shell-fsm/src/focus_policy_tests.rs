@@ -554,3 +554,313 @@ fn settings_in_a_passive_panel_asks_for_active_input() {
     );
     assert_eq!(without_wake(&fx), vec![FocusEffect::PromoteToActiveInput]);
 }
+
+#[test]
+fn an_unfocused_panel_that_never_got_focus_still_closes_on_an_outside_click() {
+    // A full panel shown while another app kept the foreground (for example a screenshot
+    // overlay holding the foreground lock) must not become impossible to dismiss.
+    let clock = Clock::new();
+    let mut p = policy(STRICT_HOOKED, &clock);
+    p.step(
+        clock.at(0),
+        FocusInput::PanelOpened {
+            mode: PanelFocusMode::ActiveInput,
+            has_anchor: false,
+            focused: false,
+        },
+    );
+    let early = p.step(
+        clock.at(FOREGROUND_LOCK_CLICK_GRACE_MS - 1),
+        outside_press(),
+    );
+    assert!(!early.contains(&FocusEffect::DismissPanel));
+    let late = p.step(clock.at(FOREGROUND_LOCK_CLICK_GRACE_MS), outside_press());
+    assert!(late.contains(&FocusEffect::DismissPanel));
+}
+
+#[test]
+fn a_hover_expanded_panel_closes_on_the_first_outside_click() {
+    let clock = Clock::new();
+    let mut p = policy(STRICT_HOOKED, &clock);
+    p.step(
+        clock.at(0),
+        FocusInput::PanelOpened {
+            mode: PanelFocusMode::ActiveInput,
+            has_anchor: false,
+            focused: false,
+        },
+    );
+    p.step(
+        clock.at(0),
+        FocusInput::Stage(PanelStage {
+            hover_expanded: true,
+            hover_collapse_delay: millis(300),
+            ..PanelStage::default()
+        }),
+    );
+    let fx = p.step(clock.at(20), outside_press());
+    assert!(fx.contains(&FocusEffect::DismissPanel));
+}
+
+#[test]
+fn a_passive_panel_stays_open_while_its_anchor_stays_in_front() {
+    let clock = Clock::new();
+    let mut p = policy(STRICT_HOOKED, &clock);
+    let opened = open_passive(&mut p, &clock, 0);
+    assert!(without_wake(&opened).is_empty());
+    assert_eq!(p.pending_wake(), None);
+    let inside = p.step(
+        clock.at(400),
+        FocusInput::PointerPressed(PointerPress {
+            over_panel: Some(true),
+            over_tray_menu: None,
+            over_context_menu: None,
+        }),
+    );
+    assert!(
+        inside.is_empty(),
+        "a press inside the panel changes nothing"
+    );
+    assert!(p.step(clock.at(10_000), FocusInput::Tick).is_empty());
+}
+
+#[test]
+fn transient_exemptions_keep_a_passive_panel_after_its_anchor_left() {
+    let clock = Clock::new();
+    let mut p = policy(STRICT_HOOKED, &clock);
+    open_passive(&mut p, &clock, 0);
+    p.step(
+        clock.at(10),
+        FocusInput::Exemptions(PanelExemptions {
+            transient_hold: true,
+            ..PanelExemptions::default()
+        }),
+    );
+    p.step(
+        clock.at(50),
+        FocusInput::Foreground {
+            own_process: false,
+            anchor_in_front: false,
+        },
+    );
+    let fx = p.step(clock.at(1_000), FocusInput::Tick);
+    assert!(!fx.contains(&FocusEffect::DismissPanel));
+    assert!(!fx.contains(&FocusEffect::YieldToBystander));
+}
+
+#[test]
+fn a_pinned_passive_panel_yields_when_another_window_comes_to_front() {
+    let clock = Clock::new();
+    let mut p = policy(STRICT_HOOKED, &clock);
+    open_passive(&mut p, &clock, 0);
+    p.step(
+        clock.at(10),
+        FocusInput::Exemptions(PanelExemptions {
+            window_pinned: true,
+            ..PanelExemptions::default()
+        }),
+    );
+    let switched = p.step(
+        clock.at(500),
+        FocusInput::Foreground {
+            own_process: false,
+            anchor_in_front: false,
+        },
+    );
+    assert!(switched.contains(&FocusEffect::YieldToBystander));
+    assert!(!switched.contains(&FocusEffect::DismissPanel));
+}
+
+#[test]
+fn popovers_inside_a_passive_panel_survive_until_outside_activity() {
+    let clock = Clock::new();
+    let mut p = policy(STRICT_HOOKED, &clock);
+    open_passive(&mut p, &clock, 0);
+    p.step(
+        clock.at(10),
+        FocusInput::Exemptions(PanelExemptions {
+            window_pinned: true,
+            ..PanelExemptions::default()
+        }),
+    );
+    let steady = p.step(clock.at(2_000), FocusInput::Tick);
+    assert!(!steady.contains(&FocusEffect::DismissTransientPopovers));
+    let clicked = p.step(clock.at(2_100), outside_press());
+    assert!(clicked.contains(&FocusEffect::DismissTransientPopovers));
+}
+
+#[test]
+fn a_non_activating_context_menu_stays_open_while_the_anchor_popup_holds_focus() {
+    // A browser extension popup keeps the foreground; the menu over it must not close until
+    // the user clicks elsewhere or the popup goes away.
+    let clock = Clock::new();
+    let mut p = policy(STRICT_HOOKED, &clock);
+    open_passive(&mut p, &clock, 0);
+    p.step(
+        clock.at(500),
+        FocusInput::ContextMenuOpened {
+            non_activating: true,
+        },
+    );
+    assert!(without_wake(&p.step(clock.at(1_300), FocusInput::Tick)).is_empty());
+    assert_eq!(
+        without_wake(&p.step(clock.at(1_300), outside_press())),
+        vec![FocusEffect::CloseContextMenu]
+    );
+    p.step(clock.at(1_310), FocusInput::ContextMenuClosed);
+
+    p.step(
+        clock.at(2_000),
+        FocusInput::ContextMenuOpened {
+            non_activating: true,
+        },
+    );
+    let gone = p.step(
+        clock.at(2_100),
+        FocusInput::Foreground {
+            own_process: false,
+            anchor_in_front: false,
+        },
+    );
+    let grace_end = clock.at(2_000 + TRAY_MENU_FOCUS_BLUR_GRACE_MS);
+    assert!(gone.contains(&FocusEffect::WakeAt(grace_end)));
+    assert!(
+        p.step(grace_end, FocusInput::Tick)
+            .contains(&FocusEffect::CloseContextMenu)
+    );
+}
+
+#[test]
+fn a_context_menu_never_closes_on_its_own_while_clipboardx_holds_the_foreground() {
+    for non_activating in [false, true] {
+        let clock = Clock::new();
+        let mut p = policy(STRICT_HOOKED, &clock);
+        p.step(
+            clock.at(0),
+            FocusInput::Foreground {
+                own_process: true,
+                anchor_in_front: false,
+            },
+        );
+        p.step(
+            clock.at(0),
+            FocusInput::SurfaceActivation {
+                surface: FocusSurface::MainPanel,
+                active: true,
+            },
+        );
+        p.step(
+            clock.at(0),
+            FocusInput::ContextMenuOpened { non_activating },
+        );
+        assert!(
+            without_wake(&p.step(clock.at(30), outside_press())).is_empty(),
+            "the opening click never closes the menu"
+        );
+        assert!(
+            without_wake(&p.step(clock.at(5_000), FocusInput::Tick)).is_empty(),
+            "non_activating={non_activating}"
+        );
+    }
+}
+
+#[test]
+fn an_activating_context_menu_closes_once_clipboardx_loses_the_foreground() {
+    let clock = Clock::new();
+    let mut p = policy(STRICT_HOOKED, &clock);
+    p.step(
+        clock.at(0),
+        FocusInput::Foreground {
+            own_process: true,
+            anchor_in_front: false,
+        },
+    );
+    p.step(
+        clock.at(0),
+        FocusInput::SurfaceActivation {
+            surface: FocusSurface::ContextMenu,
+            active: true,
+        },
+    );
+    p.step(
+        clock.at(0),
+        FocusInput::ContextMenuOpened {
+            non_activating: false,
+        },
+    );
+    let lost = p.step(
+        clock.at(100),
+        FocusInput::Foreground {
+            own_process: false,
+            anchor_in_front: false,
+        },
+    );
+    let grace_end = clock.at(TRAY_MENU_FOCUS_BLUR_GRACE_MS);
+    assert_eq!(lost, vec![FocusEffect::WakeAt(grace_end)]);
+    assert_eq!(
+        p.step(grace_end, FocusInput::Tick),
+        vec![FocusEffect::CloseContextMenu]
+    );
+}
+
+#[test]
+fn a_panel_parking_as_the_capsule_is_not_dismissed_again_while_its_geometry_settles() {
+    let clock = Clock::new();
+    let mut p = policy(STRICT_HOOKED, &clock);
+    open_passive(&mut p, &clock, 0);
+    let fx = p.step(
+        clock.at(500),
+        FocusInput::Foreground {
+            own_process: false,
+            anchor_in_front: false,
+        },
+    );
+    assert!(fx.contains(&FocusEffect::DismissPanel));
+    p.step_batch(
+        clock.at(500),
+        &[
+            FocusInput::PanelParked,
+            FocusInput::Stage(PanelStage {
+                closing_to_idle: true,
+                ..PanelStage::default()
+            }),
+        ],
+    );
+    let settling = p.step(
+        clock.at(700),
+        FocusInput::Stage(PanelStage {
+            transition_pending: true,
+            ..PanelStage::default()
+        }),
+    );
+    assert!(
+        !settling.contains(&FocusEffect::DismissPanel),
+        "dismissing again would restart the collapse"
+    );
+    assert!(
+        without_wake(&p.step(
+            clock.at(750),
+            FocusInput::Stage(PanelStage {
+                in_capsule: true,
+                ..PanelStage::default()
+            }),
+        ))
+        .is_empty()
+    );
+    // Expanding from the capsule makes it a live panel again.
+    p.step_batch(
+        clock.at(2_000),
+        &[
+            FocusInput::Stage(PanelStage::default()),
+            FocusInput::Foreground {
+                own_process: false,
+                anchor_in_front: true,
+            },
+            FocusInput::PanelExpanded,
+        ],
+    );
+    assert!(
+        p.step(clock.at(2_100), outside_press())
+            .contains(&FocusEffect::DismissPanel)
+    );
+}

@@ -5,11 +5,6 @@ use std::time::Duration;
 
 use cbx_domain::PlatformCapabilities;
 
-pub use crate::menu_policy::{
-    ExternalContextMenuCloseInput, TRAY_MENU_FOCUS_BLUR_GRACE_MS, TRAY_MENU_OUTSIDE_CLICK_GRACE_MS,
-    should_close_external_context_menu, should_close_tray_menu,
-};
-
 /// Quiet standby duration (seconds) before light cache reclamation runs.
 pub const IDLE_LIGHT_RECLAIM_SECS: u64 = 10;
 
@@ -92,38 +87,6 @@ pub const fn is_panel_initially_focused_for(
     os_fg || (!caps.strict_os_foreground_focus && !has_visual_rect)
 }
 
-/// Decides whether a focus poll tick needs to query toolkit window activation state.
-pub const fn needs_window_active_poll_for(
-    caps: &PlatformCapabilities,
-    hover_state_changed: bool,
-    capsule_timer_pending: bool,
-    os_fg: bool,
-) -> bool {
-    !caps.strict_os_foreground_focus || hover_state_changed || capsule_timer_pending || !os_fg
-}
-
-/// Resolves whether the main floating workspace is considered focused across OS and toolkit signals.
-///
-/// Platforms with `strict_os_foreground_focus == true` rely strictly on OS foreground window state;
-/// other sessions combine OS foreground state with toolkit main and hover-preview activation flags.
-pub const fn resolve_panel_focus_for(
-    caps: &PlatformCapabilities,
-    os_fg: bool,
-    main_active: bool,
-    preview_active: bool,
-) -> bool {
-    if caps.strict_os_foreground_focus {
-        os_fg
-    } else {
-        os_fg || main_active || preview_active
-    }
-}
-
-/// Returns whether the focus arbiter should query toolkit hover-preview window activation state.
-pub const fn should_poll_hover_preview_activation_for(caps: &PlatformCapabilities) -> bool {
-    !caps.strict_os_foreground_focus
-}
-
 /// Resolves the `app_id` for the main ClipboardX panel based on the active compositor name,
 /// targeting native Wayland while leaving X11 (`WM_CLASS`), Windows, and macOS untouched.
 pub fn resolve_main_panel_app_id(compositor_name: &str) -> Option<String> {
@@ -188,78 +151,6 @@ pub const fn should_restore_main_focus_from_hover_preview(
         && matches!(cursor_over_main, Some(true))
 }
 
-/// Evaluates whether a focus-blur event should dismiss or collapse the main floating window.
-pub const fn should_dismiss_on_blur(blur_exempt: bool, on_settings: bool) -> bool {
-    !blur_exempt && !on_settings
-}
-
-/// Inputs deciding whether an unfocused full floating panel (`!now_focused && !in_capsule`)
-/// should keep open, arm/advance blur debounce, or collapse into standby immediately.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UnfocusedPanelDismissInput {
-    pub in_capsule: bool,
-    pub closing_to_idle: bool,
-    pub hover_expanded: bool,
-    pub blur_exempt: bool,
-    pub on_settings: bool,
-    pub in_open_blur_suppress_window: bool,
-    pub last_window_focused: bool,
-    pub blur_debounce_elapsed: bool,
-    pub clicked_outside: bool,
-    pub outside_click_grace_elapsed: bool,
-}
-
-/// Disposition returned by [`evaluate_unfocused_panel_dismiss`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnfocusedDismissDecision {
-    /// Panel stays open and clears any blur-debounce timestamp (`blur_exempt` / `on_settings`).
-    ExemptResetFocus,
-    /// Panel stays open without clearing existing focus/debounce state.
-    KeepOpen,
-    /// Panel was previously focused and just lost focus; arm or continue the 120ms blur debounce.
-    ArmOrWaitBlurDebounce,
-    /// Panel must collapse into capsule standby (or auto-hide) immediately.
-    DismissNow,
-}
-
-/// Evaluates whether an unfocused full panel should dismiss into standby on blur or outside click.
-///
-/// Guarantees no deadlock sink state exists: even if an expanded history panel failed to acquire
-/// OS foreground activation (`last_window_focused == false`, e.g. blocked by an OS foreground lock
-/// during a screen-capture overlay), an explicit pointer click outside the panel and hover preview
-/// dismisses it cleanly once the initial open grace window has elapsed.
-pub const fn evaluate_unfocused_panel_dismiss(
-    input: UnfocusedPanelDismissInput,
-) -> UnfocusedDismissDecision {
-    if !should_dismiss_on_blur(input.blur_exempt, input.on_settings) {
-        return UnfocusedDismissDecision::ExemptResetFocus;
-    }
-    if input.in_capsule || input.closing_to_idle || input.in_open_blur_suppress_window {
-        return UnfocusedDismissDecision::KeepOpen;
-    }
-    if input.hover_expanded {
-        // Hover-expanded panels run without stealing OS foreground focus and normally collapse via
-        // pointer-leave dwell; however, an explicit click outside all ClipboardX surfaces collapses
-        // the panel immediately without waiting for the dwell timer.
-        return if input.clicked_outside {
-            UnfocusedDismissDecision::DismissNow
-        } else {
-            UnfocusedDismissDecision::KeepOpen
-        };
-    }
-    if input.last_window_focused {
-        if input.clicked_outside || input.blur_debounce_elapsed {
-            UnfocusedDismissDecision::DismissNow
-        } else {
-            UnfocusedDismissDecision::ArmOrWaitBlurDebounce
-        }
-    } else if input.clicked_outside && input.outside_click_grace_elapsed {
-        UnfocusedDismissDecision::DismissNow
-    } else {
-        UnfocusedDismissDecision::KeepOpen
-    }
-}
-
 /// Three-state keyboard authority and OS focus ownership mode for the floating ClipboardX panel.
 ///
 /// Enforces the **Keyboard Ownership Completeness Axiom**: whenever `FullPanel` is visibly open,
@@ -299,73 +190,6 @@ pub const PASSIVE_OVERLAY_OUTSIDE_CLICK_GRACE_MS: u64 = 160;
 /// switching (`Alt+Tab` to a different external window) dismisses it.
 pub const PASSIVE_OVERLAY_ANCHOR_SWITCH_GRACE_MS: u64 = 260;
 
-/// Inputs evaluating periodic keyboard-authority transitions for a visible panel running in
-/// [`PanelFocusMode::PassiveOverlay`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PassiveOverlayPollInput {
-    pub in_capsule: bool,
-    pub closing_to_idle: bool,
-    pub hover_expanded: bool,
-    /// Explicit user window-pin toggle (`ws.is_window_pinned()`). Only an explicit user pin may
-    /// transition into [`PanelFocusMode::PinnedBystander`].
-    pub window_pinned: bool,
-    /// Transient blur exemptions (native modal dialog, active borderless resize, open context menu,
-    /// held summon trigger). These keep the panel alive in [`PanelFocusMode::PassiveOverlay`]
-    /// without ever disarming passive keyboard capture into a split-brain unfocused state.
-    pub transient_blur_exempt: bool,
-    pub on_settings: bool,
-    pub in_open_blur_suppress_window: bool,
-    pub clicked_outside: bool,
-    pub outside_click_grace_elapsed: bool,
-    pub has_anchor_target: bool,
-    pub anchor_still_foreground: bool,
-    pub anchor_switch_grace_elapsed: bool,
-}
-
-/// Exhaustive periodic decision for a panel running in [`PanelFocusMode::PassiveOverlay`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PassiveOverlayPollDecision {
-    /// Keep the panel visible and retain passive keyboard hook capture.
-    KeepPassiveHooked,
-    /// Disarm passive keyboard capture and immediately dismiss the panel into standby/hide.
-    DismissToStandby,
-    /// User explicitly pinned the panel (`window_pinned == true`) and interacted with an external
-    /// window: disarm passive keyboard capture and enter [`PanelFocusMode::PinnedBystander`].
-    YieldPinnedToBystander,
-}
-
-/// Evaluates the periodic poll transition for a visible panel in [`PanelFocusMode::PassiveOverlay`],
-/// guaranteeing zero split-brain states where an unpinned panel stays visible without keyboard routing.
-pub const fn evaluate_passive_overlay_poll(
-    input: PassiveOverlayPollInput,
-) -> PassiveOverlayPollDecision {
-    if input.on_settings
-        || input.in_capsule
-        || input.closing_to_idle
-        || input.in_open_blur_suppress_window
-        || input.transient_blur_exempt
-    {
-        return PassiveOverlayPollDecision::KeepPassiveHooked;
-    }
-
-    let external_activity = (input.clicked_outside
-        && (input.hover_expanded || input.outside_click_grace_elapsed))
-        || (!input.hover_expanded
-            && input.has_anchor_target
-            && input.anchor_switch_grace_elapsed
-            && !input.anchor_still_foreground);
-
-    if !external_activity {
-        return PassiveOverlayPollDecision::KeepPassiveHooked;
-    }
-
-    if input.window_pinned {
-        PassiveOverlayPollDecision::YieldPinnedToBystander
-    } else {
-        PassiveOverlayPollDecision::DismissToStandby
-    }
-}
-
 /// Decides whether the visible main window should remain in the OS floating-topmost layer
 /// (`NSFloatingWindowLevel` / `HWND_TOPMOST`).
 ///
@@ -396,52 +220,6 @@ pub const fn resolve_visible_panel_topmost(
 /// foreground activation settles after promoting from [`PanelFocusMode::PassiveOverlay`] to
 /// [`PanelFocusMode::ActiveInput`].
 pub const ACTIVE_INPUT_PROMOTION_BLUR_SUPPRESS_MS: u64 = 260;
-
-/// Inputs deciding whether a periodic focus-poll tick should close transient popovers inside an
-/// expanded floating panel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TransientPopoverPollInput {
-    pub in_capsule: bool,
-    pub closing_to_idle: bool,
-    pub hover_expanded: bool,
-    pub focus_mode: PanelFocusMode,
-    pub passive_hook_supported: bool,
-    pub now_focused: bool,
-    pub last_window_focused: bool,
-    pub in_open_blur_suppress_window: bool,
-    pub clicked_outside: bool,
-    pub has_anchor_target: bool,
-    pub anchor_still_foreground: bool,
-    pub anchor_switch_grace_elapsed: bool,
-}
-
-/// Evaluates whether a periodic focus-poll tick must dismiss transient popovers.
-///
-/// In [`PanelFocusMode::PassiveOverlay`] and capsule hover-expanded states, `now_focused == false`
-/// is the expected non-activating steady state rather than a focus-loss event, so popovers and
-/// dual-pane batch controls must remain open until an explicit outside pointer press or external
-/// foreground window switch occurs.
-pub const fn should_dismiss_transient_popovers_on_poll(input: TransientPopoverPollInput) -> bool {
-    if input.in_capsule || input.closing_to_idle {
-        return false;
-    }
-    if input.clicked_outside {
-        return true;
-    }
-    if input.now_focused || input.in_open_blur_suppress_window {
-        return false;
-    }
-    if matches!(input.focus_mode, PanelFocusMode::PassiveOverlay) && input.passive_hook_supported {
-        return !input.hover_expanded
-            && input.has_anchor_target
-            && input.anchor_switch_grace_elapsed
-            && !input.anchor_still_foreground;
-    }
-    if input.hover_expanded {
-        return false;
-    }
-    input.last_window_focused
-}
 
 /// Trigger source requesting keyboard focus transfer inside the history panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -498,34 +276,6 @@ pub const fn should_promote_hover_expanded_to_focused(state: HoverExpandLockStat
             || state.editing_inline
             || state.on_settings
             || state.window_pinned)
-}
-
-/// Inputs deciding whether a hover-expanded panel should collapse back into the standby capsule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HoverExpandedCollapseInput {
-    pub lock: HoverExpandLockState,
-    pub already_closing: bool,
-    pub pointer_over_any_surface: bool,
-    pub elapsed_since_leave: Option<Duration>,
-    pub collapse_delay: Duration,
-}
-
-/// Evaluates whether a hover-expanded full panel should collapse back to the mini-capsule now.
-///
-/// Even if the process passively holds OS foreground focus, leaving the main panel, hover preview,
-/// and external context menu surfaces for at least `collapse_delay` collapses the panel cleanly
-/// whenever the user has not explicitly locked focus via [`should_promote_hover_expanded_to_focused`].
-pub fn should_collapse_hover_expanded_panel(input: HoverExpandedCollapseInput) -> bool {
-    if !input.lock.hover_expanded
-        || should_promote_hover_expanded_to_focused(input.lock)
-        || input.already_closing
-        || input.pointer_over_any_surface
-    {
-        return false;
-    }
-    input
-        .elapsed_since_leave
-        .is_some_and(|elapsed| elapsed >= input.collapse_delay)
 }
 
 /// Progressive memory reclamation tiers while resting quietly in capsule or tray standby.

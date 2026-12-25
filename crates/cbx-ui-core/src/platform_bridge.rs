@@ -17,13 +17,11 @@ pub use cbx_host::platform_bundle::{
     PlatformBundle, capture_protection_supported, configure_background_child_command,
     effective_blur_behavior, global_platform_bundle, hover_popup_canvas_size,
     hover_popup_shadow_margin, is_panel_initially_focused, live_capabilities,
-    needs_window_active_poll, platform_meta_key_label, prefer_semibold_for_ui_bold,
-    primary_modifier_is_command, primary_shortcut_modifier_label, resolve_panel_focus,
-    resolve_runtime_platform_bundle, resolve_window_role_app_id,
-    should_poll_hover_preview_activation, should_remember_window_on_launch, static_capabilities,
-    supports_edge_capsule_docking, supports_trusted_vault_keyring, uses_custom_hover_popup_shadow,
-    uses_fixed_hover_popup_canvas, uses_strict_os_foreground_focus,
-    uses_toolkit_window_move_for_blind_drag, window_shadow_margin,
+    platform_meta_key_label, prefer_semibold_for_ui_bold, primary_modifier_is_command,
+    primary_shortcut_modifier_label, resolve_runtime_platform_bundle, resolve_window_role_app_id,
+    should_remember_window_on_launch, static_capabilities, supports_edge_capsule_docking,
+    supports_trusted_vault_keyring, uses_custom_hover_popup_shadow, uses_fixed_hover_popup_canvas,
+    uses_strict_os_foreground_focus, uses_toolkit_window_move_for_blind_drag, window_shadow_margin,
 };
 
 /// Returns the heading font weight appropriate for the active OS rasterizer.

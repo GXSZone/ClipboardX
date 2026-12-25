@@ -148,27 +148,27 @@ fn counterexample_headless_search_opt_in_focus_capsule_hover_collapse_and_slim_c
         );
     }
 
-    // 5. Capsule hover-expanded panel with passive OS focus (and unfocused search box) MUST still
-    //    collapse back to the mini-capsule once the pointer leaves for `capsule_collapse_delay_ms`.
+    // 5. A hover-expanded panel left by the pointer is collapsed by the shell's focus policy,
+    //    not by the view's hover tick; the view carries the collapse out when asked.
     let leave_t0 = Instant::now();
     vcx.update(|window, cx| {
         workspace.update(cx, |ws, cx| {
             ws.test_simulate_hover_expanded_with_passive_focus(cx);
             let _ = ws.tick_capsule_hover(leave_t0, Some(false), window, cx);
-            assert!(!ws.test_is_closing_to_capsule_idle());
             let _ = ws.tick_capsule_hover(
-                leave_t0 + Duration::from_millis(220),
+                leave_t0 + Duration::from_millis(5_000),
                 Some(false),
                 window,
                 cx,
             );
             assert!(
-                ws.test_is_closing_to_capsule_idle(),
-                "hover-expanded panel without explicit search focus must collapse on pointer leave"
+                !ws.test_is_closing_to_capsule_idle(),
+                "the hover tick must leave the collapse decision to the focus policy"
             );
+            ws.enter_mini_capsule_idle(window, cx);
+            assert!(ws.test_is_closing_to_capsule_idle());
         });
     });
-
     // 6. Slim external context menu anchor locks row highlight until >= 200ms dwell switches row
     //    and emits the target row's hover preview request.
     vcx.update(|window, cx| {
@@ -871,25 +871,30 @@ fn counterexample_headless_passive_overlay_batch_mode_never_flashes_away_and_cle
     redraw_headless(&mut vcx);
     assert!(vcx.read(|cx| history.read(cx).test_is_batch_manage_mode()));
 
-    let passive_poll = cbx_shell_fsm::TransientPopoverPollInput {
-        in_capsule: false,
-        closing_to_idle: false,
-        hover_expanded: false,
-        focus_mode: cbx_shell_fsm::PanelFocusMode::PassiveOverlay,
-        passive_hook_supported: true,
-        now_focused: false,
-        last_window_focused: false,
-        in_open_blur_suppress_window: false,
-        clicked_outside: false,
-        has_anchor_target: true,
-        anchor_still_foreground: true,
-        anchor_switch_grace_elapsed: true,
-    };
-    assert!(
-        !cbx_shell_fsm::should_dismiss_transient_popovers_on_poll(passive_poll),
-        "PassiveOverlay steady poll must not fire dismiss_transient_popovers"
+    let t0 = std::time::Instant::now();
+    let mut policy = cbx_shell_fsm::ShellFocusPolicy::new(
+        cbx_shell_fsm::FocusPolicyCaps {
+            strict_os_foreground_focus: true,
+            passive_key_hook: true,
+        },
+        t0,
     );
-
+    policy.step(
+        t0,
+        cbx_shell_fsm::FocusInput::PanelOpened {
+            mode: cbx_shell_fsm::PanelFocusMode::PassiveOverlay,
+            has_anchor: true,
+            focused: false,
+        },
+    );
+    let steady = policy.step(
+        t0 + Duration::from_millis(2_000),
+        cbx_shell_fsm::FocusInput::Tick,
+    );
+    assert!(
+        !steady.contains(&cbx_shell_fsm::FocusEffect::DismissTransientPopovers),
+        "a steady passive panel must not dismiss its popovers"
+    );
     // Pinning the window preserves `batch_manage_mode` even when transient popovers are dismissed.
     click_debug_selector(&mut vcx, "topbar-brand-pin-btn", Modifiers::none());
     redraw_headless(&mut vcx);

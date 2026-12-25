@@ -15,20 +15,24 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+mod support;
+
 use cbx_shell_fsm::{
-    BLUR_DEBOUNCE_MS, ExternalContextMenuCloseInput, FOREGROUND_LOCK_CLICK_GRACE_MS, FocusEffect,
-    FocusInput, FocusPolicyCaps, FocusSurface, HoverExpandLockState, HoverExpandedCollapseInput,
-    PASSIVE_OVERLAY_ANCHOR_SWITCH_GRACE_MS, PASSIVE_OVERLAY_OUTSIDE_CLICK_GRACE_MS,
-    PanelExemptions, PanelFocusMode, PanelStage, PassiveOverlayPollDecision,
-    PassiveOverlayPollInput, PointerPress, ShellFocusPolicy, TRAY_MENU_FOCUS_BLUR_GRACE_MS,
-    TransientPopoverPollInput, UnfocusedDismissDecision, UnfocusedPanelDismissInput,
-    evaluate_passive_overlay_poll, evaluate_unfocused_panel_dismiss,
-    should_close_external_context_menu, should_close_tray_menu,
-    should_collapse_hover_expanded_panel, should_dismiss_transient_popovers_on_poll,
+    BLUR_DEBOUNCE_MS, FOREGROUND_LOCK_CLICK_GRACE_MS, FocusEffect, FocusInput, FocusPolicyCaps,
+    FocusSurface, HoverExpandLockState, PASSIVE_OVERLAY_ANCHOR_SWITCH_GRACE_MS,
+    PASSIVE_OVERLAY_OUTSIDE_CLICK_GRACE_MS, PanelExemptions, PanelFocusMode, PanelStage,
+    PointerPress, ShellFocusPolicy, TRAY_MENU_FOCUS_BLUR_GRACE_MS,
     should_promote_hover_expanded_to_focused,
 };
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, RngAlgorithm, TestRng, TestRunner};
+use support::old_rules::{
+    ExternalContextMenuCloseInput, HoverExpandedCollapseInput, PassiveOverlayPollDecision,
+    PassiveOverlayPollInput, TransientPopoverPollInput, UnfocusedDismissDecision,
+    UnfocusedPanelDismissInput, evaluate_passive_overlay_poll, evaluate_unfocused_panel_dismiss,
+    should_close_external_context_menu, should_close_tray_menu,
+    should_collapse_hover_expanded_panel, should_dismiss_transient_popovers_on_poll,
+};
 
 const ACTIVATION_SUPPRESS_MS: u64 = 260;
 const SETTLE_LIMIT: usize = 8;
@@ -38,6 +42,7 @@ const TAIL_MS: u64 = 3_000;
 enum Op {
     Open(u8, bool, bool),
     Park,
+    Expand,
     Hide,
     Stage(bool, bool, bool, bool, u8),
     Mode(u8, bool),
@@ -67,6 +72,7 @@ fn arb_op() -> impl Strategy<Value = Op> {
     prop_oneof![
         3 => (0u8..3, any::<bool>(), any::<bool>()).prop_map(|(m, a, f)| Op::Open(m, a, f)),
         1 => Just(Op::Park),
+        1 => Just(Op::Expand),
         1 => Just(Op::Hide),
         2 => (
             prop::bool::weighted(0.15),
@@ -215,6 +221,7 @@ impl Shell {
                 focused: f,
             },
             Op::Park => FocusInput::PanelParked,
+            Op::Expand => FocusInput::PanelExpanded,
             Op::Hide => FocusInput::PanelHidden,
             Op::Stage(c, z, tr, h, d) => FocusInput::Stage(PanelStage {
                 in_capsule: c,
@@ -288,6 +295,11 @@ impl Shell {
             FocusInput::PanelParked => {
                 self.visible = true;
                 self.epoch = t;
+            }
+            FocusInput::PanelExpanded => {
+                if self.visible {
+                    self.epoch = t;
+                }
             }
             FocusInput::PanelHidden => self.visible = false,
             FocusInput::Stage(stage) => self.stage = stage,
@@ -374,7 +386,9 @@ impl Checks {
     fn on_inputs(&mut self, inputs: &[FocusInput]) {
         for input in inputs {
             match input {
-                FocusInput::PanelOpened { .. } | FocusInput::PanelParked => {
+                FocusInput::PanelOpened { .. }
+                | FocusInput::PanelParked
+                | FocusInput::PanelExpanded => {
                     self.dismissals_this_presentation = 0;
                 }
                 FocusInput::TrayMenuOpened => self.tray_closes = 0,
@@ -563,6 +577,7 @@ struct Reference {
     ex: PanelExemptions,
     visible: bool,
     dismissed: bool,
+    parked: bool,
     opened_at: Option<u64>,
     last_window_focused: bool,
     blur_started_at: Option<u64>,
@@ -592,6 +607,7 @@ impl Reference {
             ex: PanelExemptions::default(),
             visible: false,
             dismissed: false,
+            parked: false,
             opened_at: None,
             last_window_focused: false,
             blur_started_at: None,
@@ -623,13 +639,22 @@ impl Reference {
                 self.opened_at = Some(t);
                 self.visible = true;
                 self.dismissed = false;
+                self.parked = false;
                 self.popover_latch = false;
             }
             FocusInput::PanelParked => {
                 self.clear_bookkeeping();
                 self.visible = true;
                 self.dismissed = false;
+                self.parked = true;
                 self.popover_latch = false;
+            }
+            FocusInput::PanelExpanded => {
+                if self.visible {
+                    self.dismissed = false;
+                    self.parked = false;
+                    self.popover_latch = false;
+                }
             }
             FocusInput::PanelHidden => {
                 self.clear_bookkeeping();
@@ -811,6 +836,11 @@ impl Reference {
             return;
         }
         if self.ex.blind_dragging {
+            return;
+        }
+        // The polling shell restarted a collapse it had already started; the policy waits for
+        // the capsule geometry instead, and so does this reference.
+        if self.parked && self.stage.transition_pending && !self.stage.in_capsule {
             return;
         }
         if self.tick_hover(t, self.pointer_over) {

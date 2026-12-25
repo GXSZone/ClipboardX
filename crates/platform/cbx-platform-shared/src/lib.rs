@@ -145,8 +145,8 @@ pub use window_focus::{
 pub use window_frame::{AtomicCurtainOps, AtomicWindowTransitionGuard, WindowFrameBackend};
 pub use window_identity::{KeyInjectionKind, NativeWindowHandle, wayland_window_app_id};
 pub use window_state::{
-    ResizeHandleLayout, WindowChromeMetrics, WindowRoleRegistry, compute_min_track_outer_size,
-    compute_resize_handle_layout, expand_visual_bounds_by_shadow_margin, global_window_chrome,
-    global_window_roles, inset_visual_rect_by_shadow_margin, main_window_interactive_box,
-    register_pin_sticker_in,
+    ResizeHandleLayout, SizeMoveEndSink, WindowChromeMetrics, WindowRoleRegistry,
+    compute_min_track_outer_size, compute_resize_handle_layout,
+    expand_visual_bounds_by_shadow_margin, global_window_chrome, global_window_roles,
+    inset_visual_rect_by_shadow_margin, main_window_interactive_box, register_pin_sticker_in,
 };

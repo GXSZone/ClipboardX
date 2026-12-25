@@ -1,8 +1,6 @@
 //! Unit, counterexample, and property tests for external context menu origin clamping,
 //! fixed dual-slot cascading submenu geometry, transparent hit-rect passthrough, and focus rules.
 
-use std::time::Duration;
-
 use super::*;
 
 #[test]
@@ -183,51 +181,7 @@ fn property_external_context_menu_stays_outside_panel_and_inside_work_area() {
 }
 
 #[test]
-fn counterexample_non_activating_context_menu_stays_open_while_extension_popup_holds_focus() {
-    assert!(!should_close_external_context_menu(
-        ExternalContextMenuCloseInput {
-            elapsed: Duration::from_millis(800),
-            non_activating: true,
-            transient_target_alive: true,
-            strict_os_fg: true,
-            os_fg: false,
-            popup_active: false,
-            main_active: false,
-            mouse_just_pressed: false,
-            cursor_over_popup: None,
-        }
-    ));
-    assert!(should_close_external_context_menu(
-        ExternalContextMenuCloseInput {
-            elapsed: Duration::from_millis(800),
-            non_activating: true,
-            transient_target_alive: true,
-            strict_os_fg: true,
-            os_fg: false,
-            popup_active: false,
-            main_active: false,
-            mouse_just_pressed: true,
-            cursor_over_popup: Some(false),
-        }
-    ));
-    assert!(should_close_external_context_menu(
-        ExternalContextMenuCloseInput {
-            elapsed: Duration::from_millis(400),
-            non_activating: true,
-            transient_target_alive: false,
-            strict_os_fg: true,
-            os_fg: false,
-            popup_active: false,
-            main_active: false,
-            mouse_just_pressed: false,
-            cursor_over_popup: None,
-        }
-    ));
-}
-
-#[test]
-fn counterexample_slim_external_context_menu_stays_open_across_focus_polls_while_cursor_rests_on_main_panel()
- {
+fn counterexample_context_menu_blocks_preview_focus_restore_and_protects_the_menu_corridor() {
     use cbx_shell_fsm::{
         ExternalContextHoverTracker, merge_panel_cursor_coverage,
         should_restore_main_focus_from_hover_preview,
@@ -259,65 +213,6 @@ fn counterexample_slim_external_context_menu_stays_open_across_focus_polls_while
         ),
         "hover-preview focus restoration must not run when no hover preview is visible"
     );
-
-    for elapsed_ms in [0_u64, 16, 60, 120, 220, 300, 600, 2000] {
-        assert!(
-            !should_close_external_context_menu(ExternalContextMenuCloseInput {
-                elapsed: Duration::from_millis(elapsed_ms),
-                non_activating: false,
-                transient_target_alive: false,
-                strict_os_fg: true,
-                os_fg: true,
-                popup_active: false,
-                main_active: true,
-                mouse_just_pressed: false,
-                cursor_over_popup: Some(false),
-            }),
-            "activating slim context menu must stay open at {elapsed_ms}ms while companion main panel holds focus"
-        );
-        assert!(
-            !should_close_external_context_menu(ExternalContextMenuCloseInput {
-                elapsed: Duration::from_millis(elapsed_ms),
-                non_activating: true,
-                transient_target_alive: false,
-                strict_os_fg: true,
-                os_fg: true,
-                popup_active: false,
-                main_active: true,
-                mouse_just_pressed: false,
-                cursor_over_popup: Some(false),
-            }),
-            "non-activating slim context menu must not self-dismiss at {elapsed_ms}ms while ClipboardX owns foreground"
-        );
-    }
-
-    assert!(!should_close_external_context_menu(
-        ExternalContextMenuCloseInput {
-            elapsed: Duration::from_millis(30),
-            non_activating: true,
-            transient_target_alive: true,
-            strict_os_fg: true,
-            os_fg: true,
-            popup_active: false,
-            main_active: true,
-            mouse_just_pressed: true,
-            cursor_over_popup: Some(false),
-        }
-    ));
-
-    assert!(should_close_external_context_menu(
-        ExternalContextMenuCloseInput {
-            elapsed: Duration::from_millis(300),
-            non_activating: false,
-            transient_target_alive: false,
-            strict_os_fg: true,
-            os_fg: false,
-            popup_active: false,
-            main_active: false,
-            mouse_just_pressed: false,
-            cursor_over_popup: None,
-        }
-    ));
 
     assert_eq!(
         merge_panel_cursor_coverage(Some(false), false, true),

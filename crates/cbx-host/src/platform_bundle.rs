@@ -9,8 +9,7 @@ pub use cbx_platform::PlatformBundle;
 use cbx_platform_shared::wayland_window_app_id;
 use cbx_shell_fsm::{
     hover_popup_canvas_size_for, hover_popup_shadow_margin_for, is_panel_initially_focused_for,
-    needs_window_active_poll_for, platform_meta_key_label_for, primary_shortcut_modifier_label_for,
-    resolve_main_panel_app_id, resolve_panel_focus_for, should_poll_hover_preview_activation_for,
+    platform_meta_key_label_for, primary_shortcut_modifier_label_for, resolve_main_panel_app_id,
     should_remember_window_on_launch_for, should_use_toolkit_window_move_for_blind_drag,
     uses_custom_hover_popup_shadow_for, uses_fixed_hover_popup_canvas_for,
 };
@@ -249,30 +248,6 @@ pub fn uses_toolkit_window_move_for_blind_drag() -> bool {
 /// Evaluates whether the floating panel should be treated as focused immediately after opening.
 pub fn is_panel_initially_focused(os_fg: bool, has_visual_rect: bool) -> bool {
     is_panel_initially_focused_for(static_capabilities(), os_fg, has_visual_rect)
-}
-
-/// Decides whether the shell focus poll tick needs to query GPUI window activation state.
-pub fn needs_window_active_poll(
-    hover_state_changed: bool,
-    capsule_timer_pending: bool,
-    os_fg: bool,
-) -> bool {
-    needs_window_active_poll_for(
-        static_capabilities(),
-        hover_state_changed,
-        capsule_timer_pending,
-        os_fg,
-    )
-}
-
-/// Resolves whether the main floating workspace is considered focused across OS and toolkit signals.
-pub fn resolve_panel_focus(os_fg: bool, main_active: bool, preview_active: bool) -> bool {
-    resolve_panel_focus_for(static_capabilities(), os_fg, main_active, preview_active)
-}
-
-/// Returns whether the focus arbiter should query GPUI's hover-preview window activation state.
-pub fn should_poll_hover_preview_activation() -> bool {
-    should_poll_hover_preview_activation_for(static_capabilities())
 }
 
 /// Returns whether the platform relies strictly on OS foreground process state for focus checks.

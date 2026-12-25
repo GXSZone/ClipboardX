@@ -157,10 +157,8 @@ impl ShellController {
         self.close_hover_preview(cx);
         self.close_external_context_menu(cx);
         self.run_input(cbx_shell_fsm::InputEvent::Hide, cx);
-        self.last_window_focused = false;
         self.awaiting_initial_focus = false;
-        self.panel_opened_at = None;
-        self.blur_started_at = None;
+        self.queue_focus(cbx_shell_fsm::FocusInput::PanelParked);
         self.suppress_focus_expand_until = Some(Instant::now() + Duration::from_millis(600));
 
         if let Some((handle, view)) = self.active_window.as_ref().cloned() {
@@ -231,6 +229,7 @@ impl ShellController {
     }
 
     pub(super) fn close_tray_menu(&mut self, cx: &mut App) {
+        self.mark_focus_dirty();
         self.release_transient_popup_slot(cbx_shell_fsm::TransientPopupSlotKind::TrayMenu);
         let _ = bump_effect_gen(&self.tray_menu_gen);
         self.tray_menu_opening = false;
@@ -256,7 +255,7 @@ impl ShellController {
             TrayAction::ShowOrHide => {
                 self.close_tray_menu(cx);
                 let is_full_visible_and_active = !self.main_window_hidden
-                    && (self.last_window_focused || self.awaiting_initial_focus)
+                    && (self.focus.had_focus() || self.awaiting_initial_focus)
                     && self
                         .active_window
                         .as_ref()
@@ -825,8 +824,8 @@ impl ShellController {
                                 .bind_popup_window_role(WindowRole::TrayMenu, h);
                         }
                         shell.tray_menu_native_handle = opened_native;
-                        shell.last_any_mouse_down = platform.input.is_any_mouse_button_down();
                         shell.tray_menu_window = Some((handle.into(), Instant::now()));
+                        shell.mark_focus_dirty();
                     }
                     Err(err) => {
                         if let Some(h) = opened_native {

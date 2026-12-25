@@ -10,8 +10,11 @@ use cbx_domain::{
     PassivePanelKeyEvent, PasteActionMode, ShortcutAction,
     classify_passive_overlay_key_with_residual,
 };
+use std::time::{Duration, Instant};
+
 use cbx_shell_fsm::{
-    PassiveOverlayPollDecision, PassiveOverlayPollInput, evaluate_passive_overlay_poll,
+    FocusEffect, FocusInput, FocusPolicyCaps, PanelExemptions, PanelFocusMode, PointerPress,
+    ShellFocusPolicy,
 };
 use gpui_kit::{AppContext, Modifiers, Styled, TestAppContext, VisualTestContext, px, size};
 
@@ -20,6 +23,52 @@ use cbx_host::test_support::{IsolatedTestDir, build_test_runtime, ingest_text};
 use cbx_ui_core::platform_bridge::extract_native_window_handle;
 use cbx_ui_core::test_support::acquire_headless_ui_test_lock;
 use cbx_ui_core::test_support::{click_debug_selector, redraw_headless};
+
+/// What the focus policy decides when another window takes the foreground and the user then
+/// clicks outside a passive panel with the given exemptions.
+fn passive_panel_reaction(window_pinned: bool, transient_hold: bool) -> Vec<FocusEffect> {
+    let t0 = Instant::now();
+    let at = |ms| t0 + Duration::from_millis(ms);
+    let mut policy = ShellFocusPolicy::new(
+        FocusPolicyCaps {
+            strict_os_foreground_focus: true,
+            passive_key_hook: true,
+        },
+        t0,
+    );
+    policy.step(
+        at(0),
+        FocusInput::PanelOpened {
+            mode: PanelFocusMode::PassiveOverlay,
+            has_anchor: true,
+            focused: false,
+        },
+    );
+    policy.step(
+        at(10),
+        FocusInput::Exemptions(PanelExemptions {
+            window_pinned,
+            transient_hold,
+            ..PanelExemptions::default()
+        }),
+    );
+    let mut effects = policy.step(
+        at(500),
+        FocusInput::Foreground {
+            own_process: false,
+            anchor_in_front: false,
+        },
+    );
+    effects.extend(policy.step(
+        at(600),
+        FocusInput::PointerPressed(PointerPress {
+            over_panel: Some(false),
+            over_tray_menu: None,
+            over_context_menu: None,
+        }),
+    ));
+    effects
+}
 
 fn verify_handoff_focus_leaves_input_to_the_native_path(
     vcx: &mut VisualTestContext,
@@ -132,8 +181,8 @@ fn counterexample_issue63_headless_passive_overlay_routes_navigation_and_avoids_
     redraw_headless(&mut vcx);
 
     // 3. Transient in-panel exemptions (such as batch-clear confirmation modal while unpinned)
-    //    must set `is_transient_hold_exempt == true` while `is_window_pinned == false`, so
-    //    `evaluate_passive_overlay_poll` returns `KeepPassiveHooked` (never disarming keyboard capture!).
+    //    must set `is_transient_hold_exempt == true` while `is_window_pinned == false`, so the
+    //    focus policy keeps the passive panel (never disarming keyboard capture).
     click_debug_selector(&mut vcx, "topbar-toolbox-btn", Modifiers::none());
     redraw_headless(&mut vcx);
     click_debug_selector(&mut vcx, "topbar-batch-manage-btn", Modifiers::none());
@@ -154,23 +203,11 @@ fn counterexample_issue63_headless_passive_overlay_routes_navigation_and_avoids_
         "confirmation modal must mark transient hold exemption without pinning window"
     );
 
-    let transient_decision = evaluate_passive_overlay_poll(PassiveOverlayPollInput {
-        in_capsule: false,
-        closing_to_idle: false,
-        hover_expanded: false,
-        window_pinned: pinned,
-        transient_blur_exempt: transient_exempt,
-        on_settings: false,
-        in_open_blur_suppress_window: false,
-        clicked_outside: true,
-        outside_click_grace_elapsed: true,
-        has_anchor_target: true,
-        anchor_still_foreground: false,
-        anchor_switch_grace_elapsed: true,
-    });
-    assert_eq!(
-        transient_decision,
-        PassiveOverlayPollDecision::KeepPassiveHooked,
+    let transient_reaction = passive_panel_reaction(pinned, transient_exempt);
+    assert!(
+        !transient_reaction
+            .iter()
+            .any(|e| matches!(e, FocusEffect::DismissPanel | FocusEffect::YieldToBystander)),
         "unpinned transient modal must never silently disarm passive keyboard capture"
     );
 
@@ -195,24 +232,9 @@ fn counterexample_issue63_headless_passive_overlay_routes_navigation_and_avoids_
     redraw_headless(&mut vcx);
     assert!(vcx.read(|cx| workspace.read(cx).is_effectively_window_pinned(cx)));
 
-    let pinned_decision = evaluate_passive_overlay_poll(PassiveOverlayPollInput {
-        in_capsule: false,
-        closing_to_idle: false,
-        hover_expanded: false,
-        window_pinned: true,
-        transient_blur_exempt: false,
-        on_settings: false,
-        in_open_blur_suppress_window: false,
-        clicked_outside: true,
-        outside_click_grace_elapsed: true,
-        has_anchor_target: true,
-        anchor_still_foreground: false,
-        anchor_switch_grace_elapsed: true,
-    });
-    assert_eq!(
-        pinned_decision,
-        PassiveOverlayPollDecision::YieldPinnedToBystander
-    );
+    let pinned_reaction = passive_panel_reaction(true, false);
+    assert!(pinned_reaction.contains(&FocusEffect::YieldToBystander));
+    assert!(!pinned_reaction.contains(&FocusEffect::DismissPanel));
 
     // 4. Passive TypeToSearch focuses search in place and inserts the character literally.
     let _ = cbx_ui_primitives::take_active_input_promotion_request();

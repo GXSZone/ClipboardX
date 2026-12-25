@@ -11,10 +11,7 @@ use std::time::{Duration, Instant};
 use cbx_domain::{ScreenRect, TextTransformKind, WindowRole};
 use cbx_platform::PlatformBundle;
 use cbx_platform_shared::global_window_chrome;
-use cbx_shell_fsm::{
-    ExternalContextHoverAction, ExternalContextMenuCloseInput, HoverCardRect, PanelFocusMode,
-    should_close_external_context_menu,
-};
+use cbx_shell_fsm::{ExternalContextHoverAction, HoverCardRect, PanelFocusMode};
 use cbx_ui_primitives::{ThemePalette, spx, ui_font_family};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -28,8 +25,7 @@ use cbx_host::runtime::AppRuntime;
 use cbx_ui_core::focus_driver::focus_raw_handle;
 use cbx_ui_core::platform_bridge::{
     apply_borderless_window_chrome, bind_gpui_popup_window_role, global_platform_bundle,
-    mount_borderless_window_root, resolve_window_role_app_id, uses_strict_os_foreground_focus,
-    window_shadow_margin,
+    mount_borderless_window_root, resolve_window_role_app_id, window_shadow_margin,
 };
 use cbx_ui_history::clean_transform_strip::{
     ContextActionDispatch, SharedTextCleanCallbacks, SharedTextCleanProps,
@@ -734,6 +730,7 @@ impl Render for ExternalContextPopupView {
 
 impl ShellController {
     pub(super) fn close_external_context_menu(&mut self, cx: &mut App) {
+        self.mark_focus_dirty();
         self.release_transient_popup_slot(cbx_shell_fsm::TransientPopupSlotKind::ContextMenu);
         let _ = bump_effect_gen(&self.context_popup_gen);
         self.context_popup_opening = false;
@@ -798,7 +795,6 @@ impl ShellController {
         }
         self.close_external_context_menu(cx);
         self.claim_transient_popup_slot(cbx_shell_fsm::TransientPopupSlotKind::ContextMenu, cx);
-        self.last_any_mouse_down = self.runtime.platform.input.is_any_mouse_button_down();
 
         let Some((_, ws_view)) = self.active_window.as_ref().cloned() else {
             return;
@@ -956,76 +952,27 @@ impl ShellController {
         );
     }
 
-    pub(super) fn poll_external_context_menu_focus(&mut self, cx: &mut App) {
-        let Some((handle, opened_at)) = self.context_popup_window else {
+    /// Follows the pointer between panel rows and the open context menu: dwelling on another
+    /// row closes the menu and previews that row.
+    pub(super) fn poll_context_menu_hover(&mut self, cx: &mut App) {
+        let Some((handle, _)) = self.context_popup_window else {
             return;
         };
-        let platform = &self.runtime.platform;
-        let any_down = platform.input.is_any_mouse_button_down();
-        let mouse_just_pressed = any_down && !self.last_any_mouse_down;
-        if self.context_popup_window.is_some() {
-            self.last_any_mouse_down = any_down;
-        }
-
-        let mut popup_active = false;
-        let alive = handle
-            .update(cx, |_, window, _| {
-                popup_active = window.is_window_active();
-            })
-            .is_ok();
-        if !alive {
+        if handle.update(cx, |_, _, _| ()).is_err() {
             self.close_external_context_menu(cx);
             return;
         }
-        let mut main_active = false;
-        if let Some((main_handle, _)) = self.active_window.as_ref().cloned() {
-            let _ = main_handle.update(cx, |_, window, _| {
-                main_active = window.is_window_active();
-            });
-        }
-
-        let elapsed = opened_at.elapsed();
-        let strict_os_fg = uses_strict_os_foreground_focus();
-        let os_fg = if strict_os_fg {
-            platform.window_focus.is_own_process_foreground()
-        } else {
-            true
-        };
+        let platform = &self.runtime.platform;
         let cursor_pos = platform.display.cursor_screen_pos();
-        let over_popup_opt = platform
+        let now = Instant::now();
+        let over_popup = platform
             .window_focus
             .is_cursor_over_tray_menu()
             .or_else(|| {
                 self.context_hover_tracker
                     .is_cursor_over_menu_card(cursor_pos)
-            });
-        let cursor_over_popup = if mouse_just_pressed {
-            over_popup_opt
-        } else {
-            None
-        };
-        let transient_target_alive = match self.passive_anchor_target() {
-            Some(tok) => platform.window_focus.is_anchor_context_foreground(tok),
-            None => true,
-        };
-
-        if should_close_external_context_menu(ExternalContextMenuCloseInput {
-            elapsed,
-            non_activating: self.context_popup_non_activating,
-            transient_target_alive,
-            strict_os_fg,
-            os_fg,
-            popup_active,
-            main_active,
-            mouse_just_pressed,
-            cursor_over_popup,
-        }) {
-            self.close_external_context_menu(cx);
-            return;
-        }
-
-        let now = Instant::now();
-        let over_popup = over_popup_opt.unwrap_or(false);
+            })
+            .unwrap_or(false);
         let over_main = platform
             .window_focus
             .is_cursor_over_main_window()
@@ -1203,8 +1150,8 @@ impl ShellController {
                             opened_now,
                         );
                     }
-                    shell.last_any_mouse_down = platform.input.is_any_mouse_button_down();
                     shell.context_popup_window = Some((handle.into(), opened_now));
+                    shell.mark_focus_dirty();
                 } else {
                     if let Some(h) = opened_native {
                         platform

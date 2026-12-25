@@ -78,7 +78,6 @@ pub struct AppWorkspaceView {
 
     pub(super) window_geom_task: Option<Task<()>>,
     pub(super) hover_open_task: Option<Task<()>>,
-    pub(super) capsule_collapse_task: Option<Task<()>>,
     pub(super) geom_gen: u64,
     pub(super) render_count: u64,
     pub(super) pending_stage_transition: bool,
@@ -109,6 +108,8 @@ pub struct AppWorkspaceView {
     pub(super) page_transition: Option<PageTransition>,
     /// Reports own-window keyboard focus changes to the shell's input session.
     _activation_observer: Subscription,
+    /// Tells the shell that view or history state the focus policy reads may have changed.
+    _focus_fact_observers: [Subscription; 2],
 }
 
 impl AppWorkspaceView {
@@ -140,6 +141,12 @@ impl AppWorkspaceView {
         let activation_observer = cx.observe_window_activation(window, move |_, window, _| {
             focus_sink(ShellAction::OwnFocusChanged(window.is_window_active()));
         });
+        let focus_fact_observers = [
+            cx.observe_self(|this, _| (this.on_action)(ShellAction::FocusFactsChanged)),
+            cx.observe(&history, |this, _, _| {
+                (this.on_action)(ShellAction::FocusFactsChanged);
+            }),
+        ];
 
         Self {
             runtime,
@@ -168,7 +175,6 @@ impl AppWorkspaceView {
             drag_velocity: DragVelocityTracker::new(),
             window_geom_task: None,
             hover_open_task: None,
-            capsule_collapse_task: None,
             geom_gen: 0,
             render_count: 0,
             pending_stage_transition: false,
@@ -197,6 +203,7 @@ impl AppWorkspaceView {
             theme_transition: None,
             page_transition: None,
             _activation_observer: activation_observer,
+            _focus_fact_observers: focus_fact_observers,
         }
     }
 
@@ -338,7 +345,6 @@ impl AppWorkspaceView {
         self.geom_gen = self.geom_gen.wrapping_add(1);
         self.window_geom_task = None;
         self.hover_open_task = None;
-        self.capsule_collapse_task = None;
         self.pending_stage_transition = false;
         self.capsule_placement_in_flight = None;
         self.locked_shell_rect = None;
@@ -764,60 +770,6 @@ impl AppWorkspaceView {
             self.history
                 .update(cx, |h, cx| h.set_drawer_transition(None, cx));
         }
-        if self.stage == FloatingStage::MiniCapsuleIdle {
-            self.capsule_collapse_task = None;
-        }
-    }
-
-    fn arm_delayed_capsule_collapse(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
-        if crate::is_main_window_user_resizing() {
-            return;
-        }
-        let delay_ms = self
-            .runtime
-            .config()
-            .snapshot_config()
-            .portable
-            .capsule_collapse_delay_ms;
-        let geom_token = self.geom_gen;
-        let win_handle = window.window_handle();
-        self.capsule_collapse_task = Some(cx.spawn(async move |weak, cx| {
-            if delay_ms > 0 {
-                cx.background_executor()
-                    .timer(Duration::from_millis(delay_ms))
-                    .await;
-            }
-            let _ = win_handle.update(cx, |_, window, cx| {
-                let _ = weak.update(cx, |ws, cx| {
-                    if ws.geom_gen != geom_token
-                        || ws.is_pointer_over
-                        || is_blind_dragging()
-                        || crate::is_main_window_user_resizing()
-                    {
-                        return;
-                    }
-                    if ws.stage == FloatingStage::FullPanel {
-                        let already_closing =
-                            ws.shell_morph.is_some_and(|m| m.is_closing_to_idle());
-                        let lock = ws.hover_expand_lock_state(window, cx);
-                        if cbx_shell_fsm::should_promote_hover_expanded_to_focused(lock) {
-                            ws.hover_expanded_panel = false;
-                            ws.is_focused = true;
-                        } else if cbx_shell_fsm::should_collapse_hover_expanded_panel(
-                            cbx_shell_fsm::HoverExpandedCollapseInput {
-                                lock,
-                                already_closing,
-                                pointer_over_any_surface: ws.is_pointer_over,
-                                elapsed_since_leave: Some(Duration::from_millis(delay_ms)),
-                                collapse_delay: Duration::from_millis(delay_ms),
-                            },
-                        ) {
-                            ws.enter_mini_capsule_idle(window, cx);
-                        }
-                    }
-                });
-            });
-        }));
     }
 
     pub fn finish_blind_drag(&mut self, window: &Window, cx: &mut Context<'_, Self>) -> bool {
@@ -828,7 +780,6 @@ impl AppWorkspaceView {
         if was_dragging {
             self.hover_entered_at = None;
             self.hover_left_at = None;
-            self.capsule_collapse_task = None;
             let scale = window.scale_factor().max(0.5);
             let auto_snap = self
                 .runtime

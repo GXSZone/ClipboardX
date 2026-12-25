@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cbx_shell_fsm::{InputEvent, SummonKind};
+use cbx_shell_fsm::{FocusInput, InputEvent, OPEN_BLUR_SUPPRESS_MS, SummonKind};
 
 use cbx_domain::{
     AppConfig, LayoutSpec, PlatformCapabilities, WindowBlurBehavior, WindowPopupPosition,
@@ -99,8 +99,9 @@ impl ShellController {
         self.close_hover_preview(cx);
         self.close_tray_menu(cx);
         self.close_external_context_menu(cx);
-        self.suppress_blur_until = Some(Instant::now() + Duration::from_millis(380));
-        self.blur_started_at = None;
+        self.queue_focus(FocusInput::BlurSuppressedUntil(
+            Instant::now() + Duration::from_millis(OPEN_BLUR_SUPPRESS_MS),
+        ));
 
         let cfg = self.runtime.config().snapshot_config();
         let effective_popup_mode = if cursor_summon_override.is_some() {
@@ -327,23 +328,11 @@ impl ShellController {
                 cx,
             );
         }
-        if presentation.use_passive_key_hook {
-            self.last_window_focused = false;
-            self.awaiting_initial_focus = false;
-        } else if presentation.focus_mode == PanelFocusMode::PassiveOverlay
-            && caps.supports_non_activating_panel_summon()
-        {
-            self.last_window_focused = true;
-            self.awaiting_initial_focus = false;
-        } else {
-            let focused_now = is_panel_initially_focused(
-                platform.window_focus.is_own_process_foreground(),
-                platform.window_frame.main_window_visual_rect().is_some(),
-            );
-            self.last_window_focused = focused_now;
-            self.awaiting_initial_focus = !focused_now;
-        }
-        self.panel_opened_at = Some(Instant::now());
+        self.note_panel_opened(
+            caps,
+            presentation.use_passive_key_hook,
+            presentation.focus_mode,
+        );
         if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
             sm.mark_shown();
         }
@@ -648,27 +637,43 @@ impl ShellController {
         let target_bounds =
             build_main_window_placement(settled_placement, keep_topmost, restore_min);
         self.schedule_presentation(target_bounds, Some(show_act), cx);
-        if settled_passive_key_hook {
-            self.last_window_focused = false;
-            self.awaiting_initial_focus = false;
-        } else if settled_focus_mode == PanelFocusMode::PassiveOverlay
-            && caps.supports_non_activating_panel_summon()
-        {
-            self.last_window_focused = true;
-            self.awaiting_initial_focus = false;
-        } else {
-            let focused_now = is_panel_initially_focused(
-                platform.window_focus.is_own_process_foreground(),
-                platform.window_frame.main_window_visual_rect().is_some(),
-            );
-            self.last_window_focused = focused_now;
-            self.awaiting_initial_focus = !focused_now;
-        }
-        self.panel_opened_at = Some(Instant::now());
+        self.note_panel_opened(caps, settled_passive_key_hook, settled_focus_mode);
         self.startup_trim_at = Some(Instant::now() + Duration::from_millis(900));
         if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
             sm.mark_shown();
         }
+    }
+}
+
+impl ShellController {
+    /// Starts a focus presentation for the panel that was just shown. A passive panel with key
+    /// capture never owns focus; a non-activating summon counts as focused; otherwise the OS
+    /// decides.
+    fn note_panel_opened(
+        &mut self,
+        caps: &PlatformCapabilities,
+        passive_key_hook: bool,
+        focus_mode: PanelFocusMode,
+    ) {
+        let platform = Arc::clone(&self.runtime.platform);
+        let focused = if passive_key_hook {
+            false
+        } else if focus_mode == PanelFocusMode::PassiveOverlay
+            && caps.supports_non_activating_panel_summon()
+        {
+            true
+        } else {
+            is_panel_initially_focused(
+                platform.window_focus.is_own_process_foreground(),
+                platform.window_frame.main_window_visual_rect().is_some(),
+            )
+        };
+        self.awaiting_initial_focus = !focused && !passive_key_hook;
+        self.queue_focus(FocusInput::PanelOpened {
+            mode: focus_mode,
+            has_anchor: self.passive_anchor_target().is_some(),
+            focused,
+        });
     }
 }
 

@@ -1,8 +1,8 @@
 //! Process-wide mutually exclusive native window handle registry, shared DPI-aware chrome
 //! metrics, borderless resize handle layout math, and custom-shadow visual inset helpers.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use cbx_domain::{
     RESIZE_HANDLE_OUTER_HIT_SLOP_LOGICAL, RoundedBox, ScreenRect, WindowRole, logical_x100_to_phys,
@@ -466,6 +466,10 @@ pub fn main_window_interactive_box(
     }
 }
 
+/// Notified when the main window's native size-move loop ends, on the thread that ran it; must
+/// return without blocking.
+pub type SizeMoveEndSink = Arc<dyn Fn() + Send + Sync + 'static>;
+
 /// Shared DPI-aware custom shadow margins, corner radii, stage-aware minimum visual dimensions,
 /// capture-protection flag, and active popup card hit-test bounds coordinated across
 /// `window-frame` and `window-focus` backends.
@@ -482,6 +486,7 @@ pub struct WindowChromeMetrics {
     tray_shadow_margin_phys: AtomicI32,
     desired_capture_protection: AtomicBool,
     main_os_size_move_active: AtomicBool,
+    size_move_end_sink: Mutex<Option<SizeMoveEndSink>>,
     hover_card_rect_phys: Mutex<Option<ScreenRect>>,
     transient_popup_hit_rects_phys: Mutex<Option<(ScreenRect, Option<ScreenRect>)>>,
 }
@@ -507,6 +512,7 @@ impl WindowChromeMetrics {
             tray_shadow_margin_phys: AtomicI32::new(0),
             desired_capture_protection: AtomicBool::new(false),
             main_os_size_move_active: AtomicBool::new(false),
+            size_move_end_sink: Mutex::new(None),
             hover_card_rect_phys: Mutex::new(None),
             transient_popup_hit_rects_phys: Mutex::new(None),
         }
@@ -671,8 +677,24 @@ impl WindowChromeMetrics {
     }
 
     pub fn set_main_os_size_move_active(&self, active: bool) {
-        self.main_os_size_move_active
-            .store(active, Ordering::Release);
+        let was_active = self.main_os_size_move_active.swap(active, Ordering::AcqRel);
+        if was_active && !active {
+            let sink = self
+                .size_move_end_sink
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+            if let Some(sink) = sink {
+                sink();
+            }
+        }
+    }
+
+    /// Sets (`Some`) or clears (`None`) the observer told when a native size-move loop ends.
+    pub fn set_size_move_end_sink(&self, sink: Option<SizeMoveEndSink>) {
+        if let Ok(mut slot) = self.size_move_end_sink.lock() {
+            *slot = sink;
+        }
     }
 
     pub fn is_main_os_size_move_active(&self) -> bool {
