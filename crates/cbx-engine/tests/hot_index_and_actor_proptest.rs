@@ -680,11 +680,24 @@ fn proptest_core_engine_hot_index_stays_100_percent_consistent_with_sqlite_ssot(
                         } else {
                             let idx = usize::from(target_seed) % known_ids.len();
                             let id = known_ids.swap_remove(idx);
+                            let was_active = engine.store().clips().get_item(id).is_ok();
                             let outcome =
                                 engine.execute_delete_item(cbx_domain::DeleteItemCommand::new(id));
-                            if !outcome.is_committed() {
+                            if was_active {
+                                if !outcome.is_committed() {
+                                    return Err(TestCaseError::fail(format!(
+                                        "delete_item on active row failed: {outcome:?}"
+                                    )));
+                                }
+                            } else if !matches!(
+                                outcome,
+                                cbx_domain::WriteOutcome::Rejected {
+                                    reason: cbx_domain::WriteRejectReason::NotFound,
+                                    ..
+                                }
+                            ) {
                                 return Err(TestCaseError::fail(format!(
-                                    "delete_item failed: {outcome:?}"
+                                    "delete_item on already-retracted row must return NotFound, got {outcome:?}"
                                 )));
                             }
                         }

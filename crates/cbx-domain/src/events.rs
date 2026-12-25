@@ -112,6 +112,15 @@ pub trait BlobStorePort: Send + Sync {
     fn is_blob_pending(&self, _hash: &str) -> bool {
         false
     }
+    /// Acquires an in-process read lease protecting `hash` from concurrent post-delete garbage
+    /// collection while a preview, paste, or export reader is actively accessing the blob.
+    fn acquire_read_lease(&self, _hash: &str) -> BlobLifecycleLease {
+        BlobLifecycleLease::noop()
+    }
+    /// Returns `true` when at least one active reader currently holds a read lease on `hash`.
+    fn is_blob_read_leased(&self, _hash: &str) -> bool {
+        false
+    }
 }
 
 /// RAII lease for the cross-process CAS blob lifecycle lock held by a [`BlobStorePort`].

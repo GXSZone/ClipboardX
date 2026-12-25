@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use cbx_content::image_codec::{
     compute_downscaled_dimensions, decode_image_bounded, encode_fast_png,
@@ -44,13 +45,17 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 #[derive(Clone, Debug)]
 pub struct BlobStore {
     root_dir: PathBuf,
+    active_read_leases: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 impl BlobStore {
     pub fn new(root_dir: PathBuf) -> Result<Self, StorageError> {
         fs::create_dir_all(&root_dir)
             .map_err(|err| StorageError::blob_io(format!("create blob root failed: {err}")))?;
-        Ok(Self { root_dir })
+        Ok(Self {
+            root_dir,
+            active_read_leases: Arc::new(Mutex::new(HashMap::new())),
+        })
     }
 
     /// Writes content by its SHA-256 hash, returning the lowercase hex digest.
@@ -216,8 +221,10 @@ impl BlobStore {
         })))
     }
 
-    /// Reads and SHA-256-verifies a plaintext or `CXPZ` keyless-compressed blob by hash.
+    /// Reads and SHA-256-verifies a plaintext or `CXPZ` keyless-compressed blob by hash while
+    /// holding an in-process read lease so concurrent post-delete GC cannot unlink it mid-read.
     pub fn get_bytes(&self, hash: &str) -> Result<Vec<u8>, StorageError> {
+        let _read_lease = self.acquire_read_lease(hash);
         let path = self.blob_path(hash)?;
         let raw = fs::read(&path)
             .map_err(|err| StorageError::blob_io(format!("read blob {hash} failed: {err}")))?;
@@ -393,6 +400,28 @@ impl BlobStore {
         self.blob_path(hash).map(|p| p.is_file()).unwrap_or(false)
     }
 
+    /// Acquires a reference-counted in-process read lease preventing concurrent post-delete GC
+    /// or orphan recovery from unlinking `hash` while this reader holds the returned guard.
+    pub fn acquire_read_lease(&self, hash: &str) -> BlobLifecycleLease {
+        let key = hash.to_ascii_lowercase();
+        if let Ok(mut leases) = self.active_read_leases.lock() {
+            *leases.entry(key.clone()).or_insert(0) += 1;
+        }
+        BlobLifecycleLease::new(Box::new(BlobReadLeaseGuard {
+            leases: Arc::clone(&self.active_read_leases),
+            key,
+        }))
+    }
+
+    /// Returns `true` when at least one active reader holds a read lease on `hash`.
+    pub fn is_blob_read_leased(&self, hash: &str) -> bool {
+        let key = hash.to_ascii_lowercase();
+        self.active_read_leases
+            .lock()
+            .map(|leases| leases.get(&key).copied().unwrap_or(0) > 0)
+            .unwrap_or(false)
+    }
+
     fn blob_path(&self, hash: &str) -> Result<PathBuf, StorageError> {
         if hash.len() < 4 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(StorageError::blob_io("malformed content hash".to_owned()));
@@ -440,6 +469,25 @@ impl Drop for NestedLifecycleGuard {
         });
     }
 }
+/// Releases one in-process read lease count for a CAS blob hash on drop.
+struct BlobReadLeaseGuard {
+    leases: Arc<Mutex<HashMap<String, usize>>>,
+    key: String,
+}
+
+impl Drop for BlobReadLeaseGuard {
+    fn drop(&mut self) {
+        if let Ok(mut leases) = self.leases.lock()
+            && let Some(count) = leases.get_mut(&self.key)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                leases.remove(&self.key);
+            }
+        }
+    }
+}
+
 impl BlobStorePort for BlobStore {
     fn lock_blob_lifecycle(&self) -> Result<BlobLifecycleLease, StorageError> {
         Self::lock_blob_lifecycle(self)
@@ -495,6 +543,14 @@ impl BlobStorePort for BlobStore {
 
     fn is_blob_pending(&self, hash: &str) -> bool {
         Self::is_blob_pending(self, hash)
+    }
+
+    fn acquire_read_lease(&self, hash: &str) -> BlobLifecycleLease {
+        Self::acquire_read_lease(self, hash)
+    }
+
+    fn is_blob_read_leased(&self, hash: &str) -> bool {
+        Self::is_blob_read_leased(self, hash)
     }
 
     fn put_bytes(&self, plaintext: &[u8]) -> Result<String, StorageError> {

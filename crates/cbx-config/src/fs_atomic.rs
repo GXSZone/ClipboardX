@@ -191,6 +191,43 @@ fn remove_temp_file(path: &Path) {
         tracing::warn!(error = %err, path = %path.display(), "atomic write cleanup failed");
     }
 }
+
+/// Removes stale crash-orphaned atomic temporary files (`.{base}.{pid}.{seq}.tmp`) directly
+/// inside `dir` whose modification age is at least `min_age`, without touching live target files.
+pub fn sweep_stale_temp_files(dir: &Path, min_age: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !(name.starts_with('.') && name.ends_with(".tmp")) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let age = meta
+            .modified()
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .unwrap_or(Duration::ZERO);
+        if age < min_age {
+            continue;
+        }
+        if fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
 #[cfg(test)]
 mod tests {
     use super::*;

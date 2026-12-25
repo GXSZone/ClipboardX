@@ -109,6 +109,41 @@ pub fn spawn_engine_actor(
     let blobs = Arc::new(BlobStore::new(paths.blobs_dir.clone())?);
     let history_store = HistoryStore::open(&paths.history_db_path, blobs)?;
 
+    // Startup crash-recovery pass: sweep stale atomic temp files and unreferenced crash-orphaned
+    // CAS artifacts older than 10 minutes without blocking or failing bootstrap on transient IO.
+    let stale_data_tmps =
+        cbx_config::fs_atomic::sweep_stale_temp_files(&paths.data_dir, Duration::from_secs(600));
+    match history_store
+        .retention()
+        .recover_cas_artifacts(&paths.blobs_dir, Duration::from_secs(600))
+    {
+        Ok(report) => {
+            if !report.dangling_refs.is_empty() {
+                tracing::warn!(
+                    dangling_count = report.dangling_refs.len(),
+                    referenced_blobs = report.referenced_blobs,
+                    "startup CAS audit detected missing referenced blobs"
+                );
+            }
+            if stale_data_tmps > 0
+                || report.removed_temp_files > 0
+                || report.removed_stale_pending_markers > 0
+                || report.removed_orphan_blobs > 0
+            {
+                tracing::info!(
+                    stale_data_tmps,
+                    removed_temp_files = report.removed_temp_files,
+                    removed_stale_pending_markers = report.removed_stale_pending_markers,
+                    removed_orphan_blobs = report.removed_orphan_blobs,
+                    "startup crash recovery reclaimed orphaned artifacts"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "startup CAS recovery scan failed");
+        }
+    }
+
     let sync_credentials = SyncCredentialsStore(Arc::clone(&secret_store));
     let vault_store = VaultStore::new(paths.vault_db_path.clone());
     let vault = VaultService::new(vault_store, secret_store);

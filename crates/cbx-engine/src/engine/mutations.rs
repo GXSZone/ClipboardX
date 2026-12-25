@@ -41,6 +41,7 @@ impl CoreEngine {
             && is_safe_to_retract_transient(&transient_item.summary)
         {
             self.store.clips().delete_item(transient_id)?;
+            self.revocation_gate.suppress_clips(&[transient_id]);
             let _ = self.hot_index.remove(transient_id);
         }
 

@@ -2,10 +2,9 @@
 //! retention policy eviction, expired OTP cleanup, multi-table reference-counted blob GC,
 //! and SQLite space reclamation.
 
-use std::collections::{BTreeSet, HashSet};
-use std::fs;
+use std::collections::BTreeSet;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use cbx_domain::{
     ClipItemId, ClipLifecycleState, Group, GroupId, MAX_GROUP_NAME_CHARS, PinMoveDirection,
@@ -164,7 +163,9 @@ impl HistoryStore {
                 // The staging writer committed its reference; clear its pending marker lazily.
                 self.blobs()
                     .mark_blobs_committed(std::slice::from_ref(&hash));
-            } else if !self.blobs().is_blob_pending(&hash) {
+            } else if !self.blobs().is_blob_pending(&hash)
+                && !self.blobs().is_blob_read_leased(&hash)
+            {
                 dead.push(hash);
             }
         }
@@ -979,96 +980,8 @@ impl RetentionRepo<'_> {
         blobs_dir: &Path,
         min_age: Duration,
     ) -> Result<usize, StorageError> {
-        if !blobs_dir.is_dir() {
-            return Ok(0);
-        }
-        let now = SystemTime::now();
-        let mut stale_disk_blobs = Vec::new();
-        let Ok(shards) = fs::read_dir(blobs_dir) else {
-            return Ok(0);
-        };
-        for shard in shards.flatten() {
-            let shard_path = shard.path();
-            if !shard_path.is_dir() {
-                continue;
-            }
-            let Ok(entries) = fs::read_dir(&shard_path) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("blob") {
-                    continue;
-                }
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if stem.len() != 64 || !stem.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    continue;
-                }
-                let Ok(meta) = entry.metadata() else {
-                    continue;
-                };
-                if !meta.is_file() {
-                    continue;
-                }
-                let age = meta
-                    .modified()
-                    .ok()
-                    .and_then(|mtime| now.duration_since(mtime).ok())
-                    .unwrap_or(Duration::ZERO);
-                if age < min_age {
-                    continue;
-                }
-                stale_disk_blobs.push((stem.to_ascii_lowercase(), path));
-            }
-        }
-        if stale_disk_blobs.is_empty() {
-            return Ok(0);
-        }
-
-        // Keep the connection lock held across reference re-check and unlink so a concurrent
-        // upsert through the same HistoryStore cannot reuse a blob between check and removal.
-        let conn = self.lock_conn()?;
-        let mut live_refs = HashSet::new();
-        for sql in [
-            "SELECT thumb_ref FROM clip_items WHERE thumb_ref IS NOT NULL",
-            "SELECT blob_hash FROM item_formats WHERE blob_hash IS NOT NULL",
-        ] {
-            let mut stmt = conn.prepare(sql).map_err(|err| {
-                StorageError::database(format!("sweep_orphan_blobs prepare: {err}"))
-            })?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(|err| {
-                    StorageError::database(format!("sweep_orphan_blobs query: {err}"))
-                })?;
-            for row in rows {
-                let hash = row.map_err(|err| StorageError::database(err.to_string()))?;
-                live_refs.insert(hash.to_ascii_lowercase());
-            }
-        }
-
-        let _lifecycle_lease = self.0.blobs().lock_blob_lifecycle()?;
-        let mut removed = 0usize;
-        for (hash, path) in stale_disk_blobs {
-            if live_refs.contains(&hash) {
-                // Committed reference exists; pending marker (if any) is no longer needed.
-                self.0
-                    .blobs()
-                    .mark_blobs_committed(std::slice::from_ref(&hash));
-                continue;
-            }
-            // Skip blobs that another process/thread staged but has not committed yet.
-            if self.0.blobs().is_blob_pending(&hash) {
-                continue;
-            }
-            if fs::remove_file(&path).is_ok() {
-                removed += 1;
-            }
-        }
-        drop(conn);
-        Ok(removed)
+        self.recover_cas_artifacts(blobs_dir, min_age)
+            .map(|report| report.removed_orphan_blobs)
     }
 }
 
