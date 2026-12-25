@@ -772,7 +772,7 @@ impl HotkeyPort for AppRuntime {
         AppRuntime::start_hotkey_capture(self)
     }
     fn is_reserved_system_hotkey(&self, spec: &str) -> bool {
-        cbx_platform_shared::is_reserved_system_hotkey(spec)
+        cbx_platform_shared::is_reserved_system_hotkey_for_os(self.capabilities().os_kind(), spec)
     }
     fn is_valid_hotkey_spec(&self, spec: &str) -> bool {
         cbx_platform_shared::parse_hotkey(spec).is_ok()

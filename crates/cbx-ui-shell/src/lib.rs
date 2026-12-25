@@ -137,6 +137,8 @@ pub(crate) enum ShellAction {
     Foreground(cbx_platform_shared::ForegroundChange),
     /// A desktop pointer button was pressed or released.
     PointerButton(cbx_platform_shared::PointerButtonEvent),
+    /// An on-demand hotkey release transition reported by the OS input backend.
+    HotkeyRelease(cbx_platform_shared::HotkeyReleaseEvent),
     /// The focus policy's wake-up armed for this instant fired.
     FocusWake(Instant),
     /// The main window's native size-move loop ended.
@@ -214,6 +216,8 @@ pub struct ShellController {
     /// The policy's pending wake-up and the timer task that delivers it.
     pub(crate) focus_wake: Option<(Instant, gpui_kit::Task<()>)>,
     pub(crate) pointer_watch_armed: bool,
+    /// Toggle hotkey spec currently subscribed for on-demand release events (`None` = disarmed).
+    pub(crate) hotkey_release_watch_spec: Option<String>,
     /// Housekeeping timers (reclamation, tray retry, startup trim, worker respawn).
     pub(crate) deadlines: deadline_timers::DeadlineTimers,
     pub(crate) awaiting_initial_focus: bool,
@@ -575,6 +579,7 @@ impl ShellController {
                 ShellAction::FocusFactsChanged => {}
                 ShellAction::Foreground(change) => self.on_foreground_changed(change),
                 ShellAction::PointerButton(event) => self.on_pointer_button(event, cx),
+                ShellAction::HotkeyRelease(event) => self.on_hotkey_release(event, cx),
                 ShellAction::FocusWake(armed_for) => self.on_focus_wake(armed_for),
                 ShellAction::ResizeSettled => self.commit_pending_window_dimensions(cx),
                 ShellAction::Deadline(kind, armed_for) => self.on_deadline(kind, armed_for, cx),
@@ -599,8 +604,7 @@ impl ShellController {
 
         self.poll_shell_windows_on_tick(now, cx);
         self.handle_tick_hotkey_event(&cfg, cx);
-        self.poll_hotkey_modifier_tick(&cfg, cx);
-        self.restore_focus_on_hotkey_release(&cfg, cx);
+        self.sync_hotkey_release_watch(&cfg, cx);
 
         if let Some(action) = self.runtime.poll_tray_action() {
             self.handle_tray_action(action, cx);
@@ -700,48 +704,108 @@ impl ShellController {
         }
     }
 
-    /// Polls modifier hold state for hybrid hotkey trigger mode and hides the panel when due.
-    fn poll_hotkey_modifier_tick(&mut self, cfg: &AppConfig, cx: &mut App) {
-        let needs_poll = self
+    /// Subscribes to on-demand OS key-up transitions only while a hold-to-peek/hybrid session or
+    /// physical main-key hold is active, and unsubscribes immediately once released or hidden.
+    fn sync_hotkey_release_watch(&mut self, cfg: &AppConfig, cx: &mut App) {
+        let needs_hold_watch = self
             .runtime
             .trigger_sm
             .lock()
             .map(|sm| sm.needs_modifier_polling())
             .unwrap_or(false);
-        if needs_poll {
-            let input = &self.runtime.platform.input;
-            let held = input.is_hotkey_modifier_held(&cfg.portable.toggle_hotkey)
-                || input.is_hotkey_main_key_held(&cfg.portable.toggle_hotkey);
-            let outcome = self
-                .runtime
-                .trigger_sm
-                .lock()
-                .map(|mut sm| {
-                    sm.on_modifier_tick(
-                        cfg.portable.hotkey_trigger_mode,
-                        held,
-                        cfg.portable.hold_threshold_ms,
-                        Instant::now(),
-                    )
-                })
-                .unwrap_or(TriggerOutcome::None);
-            if outcome == TriggerOutcome::Hide {
-                self.dismiss_panel_explicitly(360, cx);
+        let needs_key_watch = is_hotkey_held();
+        let wanted_spec = (needs_hold_watch || needs_key_watch)
+            .then(|| cfg.portable.toggle_hotkey.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        if wanted_spec == self.hotkey_release_watch_spec {
+            return;
+        }
+        match wanted_spec {
+            None => {
+                let _ = self.runtime.platform.input.watch_hotkey_release(None);
+                self.hotkey_release_watch_spec = None;
+            }
+            Some(spec) => {
+                let tx = self.action_tx.clone();
+                let wake = self.remote_wake.clone();
+                let sink: cbx_platform_shared::HotkeyReleaseSink = Arc::new(move |ev| {
+                    if tx.send(ShellAction::HotkeyRelease(ev)).is_ok()
+                        && let Some(cb) = &wake
+                    {
+                        cb();
+                    }
+                });
+                if self
+                    .runtime
+                    .platform
+                    .input
+                    .watch_hotkey_release(Some((&spec, sink)))
+                {
+                    self.hotkey_release_watch_spec = Some(spec);
+                    // Re-check once after subscribing in case release raced before registration.
+                    let main_held = self
+                        .runtime
+                        .platform
+                        .input
+                        .is_hotkey_main_key_held(&cfg.portable.toggle_hotkey);
+                    let mod_held = self
+                        .runtime
+                        .platform
+                        .input
+                        .is_hotkey_modifier_held(&cfg.portable.toggle_hotkey);
+                    if !main_held || !mod_held {
+                        self.on_hotkey_release(
+                            cbx_platform_shared::HotkeyReleaseEvent {
+                                occurred_at: Instant::now(),
+                                main_key_held: main_held,
+                                modifier_held: mod_held,
+                            },
+                            cx,
+                        );
+                    }
+                } else {
+                    // Platform cannot observe global key-up (e.g. Wayland or untrusted macOS):
+                    // clear any latched main-key hold so focus restoration never stalls.
+                    let _ = self.runtime.platform.input.watch_hotkey_release(None);
+                    self.hotkey_release_watch_spec = None;
+                    if is_hotkey_held() && poll_hotkey_physical_release(false) {
+                        self.restore_root_focus_after_hotkey_release(cx);
+                    }
+                }
             }
         }
     }
 
-    /// Restores root focus when the physical hotkey main key is released.
-    fn restore_focus_on_hotkey_release(&mut self, cfg: &AppConfig, cx: &mut App) {
-        if is_hotkey_held()
-            && poll_hotkey_physical_release(
-                self.runtime
-                    .platform
-                    .input
-                    .is_hotkey_main_key_held(&cfg.portable.toggle_hotkey),
-            )
-            && let Some((handle, view)) = self.active_window.as_ref().cloned()
-        {
+    /// Handles an event-driven hotkey release transition reported by the OS backend.
+    fn on_hotkey_release(&mut self, ev: cbx_platform_shared::HotkeyReleaseEvent, cx: &mut App) {
+        if is_hotkey_held() && poll_hotkey_physical_release(ev.main_key_held) {
+            self.restore_root_focus_after_hotkey_release(cx);
+        }
+        let cfg = self.runtime.config().snapshot_config();
+        let outcome = self
+            .runtime
+            .trigger_sm
+            .lock()
+            .map(|mut sm| {
+                sm.on_hotkey_release_event(
+                    cfg.portable.hotkey_trigger_mode,
+                    ev.main_key_held,
+                    ev.modifier_held,
+                    cfg.portable.hold_threshold_ms,
+                    ev.occurred_at,
+                )
+            })
+            .unwrap_or(TriggerOutcome::None);
+        if outcome == TriggerOutcome::Hide {
+            self.dismiss_panel_explicitly(360, cx);
+        }
+        self.sync_hotkey_release_watch(&cfg, cx);
+    }
+
+    /// Restores root focus once the physical hotkey main key has been released.
+    fn restore_root_focus_after_hotkey_release(&mut self, cx: &mut App) {
+        if let Some((handle, view)) = self.active_window.as_ref().cloned() {
             let _ = handle.update(cx, |_, window, cx| {
                 view.update(cx, |ws, cx| {
                     ws.history.update(cx, |h, cx| {

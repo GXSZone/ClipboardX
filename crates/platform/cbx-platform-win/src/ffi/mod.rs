@@ -6,6 +6,7 @@ pub(crate) mod audio;
 pub(crate) mod event_thread;
 pub(crate) mod ime_text;
 pub(crate) mod kbd_hook;
+pub(crate) mod kbd_hook_release;
 pub(crate) mod layered_curtain;
 pub(crate) mod ole;
 pub(crate) mod popup_hwnd;

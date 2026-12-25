@@ -5,7 +5,7 @@
 
 use std::ffi::{c_char, c_int, c_uchar, c_uint, c_ulong, c_void};
 use std::ptr::null_mut;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
@@ -24,6 +24,7 @@ const GENERIC_EVENT: c_int = 35;
 const XA_WINDOW: c_ulong = 33;
 const XA_CARDINAL: c_ulong = 6;
 const XI_ALL_MASTER_DEVICES: c_int = 1;
+const XI_RAW_KEY_RELEASE: c_int = 14;
 const XI_RAW_BUTTON_PRESS: c_int = 15;
 const XI_RAW_BUTTON_RELEASE: c_int = 16;
 const POLLIN: i16 = 0x0001;
@@ -112,6 +113,8 @@ struct EventLoopHandle {
 
 static FOREGROUND_SINK: Mutex<Option<ForegroundChangeSink>> = Mutex::new(None);
 static POINTER_SINK: Mutex<Option<PointerButtonSink>> = Mutex::new(None);
+static RAW_KEY_RELEASE_SINK: Mutex<Option<Arc<dyn Fn() + Send + Sync + 'static>>> =
+    Mutex::new(None);
 /// Active event thread handle; cleared if the X11 connection drops so later calls can restart.
 static EVENT_LOOP: Mutex<Option<EventLoopHandle>> = Mutex::new(None);
 
@@ -177,6 +180,20 @@ pub(crate) fn watch_foreground(sink: Option<ForegroundChangeSink>) -> bool {
         *slot = sink;
     }
     !start || ensure_started().is_some()
+}
+
+/// Installs, replaces or removes the on-demand XInput2 raw key-release sink.
+pub(crate) fn watch_raw_key_release(sink: Option<Arc<dyn Fn() + Send + Sync + 'static>>) -> bool {
+    let start = sink.is_some();
+    if let Ok(mut slot) = RAW_KEY_RELEASE_SINK.lock() {
+        *slot = sink;
+    }
+    if let Some((raw_buttons, wake_wr)) = ensure_started() {
+        wake_event_loop(wake_wr);
+        !start || raw_buttons
+    } else {
+        !start
+    }
 }
 
 /// Installs, replaces or removes the pointer-button sink.
@@ -268,10 +285,14 @@ fn start_event_thread() -> Option<EventLoopHandle> {
         let _ = (api.select_input)(dpy, root, PROPERTY_CHANGE_MASK as _);
     }
     let initial_pointer = POINTER_SINK.lock().ok().is_some_and(|s| s.is_some());
+    let initial_key_release = RAW_KEY_RELEASE_SINK
+        .lock()
+        .ok()
+        .is_some_and(|s| s.is_some());
     let xi = load_xi_api().and_then(|xi| {
         probe_xi_opcode(&xi, dpy).map(|op| {
-            if initial_pointer {
-                set_raw_buttons_mask(&xi, dpy, root, true);
+            if initial_pointer || initial_key_release {
+                set_xi_raw_mask(&xi, dpy, root, initial_pointer, initial_key_release);
             }
             (xi, op)
         })
@@ -293,7 +314,7 @@ fn start_event_thread() -> Option<EventLoopHandle> {
     };
     match thread::Builder::new()
         .name("clipboardx-x11-desktop-events".to_owned())
-        .spawn(move || run(watch, initial_pointer))
+        .spawn(move || run(watch, initial_pointer, initial_key_release))
     {
         Ok(_) => Some(EventLoopHandle {
             raw_buttons,
@@ -324,14 +345,18 @@ fn probe_xi_opcode(xi: &XiApi, dpy: *mut c_void) -> Option<c_int> {
     available.then_some(opcode)
 }
 
-/// Subscribes to or unsubscribes from XInput2 raw button events on the root window.
-fn set_raw_buttons_mask(xi: &XiApi, dpy: *mut c_void, root: c_ulong, enabled: bool) {
+/// Subscribes to or unsubscribes from XInput2 raw button and raw key-release events on the root window.
+fn set_xi_raw_mask(xi: &XiApi, dpy: *mut c_void, root: c_ulong, buttons: bool, key_release: bool) {
     let mut bits = [0u8; 3];
-    if enabled {
+    if buttons {
         for evtype in [XI_RAW_BUTTON_PRESS, XI_RAW_BUTTON_RELEASE] {
             let bit = evtype as usize;
             bits[bit / 8] |= 1 << (bit % 8);
         }
+    }
+    if key_release {
+        let bit = XI_RAW_KEY_RELEASE as usize;
+        bits[bit / 8] |= 1 << (bit % 8);
     }
     let mut mask = XiEventMask {
         deviceid: XI_ALL_MASTER_DEVICES,
@@ -484,6 +509,16 @@ impl Watch {
         };
         // SAFETY: Releases the payload fetched above.
         unsafe { (xi.free_event_data)(self.dpy, cookie_ptr) };
+        if evtype == XI_RAW_KEY_RELEASE {
+            if let Some(sink) = RAW_KEY_RELEASE_SINK
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone())
+            {
+                sink();
+            }
+            return;
+        }
         let pressed = match evtype {
             XI_RAW_BUTTON_PRESS => true,
             XI_RAW_BUTTON_RELEASE => false,
@@ -517,7 +552,7 @@ fn drain_wake_pipe(fd: c_int) {
     }
 }
 
-fn run(watch: Watch, mut raw_buttons_armed: bool) {
+fn run(watch: Watch, mut raw_buttons_armed: bool, mut raw_key_release_armed: bool) {
     // SAFETY: `watch.dpy` is owned exclusively by this thread.
     let x11_fd = unsafe { (watch.api.connection_number)(watch.dpy) };
     if x11_fd < 0 {
@@ -583,15 +618,20 @@ fn run(watch: Watch, mut raw_buttons_armed: bool) {
         if (fds[1].revents & POLLIN) != 0 {
             drain_wake_pipe(watch.wake_rd);
             let want_buttons = POINTER_SINK.lock().ok().is_some_and(|s| s.is_some());
-            if want_buttons != raw_buttons_armed
+            let want_key_release = RAW_KEY_RELEASE_SINK
+                .lock()
+                .ok()
+                .is_some_and(|s| s.is_some());
+            if (want_buttons != raw_buttons_armed || want_key_release != raw_key_release_armed)
                 && let Some((xi, _)) = &watch.xi
             {
-                set_raw_buttons_mask(xi, watch.dpy, watch.root, want_buttons);
+                set_xi_raw_mask(xi, watch.dpy, watch.root, want_buttons, want_key_release);
                 // SAFETY: Pushes updated XInput2 subscription mask to the X server.
                 unsafe {
                     let _ = (watch.api.flush)(watch.dpy);
                 }
                 raw_buttons_armed = want_buttons;
+                raw_key_release_armed = want_key_release;
             }
         }
     }

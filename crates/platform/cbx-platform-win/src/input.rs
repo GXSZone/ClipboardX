@@ -303,6 +303,26 @@ impl InputBackend for WinInputBackend {
     fn watch_pointer_buttons(&self, sink: Option<cbx_platform_shared::PointerButtonSink>) -> bool {
         pointer_watch::watch(sink)
     }
+
+    fn watch_hotkey_release(
+        &self,
+        watch: Option<(&str, cbx_platform_shared::HotkeyReleaseSink)>,
+    ) -> bool {
+        let parsed = match watch {
+            None => None,
+            Some((spec, sink)) => {
+                let Some(parsed) = cbx_platform_shared::parse_hotkey_spec(spec) else {
+                    return false;
+                };
+                let vk = cbx_platform_shared::windows_vk_for_key(parsed.key);
+                if vk == 0 {
+                    return false;
+                }
+                Some((parsed.modifiers, vk, sink))
+            }
+        };
+        crate::ffi::kbd_hook::watch_hotkey_release(parsed)
+    }
 }
 
 #[cfg(target_os = "windows")]

@@ -150,8 +150,71 @@ pub const fn check_macos_accessibility_for_input(trusted: bool) -> Result<(), Pl
 }
 
 #[cfg(target_os = "macos")]
+type MacosHotkeyWakeupSlot =
+    std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync + 'static>>>>;
+
+#[cfg(target_os = "macos")]
+struct ActiveMacosHotkeySink {
+    generation: u64,
+    bindings: Vec<(u32, HotkeyEventKind)>,
+    tx: std::sync::mpsc::SyncSender<HotkeyEventKind>,
+    wakeup: MacosHotkeyWakeupSlot,
+}
+
+#[cfg(target_os = "macos")]
+static ACTIVE_MACOS_HOTKEY_SINK: std::sync::Mutex<Option<ActiveMacosHotkeySink>> =
+    std::sync::Mutex::new(None);
+#[cfg(target_os = "macos")]
+static MACOS_HOTKEY_RELAY_INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+#[cfg(target_os = "macos")]
+static MACOS_HOTKEY_RELAY_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+fn ensure_macos_hotkey_relay_thread() -> bool {
+    MACOS_HOTKEY_RELAY_INIT.get_or_init(|| {
+        if std::thread::Builder::new()
+            .name("cbx-macos-hotkey-relay".to_owned())
+            .spawn(|| {
+                let receiver = GlobalHotKeyEvent::receiver();
+                while let Ok(ev) = receiver.recv() {
+                    let wakeup_cb = ACTIVE_MACOS_HOTKEY_SINK.lock().ok().and_then(|slot| {
+                        let sink = slot.as_ref()?;
+                        if ACTIVE_HOTKEY_GEN.load(std::sync::atomic::Ordering::Acquire)
+                            != sink.generation
+                        {
+                            return None;
+                        }
+                        let mapped = match (ev.state, resolve_hotkey_event(&sink.bindings, ev.id)?)
+                        {
+                            (HotKeyState::Pressed, kind) => kind,
+                            (HotKeyState::Released, HotkeyEventKind::TogglePanelPressed) => {
+                                HotkeyEventKind::TogglePanelReleased
+                            }
+                            (HotKeyState::Released, _) => return None,
+                        };
+                        let _ = sink.tx.try_send(mapped);
+                        sink.wakeup.lock().ok().and_then(|w| w.clone())
+                    });
+                    if let Some(cb) = wakeup_cb {
+                        cb();
+                    }
+                }
+            })
+            .is_ok()
+        {
+            MACOS_HOTKEY_RELAY_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+        }
+    });
+    MACOS_HOTKEY_RELAY_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(target_os = "macos")]
 struct MacosHotkeySubscription {
     manager: GlobalHotKeyManager,
+    rx: std::sync::Mutex<std::sync::mpsc::Receiver<HotkeyEventKind>>,
+    wakeup: MacosHotkeyWakeupSlot,
+    relay_active: bool,
     bindings: Vec<(u32, HotkeyEventKind)>,
     registered: Vec<HotKey>,
     guard: HotkeyDispatchGenerationGuard<'static>,
@@ -163,21 +226,52 @@ impl HotkeySubscription for MacosHotkeySubscription {
         if !self.guard.is_current() {
             return None;
         }
+        if let Ok(rx) = self.rx.lock()
+            && let Ok(ev) = rx.try_recv()
+        {
+            return Some(ev);
+        }
+        if self.relay_active {
+            return None;
+        }
         while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
-            if ev.state != HotKeyState::Pressed {
-                continue;
-            }
             if let Some(kind) = resolve_hotkey_event(&self.bindings, ev.id) {
-                return Some(kind);
+                match (ev.state, kind) {
+                    (HotKeyState::Pressed, k) => return Some(k),
+                    (HotKeyState::Released, HotkeyEventKind::TogglePanelPressed) => {
+                        return Some(HotkeyEventKind::TogglePanelReleased);
+                    }
+                    (HotKeyState::Released, _) => {}
+                }
             }
         }
         None
+    }
+
+    fn set_wakeup_callback(
+        &self,
+        callback: std::sync::Arc<dyn Fn() + Send + Sync + 'static>,
+    ) -> bool {
+        if !self.relay_active {
+            return false;
+        }
+        if let Ok(mut slot) = self.wakeup.lock() {
+            *slot = Some(callback);
+            true
+        } else {
+            false
+        }
     }
 }
 
 #[cfg(target_os = "macos")]
 impl Drop for MacosHotkeySubscription {
     fn drop(&mut self) {
+        if self.guard.is_current()
+            && let Ok(mut slot) = ACTIVE_MACOS_HOTKEY_SINK.lock()
+        {
+            *slot = None;
+        }
         let _ = self.manager.unregister_all(&self.registered);
     }
 }
@@ -208,13 +302,29 @@ fn register_hotkey_slots(
         &NEXT_HOTKEY_GEN,
     );
     while GlobalHotKeyEvent::receiver().try_recv().is_ok() {}
+    let (tx, rx) = std::sync::mpsc::sync_channel::<HotkeyEventKind>(32);
+    let wakeup: MacosHotkeyWakeupSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let generation = ACTIVE_HOTKEY_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if let Ok(mut slot) = ACTIVE_MACOS_HOTKEY_SINK.lock() {
+        *slot = Some(ActiveMacosHotkeySink {
+            generation,
+            bindings: plan.bindings.clone(),
+            tx,
+            wakeup: std::sync::Arc::clone(&wakeup),
+        });
+    }
+    let relay_active = ensure_macos_hotkey_relay_thread();
 
     tracing::debug!(
         registered_slots = plan.registered.len(),
+        relay_active,
         "registered macOS global hotkeys"
     );
     Ok(Box::new(MacosHotkeySubscription {
         manager,
+        rx: std::sync::Mutex::new(rx),
+        wakeup,
+        relay_active,
         bindings: plan.bindings,
         registered: plan.registered,
         guard,
@@ -232,6 +342,10 @@ impl MacosInputBackend {
 }
 
 #[cfg(target_os = "macos")]
+#[path = "input_key_watch.rs"]
+mod key_watch;
+
+#[cfg(target_os = "macos")]
 #[path = "input_pointer_watch.rs"]
 mod pointer_watch;
 
@@ -239,6 +353,13 @@ mod pointer_watch;
 impl InputBackend for MacosInputBackend {
     fn watch_pointer_buttons(&self, sink: Option<cbx_platform_shared::PointerButtonSink>) -> bool {
         pointer_watch::watch(sink)
+    }
+
+    fn watch_hotkey_release(
+        &self,
+        watch: Option<(&str, cbx_platform_shared::HotkeyReleaseSink)>,
+    ) -> bool {
+        key_watch::watch(watch)
     }
     fn is_hotkey_modifier_held(&self, hotkey_spec: &str) -> bool {
         let Some(parsed) = parse_hotkey_spec(hotkey_spec) else {

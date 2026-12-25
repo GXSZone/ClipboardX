@@ -306,7 +306,7 @@ impl LowLevelKeyHandler for CaptureHookHandler {
 }
 
 struct WinHotkeyCapture {
-    _hook: LowLevelKeyboardHook,
+    hook: LowLevelKeyboardHook,
     rx: Receiver<CapturedHotkeyEvent>,
 }
 
@@ -318,13 +318,17 @@ impl WinHotkeyCapture {
             tx,
         });
         let hook = LowLevelKeyboardHook::start("clipboardx-hotkey-capture", false, handler)?;
-        Ok(Some(Self { _hook: hook, rx }))
+        Ok(Some(Self { hook, rx }))
     }
 }
 
 impl HotkeyCaptureSubscription for WinHotkeyCapture {
     fn try_recv(&self) -> Option<CapturedHotkeyEvent> {
         self.rx.try_recv().ok()
+    }
+
+    fn is_alive(&self) -> bool {
+        self.hook.is_installed()
     }
 }
 

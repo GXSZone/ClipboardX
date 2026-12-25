@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use cbx_domain::{
-    AppConfig, HotkeyEventKind, HotkeyTriggerMode, MouseTriggerButton, PassivePanelKeyEvent,
-    PlatformError, QuickPasteHotkeyPrefix, ScreenPoint, SimulatedKey,
+    AppConfig, HotkeyEventKind, HotkeyTriggerMode, MouseTriggerButton, OsKind,
+    PassivePanelKeyEvent, PlatformError, QuickPasteHotkeyPrefix, ScreenPoint, SimulatedKey,
 };
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 
@@ -44,7 +44,13 @@ pub use quirks::{
 };
 
 const VK_DELETE: u32 = 0x2E;
+const VK_H: u32 = 0x48;
 const VK_L: u32 = 0x4C;
+const VK_M: u32 = 0x4D;
+const VK_Q: u32 = 0x51;
+const VK_SPACE: u32 = 0x20;
+const VK_TAB: u32 = 0x09;
+const VK_W: u32 = 0x57;
 
 /// Asynchronous global hotkey registration issue surfaced to UI diagnostics (e.g. Wayland Portal
 /// cancellation, partial shortcut binding, or secondary slot occupation).
@@ -98,6 +104,19 @@ pub struct PointerButtonEvent {
 
 /// Receives [`PointerButtonEvent`]s on a platform thread; must return without blocking.
 pub type PointerButtonSink = Arc<dyn Fn(PointerButtonEvent) + Send + Sync + 'static>;
+
+/// Physical release snapshot for a watched global hotkey chord.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotkeyReleaseEvent {
+    pub occurred_at: Instant,
+    /// Whether the chord's primary (non-modifier) key is still physically held down.
+    pub main_key_held: bool,
+    /// Whether all required modifier keys of the chord are still physically held down.
+    pub modifier_held: bool,
+}
+
+/// Receives [`HotkeyReleaseEvent`]s from an on-demand OS key-up observer; must not block.
+pub type HotkeyReleaseSink = Arc<dyn Fn(HotkeyReleaseEvent) + Send + Sync + 'static>;
 
 /// Active global hotkey subscription handle (unregisters OS shortcuts when dropped).
 pub trait HotkeySubscription {
@@ -290,6 +309,13 @@ pub trait InputBackend: Send + Sync {
         false
     }
 
+    /// Starts (`Some((hotkey_spec, sink))`) or stops (`None`) on-demand observation of key-up
+    /// transitions for `hotkey_spec` while a hold session or physical main-key hold is active.
+    /// Returns `true` when the platform pushes release events without requiring periodic polling.
+    fn watch_hotkey_release(&self, _watch: Option<(&str, HotkeyReleaseSink)>) -> bool {
+        false
+    }
+
     /// The focused panel received `ch` while focus sat on an element without text input, and the
     /// search box is taking focus now. Returns `true` when the platform takes over delivery: it
     /// holds `ch` and every key typed after it, then re-injects them in order once the search
@@ -384,9 +410,33 @@ pub const fn is_reserved_system_key(mods: HotkeyModifiers, vk: u32) -> bool {
     (mods.meta && vk == VK_L) || (mods.ctrl && mods.alt && vk == VK_DELETE)
 }
 
+/// OS-aware system shortcut reservation check. Rejects universal OS-reserved chords plus macOS
+/// single-Command application/system chords (`Cmd+Q/Tab/H/W/M/Space`).
+pub const fn is_reserved_system_key_for_os(os: OsKind, mods: HotkeyModifiers, vk: u32) -> bool {
+    if is_reserved_system_key(mods, vk) {
+        return true;
+    }
+    if matches!(os, OsKind::MacOs)
+        && mods.meta
+        && !mods.ctrl
+        && !mods.alt
+        && !mods.shift
+        && matches!(vk, VK_Q | VK_TAB | VK_H | VK_W | VK_M | VK_SPACE)
+    {
+        return true;
+    }
+    false
+}
+
 pub fn is_reserved_system_hotkey(spec: &str) -> bool {
     parse_global_hotkey_spec(spec)
         .map(|parsed| is_reserved_system_key(parsed.modifiers, parsed.vk))
+        .unwrap_or(false)
+}
+
+pub fn is_reserved_system_hotkey_for_os(os: OsKind, spec: &str) -> bool {
+    parse_global_hotkey_spec(spec)
+        .map(|parsed| is_reserved_system_key_for_os(os, parsed.modifiers, parsed.vk))
         .unwrap_or(false)
 }
 
@@ -659,6 +709,17 @@ impl HotkeyTriggerStateMachine {
             HotkeyTriggerMode::HoldToPeek | HotkeyTriggerMode::SmartHybrid
         );
         TriggerOutcome::Show
+    }
+
+    pub fn on_hotkey_release_event(
+        &mut self,
+        mode: HotkeyTriggerMode,
+        main_key_held: bool,
+        modifier_held: bool,
+        hold_threshold_ms: u64,
+        now: Instant,
+    ) -> TriggerOutcome {
+        self.on_modifier_tick(mode, main_key_held || modifier_held, hold_threshold_ms, now)
     }
 
     pub fn on_modifier_tick(
@@ -1152,5 +1213,85 @@ mod tests {
         }
         assert!(slot.ensure_single_dispatcher());
         slot.release_dispatcher();
+    }
+
+    #[test]
+    fn property_hotkey_trigger_main_or_modifier_release_order_and_single_trigger_while_held() {
+        let t0 = Instant::now();
+        for mode in [
+            HotkeyTriggerMode::HoldToPeek,
+            HotkeyTriggerMode::SmartHybrid,
+        ] {
+            for main_released_first in [true, false] {
+                let mut sm = HotkeyTriggerStateMachine::new();
+                assert_eq!(sm.on_hotkey_pressed(mode, t0), TriggerOutcome::Show);
+                for repeat_ms in [50_u64, 150, 300] {
+                    assert_eq!(
+                        sm.on_hotkey_pressed(mode, t0 + Duration::from_millis(repeat_ms)),
+                        TriggerOutcome::None
+                    );
+                }
+                let (mid_main, mid_mod) = if main_released_first {
+                    (false, true)
+                } else {
+                    (true, false)
+                };
+                assert_eq!(
+                    sm.on_hotkey_release_event(
+                        mode,
+                        mid_main,
+                        mid_mod,
+                        500,
+                        t0 + Duration::from_millis(600),
+                    ),
+                    TriggerOutcome::None
+                );
+                assert!(sm.is_visible());
+                assert!(sm.needs_modifier_polling());
+
+                assert_eq!(
+                    sm.on_hotkey_release_event(
+                        mode,
+                        false,
+                        false,
+                        500,
+                        t0 + Duration::from_millis(650),
+                    ),
+                    TriggerOutcome::Hide
+                );
+                assert!(!sm.is_visible());
+                assert!(!sm.needs_modifier_polling());
+            }
+        }
+    }
+
+    #[test]
+    fn counterexample_macos_reserved_cmd_shortcuts_are_rejected_while_safe_cmd_combos_pass() {
+        for reserved in [
+            "Cmd+Q",
+            "Cmd+Tab",
+            "Cmd+H",
+            "Cmd+W",
+            "Cmd+M",
+            "Cmd+Space",
+            "Win+L",
+            "Ctrl+Alt+Delete",
+        ] {
+            assert!(
+                is_reserved_system_hotkey_for_os(OsKind::MacOs, reserved),
+                "{reserved} must be rejected on macOS"
+            );
+        }
+        for allowed in ["Cmd+Shift+V", "Cmd+Alt+V", "Alt+V", "Ctrl+Shift+V"] {
+            assert!(
+                !is_reserved_system_hotkey_for_os(OsKind::MacOs, allowed),
+                "{allowed} must stay allowed on macOS"
+            );
+        }
+        assert!(is_reserved_system_hotkey_for_os(OsKind::Windows, "Win+L"));
+        assert!(is_reserved_system_hotkey_for_os(
+            OsKind::Linux,
+            "Ctrl+Alt+Delete"
+        ));
     }
 }

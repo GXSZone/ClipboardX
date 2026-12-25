@@ -102,15 +102,16 @@ impl ShellController {
             || self.hover_preview_leave_at.is_some()
             || self.context_popup_window.is_some()
             || self.context_popup_opening
-            || self.mouse_hold_fsm.is_holding()
-            || is_blind_dragging()
-            || is_hotkey_held();
+            || is_blind_dragging();
         let quiet = self.is_quiet_standby(cx);
         compute_standby_poll_interval(active_gesture, quiet, self.idle_reclaim_tier)
     }
 
     pub(super) fn enter_standby_for_config(&mut self, cx: &mut App) {
         reset_window_input_arbiter();
+        if self.hotkey_release_watch_spec.take().is_some() {
+            let _ = self.runtime.platform.input.watch_hotkey_release(None);
+        }
         self.run_input(InputEvent::Hide, cx);
         self.close_hover_preview(cx);
         self.scrub_pooled_hover_preview_for_standby_or_lock(cx);

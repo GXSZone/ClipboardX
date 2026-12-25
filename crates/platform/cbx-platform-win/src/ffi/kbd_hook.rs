@@ -929,6 +929,8 @@ fn parse_raw_hook_packet(wparam: WPARAM, lparam: LPARAM) -> Option<HookPacket> {
     })
 }
 
+pub(crate) use super::kbd_hook_release::watch_hotkey_release;
+
 pub(crate) fn query_physical_modifiers() -> HotkeyModifiers {
     HotkeyModifiers {
         ctrl: is_vk_down(i32::from(VK_CONTROL.0)),
@@ -958,6 +960,9 @@ unsafe extern "system" fn ll_keyboard_hook_proc(
                 key_up: !packet.is_key_down,
             };
             let hw_mods = query_physical_modifiers();
+            if !packet.is_key_down {
+                super::kbd_hook_release::maybe_notify_hotkey_release(packet.vk, hw_mods);
+            }
             let now_ms = current_tick_ms();
             let action = THREAD_HOOK_STATE.with(|cell| {
                 let Ok(mut borrow) = cell.try_borrow_mut() else {

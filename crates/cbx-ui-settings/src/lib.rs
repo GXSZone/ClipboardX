@@ -650,17 +650,28 @@ impl SettingsView {
                                 cx.notify();
                                 return false;
                             }
-                            let mut captured = None;
-                            if let Some(guard) = view.hotkeys.capture_guard.as_ref() {
-                                while let Some(ev) = guard.try_recv() {
-                                    captured = Some(ev);
-                                }
-                            } else {
+                            let Some(guard) = view.hotkeys.capture_guard.as_ref() else {
                                 return false;
+                            };
+                            let alive = guard.is_alive();
+                            let mut captured = None;
+                            while let Some(ev) = guard.try_recv() {
+                                captured = Some(ev);
                             }
                             if let Some(ev) = captured {
                                 view.apply_captured_hotkey_event(active_slot, ev);
                                 cx.notify();
+                            } else if !alive {
+                                view.stop_hotkey_recording();
+                                view.hotkeys.error = Some(
+                                    cbx_config::t!(
+                                        "settings.general.hotkey_err_conflict",
+                                        reason = "hotkey capture listener disconnected"
+                                    )
+                                    .into_owned(),
+                                );
+                                cx.notify();
+                                return false;
                             }
                             view.hotkeys.recording_hotkey.is_some()
                                 && view.hotkeys.capture_guard.is_some()
@@ -737,14 +748,29 @@ impl SettingsView {
         }
 
         if let Some(slot) = self.hotkeys.recording_hotkey {
-            if self.hotkeys.capture_guard.is_some() {
-                cx.stop_propagation();
-                return;
-            }
             let key = ev.keystroke.key.as_str();
+            // Always allow Esc to abort recording even if an OS-level capture hook stalled or
+            // lost permission, guaranteeing the recorder can never trap the user.
             if key == "escape" {
                 self.stop_hotkey_recording();
                 self.hotkeys.error = None;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if let Some(guard) = self.hotkeys.capture_guard.as_ref() {
+                if guard.is_alive() {
+                    cx.stop_propagation();
+                    return;
+                }
+                self.stop_hotkey_recording();
+                self.hotkeys.error = Some(
+                    cbx_config::t!(
+                        "settings.general.hotkey_err_conflict",
+                        reason = "hotkey capture listener disconnected"
+                    )
+                    .into_owned(),
+                );
                 cx.notify();
                 cx.stop_propagation();
                 return;

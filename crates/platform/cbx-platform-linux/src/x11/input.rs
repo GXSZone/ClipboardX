@@ -193,15 +193,20 @@ mod imp {
                 .spawn(|| {
                     let receiver = GlobalHotKeyEvent::receiver();
                     while let Ok(ev) = receiver.recv() {
-                        if ev.state != HotKeyState::Pressed {
-                            continue;
-                        }
                         let wakeup_cb = ACTIVE_X11_HOTKEY_SINK.lock().ok().and_then(|slot| {
                             let sink = slot.as_ref()?;
                             if ACTIVE_HOTKEY_GEN.load(Ordering::Acquire) != sink.generation {
                                 return None;
                             }
-                            let mapped = resolve_hotkey_event(&sink.bindings, ev.id)?;
+                            let mapped =
+                                match (ev.state, resolve_hotkey_event(&sink.bindings, ev.id)?) {
+                                    (HotKeyState::Pressed, kind) => kind,
+                                    (
+                                        HotKeyState::Released,
+                                        HotkeyEventKind::TogglePanelPressed,
+                                    ) => HotkeyEventKind::TogglePanelReleased,
+                                    (HotKeyState::Released, _) => return None,
+                                };
                             let _ = sink.tx.try_send(mapped);
                             sink.wakeup.lock().ok().and_then(|w| w.clone())
                         });
@@ -451,11 +456,14 @@ mod imp {
                 return None;
             }
             while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
-                if ev.state != HotKeyState::Pressed {
-                    continue;
-                }
                 if let Some(kind) = resolve_hotkey_event(&self.bindings, ev.id) {
-                    return Some(kind);
+                    match (ev.state, kind) {
+                        (HotKeyState::Pressed, k) => return Some(k),
+                        (HotKeyState::Released, HotkeyEventKind::TogglePanelPressed) => {
+                            return Some(HotkeyEventKind::TogglePanelReleased);
+                        }
+                        (HotKeyState::Released, _) => {}
+                    }
                 }
             }
             None
@@ -546,6 +554,36 @@ impl InputBackend for LinuxX11InputBackend {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = sink;
+            false
+        }
+    }
+
+    fn watch_hotkey_release(
+        &self,
+        watch: Option<(&str, cbx_platform_shared::HotkeyReleaseSink)>,
+    ) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            match watch {
+                None => crate::ffi::x11_desktop_events::watch_raw_key_release(None),
+                Some((spec, sink)) => {
+                    let owned_spec = spec.to_owned();
+                    let cb = std::sync::Arc::new(move || {
+                        let main_key_held = imp::is_hotkey_main_key_held(&owned_spec);
+                        let modifier_held = imp::is_hotkey_modifier_held(&owned_spec);
+                        sink(cbx_platform_shared::HotkeyReleaseEvent {
+                            occurred_at: std::time::Instant::now(),
+                            main_key_held,
+                            modifier_held,
+                        });
+                    });
+                    crate::ffi::x11_desktop_events::watch_raw_key_release(Some(cb))
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = watch;
             false
         }
     }
