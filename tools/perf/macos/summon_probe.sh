@@ -3,18 +3,36 @@
 #
 #   tools/perf/macos/summon_probe.sh <clipboardx-binary> <out-dir> [capsule|autohide] [cycles] [idle_s]
 #
-# Builds a throwaway .app around the binary (own bundle id, data directory and
-# Ctrl+Opt+Shift+F9..F12 hotkeys), runs it single-process, and records:
-# - summon/hide: hotkey (if this process has Accessibility permission) or `--toggle` -> the
-#   panel window being ordered on/off screen (see probe.swift);
-# - memory: physical footprint (vmmap), compressed memory and pageins (top);
-# - stage timestamps from CLIPBOARDX_PERF_TRACE in <out>/trace.tsv.
-# The macOS pasteboard is shared with the user session: run only on a dedicated machine or VM.
+# Design invariants:
+# - Seeds the isolated SQLite database offline via `probe_common.py` (never writes to pbcopy).
+# - Zero silent retries: every summon/hide runs exactly once; any lost toggle, timeout, or
+#   invalid first frame is recorded as FAIL in `attempts.tsv` and exits non-zero.
+# - Always cleans up the probe process and throwaway bundle via `trap`.
 set -u
 BIN="$1"; OUT="$(mkdir -p "$2" && cd "$2" && pwd -P)"; MODE="${3:-capsule}"; CYCLES="${4:-20}"; IDLE="${5:-300}"
+MARKER_HEX="${CLIPBOARDX_PROBE_MARKER_HEX:-#FF00AA}"
 HERE="$(cd "$(dirname "$0")" && pwd -P)"
+PERF_ROOT="$(cd "$HERE/.." && pwd -P)"
 RUN="$OUT/run"; APP="$RUN/ClipboardX.app"; EXE="$APP/Contents/MacOS/ClipboardX"; DATA="$RUN/data"
 PROBE="$RUN/probe"
+EV="$OUT/events.tsv"; ATTEMPTS="$OUT/attempts.tsv"
+FAILURES=0
+
+pid() { pgrep -f "^$EXE --background" | head -1; }
+
+cleanup() {
+  local p
+  p=$(pid)
+  if [ -n "$p" ]; then
+    kill "$p" 2>/dev/null || true
+    sleep 2
+    p=$(pid)
+    [ -n "$p" ] && kill -9 "$p" 2>/dev/null || true
+  fi
+  rm -rf "$RUN"
+}
+trap cleanup EXIT INT TERM
+
 rm -rf "$RUN"; mkdir -p "$APP/Contents/MacOS" "$DATA"
 swiftc -O "$HERE/probe.swift" -o "$PROBE" 2>/dev/null || { echo "swiftc failed"; exit 1; }
 cp "$BIN" "$EXE"
@@ -40,13 +58,23 @@ queue_paste_hotkey = "Ctrl+Alt+Shift+F12"
 launch_at_startup = false
 blur_behavior = "$BLUR"
 EOF
-EV="$OUT/events.tsv"; : > "$EV"
+
+# Bootstrap schema v4 and seed synthetic rows offline (zero pasteboard writes).
+"$EXE" --smoke-test --data-dir "$DATA" >/dev/null 2>&1 || { echo "smoke bootstrap failed"; exit 1; }
+python3 "$PERF_ROOT/probe_common.py" --seed-db "$DATA/history.db" --count 50 --marker-hex "$MARKER_HEX" >/dev/null || {
+  echo "offline seed failed"; exit 1;
+}
+
+: > "$EV"
+printf 'attempt_id\tkind\tstatus\treason\tt_send_us\tmap_ms\tvalid_frame_ms\tinput_ready_ms\tlost_toggle\texpected_marker\tobserved_marker\tpage_reads\n' > "$ATTEMPTS"
 log() { printf '%s\n' "$*" | tee -a "$EV"; }
+
+PERMS=$("$PROBE" perms)
 TRIGGER=cmd
-"$PROBE" perms | grep -q "post_events=true" && TRIGGER=key
-log "start mode=$MODE trigger=$TRIGGER $("$PROBE" perms)"
+echo "$PERMS" | grep -q "post_events=true" && TRIGGER=key
+log "start mode=$MODE trigger=$TRIGGER $PERMS marker=$MARKER_HEX"
 START=$(date +%s)
-pid() { pgrep -f "^$EXE --background" | head -1; }
+
 sample() {
   local p fp top
   p=$(pid); [ -n "$p" ] || { log "mem $1 not-running"; return; }
@@ -54,33 +82,52 @@ sample() {
   top=$(top -l 1 -pid "$p" -stats mem,cmprs,pageins 2>/dev/null | tail -1 | tr -s ' ')
   log "mem $(( $(date +%s) - START )) $1 footprint=$fp mem_cmprs_pageins=[$top]"
 }
-flip() {
-  if [ "$TRIGGER" = key ]; then "$PROBE" flip 5000 key
-  else "$PROBE" flip 5000 cmd "$EXE" --toggle --data-dir "$DATA"; fi
+
+flip_once() {
+  local expect="$1" label="$2" t_send r status reason ms obs lost
+  t_send=$(python3 -c 'import time; print(time.time_ns() // 1000)')
+  if [ "$TRIGGER" = key ]; then
+    r=$("$PROBE" flip 2500 key "$MARKER_HEX")
+  else
+    r=$("$PROBE" flip 2500 cmd "$MARKER_HEX" "$EXE" --toggle --data-dir "$DATA")
+  fi
+  log "lat $expect $label $r"
+  ms=$(printf '%s' "$r" | awk -F'\t' '{print $2}')
+  obs=$(printf '%s' "$r" | awk -F'\t' '{print $3}')
+  status="FAIL"; reason="unexpected_state"; lost=1
+  if [ "$expect" = "show" ]; then
+    case "$r" in
+      shown*$'\t'valid_marker*) status="PASS"; reason="ok"; lost=0 ;;
+      shown*$'\t'metadata_only*) status="FAIL"; reason="unverified_first_frame_no_screen_capture"; lost=0 ;;
+      shown*) status="FAIL"; reason="wrong_or_blank_first_frame"; lost=0 ;;
+      *) status="FAIL"; reason="lost_toggle"; lost=1 ;;
+    esac
+  else
+    case "$r" in
+      hidden*) status="PASS"; reason="ok"; lost=0 ;;
+      *) status="FAIL"; reason="hide_timeout"; lost=1 ;;
+    esac
+  fi
+  [ "$status" != "PASS" ] && FAILURES=$((FAILURES + 1))
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\tna\t%s\t%s\t%s\tna\n' \
+    "$label" "$expect" "$status" "$reason" "$t_send" "$ms" "$ms" "$lost" "$MARKER_HEX" "${obs:-none}" >> "$ATTEMPTS"
 }
-lat() {  # lat show|hide label
-  local r try
-  for try in 1 2 3; do
-    r=$(flip)
-    log "lat $1 $2 try$try $r"
-    case "$1:$r" in show:shown*|hide:hidden*) return ;; esac
-    sleep 1
-  done
-}
-CLIPBOARDX_PERF_TRACE="$OUT/trace.tsv" CLIPBOARDX_SINGLE_PROCESS=1 \
-  open -n -g --env CLIPBOARDX_PERF_TRACE="$OUT/trace.tsv" --env CLIPBOARDX_SINGLE_PROCESS=1 \
+
+CLIPBOARDX_PERF_TRACE="$OUT/trace.tsv" \
+  open -n -g --env CLIPBOARDX_PERF_TRACE="$OUT/trace.tsv" \
   "$APP" --args --background --data-dir "$DATA"
-sleep 10; sample boot+10s
-for i in $(seq 1 50); do printf 'probe text %03d lorem ipsum' "$i" | pbcopy; sleep 0.2; done
-sleep 5; sample after-populate
-lat show calibrate; sleep 1; lat hide calibrate; sleep 1.5
-for i in $(seq 1 "$CYCLES"); do lat show "cycle$i"; sleep 0.5; lat hide "cycle$i"; sleep 1.5; done
+sleep 6; sample boot+6s
+flip_once show calibrate; sleep 0.6; flip_once hide calibrate; sleep 1.0
+for i in $(seq 1 "$CYCLES"); do
+  flip_once show "cycle$i"; sleep 0.4; flip_once hide "cycle$i"; sleep 1.0
+done
 sample after-cycles
-sleep 30; sample hidden+30s
-sleep $(( IDLE > 30 ? IDLE - 30 : 0 )); sample "idle+${IDLE}s"
-lat show "after-idle-${IDLE}s"; sleep 0.5; sample visible-after-idle
-lat hide "after-idle-${IDLE}s"
-sleep 30; sample final-hidden+30s
-p=$(pid); [ -n "$p" ] && kill "$p"; sleep 3; p=$(pid); [ -n "$p" ] && kill -9 "$p"
-rm -rf "$RUN"
-log DONE
+if [ "$IDLE" -gt 0 ]; then
+  sleep $(( IDLE < 30 ? IDLE : 30 )); sample hidden+30s
+  if [ "$IDLE" -gt 30 ]; then sleep $(( IDLE - 30 )); sample "idle+${IDLE}s"; fi
+  flip_once show "after-idle-${IDLE}s"; sleep 0.4; sample visible-after-idle
+  flip_once hide "after-idle-${IDLE}s"
+  sleep 10; sample final-hidden+10s
+fi
+log "SUMMARY failures=$FAILURES"
+[ "$FAILURES" -eq 0 ]
