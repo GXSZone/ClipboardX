@@ -197,6 +197,18 @@ impl HistoryPanel {
             self.activate_row_entry(RowEntry::Clip(summary), shift);
             return;
         }
+        let (applied_ds, _applied_vault, applied_priv) = self.query_coordinator.applied_epochs();
+        if !self
+            .host
+            .history()
+            .authorize_clip_access(clip_id, applied_ds, applied_priv)
+        {
+            tracing::warn!(
+                clip_id = clip_id.0,
+                "blocked clip activation by id because item or epoch was revoked"
+            );
+            return;
+        }
         match self.host.paste().execute_paste(clip_id, shift, false) {
             Ok(()) => (self.on_request)(PanelRequest::AfterPaste),
             Err(err) => {

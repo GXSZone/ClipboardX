@@ -410,6 +410,18 @@ impl BoundedPreviewCache {
         self.entries.get(id).map(|(it, prep, _)| (it, prep))
     }
 
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(ClipItemId) -> bool) {
+        let mut to_remove = Vec::new();
+        for &id in self.entries.keys() {
+            if !keep(id) {
+                to_remove.push(id);
+            }
+        }
+        for id in to_remove {
+            self.remove(&id);
+        }
+    }
+
     pub(super) fn insert(&mut self, id: ClipItemId, value: (ClipItem, PreparedPreview)) {
         let est = estimate_cached_preview_bytes(&value.0, &value.1);
         if est > self.max_single_bytes || est > self.max_bytes {

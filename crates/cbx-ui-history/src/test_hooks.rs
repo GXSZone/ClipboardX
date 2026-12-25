@@ -254,4 +254,265 @@ mod regression_tests {
             });
         });
     }
+
+    #[gpui_kit::test]
+    fn counterexample_ui_revocation_blocks_async_direct_first_screen_cache_and_activation(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::PanelRequest;
+        use std::sync::Arc;
+
+        let _serial_guard = acquire_headless_ui_test_lock();
+        cx.update(gpui_kit::init);
+        let dir = IsolatedTestDir::new("rev01_ui_boundary");
+        let root = dir.path();
+        let paths = cbx_config::AppPaths::from_root_with_meta(
+            root.clone(),
+            root,
+            cbx_config::DataDirSource::Portable,
+        );
+        let Ok(runtime) = AppRuntime::new_for_headless_ui_test_with_paths(paths) else {
+            return;
+        };
+        let Ok(public_id) = runtime.history().create_text_item(
+            "Canary public clip row".to_owned(),
+            String::new(),
+            None,
+        ) else {
+            panic!("failed to create public clip");
+        };
+        let Ok(doomed_id) = runtime.history().create_text_item(
+            "Canary doomed secret clip".to_owned(),
+            String::new(),
+            None,
+        ) else {
+            panic!("failed to create doomed clip");
+        };
+        assert!(
+            runtime
+                .history()
+                .init_vault_with_passphrase(b"rev01-ui-passphrase", false)
+                .is_ok()
+        );
+        let vault_id = runtime
+            .history()
+            .create_vault_entry(cbx_domain::VaultEntryDraft {
+                title: "Canary Vault Entry".to_owned(),
+                username: "canary@example.com".to_owned(),
+                password: "vault-secret-value".to_owned(),
+                login_url: "https://canary.example".to_owned(),
+                note: String::new(),
+                totp_secret: String::new(),
+                category: cbx_domain::VaultCategory::Server,
+                auto_submit: false,
+            })
+            .ok();
+        assert!(vault_id.is_some());
+        assert!(runtime.history().sync_barrier().is_ok());
+
+        let after_paste_count = Rc::new(std::cell::Cell::new(0usize));
+        let after_paste_cb = Rc::clone(&after_paste_count);
+        let slot: Rc<RefCell<Option<Entity<HistoryPanel>>>> = Rc::new(RefCell::new(None));
+        let capture = Rc::clone(&slot);
+        let rt = runtime.clone();
+        let handle = cx.open_window(size(px(820.0), px(540.0)), move |window, cx| {
+            let panel = cx.new(|cx| {
+                HistoryPanel::new(
+                    cbx_client::Host::new(rt.clone()),
+                    Rc::new(cbx_ui_core::image_registry::ImageRegistry::new(
+                        rt.history(),
+                        rt.desktop(),
+                    )),
+                    Rc::new(move |req| {
+                        if matches!(req, PanelRequest::AfterPaste) {
+                            after_paste_cb.set(after_paste_cb.get() + 1);
+                        }
+                    }),
+                    window,
+                    cx,
+                )
+            });
+            *capture.borrow_mut() = Some(panel.clone());
+            cbx_ui_primitives::BorderlessWindowRoot::new(panel, window, cx)
+        });
+        let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+        let Some(panel) = slot.borrow().clone() else {
+            return;
+        };
+
+        // 1. Accounts tab: capture unlocked snapshot, lock vault, then replay via async finish,
+        //    direct snapshot apply, and summon projection. Zero vault rows/preview/activation may pass.
+        vcx.update(|_window, cx| {
+            panel.update(cx, |p, cx| {
+                p.test_switch_filter_tab(FilterTab::Accounts, cx);
+                assert_eq!(
+                    p.rows
+                        .iter()
+                        .filter(|r| matches!(r, RowEntry::Vault(_)))
+                        .count(),
+                    1,
+                    "positive control: unlocked Accounts tab shows the vault entry"
+                );
+                let frozen_unlocked = p.host.history().render_snapshot();
+                assert!(frozen_unlocked.vault_unlocked);
+
+                // Select the vault entry before locking.
+                p.select_index(0, cx);
+                assert!(p.selected_vault.is_some());
+
+                // Lock vault: VaultEpoch advances.
+                assert!(p.host.history().lock_vault().is_ok());
+
+                // Attempt keyboard activation of still-held row after lock -> must be rejected.
+                let before_act = after_paste_count.get();
+                p.activate_selected(false, cx);
+                assert_eq!(
+                    after_paste_count.get(),
+                    before_act,
+                    "keyboard activation of revoked vault row must be blocked"
+                );
+
+                // Replay frozen unlocked snapshot directly through apply_snapshot_rows.
+                p.apply_snapshot_rows(&frozen_unlocked, true, None, false, cx);
+                assert!(
+                    p.rows.is_empty(),
+                    "Accounts tab must reject stale unlocked vault rows on direct apply"
+                );
+                assert!(p.selected_vault.is_none());
+                assert!(p.revealed_vault_secret.is_none());
+
+                // Replay via non-blocking summon projection.
+                p.apply_nonblocking_summon_projection(cx, true);
+                assert!(p.rows.is_empty());
+                assert!(p.selected_vault.is_none());
+
+                // Replay via async finish_query_dispatch.
+                let stale_filter = p.current_view_filter();
+                let stale_epochs = (
+                    frozen_unlocked.dataset_epoch,
+                    frozen_unlocked.vault_epoch,
+                    frozen_unlocked.privacy_epoch,
+                );
+                if let Some(disp) = p
+                    .query_coordinator
+                    .submit(stale_filter, stale_epochs, true, None, false)
+                {
+                    p.finish_query_dispatch(
+                        disp.request.query_gen,
+                        cbx_domain::QueryOutcome::Applied(Arc::clone(&frozen_unlocked)),
+                        true,
+                        None,
+                        false,
+                        cx,
+                    );
+                }
+                assert!(
+                    !p.rows.iter().any(|r| matches!(r, RowEntry::Vault(_))),
+                    "async completion with stale VaultEpoch must not backfill vault rows"
+                );
+                assert!(p.selected_vault.is_none());
+
+                // Re-unlock vault: old frozen snapshot from epoch 1 must STILL be rejected;
+                // only a fresh authorized query restores the vault row.
+                assert!(
+                    runtime
+                        .engine
+                        .unlock_vault_with_passphrase(b"rev01-ui-passphrase", false)
+                        .is_ok()
+                );
+                p.apply_snapshot_rows(&frozen_unlocked, true, None, false, cx);
+                assert!(
+                    !p.rows.iter().any(|r| matches!(r, RowEntry::Vault(_))),
+                    "old unlocked snapshot from pre-lock VaultEpoch must not backfill after re-unlock"
+                );
+                p.run_single_flight_query_for_test(cx, true, None, false);
+                assert_eq!(
+                    p.rows
+                        .iter()
+                        .filter(|r| matches!(r, RowEntry::Vault(_)))
+                        .count(),
+                    1,
+                    "freshly authorized query after re-unlock must restore vault entry"
+                );
+            });
+        });
+
+        // 2. All tab search + single-item same-epoch deletion suppression:
+        //    item_cache, preview, direct apply, summon projection, and mouse/keyboard activation
+        //    must all drop `doomed_id` while keeping `public_id` usable.
+        vcx.update(|_window, cx| {
+            panel.update(cx, |p, cx| {
+                p.test_switch_filter_tab(FilterTab::All, cx);
+                p.test_set_search_query("Canary", cx);
+                let frozen_all_search = p.host.history().render_snapshot();
+                assert!(
+                    p.rows
+                        .iter()
+                        .any(|r| matches!(r, RowEntry::Clip(c) if c.id == doomed_id))
+                );
+                assert!(
+                    p.rows
+                        .iter()
+                        .any(|r| matches!(r, RowEntry::Clip(c) if c.id == public_id))
+                );
+
+                // Warm preview cache for `doomed_id`.
+                if let Some(idx) = p
+                    .rows
+                    .iter()
+                    .position(|r| matches!(r, RowEntry::Clip(c) if c.id == doomed_id))
+                {
+                    p.select_index(idx, cx);
+                }
+                assert!(p.item_cache.get(&doomed_id).is_some());
+
+                // Delete `doomed_id` (same dataset/privacy epoch, suppressed by ID).
+                let del = p
+                    .host
+                    .history()
+                    .execute_delete_item(cbx_domain::DeleteItemCommand::new(doomed_id));
+                assert!(del.is_committed());
+
+                // Mouse click activation by ID for revoked `doomed_id` must be rejected.
+                let before_click = after_paste_count.get();
+                p.activate_clip_by_id(doomed_id, false, cx);
+                assert_eq!(
+                    after_paste_count.get(),
+                    before_click,
+                    "click activation of suppressed clip ID must be blocked"
+                );
+
+                // Replay frozen All-tab snapshot: `doomed_id` must be stripped and evicted from
+                // `item_cache`, while `public_id` stays visible.
+                p.apply_snapshot_rows(&frozen_all_search, true, None, false, cx);
+                assert!(
+                    !p.rows
+                        .iter()
+                        .any(|r| matches!(r, RowEntry::Clip(c) if c.id == doomed_id))
+                );
+                assert!(
+                    p.rows
+                        .iter()
+                        .any(|r| matches!(r, RowEntry::Clip(c) if c.id == public_id))
+                );
+                assert!(
+                    p.item_cache.get(&doomed_id).is_none(),
+                    "suppressed clip ID must be evicted from preview item_cache"
+                );
+
+                // Non-blocking summon projection must also exclude `doomed_id`.
+                p.apply_nonblocking_summon_projection(cx, true);
+                assert!(
+                    !p.rows
+                        .iter()
+                        .any(|r| matches!(r, RowEntry::Clip(c) if c.id == doomed_id))
+                );
+                assert!(
+                    p.rows
+                        .iter()
+                        .any(|r| matches!(r, RowEntry::Clip(c) if c.id == public_id))
+                );
+            });
+        });
+    }
 }

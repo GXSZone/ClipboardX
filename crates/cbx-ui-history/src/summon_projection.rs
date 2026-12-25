@@ -39,12 +39,28 @@ impl HistoryPanel {
         self.pointer_hovered_index = None;
         self.preview_load_task = None;
 
-        let snap = self.host.history().render_snapshot();
-        let first = self.host.history().first_screen_projection();
+        let history = self.host.history();
+        let live_epochs = history.live_epochs();
+        let raw_snap = history.render_snapshot();
+        let snap = history.sanitize_stale_snapshot(&raw_snap);
+        let first = history.first_screen_projection();
         let is_default_first_screen =
             tab == FilterTab::All && group.is_none() && query.trim().is_empty();
 
-        let snap_matches = snap.confirmed && snap.matches_query_filter(tab, group, &query);
+        // Evict any cached preview entries that are no longer authorized under live epochs or
+        // single-item suppression before rendering or warming previews.
+        self.item_cache
+            .retain(|id| history.authorize_clip_access(id, live_epochs.0, live_epochs.2));
+
+        let snap_epochs_ok = snap.matches_dataset_and_privacy(live_epochs.0, live_epochs.2);
+        let snap_vault_ok = snap.matches_vault_epoch(live_epochs.1);
+        let first_epochs_ok =
+            first.dataset_epoch == live_epochs.0 && first.privacy_epoch == live_epochs.2;
+
+        let snap_matches = snap.confirmed
+            && snap_epochs_ok
+            && (tab != FilterTab::Accounts || snap_vault_ok)
+            && snap.matches_query_filter(tab, group, &query);
         let snap_is_at_least_as_fresh = snap.dataset_epoch == first.dataset_epoch
             && snap.privacy_epoch == first.privacy_epoch
             && snap.projection_revision >= first.projection_revision;
@@ -53,7 +69,10 @@ impl HistoryPanel {
         let mut need_async_filter = false;
 
         if snap_matches
-            && (!is_default_first_screen || !first.confirmed || snap_is_at_least_as_fresh)
+            && (!is_default_first_screen
+                || !first.confirmed
+                || !first_epochs_ok
+                || snap_is_at_least_as_fresh)
         {
             self.query_coordinator.note_projection_epochs(
                 snap.dataset_epoch,
@@ -62,12 +81,14 @@ impl HistoryPanel {
                 snap.projection_revision,
             );
             self.groups = snap.groups.to_vec();
-            let vault_unlocked = snap.vault_unlocked;
+            let vault_unlocked = snap.vault_unlocked && snap_vault_ok;
             self.vault_initialized = snap.vault_exists;
             self.vault_has_passphrase = snap.vault_has_passphrase;
             if !vault_unlocked {
+                self.selected_vault = None;
                 self.revealed_vault_secret = None;
                 self.vault_ui.reveal_password = false;
+                self.vault_ui.confirm_delete_id = None;
             }
             self.list_invalid_regex = snap.invalid_regex.as_deref().map(str::to_owned);
             self.list_query_error = snap.query_error.as_deref().map(str::to_owned);
@@ -83,21 +104,29 @@ impl HistoryPanel {
                         &query,
                         200,
                     );
-                    self.total_count = filtered.len() as u64;
                     for entry in filtered {
-                        combined.push(RowEntry::Vault(entry));
+                        if history.authorize_vault_access(entry.id, live_epochs.0, live_epochs.1) {
+                            combined.push(RowEntry::Vault(entry));
+                        }
                     }
+                    self.total_count = combined.len() as u64;
                 } else {
                     self.total_count = 0;
                 }
             } else {
                 if tab == FilterTab::All && vault_unlocked && !query.trim().is_empty() {
                     for entry in filter_vault_rows_for_all_tab(&snap.vault_rows, &query, 5) {
-                        combined.push(RowEntry::Vault(entry));
+                        if history.authorize_vault_access(entry.id, live_epochs.0, live_epochs.1) {
+                            combined.push(RowEntry::Vault(entry));
+                        }
                     }
+                } else if tab == FilterTab::All && !snap_vault_ok && !query.trim().is_empty() {
+                    need_async_filter = true;
                 }
                 for clip in snap.clips.iter().take(self.fetch_limit) {
-                    combined.push(RowEntry::Clip(Box::new(clip.clone())));
+                    if history.authorize_clip_access(clip.id, live_epochs.0, live_epochs.2) {
+                        combined.push(RowEntry::Clip(Box::new(clip.clone())));
+                    }
                 }
                 self.total_count = snap.total_clip_count;
             }
@@ -106,7 +135,7 @@ impl HistoryPanel {
             {
                 need_async_filter = true;
             }
-        } else if is_default_first_screen && first.confirmed {
+        } else if is_default_first_screen && first.confirmed && first_epochs_ok {
             // Instant bounded first-screen safe projection (`<= 40` rows, `<= 128 KiB`).
             self.query_coordinator.note_projection_epochs(
                 first.dataset_epoch,
@@ -117,33 +146,39 @@ impl HistoryPanel {
             self.groups = first.groups.to_vec();
             self.vault_initialized = first.vault_exists;
             self.vault_has_passphrase = first.vault_has_passphrase;
-            if !first.vault_unlocked {
+            if !first.vault_unlocked || first.vault_epoch != live_epochs.1 {
+                self.selected_vault = None;
                 self.revealed_vault_secret = None;
                 self.vault_ui.reveal_password = false;
+                self.vault_ui.confirm_delete_id = None;
             }
             self.list_invalid_regex = None;
             self.list_query_error = None;
             self.first_screen_confirmed = true;
             for clip in first.clips.iter().take(self.fetch_limit) {
-                combined.push(RowEntry::Clip(Box::new(clip.clone())));
+                if history.authorize_clip_access(clip.id, live_epochs.0, live_epochs.2) {
+                    combined.push(RowEntry::Clip(Box::new(clip.clone())));
+                }
             }
             self.total_count = first.total_clip_count;
             need_async_filter = true;
         } else {
             // No trusted confirmed projection available: show safe input-ready empty state and
             // enqueue an asynchronous engine refresh without blocking the UI thread.
-            let (ds, vault, priv_ep) = self.host.history().live_epochs();
+            let (ds, _vault, priv_ep) = live_epochs;
             self.query_coordinator.note_projection_epochs(
                 ds,
-                vault,
+                cbx_domain::VaultEpoch(0),
                 priv_ep,
                 ProjectionRevision(0),
             );
             self.groups = Vec::new();
             self.vault_initialized = snap.vault_exists || first.vault_exists;
             self.vault_has_passphrase = snap.vault_has_passphrase || first.vault_has_passphrase;
+            self.selected_vault = None;
             self.revealed_vault_secret = None;
             self.vault_ui.reveal_password = false;
+            self.vault_ui.confirm_delete_id = None;
             self.list_invalid_regex = None;
             self.list_query_error = None;
             self.total_count = 0;
@@ -234,9 +269,10 @@ impl HistoryPanel {
         self.preview_load_gen = self.preview_load_gen.wrapping_add(1);
         let load_gen = self.preview_load_gen;
         let history = self.host.history();
-        let snap_before = history.render_snapshot();
-        let expected_dataset = snap_before.dataset_epoch;
-        let expected_privacy = snap_before.privacy_epoch;
+        let (expected_dataset, _expected_vault, expected_privacy) = history.live_epochs();
+        if !history.authorize_clip_access(id, expected_dataset, expected_privacy) {
+            return;
+        }
         self.preview_load_task = Some(cx.spawn(async move |weak, cx| {
             let loaded = cx
                 .background_executor()
@@ -249,10 +285,13 @@ impl HistoryPanel {
                 if panel.preview_load_gen != load_gen {
                     return;
                 }
-                let live_snap = panel.host.history().render_snapshot();
-                if live_snap.dataset_epoch != expected_dataset
-                    || live_snap.privacy_epoch != expected_privacy
+                let live_history = panel.host.history();
+                let (live_dataset, _live_vault, live_privacy) = live_history.live_epochs();
+                if live_dataset != expected_dataset
+                    || live_privacy != expected_privacy
+                    || !live_history.authorize_clip_access(id, expected_dataset, expected_privacy)
                 {
+                    panel.item_cache.remove(&id);
                     return;
                 }
                 let still_selected = panel

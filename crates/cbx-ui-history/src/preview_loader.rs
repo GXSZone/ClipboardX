@@ -205,6 +205,8 @@ impl HistoryPanel {
     /// Loads image thumbnails into the shared runtime cache and precomputes the first visible
     /// `PreparedPreview` entries starting at `start` so rapid pointer sweeps hit in-memory cache.
     pub(super) fn warm_visible_thumbnails(&mut self, start: usize) {
+        let history = self.host.history();
+        let (applied_ds, _applied_vault, applied_priv) = self.query_coordinator.applied_epochs();
         let mut loaded_thumbs = 0usize;
         let mut loaded_previews = 0usize;
         for row in self.rows.get(start..).unwrap_or_default() {
@@ -214,6 +216,10 @@ impl HistoryPanel {
             let RowEntry::Clip(summary) = row else {
                 continue;
             };
+            if !history.authorize_clip_access(summary.id, applied_ds, applied_priv) {
+                self.item_cache.remove(&summary.id);
+                continue;
+            }
             if summary.kind == ClipKind::Image && loaded_thumbs < WARM_THUMB_BATCH {
                 loaded_thumbs += 1;
                 let _ = self.images.warm_image_thumb_from_row(summary);
@@ -224,7 +230,10 @@ impl HistoryPanel {
                     .item_cache
                     .get(&summary.id)
                     .is_some_and(|(it, _)| it.summary.same_persisted_state(summary));
-                if !valid_cached && let Ok(item) = self.host.history().load_cold_clip(summary.id) {
+                if !valid_cached
+                    && let Ok(item) = history.load_cold_clip(summary.id)
+                    && history.authorize_clip_access(summary.id, applied_ds, applied_priv)
+                {
                     let prep = PreparedPreview::from_item(&item);
                     self.item_cache.insert(summary.id, (item, prep));
                 }
@@ -428,6 +437,7 @@ impl HistoryPanel {
     }
 
     pub(super) fn load_preview_entry(&mut self) {
+        let (applied_ds, applied_vault, applied_priv) = self.query_coordinator.applied_epochs();
         let target = self
             .active_preview_index()
             .and_then(|idx| self.rows.get(idx));
@@ -438,6 +448,18 @@ impl HistoryPanel {
                 self.vault_ui.reveal_password = false;
                 self.vault_ui.confirm_delete_id = None;
                 let id = summary.id;
+                if !self
+                    .host
+                    .history()
+                    .authorize_clip_access(id, applied_ds, applied_priv)
+                {
+                    self.item_cache.remove(&id);
+                    self.replace_selected_item(None);
+                    self.prepared_preview = None;
+                    self.replace_cached_image(None, false);
+                    self.image_viewport.reset();
+                    return;
+                }
                 if self.revealed_sensitive_id != Some(id) {
                     self.revealed_sensitive_id = None;
                 }
@@ -586,6 +608,17 @@ impl HistoryPanel {
                 self.prepared_preview = None;
                 self.replace_cached_image(None, false);
                 self.image_viewport.reset();
+                if !self
+                    .host
+                    .history()
+                    .authorize_vault_access(entry.id, applied_ds, applied_vault)
+                {
+                    self.selected_vault = None;
+                    self.revealed_vault_secret = None;
+                    self.vault_ui.reveal_password = false;
+                    self.vault_ui.confirm_delete_id = None;
+                    return;
+                }
                 if self.selected_vault.as_ref().map(|e| e.id) != Some(entry.id) {
                     self.revealed_vault_secret = None;
                     self.vault_ui.reveal_password = false;

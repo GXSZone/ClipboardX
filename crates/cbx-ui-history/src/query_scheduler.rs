@@ -41,13 +41,22 @@ pub(crate) struct PendingQueryDispatch {
 /// Deterministic decision produced when a query outcome arrives at the view.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum QueryApplyDecision {
-    /// Snapshot matches the latest generation, full filter, epochs, and monotonic revision.
+    /// Snapshot matches the latest generation, full filter, all epochs, and monotonic revision.
     AcceptSnapshot(Arc<RenderSnapshot>),
+    /// Only `VaultEpoch` advanced: non-vault rows remain valid after stripping vault data, and
+    /// `refresh_vault` indicates whether a fresh authorized query should be dispatched.
+    AcceptSanitizedNonVault {
+        snap: Arc<RenderSnapshot>,
+        refresh_vault: bool,
+    },
+    /// Vault tab response carried a revoked `VaultEpoch`; clear vault UI and trigger a fresh
+    /// authorized query without re-stamping old rows to the new epoch.
+    ClearVaultRevokedAndRefresh,
     /// Request was rejected before entering the engine queue.
     ShowRejected { reason: QueryRejectReason },
     /// Engine attempted to evaluate the query and reported a compute or storage error.
     ShowComputeFailed { message: String },
-    /// Dataset, vault, or privacy epoch advanced; clear rows and require a fresh confirmed query.
+    /// Dataset or privacy epoch advanced; clear rows and caches and require a fresh confirmed query.
     ClearRevoked,
     /// Stale or superseded response; discard without mutating visible UI state.
     IgnoreStale,
@@ -220,7 +229,7 @@ impl SingleFlightQueryCoordinator {
                 } else if !snap.matches_dataset_and_privacy(live_epochs.0, live_epochs.2) {
                     self.applied_gen = completed_gen;
                     self.applied_dataset_epoch = live_epochs.0;
-                    self.applied_vault_epoch = live_epochs.1;
+                    self.applied_vault_epoch = VaultEpoch(0);
                     self.applied_privacy_epoch = live_epochs.2;
                     self.applied_projection_revision = ProjectionRevision(0);
                     QueryApplyDecision::ClearRevoked
@@ -229,6 +238,28 @@ impl SingleFlightQueryCoordinator {
                         && snap.projection_revision < self.applied_projection_revision)
                 {
                     QueryApplyDecision::IgnoreStale
+                } else if !snap.matches_vault_epoch(live_epochs.1) {
+                    // VaultEpoch advanced (locked, or locked then re-unlocked): never stamp the
+                    // stale snapshot with `live_epochs.1` or allow old vault rows into the UI.
+                    self.applied_gen = completed_gen;
+                    self.applied_dataset_epoch = snap.dataset_epoch;
+                    self.applied_vault_epoch = snap.vault_epoch;
+                    self.applied_privacy_epoch = snap.privacy_epoch;
+                    if dispatch.request.filter.active_tab == FilterTab::Accounts {
+                        self.applied_projection_revision = ProjectionRevision(0);
+                        QueryApplyDecision::ClearVaultRevokedAndRefresh
+                    } else {
+                        self.applied_projection_revision = snap.projection_revision;
+                        let mut stripped = (*snap).clone();
+                        stripped.vault_rows = Arc::from([]);
+                        stripped.vault_unlocked = false;
+                        let refresh_vault = dispatch.request.filter.active_tab == FilterTab::All
+                            && !dispatch.request.filter.search_query.trim().is_empty();
+                        QueryApplyDecision::AcceptSanitizedNonVault {
+                            snap: Arc::new(stripped),
+                            refresh_vault,
+                        }
+                    }
                 } else {
                     self.applied_gen = completed_gen;
                     self.applied_dataset_epoch = snap.dataset_epoch;
@@ -275,13 +306,15 @@ impl HistoryPanel {
     ) {
         let filter = self.current_view_filter();
         let live_epochs = self.host.history().live_epochs();
-        let snap = self.host.history().render_snapshot();
+        let raw_snap = self.host.history().render_snapshot();
+        let snap = self.host.history().sanitize_stale_snapshot(&raw_snap);
 
         if !self.query_coordinator.has_in_flight()
             && snap.confirmed
             && snap.query_error.is_none()
             && snap.matches_full_filter(&filter)
             && snap.matches_dataset_and_privacy(live_epochs.0, live_epochs.2)
+            && snap.matches_vault_epoch(live_epochs.1)
         {
             self.query_coordinator.note_direct_snapshot(&snap);
             self.apply_snapshot_rows(&snap, reset_scroll, anchor, center_on_anchor, cx);
@@ -329,14 +362,28 @@ impl HistoryPanel {
                 expected_privacy_epoch: Some(live.2),
             };
             let outcome = self.host.history().execute_query(req);
-            if let QueryOutcome::Applied(snap) = outcome {
-                self.query_coordinator.note_direct_snapshot(&snap);
-                self.apply_snapshot_rows(&snap, reset_scroll, anchor, center_on_anchor, cx);
+            if let QueryOutcome::Applied(raw_snap) = outcome {
+                let live = self.host.history().live_epochs();
+                let snap = self.host.history().sanitize_stale_snapshot(&raw_snap);
+                if snap.matches_dataset_and_privacy(live.0, live.2)
+                    && snap.matches_vault_epoch(live.1)
+                {
+                    self.query_coordinator.note_direct_snapshot(&snap);
+                    self.apply_snapshot_rows(&snap, reset_scroll, anchor, center_on_anchor, cx);
+                } else {
+                    self.clear_revoked_rows(cx);
+                }
             }
             return;
         }
         while let Some(dispatch) = next {
-            let outcome = self.host.history().execute_query(dispatch.request.clone());
+            let raw_outcome = self.host.history().execute_query(dispatch.request.clone());
+            let outcome = match raw_outcome {
+                QueryOutcome::Applied(snap) => {
+                    QueryOutcome::Applied(self.host.history().sanitize_stale_snapshot(&snap))
+                }
+                other => other,
+            };
             let live = self.host.history().live_epochs();
             let (decision, follow_up) =
                 self.query_coordinator
@@ -394,15 +441,42 @@ impl HistoryPanel {
         center_on_anchor: bool,
         cx: &mut Context<'_, Self>,
     ) {
+        let sanitized_outcome = match outcome {
+            QueryOutcome::Applied(snap) => {
+                QueryOutcome::Applied(self.host.history().sanitize_stale_snapshot(&snap))
+            }
+            other => other,
+        };
         let live_epochs = self.host.history().live_epochs();
         let (decision, next_dispatch) =
             self.query_coordinator
-                .complete(query_gen, outcome, live_epochs);
+                .complete(query_gen, sanitized_outcome, live_epochs);
+
+        let needs_follow_up_refresh = matches!(
+            decision,
+            QueryApplyDecision::ClearVaultRevokedAndRefresh
+                | QueryApplyDecision::AcceptSanitizedNonVault {
+                    refresh_vault: true,
+                    ..
+                }
+        );
 
         self.apply_query_decision(decision, reset_scroll, anchor, center_on_anchor, cx);
 
         if let Some(next) = next_dispatch {
             self.launch_query_dispatch(next, cx);
+        } else if needs_follow_up_refresh {
+            let filter = self.current_view_filter();
+            let fresh_epochs = self.host.history().live_epochs();
+            if let Some(refresh_dispatch) = self.query_coordinator.submit(
+                filter,
+                fresh_epochs,
+                reset_scroll,
+                anchor,
+                center_on_anchor,
+            ) {
+                self.launch_query_dispatch(refresh_dispatch, cx);
+            }
         }
     }
 
@@ -417,6 +491,16 @@ impl HistoryPanel {
         match decision {
             QueryApplyDecision::AcceptSnapshot(snap) => {
                 self.apply_snapshot_rows(&snap, reset_scroll, anchor, center_on_anchor, cx);
+            }
+            QueryApplyDecision::AcceptSanitizedNonVault { snap, .. } => {
+                self.selected_vault = None;
+                self.revealed_vault_secret = None;
+                self.vault_ui.reveal_password = false;
+                self.vault_ui.confirm_delete_id = None;
+                self.apply_snapshot_rows(&snap, reset_scroll, anchor, center_on_anchor, cx);
+            }
+            QueryApplyDecision::ClearVaultRevokedAndRefresh => {
+                self.clear_revoked_rows(cx);
             }
             QueryApplyDecision::ShowRejected { reason } => {
                 tracing::warn!(
@@ -440,12 +524,30 @@ impl HistoryPanel {
     /// preserving the anchored [`ClipItemId`] and scroll offset when appropriate.
     pub(crate) fn apply_snapshot_rows(
         &mut self,
-        snap: &Arc<RenderSnapshot>,
+        raw_snap: &Arc<RenderSnapshot>,
         reset_scroll: bool,
         anchor: Option<ClipItemId>,
         center_on_anchor: bool,
         cx: &mut Context<'_, Self>,
     ) {
+        let history = self.host.history();
+        let snap = history.sanitize_stale_snapshot(raw_snap);
+        let live_epochs = history.live_epochs();
+        if !snap.matches_dataset_and_privacy(live_epochs.0, live_epochs.2) {
+            self.clear_revoked_rows(cx);
+            return;
+        }
+        // Evict any cached preview items whose clip ID or epoch is no longer authorized.
+        self.item_cache
+            .retain(|id| history.authorize_clip_access(id, live_epochs.0, live_epochs.2));
+        let vault_authorized = snap.vault_unlocked && snap.matches_vault_epoch(live_epochs.1);
+        if !vault_authorized {
+            self.selected_vault = None;
+            self.revealed_vault_secret = None;
+            self.vault_ui.reveal_password = false;
+            self.vault_ui.confirm_delete_id = None;
+        }
+
         let live_anchor = anchor.or_else(|| {
             (!reset_scroll)
                 .then(|| {
@@ -465,7 +567,7 @@ impl HistoryPanel {
 
         self.pointer_hovered_index = None;
         self.groups = snap.groups.to_vec();
-        let vault_unlocked = snap.vault_unlocked;
+        let vault_unlocked = vault_authorized;
         self.vault_initialized = snap.vault_exists;
         self.vault_has_passphrase = snap.vault_has_passphrase;
         if !vault_unlocked {
@@ -488,21 +590,27 @@ impl HistoryPanel {
                     &query,
                     200,
                 );
-                self.total_count = filtered.len() as u64;
                 for entry in filtered {
-                    combined.push(RowEntry::Vault(entry));
+                    if history.authorize_vault_access(entry.id, live_epochs.0, live_epochs.1) {
+                        combined.push(RowEntry::Vault(entry));
+                    }
                 }
+                self.total_count = combined.len() as u64;
             } else {
                 self.total_count = 0;
             }
         } else {
             if tab == FilterTab::All && vault_unlocked && !query.trim().is_empty() {
                 for entry in filter_vault_rows_for_all_tab(&snap.vault_rows, &query, 5) {
-                    combined.push(RowEntry::Vault(entry));
+                    if history.authorize_vault_access(entry.id, live_epochs.0, live_epochs.1) {
+                        combined.push(RowEntry::Vault(entry));
+                    }
                 }
             }
             for clip in snap.clips.iter().take(self.fetch_limit) {
-                combined.push(RowEntry::Clip(Box::new(clip.clone())));
+                if history.authorize_clip_access(clip.id, live_epochs.0, live_epochs.2) {
+                    combined.push(RowEntry::Clip(Box::new(clip.clone())));
+                }
             }
             self.total_count = snap.total_clip_count;
         }
@@ -567,6 +675,9 @@ impl HistoryPanel {
         self.total_count = 0;
         self.rows = Rc::from([]);
         self.multi_selection.clear();
+        self.item_cache.clear();
+        self.preview_load_task = None;
+        self.preview_load_gen = self.preview_load_gen.wrapping_add(1);
         let row_stride = self.current_list_row_stride(&cfg);
         self.list_state.reset_with_uniform_height(0, px(row_stride));
         self.clear_preview_and_selection_state();
@@ -879,5 +990,88 @@ mod tests {
             epochs,
         );
         assert_eq!(dec_reg, QueryApplyDecision::IgnoreStale);
+    }
+
+    #[test]
+    fn counterexample_vault_epoch_only_revocation_never_restamps_or_backfills_old_vault_rows() {
+        let unlocked_epochs = (DatasetEpoch(1), VaultEpoch(1), PrivacyEpoch(1));
+        let locked_epochs = (DatasetEpoch(1), VaultEpoch(2), PrivacyEpoch(1));
+        let reunlocked_epochs = (DatasetEpoch(1), VaultEpoch(3), PrivacyEpoch(1));
+
+        let mut vault_row = cbx_domain::VaultRowMeta {
+            id: cbx_domain::VaultEntryId(42),
+            title: "Canary Bank".to_owned(),
+            username: "canary@example.com".to_owned(),
+            login_url: "https://canary.example".to_owned(),
+            note: String::new(),
+            pinyin_index: String::new(),
+            category: cbx_domain::VaultCategory::Server,
+            auto_submit: false,
+            has_totp: false,
+            updated_at_ms: 1_700_000_000_000,
+        };
+
+        // 1. Accounts tab: stale unlocked snapshot arriving after lock OR after lock+re-unlock
+        //    must clear vault rows and request refresh, never re-stamping applied_vault_epoch.
+        for live in [locked_epochs, reunlocked_epochs] {
+            let mut coord = SingleFlightQueryCoordinator::new(ViewInstanceId(31));
+            let acc_filter = make_filter(FilterTab::Accounts, None, "Canary", None, 120);
+            let Some(disp) = coord.submit(acc_filter.clone(), unlocked_epochs, true, None, false)
+            else {
+                panic!("expected accounts query dispatch");
+            };
+            let mut stale = (*make_snapshot(&acc_filter, 1, 1, 1, 10, "unused")).clone();
+            stale.vault_unlocked = true;
+            stale.vault_rows = Arc::from([vault_row.clone()]);
+            let (decision, _) = coord.complete(
+                disp.request.query_gen,
+                QueryOutcome::Applied(Arc::new(stale)),
+                live,
+            );
+            assert_eq!(decision, QueryApplyDecision::ClearVaultRevokedAndRefresh);
+            assert_ne!(
+                coord.applied_epochs().1,
+                live.1,
+                "stale accounts snapshot must never stamp applied_vault_epoch to live epoch"
+            );
+        }
+
+        // 2. All tab with search query: stale unlocked snapshot strips old vault rows and keeps
+        //    valid non-vault clip rows while requesting vault refresh, never re-stamping epoch.
+        vault_row.title = "Canary All Tab".to_owned();
+        for live in [locked_epochs, reunlocked_epochs] {
+            let mut coord = SingleFlightQueryCoordinator::new(ViewInstanceId(32));
+            let all_filter = make_filter(FilterTab::All, None, "Canary", None, 120);
+            let Some(disp) = coord.submit(all_filter.clone(), unlocked_epochs, true, None, false)
+            else {
+                panic!("expected all-tab query dispatch");
+            };
+            let mut stale = (*make_snapshot(&all_filter, 1, 1, 1, 11, "public-clip")).clone();
+            stale.vault_unlocked = true;
+            stale.vault_rows = Arc::from([vault_row.clone()]);
+            let (decision, _) = coord.complete(
+                disp.request.query_gen,
+                QueryOutcome::Applied(Arc::new(stale)),
+                live,
+            );
+            match decision {
+                QueryApplyDecision::AcceptSanitizedNonVault {
+                    snap,
+                    refresh_vault,
+                } => {
+                    assert!(refresh_vault);
+                    assert!(!snap.vault_unlocked);
+                    assert!(snap.vault_rows.is_empty());
+                    assert_eq!(snap.clips.len(), 1);
+                    assert_eq!(snap.clips[0].preview_text, "public-clip");
+                }
+                other => panic!("expected AcceptSanitizedNonVault, got {other:?}"),
+            }
+            assert_ne!(
+                coord.applied_epochs().1,
+                live.1,
+                "stale all-tab snapshot must not claim live vault authorization"
+            );
+        }
     }
 }

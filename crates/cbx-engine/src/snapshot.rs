@@ -221,7 +221,9 @@ impl SnapshotRevocationGate {
             cleaned.clips = Arc::from(filtered);
         }
         if vault_revoked {
-            cleaned.vault_epoch = epochs.vault;
+            // Preserve the snapshot's original stale `vault_epoch` instead of re-stamping it to
+            // `epochs.vault`, so downstream UI boundaries can distinguish a revoked vault payload
+            // from one freshly authorized under the current session.
             cleaned.vault_rows = Arc::from([]);
             cleaned.vault_unlocked = false;
         } else if has_suppressed_vault && let Ok(guard) = self.suppressed_vault_entries.read() {
@@ -273,7 +275,7 @@ impl SnapshotRevocationGate {
             cleaned.clips = Arc::from(filtered);
         }
         if vault_revoked {
-            cleaned.vault_epoch = epochs.vault;
+            // Preserve the projection's original stale `vault_epoch` rather than re-stamping it.
             cleaned.vault_unlocked = false;
         }
         Arc::new(cleaned)
