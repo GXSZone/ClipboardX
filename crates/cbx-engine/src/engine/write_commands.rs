@@ -85,7 +85,7 @@ impl CoreEngine {
         cleanup_warning: Option<String>,
     ) -> WriteOutcome<T> {
         let data_revision = DataRevision(self.data_revision);
-        match self.apply_effects_classified(effects) {
+        let outcome = match self.apply_effects_classified(effects) {
             Ok(projection_revision) => WriteOutcome::Committed {
                 command_id,
                 data_revision,
@@ -101,7 +101,16 @@ impl CoreEngine {
                 cleanup_warning,
                 value,
             },
+        };
+        #[cfg(feature = "fault-injection")]
+        {
+            let detail = format!("cmd={};rev={}", command_id.0, data_revision.0);
+            cbx_config::fault_point::notify_and_park_if_armed(
+                "after_commit_before_receipt",
+                &detail,
+            );
         }
+        outcome
     }
 
     /// Retries deferred post-commit CAS blob cleanups without modifying business records or

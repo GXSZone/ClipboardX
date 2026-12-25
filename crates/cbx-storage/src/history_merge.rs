@@ -131,6 +131,20 @@ impl ClipRepo<'_> {
         group_id: Option<GroupId>,
     ) -> Result<IngestWriteOutcome, StorageError> {
         let effective_formats = resolve_effective_formats(rec);
+        #[cfg(feature = "fault-injection")]
+        {
+            if let Some(blob_hash) = rec.thumb_ref.as_deref().or_else(|| {
+                effective_formats
+                    .iter()
+                    .find_map(|f| f.blob_hash.as_deref())
+            }) {
+                let detail = format!("content={};blob={blob_hash}", rec.content_hash);
+                cbx_config::fault_point::notify_and_park_if_armed(
+                    "after_blob_before_tx_commit",
+                    &detail,
+                );
+            }
+        }
         let hlc = self.next_hlc_sortable(rec.timestamp_ms);
         // Pre-fetch the latest active clip's CAS plain-text blob outside the SQLite connection
         // lock so no write transaction ever acquires a shard read lock (`L1`) while holding
@@ -176,6 +190,27 @@ impl ClipRepo<'_> {
             };
 
             self.apply_optional_metadata_tx(&tx, rec, outcome.id, alias, group_id)?;
+
+            #[cfg(feature = "fault-injection")]
+            {
+                let first_blob = rec
+                    .thumb_ref
+                    .as_deref()
+                    .or_else(|| {
+                        effective_formats
+                            .iter()
+                            .find_map(|f| f.blob_hash.as_deref())
+                    })
+                    .unwrap_or("");
+                let detail = format!(
+                    "id={};content={};blob={first_blob}",
+                    outcome.id.0, rec.content_hash
+                );
+                cbx_config::fault_point::notify_and_park_if_armed(
+                    "inside_sqlite_tx_before_commit",
+                    &detail,
+                );
+            }
 
             tx.commit()
                 .map_err(|err| StorageError::database(format!("ingest_record commit: {err}")))?;
@@ -536,6 +571,20 @@ impl ClipRepo<'_> {
             return Ok(false);
         }
         let effective_formats = resolve_effective_formats(rec);
+        #[cfg(feature = "fault-injection")]
+        {
+            if let Some(blob_hash) = rec.thumb_ref.as_deref().or_else(|| {
+                effective_formats
+                    .iter()
+                    .find_map(|f| f.blob_hash.as_deref())
+            }) {
+                let detail = format!("content={};blob={blob_hash}", rec.content_hash);
+                cbx_config::fault_point::notify_and_park_if_armed(
+                    "after_blob_before_tx_commit",
+                    &detail,
+                );
+            }
+        }
         let hlc = self.next_hlc_sortable(rec.timestamp_ms);
         let prefetched_plain = self.prefetch_item_plain_blob(target_id.0)?;
 

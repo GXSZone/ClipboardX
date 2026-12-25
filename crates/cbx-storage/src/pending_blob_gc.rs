@@ -245,7 +245,17 @@ impl HistoryStore {
 
             let unlink_res = self
                 .check_fault_stage(StorageFaultStage::BeforeGcUnlink)
-                .and_then(|()| self.blobs().remove_if_exists(&hash));
+                .and_then(|()| {
+                    #[cfg(feature = "fault-injection")]
+                    {
+                        let detail = format!("blob={hash}");
+                        cbx_config::fault_point::notify_and_park_if_armed(
+                            "during_gc_unlink",
+                            &detail,
+                        );
+                    }
+                    self.blobs().remove_if_exists(&hash)
+                });
             match unlink_res {
                 Ok(()) => report.reclaimed_blobs += 1,
                 Err(err) => {
@@ -373,7 +383,17 @@ impl HistoryStore {
 
             let unlink_res = self
                 .check_fault_stage(StorageFaultStage::BeforeGcUnlink)
-                .and_then(|()| self.blobs().remove_if_exists(&hash));
+                .and_then(|()| {
+                    #[cfg(feature = "fault-injection")]
+                    {
+                        let detail = format!("blob={hash}");
+                        cbx_config::fault_point::notify_and_park_if_armed(
+                            "during_gc_unlink",
+                            &detail,
+                        );
+                    }
+                    self.blobs().remove_if_exists(&hash)
+                });
             match unlink_res {
                 Ok(()) => {
                     if let Ok(mut queue) = self.pending_blob_cleanups().lock() {

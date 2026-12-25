@@ -8,6 +8,7 @@ license.workspace = true
 [features]
 default = ["sync"]
 sync = ["dep:cbx-sync"]
+fault-injection = ["cbx-config/fault-injection", "cbx-storage/fault-injection"]
 
 [lints]
 workspace = true

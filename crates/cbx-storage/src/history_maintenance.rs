@@ -627,6 +627,17 @@ impl ClipRepo<'_> {
             (blobs, was_top_pinned)
         };
 
+        #[cfg(feature = "fault-injection")]
+        {
+            if let Some(first_hash) = orphaned.iter().next() {
+                let detail = format!("id={};blob={first_hash}", id.0);
+                cbx_config::fault_point::notify_and_park_if_armed(
+                    "after_delete_commit_before_gc",
+                    &detail,
+                );
+            }
+        }
+
         let gc_report = self.gc_blobs_post_commit(orphaned);
         Ok(CheckedDeleteResult::Deleted {
             was_top_pinned,
@@ -712,6 +723,17 @@ impl ClipRepo<'_> {
                 .map_err(|err| classify_commit_error("delete_items_batch", err))?;
             (blobs, count)
         };
+
+        #[cfg(feature = "fault-injection")]
+        {
+            if let Some(first_hash) = orphaned.iter().next() {
+                let detail = format!("deleted={deleted};blob={first_hash}");
+                cbx_config::fault_point::notify_and_park_if_armed(
+                    "after_delete_commit_before_gc",
+                    &detail,
+                );
+            }
+        }
 
         let gc_report = self.gc_blobs_post_commit(orphaned);
         Ok(BatchDeleteStorageResult {

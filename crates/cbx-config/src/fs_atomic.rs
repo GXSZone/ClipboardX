@@ -459,6 +459,12 @@ fn write_bytes_atomic_impl(
         return Ok(());
     }
 
+    #[cfg(feature = "fault-injection")]
+    {
+        let detail = format!("target={};tmp={}", target.display(), tmp_path.display());
+        crate::fault_point::notify_and_park_if_armed("before_atomic_rename", &detail);
+    }
+
     if let Err(err) = rename_replacing_with_retry(&tmp_path, target) {
         remove_temp_file(&tmp_path);
         if if_absent && target.exists() {

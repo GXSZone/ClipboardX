@@ -7,6 +7,7 @@
 //! - Bilingual UI localization ([`i18n`] and the [`t!`] macro)
 pub mod cli_spec;
 pub mod config;
+pub mod fault_point;
 pub mod fs_atomic;
 pub mod i18n;
 pub mod paths;
