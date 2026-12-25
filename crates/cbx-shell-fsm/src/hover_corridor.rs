@@ -579,6 +579,11 @@ impl TrayRetryState {
         self.attempts
     }
 
+    /// Instant of the next permitted retry, once the first failure armed the schedule.
+    pub const fn next_attempt_at(&self) -> Option<Instant> {
+        self.next_attempt_at
+    }
+
     /// Returns `true` when another retry attempt is permitted and its backoff window has elapsed.
     pub fn should_retry(&mut self, now: Instant) -> bool {
         if self.attempts >= TRAY_RETRY_BACKOFF_SECS.len() {

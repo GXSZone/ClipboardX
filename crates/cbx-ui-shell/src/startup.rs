@@ -119,6 +119,7 @@ impl ShellController {
             focus_pumping: false,
             focus_wake: None,
             pointer_watch_armed: false,
+            deadlines: crate::deadline_timers::DeadlineTimers::default(),
             awaiting_initial_focus: false,
             input: InputSession::new(SessionPolicy {
                 passive_capture: cbx_ui_core::platform_bridge::static_capabilities()

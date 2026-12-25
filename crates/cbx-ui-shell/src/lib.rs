@@ -9,6 +9,7 @@ mod capsule_morph;
 mod capsule_restore;
 pub mod color_loupe;
 pub mod context_popup;
+mod deadline_timers;
 mod effect_executor;
 mod focus_controller;
 mod focus_events;
@@ -132,6 +133,8 @@ pub(crate) enum ShellAction {
     FocusWake(Instant),
     /// The main window's native size-move loop ended.
     ResizeSettled,
+    /// A housekeeping timer armed for this instant fired.
+    Deadline(deadline_timers::ShellDeadline, Instant),
 }
 
 /// Coordinates the single resident borderless floating window, custom shadow hit-test passthrough,
@@ -203,6 +206,8 @@ pub struct ShellController {
     /// The policy's pending wake-up and the timer task that delivers it.
     pub(crate) focus_wake: Option<(Instant, gpui_kit::Task<()>)>,
     pub(crate) pointer_watch_armed: bool,
+    /// Housekeeping timers (reclamation, tray retry, startup trim, worker respawn).
+    pub(crate) deadlines: deadline_timers::DeadlineTimers,
     pub(crate) awaiting_initial_focus: bool,
     pub(crate) input: InputSession,
     /// Platform passive-capture epoch of the session currently armed (`0` = none).
@@ -538,10 +543,12 @@ impl ShellController {
                 ShellAction::PointerButton(event) => self.on_pointer_button(event, cx),
                 ShellAction::FocusWake(armed_for) => self.on_focus_wake(armed_for),
                 ShellAction::ResizeSettled => self.commit_pending_window_dimensions(cx),
+                ShellAction::Deadline(kind, armed_for) => self.on_deadline(kind, armed_for, cx),
             }
         }
         self.drain_passive_overlay_keys(cx);
         self.pump_focus(cx);
+        self.sync_deadlines(cx);
     }
 
     fn tick(&mut self, cx: &mut App) {
@@ -549,8 +556,6 @@ impl ShellController {
 
         let now = Instant::now();
         let cfg = self.runtime.config().snapshot_config();
-        self.sync_tray_visibility_and_retry(cfg.portable.show_tray_icon, now, cx);
-        let _ = self.runtime.poll_background_supervisors();
         self.sync_fullscreen_capsule_visibility(&cfg, now, cx);
         self.poll_mouse_hold_trigger(&cfg, now, cx);
 
@@ -567,16 +572,7 @@ impl ShellController {
             return;
         }
         self.pump_focus(cx);
-
-        let now = Instant::now();
-        if let Some(trim_due) = self.startup_trim_at
-            && now >= trim_due
-        {
-            self.startup_trim_at = None;
-            self.runtime.data().reclaim_storage_memory();
-        }
-
-        self.advance_idle_reclaim_state(now, cx);
+        self.sync_deadlines(cx);
     }
 
     /// Follows the pointer over the context menu, hover preview and panel unless quiet standby

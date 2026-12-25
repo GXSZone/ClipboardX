@@ -107,7 +107,7 @@ impl ShellController {
             || is_hotkey_held();
         let quiet = self.is_quiet_standby(cx);
         let base = compute_standby_poll_interval(active_gesture, quiet, self.idle_reclaim_tier);
-        let mut interval = if !active_gesture
+        if !active_gesture
             && self
                 .runtime
                 .config()
@@ -120,11 +120,7 @@ impl ShellController {
             base.min(Duration::from_millis(60))
         } else {
             base
-        };
-        if self.runtime.has_degraded_background_supervisors() {
-            interval = interval.min(Duration::from_secs(2));
         }
-        interval
     }
 
     pub(super) fn enter_standby_for_config(&mut self, cx: &mut App) {
@@ -219,6 +215,7 @@ impl ShellController {
     /// parsed `HistoryPanel` preview cache, full-resolution preview images, and editor buffers
     /// while retaining warm thumbnails and the pooled hover popup window for instant re-open.
     pub(super) fn perform_light_idle_reclaim(&mut self, cx: &mut App) {
+        cbx_host::perf_trace::mark("idle_reclaim_light");
         let can_reclaim = self.main_window_hidden
             || match &self.active_window {
                 None => true,
@@ -263,6 +260,7 @@ impl ShellController {
     /// main window on platforms preferring unified-memory GPU release, shrinks engine caches,
     /// cleans stale drag temp files, and returns freed allocator pages to the OS.
     pub(super) fn perform_deep_idle_reclaim(&mut self, cx: &mut App) {
+        cbx_host::perf_trace::mark("idle_reclaim_deep");
         let can_reclaim = self.main_window_hidden
             || match &self.active_window {
                 None => true,
