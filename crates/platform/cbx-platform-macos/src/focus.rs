@@ -465,6 +465,13 @@ mod macos_impl {
     }
 
     impl WindowFocusBackend for MacosWindowFocusBackend {
+        fn watch_foreground_changes(
+            &self,
+            sink: Option<cbx_platform_shared::ForegroundChangeSink>,
+        ) -> bool {
+            super::foreground_watch::watch(sink)
+        }
+
         fn query_active_window_info(&self) -> ActiveWindowInfo {
             let _pool = AutoreleasePool::new();
             // SAFETY: Reads `frontmostApplication` metadata from `NSWorkspace`.
@@ -963,6 +970,10 @@ mod macos_impl {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+#[path = "focus_foreground_watch.rs"]
+mod foreground_watch;
 
 #[cfg(not(target_os = "macos"))]
 impl WindowFocusBackend for MacosWindowFocusBackend {

@@ -424,6 +424,29 @@ pub(crate) unsafe fn msg_void0(obj: *mut c_void, s: *mut c_void) {
     unsafe { f(obj, s) };
 }
 
+pub(crate) unsafe fn msg_void4_ptr(
+    obj: *mut c_void,
+    s: *mut c_void,
+    a1: *mut c_void,
+    a2: *mut c_void,
+    a3: *mut c_void,
+    a4: *mut c_void,
+) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: Exact non-variadic Objective-C message send `(id, SEL, id, id) -> void`.
+    let f: unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+    ) = unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees the selector takes four object-sized arguments.
+    unsafe { f(obj, s, a1, a2, a3, a4) }
+}
 pub(crate) unsafe fn msg_void1_ptr(obj: *mut c_void, s: *mut c_void, a1: *mut c_void) {
     if obj.is_null() {
         return;

@@ -232,7 +232,14 @@ impl MacosInputBackend {
 }
 
 #[cfg(target_os = "macos")]
+#[path = "input_pointer_watch.rs"]
+mod pointer_watch;
+
+#[cfg(target_os = "macos")]
 impl InputBackend for MacosInputBackend {
+    fn watch_pointer_buttons(&self, sink: Option<cbx_platform_shared::PointerButtonSink>) -> bool {
+        pointer_watch::watch(sink)
+    }
     fn is_hotkey_modifier_held(&self, hotkey_spec: &str) -> bool {
         let Some(parsed) = parse_hotkey_spec(hotkey_spec) else {
             return false;

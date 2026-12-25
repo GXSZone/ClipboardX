@@ -538,6 +538,18 @@ mod imp {
 }
 
 impl InputBackend for LinuxX11InputBackend {
+    fn watch_pointer_buttons(&self, sink: Option<cbx_platform_shared::PointerButtonSink>) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            crate::ffi::x11_desktop_events::watch_pointer(sink)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = sink;
+            false
+        }
+    }
+
     fn is_hotkey_modifier_held(&self, hotkey_spec: &str) -> bool {
         #[cfg(target_os = "linux")]
         {

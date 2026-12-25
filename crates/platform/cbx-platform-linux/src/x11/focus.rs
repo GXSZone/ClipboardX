@@ -500,6 +500,21 @@ mod imp {
 }
 
 impl WindowFocusBackend for LinuxX11WindowFocusBackend {
+    fn watch_foreground_changes(
+        &self,
+        sink: Option<cbx_platform_shared::ForegroundChangeSink>,
+    ) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            crate::ffi::x11_desktop_events::watch_foreground(sink)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = sink;
+            false
+        }
+    }
+
     fn query_active_window_info(&self) -> ActiveWindowInfo {
         #[cfg(target_os = "linux")]
         {

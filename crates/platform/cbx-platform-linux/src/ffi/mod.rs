@@ -35,6 +35,8 @@ pub(crate) mod x11;
 pub(crate) mod x11_clipboard;
 #[cfg(target_os = "linux")]
 pub(crate) mod x11_conn;
+#[cfg(target_os = "linux")]
+pub(crate) mod x11_desktop_events;
 pub(crate) mod x11_incr;
 
 use cbx_domain::{ScreenRect, intersect_monitor_with_workarea};
