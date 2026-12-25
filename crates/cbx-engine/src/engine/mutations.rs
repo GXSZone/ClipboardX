@@ -1,16 +1,17 @@
 //! Clip ingestion, CRUD, taxonomy (groups and tags), retention eviction, OTP expiry, and archive
 //! import/export mutations for [`CoreEngine`], synchronized via [`MutationEffects`].
 
-use cbx_domain::{CbxExportStats, CbxImportStats, DeletedClipSnapshot, UndoCaptureBudget};
-use std::path::Path;
-
 use cbx_domain::{
-    CapturedClipboardEvent, ClipItemId, ClipboardXError, GroupId, PinMoveDirection,
-    PortablePreferences,
+    CapturedClipboardEvent, CbxExportStats, CbxImportStats, ClipItemId, ClipboardXError,
+    DataRevision, DeleteItemCommand, DeleteItemSummary, DeletedClipSnapshot, GroupId,
+    PinMoveDirection, PortablePreferences, UndoCaptureBudget, WriteOutcome, WriteRejectReason,
 };
+use cbx_storage::CheckedDeleteResult;
+use std::path::Path;
 
 use crate::archive::CbxArchive;
 use crate::clip_ops::{self, current_unix_ms};
+use crate::command_receipts::StoredCommandReceipt;
 use crate::ingest_coalesce::is_safe_to_retract_transient;
 
 use super::{CoreEngine, MutationEffects, seed_borrow_tracker_from_hot_index};
@@ -308,34 +309,127 @@ impl CoreEngine {
         Ok(final_tags)
     }
 
-    pub fn delete_item(&mut self, id: ClipItemId) -> Result<(), ClipboardXError> {
-        let was_top_pinned = self
-            .hot_index
-            .get_summary(id)
-            .map(|s| s.is_top_pinned())
-            .or_else(|| {
-                self.store
-                    .clips()
-                    .get_item(id)
-                    .ok()
-                    .map(|it| it.summary.is_top_pinned())
-            })
-            .unwrap_or(false);
-        self.revocation_gate.suppress_clips(&[id]);
-        if let Err(err) = self.store.clips().delete_item(id) {
-            self.revocation_gate.unsuppress_clips(&[id]);
-            return Err(err.into());
+    /// Executes a checked single-item deletion under the five-state [`WriteOutcome`] contract:
+    /// deduplicates duplicate `command_id` within the bounded receipt store, validates dataset
+    /// epoch and optional `updated_at` preconditions inside the SQLite transaction, keeps the
+    /// revocation suppression gate active on commit, and distinguishes post-commit projection
+    /// failures (`CommittedProjectionPending`) from pre-commit rejections or rollbacks.
+    pub fn execute_delete_item(
+        &mut self,
+        cmd: DeleteItemCommand,
+    ) -> WriteOutcome<DeleteItemSummary> {
+        if let Some(StoredCommandReceipt::DeleteItem(cached)) =
+            self.command_receipts.get(cmd.command_id)
+        {
+            return cached.clone();
         }
-        let _ = self.hot_index.remove(id);
-        self.borrow_tracker.forget_item(id);
+
+        let live_epochs = self.revocation_gate.current_epochs();
+        if let Some(expected) = cmd.expected_dataset_epoch
+            && expected != live_epochs.dataset
+        {
+            let outcome = WriteOutcome::Rejected {
+                command_id: cmd.command_id,
+                reason: WriteRejectReason::DatasetEpochMismatch {
+                    expected,
+                    actual: live_epochs.dataset,
+                },
+            };
+            self.command_receipts.record(
+                cmd.command_id,
+                StoredCommandReceipt::DeleteItem(outcome.clone()),
+            );
+            return outcome;
+        }
+
+        self.revocation_gate.suppress_clips(&[cmd.id]);
+        let delete_res = self
+            .store
+            .clips()
+            .delete_item_checked(cmd.id, cmd.expected_updated_at_ms);
+
+        let was_top_pinned = match delete_res {
+            Ok(CheckedDeleteResult::Deleted { was_top_pinned }) => was_top_pinned,
+            Ok(CheckedDeleteResult::NotFound) => {
+                self.revocation_gate.unsuppress_clips(&[cmd.id]);
+                let outcome = WriteOutcome::Rejected {
+                    command_id: cmd.command_id,
+                    reason: WriteRejectReason::NotFound,
+                };
+                self.command_receipts.record(
+                    cmd.command_id,
+                    StoredCommandReceipt::DeleteItem(outcome.clone()),
+                );
+                return outcome;
+            }
+            Ok(CheckedDeleteResult::VersionConflict {
+                expected_updated_at_ms,
+                actual_updated_at_ms,
+            }) => {
+                self.revocation_gate.unsuppress_clips(&[cmd.id]);
+                let outcome = WriteOutcome::Rejected {
+                    command_id: cmd.command_id,
+                    reason: WriteRejectReason::VersionConflict {
+                        expected_updated_at_ms,
+                        actual_updated_at_ms,
+                    },
+                };
+                self.command_receipts.record(
+                    cmd.command_id,
+                    StoredCommandReceipt::DeleteItem(outcome.clone()),
+                );
+                return outcome;
+            }
+            Err(err) => {
+                self.revocation_gate.unsuppress_clips(&[cmd.id]);
+                let outcome = WriteOutcome::NotCommitted {
+                    command_id: cmd.command_id,
+                    reason: err.to_string(),
+                };
+                self.command_receipts.record(
+                    cmd.command_id,
+                    StoredCommandReceipt::DeleteItem(outcome.clone()),
+                );
+                return outcome;
+            }
+        };
+
+        // Transaction committed: update in-memory structures and never lift revocation suppression.
+        self.hot_index.remove(cmd.id);
+        self.borrow_tracker.forget_item(cmd.id);
         self.advance_data_revision();
+        let data_rev = DataRevision(self.data_revision);
+        let summary = DeleteItemSummary {
+            deleted_id: cmd.id,
+            was_top_pinned,
+        };
         let mut effects = MutationEffects::TOTAL_COUNT
             | MutationEffects::TAGS_AND_EVICTION
             | MutationEffects::SNAPSHOT;
         if was_top_pinned {
             effects = effects | MutationEffects::PIN_ORDERS;
         }
-        self.apply_effects(effects)
+
+        let outcome = match self.apply_effects_classified(effects) {
+            Ok(projection_revision) => WriteOutcome::Committed {
+                command_id: cmd.command_id,
+                data_revision: data_rev,
+                projection_revision,
+                value: summary,
+            },
+            Err((pending, err)) => WriteOutcome::CommittedProjectionPending {
+                command_id: cmd.command_id,
+                data_revision: data_rev,
+                pending,
+                error: err.to_string(),
+                value: summary,
+            },
+        };
+        self.command_receipts.record(
+            cmd.command_id,
+            StoredCommandReceipt::DeleteItem(outcome.clone()),
+        );
+        outcome
     }
 
     pub fn restore_deleted_item(

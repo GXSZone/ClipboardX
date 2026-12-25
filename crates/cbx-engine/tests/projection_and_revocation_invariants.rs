@@ -85,7 +85,11 @@ fn counterexample_stale_snapshots_never_leak_after_delete_lock_privacy_or_datase
     assert!(stale_snap.vault_rows.iter().any(|v| v.id == vault_id));
 
     // 1. Delete `secret_id`: stale replay must hide it and reject preview/paste authorization.
-    actor.delete_item(secret_id)?;
+    assert!(
+        actor
+            .execute_delete_item(cbx_domain::DeleteItemCommand::new(secret_id))
+            .is_committed()
+    );
     let replayed_after_del = handle.sanitize_stale_snapshot(&stale_snap);
     let replayed_first_after_del = handle.sanitize_stale_first_screen(&stale_first);
     assert!(

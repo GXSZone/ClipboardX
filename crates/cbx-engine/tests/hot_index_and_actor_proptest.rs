@@ -404,7 +404,11 @@ fn cold_storage_fts5_fallback_recalls_evicted_entries_with_zero_misses() -> Test
     let undo_snap = actor
         .capture_undo_snapshot(oldest_id, 1024 * 1024)?
         .ok_or("expected lossless undo snapshot for cold clip")?;
-    actor.delete_item(oldest_id)?;
+    assert!(
+        actor
+            .execute_delete_item(cbx_domain::DeleteItemCommand::new(oldest_id))
+            .is_committed()
+    );
     assert_eq!(actor.current_snapshot().total_clip_count, 29);
 
     let restored_id = actor
@@ -676,9 +680,13 @@ fn proptest_core_engine_hot_index_stays_100_percent_consistent_with_sqlite_ssot(
                         } else {
                             let idx = usize::from(target_seed) % known_ids.len();
                             let id = known_ids.swap_remove(idx);
-                            engine
-                                .delete_item(id)
-                                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                            let outcome =
+                                engine.execute_delete_item(cbx_domain::DeleteItemCommand::new(id));
+                            if !outcome.is_committed() {
+                                return Err(TestCaseError::fail(format!(
+                                    "delete_item failed: {outcome:?}"
+                                )));
+                            }
                         }
                     }
                 }
@@ -896,7 +904,13 @@ fn partial_mirror_page_matches_sqlite_even_when_old_protected_rows_fill_it() -> 
             4 => {
                 engine.unpin_item(ids[1])?;
             }
-            5 => engine.delete_item(ids[6])?,
+            5 => {
+                assert!(
+                    engine
+                        .execute_delete_item(cbx_domain::DeleteItemCommand::new(ids[6]))
+                        .is_committed()
+                );
+            }
             _ => {}
         }
         for tab in [FilterTab::All, FilterTab::Text] {

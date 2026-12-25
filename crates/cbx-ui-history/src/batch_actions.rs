@@ -261,10 +261,55 @@ impl HistoryPanel {
             .capture_undo_snapshot(id, UNDO_MAX_BLOB_BYTES)
             .ok()
             .flatten();
-        if let Err(err) = self.host.history().delete_item(id) {
-            tracing::warn!(error = %err, "delete clip item failed");
-            self.show_toast(err.to_string(), cx);
-            return;
+        let (dataset_epoch, _, _) = self.host.history().live_epochs();
+        let cmd = cbx_domain::DeleteItemCommand::new(id).with_dataset_epoch(dataset_epoch);
+        match self.host.history().execute_delete_item(cmd) {
+            cbx_domain::WriteOutcome::Committed { .. } => {}
+            cbx_domain::WriteOutcome::CommittedProjectionPending { pending, error, .. } => {
+                tracing::warn!(
+                    ?pending,
+                    error = %error,
+                    clip_id = id.0,
+                    "delete committed with pending projection refresh; scheduling read-model rebuild"
+                );
+                let history = self.host.history();
+                cx.spawn(async move |weak, cx| {
+                    let _ = cx
+                        .background_executor()
+                        .spawn(async move { history.rebuild_projections() })
+                        .await;
+                    let _ = weak.update(cx, |panel, cx| panel.refresh_items(cx));
+                })
+                .detach();
+            }
+            cbx_domain::WriteOutcome::Rejected { reason, .. } => {
+                tracing::warn!(
+                    reason = %reason.description(),
+                    clip_id = id.0,
+                    "delete clip item rejected before commit"
+                );
+                self.show_toast(reason.description(), cx);
+                return;
+            }
+            cbx_domain::WriteOutcome::NotCommitted { reason, .. } => {
+                tracing::warn!(
+                    reason = %reason,
+                    clip_id = id.0,
+                    "delete clip item rolled back without committing"
+                );
+                self.show_toast(reason, cx);
+                return;
+            }
+            cbx_domain::WriteOutcome::UnknownOutcome { reason, .. } => {
+                tracing::warn!(
+                    reason = %reason,
+                    clip_id = id.0,
+                    "delete clip item outcome unknown; refreshing view without replaying"
+                );
+                self.show_toast(reason, cx);
+                self.refresh_items(cx);
+                return;
+            }
         }
         self.host.paste().notify_clip_deleted_for_queue(id);
         self.item_cache.remove(&id);

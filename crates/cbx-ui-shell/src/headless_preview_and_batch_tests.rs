@@ -513,7 +513,12 @@ fn counterexample_batch_tag_failure_preserves_tag_input_until_commit_succeeds(
         let _ = window.draw(cx);
     });
     vcx.run_until_parked();
-    assert!(runtime.history().delete_item(clip_id).is_ok());
+    assert!(
+        runtime
+            .history()
+            .execute_delete_item(cbx_domain::DeleteItemCommand::new(clip_id))
+            .is_committed()
+    );
 
     vcx.update(|window, cx| {
         history.update(cx, |h, cx| {

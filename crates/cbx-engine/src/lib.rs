@@ -15,6 +15,7 @@ pub mod archive;
 pub mod clip_ops;
 pub mod coalescer;
 pub mod cold_query;
+mod command_receipts;
 pub mod ditto;
 pub mod engine;
 pub mod hot_index;
@@ -47,6 +48,7 @@ pub use clip_ops::{
 };
 pub use coalescer::{ClipboardCoalescer, CoalesceDecision};
 pub use cold_query::{query_summaries, query_summaries_with_search_context};
+pub use command_receipts::{MAX_COMMAND_RECEIPTS, MAX_PROJECTION_REBUILD_RETRIES};
 pub use ditto::{DittoImportJob, convert_dib_to_png_isolated, import_ditto_database};
 pub use engine::{
     CoreEngine, EngineWakeup, should_bump_privacy_epoch_on_config_change,

@@ -307,8 +307,14 @@ impl HistoryService for EngineHistory {
     ) -> Result<Option<DeletedClipSnapshot>, ClipboardXError> {
         self.engine.capture_undo_snapshot(id, max_blob_bytes)
     }
-    fn delete_item(&self, id: ClipItemId) -> Result<(), ClipboardXError> {
-        self.engine.delete_item(id)
+    fn execute_delete_item(
+        &self,
+        cmd: cbx_domain::DeleteItemCommand,
+    ) -> cbx_domain::WriteOutcome<cbx_domain::DeleteItemSummary> {
+        self.engine.execute_delete_item(cmd)
+    }
+    fn rebuild_projections(&self) -> Result<cbx_domain::ProjectionRevision, ClipboardXError> {
+        self.engine.rebuild_projections()
     }
     fn delete_items_batch(
         &self,

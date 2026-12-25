@@ -8,10 +8,11 @@ use std::sync::Arc;
 use cbx_domain::{
     BatchDeleteOutcome, BatchRestoreOutcome, CapturedClipboardEvent, CbxExportStats,
     CbxImportStats, ClipItem, ClipItemId, ClipboardPayload, ClipboardXError, DatasetEpoch,
-    DeletedClipSnapshot, DiskReclaimOutcome, DittoImportRun, FilterTab, FirstScreenProjection,
-    GroupId, PinMoveDirection, PortablePreferences, PrivacyEpoch, QueryOutcome, QueryRequest,
-    RenderSnapshot, UndoCaptureBudget, VaultEntryDraft, VaultEntryId, VaultEpoch, VaultFailureKind,
-    VaultPassphraseChangePlan, VaultSecretDetail, ViewFilterState,
+    DeleteItemCommand, DeleteItemSummary, DeletedClipSnapshot, DiskReclaimOutcome, DittoImportRun,
+    FilterTab, FirstScreenProjection, GroupId, PinMoveDirection, PortablePreferences, PrivacyEpoch,
+    ProjectionRevision, QueryOutcome, QueryRequest, RenderSnapshot, UndoCaptureBudget,
+    VaultEntryDraft, VaultEntryId, VaultEpoch, VaultFailureKind, VaultPassphraseChangePlan,
+    VaultSecretDetail, ViewFilterState, WriteOutcome,
 };
 
 /// Blocking access to the single history writer plus its lock-free render snapshot.
@@ -104,8 +105,10 @@ pub trait HistoryService: Send + Sync {
         id: ClipItemId,
         max_blob_bytes: usize,
     ) -> Result<Option<DeletedClipSnapshot>, ClipboardXError>;
-    /// Deletes one item.
-    fn delete_item(&self, id: ClipItemId) -> Result<(), ClipboardXError>;
+    /// Deletes one item under the explicit five-state [`WriteOutcome`] receipt contract.
+    fn execute_delete_item(&self, cmd: DeleteItemCommand) -> WriteOutcome<DeleteItemSummary>;
+    /// Rebuilds derived read projections from authoritative SQLite state without replaying writes.
+    fn rebuild_projections(&self) -> Result<ProjectionRevision, ClipboardXError>;
     /// Deletes items, capturing undo snapshots within `undo_budget`.
     fn delete_items_batch(
         &self,

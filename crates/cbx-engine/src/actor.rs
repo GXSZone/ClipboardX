@@ -2,9 +2,10 @@
 //! SQLite locks via a compact closure command channel ([`EngineCommand`]).
 
 use cbx_domain::{
-    BatchDeleteOutcome, BatchRestoreOutcome, CbxExportStats, CbxImportStats, DeletedClipSnapshot,
-    FirstScreenProjection, QueryOutcome, QueryRejectReason, QueryRequest, RenderSnapshot,
-    UndoCaptureBudget, ViewFilterState,
+    BatchDeleteOutcome, BatchRestoreOutcome, CbxExportStats, CbxImportStats, DeleteItemCommand,
+    DeleteItemSummary, DeletedClipSnapshot, FirstScreenProjection, ProjectionHealth,
+    ProjectionRevision, QueryOutcome, QueryRejectReason, QueryRequest, RenderSnapshot,
+    UndoCaptureBudget, ViewFilterState, WriteOutcome, WriteRejectReason,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -543,8 +544,55 @@ impl CoreEngineActor {
         self.exec(move |e| e.set_item_tags(id, tags))
     }
 
-    pub fn delete_item(&self, id: ClipItemId) -> Result<(), ClipboardXError> {
-        self.exec(move |e| e.delete_item(id))
+    /// Executes a checked single-item deletion under the five-state [`WriteOutcome`] contract,
+    /// explicitly distinguishing queue/closed rejection from lost reply (`UnknownOutcome`).
+    pub fn execute_delete_item(&self, cmd: DeleteItemCommand) -> WriteOutcome<DeleteItemSummary> {
+        let command_id = cmd.command_id;
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        let cancel_gen = self.accounting.current_cancel_generation();
+        let send_res = self.accounting.try_enqueue(
+            &self.work_tx,
+            WorkEnvelope {
+                class: EngineTaskClass::InteractiveWrite,
+                estimated_bytes: 256,
+                cancel_gen,
+                task: Box::new(move |engine| {
+                    let outcome = engine.execute_delete_item(cmd);
+                    if reply_tx.send(outcome).is_err() {
+                        tracing::debug!(
+                            command_id = command_id.0,
+                            "delete command caller dropped before receipt delivery"
+                        );
+                    }
+                }),
+            },
+        );
+        if let Err(reject) = send_res {
+            let reason = match reject {
+                EnqueueReject::QueueFull | EnqueueReject::ByteBudgetExceeded => {
+                    WriteRejectReason::QueueBusy { retry_after_ms: 50 }
+                }
+                EnqueueReject::EngineClosed => WriteRejectReason::EngineClosed,
+            };
+            return WriteOutcome::Rejected { command_id, reason };
+        }
+        match reply_rx.recv() {
+            Ok(outcome) => outcome,
+            Err(_) => WriteOutcome::UnknownOutcome {
+                command_id,
+                reason: "engine reply channel closed before delete receipt arrived".to_owned(),
+            },
+        }
+    }
+
+    /// Rebuilds all derived read projections from authoritative SQLite data.
+    pub fn rebuild_projections(&self) -> Result<ProjectionRevision, ClipboardXError> {
+        self.exec(CoreEngine::rebuild_projections_from_authority)
+    }
+
+    /// Returns the engine's current projection-rebuild health diagnostics.
+    pub fn projection_health(&self) -> Result<ProjectionHealth, ClipboardXError> {
+        self.exec_val(|e| e.projection_health())
     }
 
     pub fn delete_items_batch(

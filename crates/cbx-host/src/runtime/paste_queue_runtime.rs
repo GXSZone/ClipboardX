@@ -267,7 +267,11 @@ mod tests {
             let delete = rows.clips[1].id;
             rt.enqueue_sequential_paste(vec![delete, keep, delete]);
             assert!(rt.engine.set_search_query("unmatched").is_ok());
-            assert!(rt.engine.delete_item(delete).is_ok());
+            assert!(
+                rt.engine
+                    .execute_delete_item(cbx_domain::DeleteItemCommand::new(delete))
+                    .is_committed()
+            );
             assert!(rt.render_snapshot().clips.is_empty());
             rt.reconcile_paste_queue();
             let remaining = rt.paste_queue.lock().map(|q| q.items().to_vec()).ok();

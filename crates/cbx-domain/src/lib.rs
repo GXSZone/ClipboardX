@@ -35,6 +35,7 @@ pub mod tooling;
 pub mod totp;
 pub mod window_roles;
 pub mod workflow;
+pub mod write_receipt;
 
 // Explicit root re-exports: every name below is intentionally part of the crate facade.
 pub use autofill::AutofillAction;
@@ -144,4 +145,8 @@ pub use totp::{TotpSnapshot, evaluate_totp_at, has_valid_totp_secret};
 pub use window_roles::{WAYLAND_DESKTOP_APP_ID, WindowRole};
 pub use workflow::{
     AppPasteFormatMode, AppPasteRule, AppPasteShortcutMode, MouseTriggerButton, TextTransformKind,
+};
+pub use write_receipt::{
+    CommandId, DeleteItemCommand, DeleteItemSummary, ProjectionHealth, ProjectionPendingKind,
+    WriteOutcome, WriteRejectReason,
 };

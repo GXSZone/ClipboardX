@@ -8,8 +8,9 @@ mod vault;
 use cbx_content::{detect_sensitive_credential, parse_query, redact_preview_text};
 use cbx_domain::{
     DataRevision, DeletedClipSnapshot, FIRST_SCREEN_MAX_ITEMS, FirstScreenProjection,
-    ProjectionRevision, QueryOutcome, QueryRequest, RenderSnapshot, ViewFilterState,
-    detect_otp_code, estimate_clip_summary_bytes, project_summary_for_first_screen,
+    ProjectionHealth, ProjectionPendingKind, ProjectionRevision, QueryOutcome, QueryRequest,
+    RenderSnapshot, ViewFilterState, detect_otp_code, estimate_clip_summary_bytes,
+    project_summary_for_first_screen,
 };
 use std::ops::BitOr;
 use std::sync::Arc;
@@ -24,6 +25,7 @@ use cbx_storage::HistoryStore;
 
 use crate::clip_ops::{self, current_unix_ms};
 use crate::cold_query::query_summaries_with_search_context;
+use crate::command_receipts::{CommandReceiptStore, ProjectionRebuildTracker};
 use crate::hot_index::{DEFAULT_HOT_INDEX_MAX_BYTES, DEFAULT_HOT_INDEX_SOFT_CAP, HotIndex};
 use crate::ingest_coalesce::TransientBorrowTracker;
 use crate::search::SearchContext;
@@ -94,6 +96,8 @@ pub struct CoreEngine {
     pub(super) revocation_gate: Arc<SnapshotRevocationGate>,
     pub(super) data_revision: u64,
     pub(super) revision: u64,
+    pub(super) command_receipts: CommandReceiptStore,
+    pub(super) projection_tracker: ProjectionRebuildTracker,
     pub(super) wakeup: Option<EngineWakeup>,
 }
 
@@ -163,6 +167,8 @@ impl CoreEngine {
             revocation_gate,
             data_revision: 0,
             revision: 0,
+            command_receipts: CommandReceiptStore::new(),
+            projection_tracker: ProjectionRebuildTracker::default(),
             wakeup,
         };
         engine.publish_snapshot()?;
@@ -503,9 +509,39 @@ impl CoreEngine {
 
     pub fn reload_from_storage(&mut self) -> Result<(), ClipboardXError> {
         self.revocation_gate.bump_dataset_epoch();
+        self.command_receipts.clear();
         self.data_revision = 0;
         self.last_observed_data_version = self.store.data_version().unwrap_or(0);
-        self.apply_effects(MutationEffects::ALL_STORAGE)
+        let res = self.apply_effects(MutationEffects::ALL_STORAGE);
+        if res.is_ok() {
+            self.projection_tracker.record_rebuild_success();
+        }
+        res
+    }
+
+    /// Returns the current derived projection-rebuild health and degraded status.
+    pub fn projection_health(&self) -> ProjectionHealth {
+        self.projection_tracker.health()
+    }
+
+    /// Rebuilds all derived read models (`HotIndex`, groups, tags, pending eviction stats, and
+    /// snapshots) from authoritative SQLite state without mutating persisted data.
+    pub fn rebuild_projections_from_authority(
+        &mut self,
+    ) -> Result<ProjectionRevision, ClipboardXError> {
+        match self.apply_effects(MutationEffects::ALL_STORAGE) {
+            Ok(()) => {
+                self.projection_tracker.record_rebuild_success();
+                Ok(ProjectionRevision(self.data_revision))
+            }
+            Err(err) => {
+                self.projection_tracker
+                    .record_rebuild_failure(err.to_string());
+                self.snapshot_dirty = true;
+                self.publish_first_screen_projection();
+                Err(err)
+            }
+        }
     }
 
     pub fn has_active_otp_items(&self) -> Result<bool, ClipboardXError> {
@@ -640,37 +676,122 @@ impl CoreEngine {
         Ok(())
     }
 
-    pub(super) fn apply_effects(
+    pub(super) fn apply_effects_classified(
         &mut self,
         effects: MutationEffects,
-    ) -> Result<(), ClipboardXError> {
+    ) -> Result<ProjectionRevision, (ProjectionPendingKind, ClipboardXError)> {
         if effects.contains(MutationEffects::GROUPS) {
-            self.groups_cache = Arc::from(self.store.taxonomy().list_groups()?);
+            match self.store.taxonomy().list_groups() {
+                Ok(groups) => self.groups_cache = Arc::from(groups),
+                Err(err) => {
+                    let wrapped = ClipboardXError::from(err);
+                    self.record_post_commit_projection_failure(
+                        ProjectionPendingKind::Groups,
+                        &wrapped,
+                    );
+                    return Err((ProjectionPendingKind::Groups, wrapped));
+                }
+            }
         }
         if effects.contains(MutationEffects::TAGS_AND_EVICTION) {
-            self.tags_cache = Arc::from(self.store.taxonomy().list_all_tags()?);
-            self.pending_eviction_cache = self.store.retention().pending_eviction_stats()?;
+            match self.store.taxonomy().list_all_tags() {
+                Ok(tags) => self.tags_cache = Arc::from(tags),
+                Err(err) => {
+                    let wrapped = ClipboardXError::from(err);
+                    self.record_post_commit_projection_failure(
+                        ProjectionPendingKind::TagsAndEviction,
+                        &wrapped,
+                    );
+                    return Err((ProjectionPendingKind::TagsAndEviction, wrapped));
+                }
+            }
+            match self.store.retention().pending_eviction_stats() {
+                Ok(stats) => self.pending_eviction_cache = stats,
+                Err(err) => {
+                    let wrapped = ClipboardXError::from(err);
+                    self.record_post_commit_projection_failure(
+                        ProjectionPendingKind::TagsAndEviction,
+                        &wrapped,
+                    );
+                    return Err((ProjectionPendingKind::TagsAndEviction, wrapped));
+                }
+            }
         }
         if effects.contains(MutationEffects::HOT_RELOAD) {
-            self.reload_hot_index()?;
+            if let Err(err) = self.reload_hot_index() {
+                self.record_post_commit_projection_failure(
+                    ProjectionPendingKind::HotIndexReload,
+                    &err,
+                );
+                return Err((ProjectionPendingKind::HotIndexReload, err));
+            }
         } else {
-            if effects.contains(MutationEffects::PIN_ORDERS) {
-                self.refresh_pin_orders_in_hot_index()?;
+            if effects.contains(MutationEffects::PIN_ORDERS)
+                && let Err(err) = self.refresh_pin_orders_in_hot_index()
+            {
+                self.record_post_commit_projection_failure(ProjectionPendingKind::PinOrders, &err);
+                return Err((ProjectionPendingKind::PinOrders, err));
             }
             if effects.contains(MutationEffects::TOTAL_COUNT) {
-                self.hot_index
-                    .set_total_db_count(self.store.clips().total_count()?);
+                match self.store.clips().total_count() {
+                    Ok(total) => self.hot_index.set_total_db_count(total),
+                    Err(err) => {
+                        let wrapped = ClipboardXError::from(err);
+                        self.record_post_commit_projection_failure(
+                            ProjectionPendingKind::TotalCount,
+                            &wrapped,
+                        );
+                        return Err((ProjectionPendingKind::TotalCount, wrapped));
+                    }
+                }
             }
         }
         if effects.contains(MutationEffects::VAULT_CACHE) {
             self.vault_cache_query = None;
         }
         if effects.contains(MutationEffects::SNAPSHOT) {
-            self.publish_snapshot()?;
-        } else if effects.contains(MutationEffects::BACKGROUND_SNAPSHOT) {
-            self.publish_background_snapshot()?;
+            if let Err(err) = self.publish_snapshot() {
+                self.record_post_commit_projection_failure(
+                    ProjectionPendingKind::SnapshotPublish,
+                    &err,
+                );
+                return Err((ProjectionPendingKind::SnapshotPublish, err));
+            }
+        } else if effects.contains(MutationEffects::BACKGROUND_SNAPSHOT)
+            && let Err(err) = self.publish_background_snapshot()
+        {
+            self.record_post_commit_projection_failure(
+                ProjectionPendingKind::SnapshotPublish,
+                &err,
+            );
+            return Err((ProjectionPendingKind::SnapshotPublish, err));
         }
-        Ok(())
+        Ok(ProjectionRevision(self.data_revision))
+    }
+
+    fn record_post_commit_projection_failure(
+        &mut self,
+        kind: ProjectionPendingKind,
+        err: &ClipboardXError,
+    ) {
+        self.snapshot_dirty = true;
+        self.projection_tracker.mark_pending(kind, err.to_string());
+        // Always refresh the wait-free first-screen projection from in-memory HotIndex and
+        // push a revocation-filtered snapshot so committed deletions never reappear in the UI.
+        self.publish_first_screen_projection();
+        let current = self.snapshot_cell.load_full();
+        let cleaned = self.revocation_gate.sanitize_render_snapshot(&current);
+        self.snapshot_cell.store(cleaned);
+        self.bump_revision_and_wake();
+    }
+
+    pub(super) fn apply_effects(
+        &mut self,
+        effects: MutationEffects,
+    ) -> Result<(), ClipboardXError> {
+        self.apply_effects_classified(effects)
+            .map(|_| ())
+            .map_err(|(_, err)| err)
     }
 
     pub(super) fn reload_hot_index(&mut self) -> Result<(), ClipboardXError> {

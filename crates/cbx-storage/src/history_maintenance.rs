@@ -591,7 +591,89 @@ impl TaxonomyRepo<'_> {
     }
 }
 
+/// Authoritative outcome of a checked single-item deletion transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckedDeleteResult {
+    Deleted {
+        was_top_pinned: bool,
+    },
+    NotFound,
+    VersionConflict {
+        expected_updated_at_ms: i64,
+        actual_updated_at_ms: i64,
+    },
+}
+
 impl ClipRepo<'_> {
+    /// Atomically verifies existence and optional optimistic `updated_at` version inside a single
+    /// `IMMEDIATE` transaction before tombstoning `id`, compacting pin order, and recording one
+    /// `SyncOpKind::Tombstone` oplog entry. Unreferenced CAS blobs are reclaimed strictly after
+    /// SQLite commit.
+    pub fn delete_item_checked(
+        &self,
+        id: ClipItemId,
+        expected_updated_at_ms: Option<i64>,
+    ) -> Result<CheckedDeleteResult, StorageError> {
+        let now_ms = current_unix_ms();
+        let (orphaned, result) = {
+            let mut conn = self.lock_conn()?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| StorageError::database(format!("delete_item_checked tx: {err}")))?;
+            let existing: Option<(String, Option<i64>, String, i64)> = {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "SELECT COALESCE(sync_uuid, ''), pin_order, lifecycle_state, updated_at
+                         FROM clip_items
+                         WHERE id = ?1",
+                    )
+                    .map_err(|err| {
+                        StorageError::database(format!("delete_item_checked prepare: {err}"))
+                    })?;
+                stmt.query_row(params![id.0], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .optional()
+                .map_err(|err| {
+                    StorageError::database(format!("delete_item_checked lookup: {err}"))
+                })?
+            };
+
+            let Some((cur_uuid, pin_order, lifecycle_raw, actual_updated_at)) = existing else {
+                return Ok(CheckedDeleteResult::NotFound);
+            };
+            if ClipLifecycleState::parse(&lifecycle_raw) == ClipLifecycleState::Tombstone {
+                return Ok(CheckedDeleteResult::NotFound);
+            }
+            if let Some(expected) = expected_updated_at_ms
+                && actual_updated_at != expected
+            {
+                return Ok(CheckedDeleteResult::VersionConflict {
+                    expected_updated_at_ms: expected,
+                    actual_updated_at_ms: actual_updated_at,
+                });
+            }
+
+            let sync_uuid = ensure_uuid(cur_uuid, now_ms);
+            let hlc = self.next_hlc_sortable(now_ms);
+            let mut blobs = BTreeSet::new();
+            for hash in tombstone_item_tx(&tx, id.0, &sync_uuid, &hlc, now_ms)? {
+                blobs.insert(hash);
+            }
+            let was_top_pinned = pin_order.is_some();
+            if was_top_pinned {
+                compact_pin_orders(&tx)?;
+            }
+            tx.commit().map_err(|err| {
+                StorageError::database(format!("delete_item_checked commit: {err}"))
+            })?;
+            (blobs, CheckedDeleteResult::Deleted { was_top_pinned })
+        };
+
+        self.gc_blobs_if_unreferenced(orphaned)?;
+        Ok(result)
+    }
+
     /// Tombstones a batch of clip items inside a single atomic `IMMEDIATE` transaction, compacting
     /// remaining top-pin slots once at the end when needed and performing indexed batch blob GC
     /// outside the database lock.
