@@ -223,6 +223,7 @@ impl ShellController {
         for image in full_images {
             release_gpu_image(image, None, cx);
         }
+        self.disarm_hotkey_release_watch();
         self.unbind_main_window_handle();
         self.run_input(
             cbx_shell_fsm::InputEvent::Cancel(cbx_shell_fsm::CancelReason::WindowLost),
@@ -255,9 +256,7 @@ impl ShellController {
         self.pointer_watch_armed = false;
         let _ = self.runtime.platform.input.watch_pointer_motion(None);
         self.pointer_motion_watch_armed = false;
-        if self.hotkey_release_watch_spec.take().is_some() {
-            let _ = self.runtime.platform.input.watch_hotkey_release(None);
-        }
+        self.disarm_hotkey_release_watch();
         cbx_platform_shared::global_window_chrome().set_size_move_end_sink(None);
         self.focus_wake = None;
         self.deadlines.clear_all();

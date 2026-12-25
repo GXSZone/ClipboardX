@@ -248,6 +248,16 @@ impl AppRuntime {
         paths: AppPaths,
     ) -> Result<Rc<Self>, ClipboardXError> {
         let platform = crate::platform_bundle::resolve_headless_test_platform_bundle();
+        Self::new_for_headless_ui_test_with_platform(paths, platform)
+    }
+
+    /// Initializes a deterministic headless UI test runtime with an explicit [`PlatformBundle`]
+    /// so shell integration tests can inject controllable input, focus, and clipboard doubles.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_for_headless_ui_test_with_platform(
+        paths: AppPaths,
+        platform: Arc<PlatformBundle>,
+    ) -> Result<Rc<Self>, ClipboardXError> {
         Self::bootstrap_with_platform(
             paths,
             platform,
@@ -638,8 +648,13 @@ impl AppRuntime {
                 .trigger_sm
                 .lock()
                 .map(|mut sm| {
-                    sm.on_modifier_tick(
+                    let Some(session) = sm.active_session() else {
+                        return TriggerOutcome::None;
+                    };
+                    sm.on_hotkey_release_event(
+                        session,
                         cfg.portable.hotkey_trigger_mode,
+                        false,
                         false,
                         cfg.portable.hold_threshold_ms,
                         Instant::now(),
@@ -650,6 +665,14 @@ impl AppRuntime {
         };
 
         (ev, toggle_outcome)
+    }
+
+    /// Replaces the runtime hotkey subscription directly for headless shell integration tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_install_hotkey_subscription(&self, sub: Box<dyn cbx_platform::HotkeySubscription>) {
+        if let Ok(mut guard) = self.hotkey_sub.lock() {
+            *guard = Some(sub);
+        }
     }
 
     /// Returns `true` when at least one `Win+*` hotkey is currently overridden via Windows

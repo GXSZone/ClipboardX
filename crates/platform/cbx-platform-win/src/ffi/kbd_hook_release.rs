@@ -21,20 +21,36 @@ static HOTKEY_RELEASE_ARMED: AtomicBool = AtomicBool::new(false);
 static HOTKEY_RELEASE_WATCH: Mutex<Option<HotkeyReleaseWatch>> = Mutex::new(None);
 
 /// Arms (`Some`) or disarms (`None`) on-demand key-up reporting from the active low-level hook.
+///
+/// Returns `false` when arming is requested while no `WH_KEYBOARD_LL` hook is installed so the
+/// shell immediately degrades to safe toggle/focus-release handling instead of waiting indefinitely.
 pub(crate) fn watch_hotkey_release(
     watch: Option<(HotkeyModifiers, u32, HotkeyReleaseSink)>,
 ) -> bool {
-    let enabled = watch.is_some();
     let Ok(mut slot) = HOTKEY_RELEASE_WATCH.lock() else {
         return false;
     };
-    *slot = watch.map(|(modifiers, vk, sink)| HotkeyReleaseWatch {
-        modifiers,
-        vk,
-        sink,
-    });
-    HOTKEY_RELEASE_ARMED.store(enabled, Ordering::Release);
-    true
+    match watch {
+        None => {
+            HOTKEY_RELEASE_ARMED.store(false, Ordering::Release);
+            *slot = None;
+            true
+        }
+        Some((modifiers, vk, sink)) => {
+            if !super::kbd_hook::has_active_keyboard_hook() {
+                HOTKEY_RELEASE_ARMED.store(false, Ordering::Release);
+                *slot = None;
+                return false;
+            }
+            *slot = Some(HotkeyReleaseWatch {
+                modifiers,
+                vk,
+                sink,
+            });
+            HOTKEY_RELEASE_ARMED.store(true, Ordering::Release);
+            true
+        }
+    }
 }
 
 const fn is_modifier_vk(vk: u32) -> bool {
@@ -79,5 +95,83 @@ pub(crate) fn maybe_notify_hotkey_release(released_vk: u32, hw_mods: HotkeyModif
             main_key_held,
             modifier_held,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    const VK_V: u32 = 0x56;
+    const VK_MENU: u32 = 0x12;
+    const VK_A: u32 = 0x41;
+
+    static TEST_SERIAL_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn watch_hotkey_release_refuses_arming_without_active_hook() {
+        let _guard = TEST_SERIAL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = watch_hotkey_release(None);
+        if super::super::kbd_hook::has_active_keyboard_hook() {
+            return;
+        }
+        let sink: HotkeyReleaseSink = Arc::new(|_| {});
+        let mods = HotkeyModifiers {
+            alt: true,
+            ..Default::default()
+        };
+        assert!(!watch_hotkey_release(Some((mods, VK_V, sink))));
+        assert!(!HOTKEY_RELEASE_ARMED.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn maybe_notify_hotkey_release_filters_unrelated_keys_and_tracks_release_order() {
+        let _guard = TEST_SERIAL_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let received: Arc<Mutex<Vec<(bool, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink_buf = Arc::clone(&received);
+        let sink: HotkeyReleaseSink = Arc::new(move |ev| {
+            if let Ok(mut buf) = sink_buf.lock() {
+                buf.push((ev.main_key_held, ev.modifier_held));
+            }
+        });
+        let mods = HotkeyModifiers {
+            alt: true,
+            ..Default::default()
+        };
+        {
+            let Ok(mut slot) = HOTKEY_RELEASE_WATCH.lock() else {
+                panic!("watch slot lock poisoned");
+            };
+            *slot = Some(HotkeyReleaseWatch {
+                modifiers: mods,
+                vk: VK_V,
+                sink,
+            });
+            HOTKEY_RELEASE_ARMED.store(true, Ordering::Release);
+        }
+
+        // Unrelated key release must emit nothing.
+        maybe_notify_hotkey_release(VK_A, mods);
+        assert!(received.lock().map(|b| b.is_empty()).unwrap_or(false));
+
+        // Main key release while Alt is still down reports main=false, modifier=true.
+        maybe_notify_hotkey_release(VK_V, mods);
+        // Modifier release clears modifier_held to false.
+        maybe_notify_hotkey_release(VK_MENU, mods);
+
+        let _ = watch_hotkey_release(None);
+        // After disarming, subsequent key-ups must emit nothing.
+        maybe_notify_hotkey_release(VK_V, mods);
+
+        let events = received.lock().map(|b| b.clone()).unwrap_or_default();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0], (false, true));
+        assert!(!events[1].1);
     }
 }

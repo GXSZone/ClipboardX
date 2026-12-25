@@ -548,18 +548,39 @@ fn ensure_message_queue() {
     }
 }
 
+static ACTIVE_LL_HOOK_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns whether at least one live `WH_KEYBOARD_LL` hook is currently installed in this process.
+pub(crate) fn has_active_keyboard_hook() -> bool {
+    ACTIVE_LL_HOOK_COUNT.load(Ordering::Acquire) > 0
+}
+
 fn install_keyboard_hook(
     proc: unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT,
 ) -> Result<HHOOK, String> {
     // SAFETY: `proc` is a valid `WH_KEYBOARD_LL` callback running on this thread's message loop.
-    unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc), None, 0) }
-        .map_err(|err| format!("SetWindowsHookExW(WH_KEYBOARD_LL) failed: {err}"))
+    let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc), None, 0) }
+        .map_err(|err| format!("SetWindowsHookExW(WH_KEYBOARD_LL) failed: {err}"))?;
+    ACTIVE_LL_HOOK_COUNT.fetch_add(1, Ordering::AcqRel);
+    Ok(hook)
 }
 
 fn uninstall_keyboard_hook(hhook: HHOOK) {
     // SAFETY: `hhook` was returned by `SetWindowsHookExW` on this thread and is unhooked once.
     unsafe {
         let _ = UnhookWindowsHookEx(hhook);
+    }
+    let mut current = ACTIVE_LL_HOOK_COUNT.load(Ordering::Acquire);
+    while current > 0 {
+        match ACTIVE_LL_HOOK_COUNT.compare_exchange_weak(
+            current,
+            current - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(observed) => current = observed,
+        }
     }
 }
 

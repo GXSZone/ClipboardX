@@ -49,6 +49,19 @@ fn hotkey_recorder_rejects_bare_letters_and_normalizes_valid_combos() {
         RecordedHotkeyOutcome::Valid("F9".to_owned())
     );
 
+    let backquote = gpui_kit::Keystroke {
+        modifiers: gpui_kit::Modifiers {
+            control: true,
+            ..Default::default()
+        },
+        key: "`".to_owned(),
+        key_char: Some("`".to_owned()),
+    };
+    assert_eq!(
+        format_recorded_hotkey(&backquote, &platform_valid_spec),
+        RecordedHotkeyOutcome::Valid("Ctrl+`".to_owned())
+    );
+
     let unsupported = gpui_kit::Keystroke {
         modifiers: gpui_kit::Modifiers {
             alt: true,
@@ -65,4 +78,120 @@ fn hotkey_recorder_rejects_bare_letters_and_normalizes_valid_combos() {
 
 fn platform_valid_spec(spec: &str) -> bool {
     cbx_platform_shared::parse_hotkey(spec).is_ok()
+}
+
+#[gpui_kit::test]
+fn counterexample_settings_hotkey_recording_escape_and_disconnected_hook_exit_cleanly(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use cbx_domain::{CapturedHotkeyEvent, HotkeyCaptureSubscription};
+    use cbx_host::runtime::AppRuntime;
+    use cbx_host::test_support::IsolatedTestDir;
+    use cbx_ui_core::test_support::acquire_headless_ui_test_lock;
+    use gpui_kit::{AppContext, Keystroke, VisualTestContext, px, size};
+
+    struct StubCapture {
+        alive: Arc<AtomicBool>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl HotkeyCaptureSubscription for StubCapture {
+        fn try_recv(&self) -> Option<CapturedHotkeyEvent> {
+            None
+        }
+
+        fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::Acquire)
+        }
+    }
+
+    impl Drop for StubCapture {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let _lock = acquire_headless_ui_test_lock();
+    cx.update(gpui_kit::init);
+    let dir = IsolatedTestDir::new("settings_hotkey_recording_escape");
+    let Ok(runtime) = AppRuntime::new_for_headless_ui_test(dir.path()) else {
+        panic!("failed to create headless settings runtime");
+    };
+    let view_slot: Rc<RefCell<Option<gpui_kit::Entity<SettingsView>>>> =
+        Rc::new(RefCell::new(None));
+    let view_capture = Rc::clone(&view_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(860.0), px(620.0)), move |window, cx| {
+        let view = cx.new(|cx| {
+            SettingsView::new(
+                cbx_client::Host::new(rt.clone()),
+                Rc::new(|_, _| {}),
+                window,
+                cx,
+            )
+        });
+        *view_capture.borrow_mut() = Some(view.clone());
+        cbx_ui_primitives::BorderlessWindowRoot::new(view, window, cx)
+    });
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    let Some(view) = view_slot.borrow().clone() else {
+        panic!("expected SettingsView handle");
+    };
+
+    // 1. Escape exits recording immediately even while an OS capture hook reports alive.
+    let alive = Arc::new(AtomicBool::new(true));
+    let drops = Arc::new(AtomicUsize::new(0));
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.hotkeys.recording_hotkey = Some(HotkeySlot::Toggle);
+            v.hotkeys.capture_guard = Some(Box::new(StubCapture {
+                alive: Arc::clone(&alive),
+                drops: Arc::clone(&drops),
+            }));
+            v.focus_self(window, cx);
+        });
+        let _ = window.draw(cx);
+        if let Ok(esc) = Keystroke::parse("escape") {
+            window.dispatch_keystroke(esc, cx);
+        }
+    });
+    vcx.read(|cx| {
+        let v = view.read(cx);
+        assert_eq!(v.hotkeys.recording_hotkey, None);
+        assert!(v.hotkeys.capture_guard.is_none());
+        assert_eq!(v.hotkeys.error, None);
+    });
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+
+    // 2. Disconnected capture hook exits recording with an explicit error on key input and
+    //    never traps subsequent Escape or hotkey recording sessions.
+    alive.store(false, Ordering::Release);
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.hotkeys.recording_hotkey = Some(HotkeySlot::Toggle);
+            v.hotkeys.capture_guard = Some(Box::new(StubCapture {
+                alive: Arc::clone(&alive),
+                drops: Arc::clone(&drops),
+            }));
+            v.focus_self(window, cx);
+        });
+        if let Ok(k) = Keystroke::parse("ctrl-v") {
+            window.dispatch_keystroke(k, cx);
+        }
+    });
+    vcx.read(|cx| {
+        let v = view.read(cx);
+        assert_eq!(v.hotkeys.recording_hotkey, None);
+        assert!(v.hotkeys.capture_guard.is_none());
+        assert!(v.hotkeys.error.is_some());
+    });
+    assert_eq!(drops.load(Ordering::Acquire), 2);
+
+    runtime.shell().shutdown_gracefully();
+    runtime.history().shutdown();
 }

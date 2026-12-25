@@ -121,7 +121,8 @@ impl ShellController {
             focus_wake: None,
             pointer_watch_armed: false,
             pointer_motion_watch_armed: false,
-            hotkey_release_watch_spec: None,
+            hotkey_release_watch: None,
+            hotkey_release_watch_seq: 1,
             deadlines: crate::deadline_timers::DeadlineTimers::default(),
             awaiting_initial_focus: false,
             input: InputSession::new(SessionPolicy {

@@ -43,7 +43,7 @@ pub use quirks::{
     is_safe_posix_override_mode, normalize_quirk_app_id, resolve_user_app_paste_format,
     user_pattern_matches_app,
 };
-pub use trigger_fsm::{HotkeyTriggerStateMachine, TriggerOutcome};
+pub use trigger_fsm::{HotkeyTriggerStateMachine, TriggerOutcome, TriggerSessionId};
 
 const VK_DELETE: u32 = 0x2E;
 const VK_H: u32 = 0x48;

@@ -20,6 +20,8 @@ mod headless_focus_tests;
 #[cfg(test)]
 mod headless_harness_tests;
 #[cfg(test)]
+mod headless_hotkey_release_tests;
+#[cfg(test)]
 mod headless_narrow_ports_tests;
 #[cfg(test)]
 mod headless_passive_overlay_tests;
@@ -108,6 +110,19 @@ pub(crate) const HOVER_SCRUB_COALESCE_MS: u64 = 20;
 
 use self::transient_slot::{ActivePage, FloatingStage, SettingsOpenTarget};
 
+/// Identity of the currently armed OS hotkey-release observer.
+///
+/// Binds the subscription to a monotonic `watch_token`, the active trigger FSM session, the shell
+/// input session, and the shortcut specification so hide, rebind, or a fresh summon on the same
+/// shortcut immediately invalidates queued events from prior subscriptions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HotkeyReleaseWatchBinding {
+    pub watch_token: u64,
+    pub trigger_session: Option<cbx_platform::TriggerSessionId>,
+    pub input_session: cbx_shell_fsm::SessionId,
+    pub spec: String,
+}
+
 pub(crate) enum ShellAction {
     Panel(PanelRequest),
     CapsuleExpandFull,
@@ -146,8 +161,11 @@ pub(crate) enum ShellAction {
     PointerMoved(cbx_domain::ScreenPoint),
     /// The pointer entered or left the hover preview popup card.
     HoverPreviewPointerChanged(bool),
-    /// An on-demand hotkey release transition reported by the OS input backend.
-    HotkeyRelease(cbx_platform_shared::HotkeyReleaseEvent),
+    /// An on-demand hotkey release transition tagged with the subscription token that registered it.
+    HotkeyRelease {
+        watch_token: u64,
+        event: cbx_platform_shared::HotkeyReleaseEvent,
+    },
     /// The focus policy's wake-up armed for this instant fired.
     FocusWake(Instant),
     /// The main window's native size-move loop ended.
@@ -226,8 +244,11 @@ pub struct ShellController {
     pub(crate) focus_wake: Option<(Instant, gpui_kit::Task<()>)>,
     pub(crate) pointer_watch_armed: bool,
     pub(crate) pointer_motion_watch_armed: bool,
-    /// Toggle hotkey spec currently subscribed for on-demand release events (`None` = disarmed).
-    pub(crate) hotkey_release_watch_spec: Option<String>,
+    /// Active subscription identity for on-demand OS hotkey release events (`None` = disarmed).
+    pub(crate) hotkey_release_watch: Option<HotkeyReleaseWatchBinding>,
+    /// Monotonic token generator invalidating every prior hotkey-release subscription on disarm,
+    /// hide, rebind, or session transition.
+    pub(crate) hotkey_release_watch_seq: u64,
     /// Housekeeping timers (reclamation, tray retry, startup trim, worker respawn).
     pub(crate) deadlines: deadline_timers::DeadlineTimers,
     pub(crate) awaiting_initial_focus: bool,
@@ -331,6 +352,7 @@ impl ShellController {
     /// so subsequent hotkey summons reuse the warm GPU surface and view state instantaneously,
     /// falling back to `remove_window()` only on compositors without client-driven remap support.
     pub(crate) fn hide_panel(&mut self, cx: &mut App) {
+        self.disarm_hotkey_release_watch();
         self.run_input(InputEvent::Hide, cx);
         if self.main_window_opening && self.active_window.is_none() {
             self.pending_open_standby = true;
@@ -600,7 +622,9 @@ impl ShellController {
                 ShellAction::HoverPreviewPointerChanged(inside) => {
                     self.on_hover_preview_pointer_changed(inside, cx);
                 }
-                ShellAction::HotkeyRelease(event) => self.on_hotkey_release(event, cx),
+                ShellAction::HotkeyRelease { watch_token, event } => {
+                    self.on_hotkey_release(watch_token, event, cx);
+                }
                 ShellAction::FocusWake(armed_for) => self.on_focus_wake(armed_for),
                 ShellAction::ResizeSettled => self.commit_pending_window_dimensions(cx),
                 ShellAction::Deadline(kind, armed_for) => self.on_deadline(kind, armed_for, cx),
@@ -700,101 +724,172 @@ impl ShellController {
         }
     }
 
+    /// Unsubscribes any active OS hotkey-release observer and advances the watch token so late
+    /// queued events from the prior subscription are rejected.
+    pub(crate) fn disarm_hotkey_release_watch(&mut self) {
+        let next = self.hotkey_release_watch_seq.wrapping_add(1);
+        self.hotkey_release_watch_seq = if next == 0 { 1 } else { next };
+        if self.hotkey_release_watch.take().is_some() {
+            let _ = self.runtime.platform.input.watch_hotkey_release(None);
+        }
+    }
+
     /// Subscribes to on-demand OS key-up transitions only while a hold-to-peek/hybrid session or
-    /// physical main-key hold is active, and unsubscribes immediately once released or hidden.
+    /// physical main-key hold is active, and unsubscribes immediately once released, hidden,
+    /// rebound, or superseded by a newer session.
     fn sync_hotkey_release_watch(&mut self, cfg: &AppConfig, cx: &mut App) {
-        let needs_hold_watch = self
+        if self.main_window_hidden || (!self.main_window_opening && !self.is_full_panel_visible(cx))
+        {
+            self.disarm_hotkey_release_watch();
+            return;
+        }
+        let (needs_hold_watch, trigger_session) = self
             .runtime
             .trigger_sm
             .lock()
-            .map(|sm| sm.needs_modifier_polling())
-            .unwrap_or(false);
+            .map(|sm| (sm.needs_modifier_polling(), sm.active_session()))
+            .unwrap_or((false, None));
         let needs_key_watch = is_hotkey_held();
-        let wanted_spec = (needs_hold_watch || needs_key_watch)
-            .then(|| cfg.portable.toggle_hotkey.trim().to_owned())
-            .filter(|s| !s.is_empty());
+        let spec = cfg.portable.toggle_hotkey.trim();
+        let wanted = ((needs_hold_watch || needs_key_watch) && !spec.is_empty()).then(|| {
+            (
+                trigger_session,
+                self.input.current_session(),
+                spec.to_owned(),
+            )
+        });
 
-        if wanted_spec == self.hotkey_release_watch_spec {
+        let already_bound = matches!(
+            (&self.hotkey_release_watch, &wanted),
+            (
+                Some(active),
+                Some((want_trigger, want_input, want_spec))
+            ) if active.trigger_session == *want_trigger
+                && active.input_session == *want_input
+                && active.spec == *want_spec
+        );
+        if already_bound || (self.hotkey_release_watch.is_none() && wanted.is_none()) {
             return;
         }
-        match wanted_spec {
-            None => {
-                let _ = self.runtime.platform.input.watch_hotkey_release(None);
-                self.hotkey_release_watch_spec = None;
+
+        self.disarm_hotkey_release_watch();
+        let Some((trigger_session, input_session, spec)) = wanted else {
+            return;
+        };
+
+        let watch_token = self.hotkey_release_watch_seq;
+        let tx = self.action_tx.clone();
+        let wake = self.remote_wake.clone();
+        let sink: cbx_platform_shared::HotkeyReleaseSink = Arc::new(move |event| {
+            if tx
+                .send(ShellAction::HotkeyRelease { watch_token, event })
+                .is_ok()
+                && let Some(cb) = &wake
+            {
+                cb();
             }
-            Some(spec) => {
-                let tx = self.action_tx.clone();
-                let wake = self.remote_wake.clone();
-                let sink: cbx_platform_shared::HotkeyReleaseSink = Arc::new(move |ev| {
-                    if tx.send(ShellAction::HotkeyRelease(ev)).is_ok()
-                        && let Some(cb) = &wake
-                    {
-                        cb();
-                    }
-                });
-                if self
-                    .runtime
-                    .platform
-                    .input
-                    .watch_hotkey_release(Some((&spec, sink)))
-                {
-                    self.hotkey_release_watch_spec = Some(spec);
-                    // Re-check once after subscribing in case release raced before registration.
-                    let main_held = self
-                        .runtime
-                        .platform
-                        .input
-                        .is_hotkey_main_key_held(&cfg.portable.toggle_hotkey);
-                    let mod_held = self
-                        .runtime
-                        .platform
-                        .input
-                        .is_hotkey_modifier_held(&cfg.portable.toggle_hotkey);
-                    if !main_held || !mod_held {
-                        self.on_hotkey_release(
-                            cbx_platform_shared::HotkeyReleaseEvent {
-                                occurred_at: Instant::now(),
-                                main_key_held: main_held,
-                                modifier_held: mod_held,
-                            },
-                            cx,
-                        );
-                    }
-                } else {
-                    // Platform cannot observe global key-up (e.g. Wayland or untrusted macOS):
-                    // clear any latched main-key hold so focus restoration never stalls.
-                    let _ = self.runtime.platform.input.watch_hotkey_release(None);
-                    self.hotkey_release_watch_spec = None;
-                    if is_hotkey_held() && poll_hotkey_physical_release(false) {
-                        self.restore_root_focus_after_hotkey_release(cx);
-                    }
-                }
+        });
+
+        if self
+            .runtime
+            .platform
+            .input
+            .watch_hotkey_release(Some((&spec, sink)))
+        {
+            self.hotkey_release_watch = Some(HotkeyReleaseWatchBinding {
+                watch_token,
+                trigger_session,
+                input_session,
+                spec: spec.clone(),
+            });
+            // Re-check once after subscribing in case release raced before registration.
+            let main_held = self.runtime.platform.input.is_hotkey_main_key_held(&spec);
+            let mod_held = self.runtime.platform.input.is_hotkey_modifier_held(&spec);
+            if !main_held || !mod_held {
+                self.on_hotkey_release(
+                    watch_token,
+                    cbx_platform_shared::HotkeyReleaseEvent {
+                        occurred_at: Instant::now(),
+                        main_key_held: main_held,
+                        modifier_held: mod_held,
+                    },
+                    cx,
+                );
+            }
+        } else {
+            // Platform refused or lost key-up observation (e.g. Wayland, untrusted macOS, or
+            // absent low-level hook): disarm hold state and release physical-hold focus latch so
+            // the panel degrades cleanly without trapping visibility or focus.
+            let _ = self.runtime.platform.input.watch_hotkey_release(None);
+            if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
+                sm.disarm_hold_session();
+            }
+            if is_hotkey_held() && poll_hotkey_physical_release(false) {
+                self.restore_root_focus_after_hotkey_release(cx);
             }
         }
     }
 
-    /// Handles an event-driven hotkey release transition reported by the OS backend.
-    fn on_hotkey_release(&mut self, ev: cbx_platform_shared::HotkeyReleaseEvent, cx: &mut App) {
+    /// Handles an event-driven hotkey release transition only when its watch token and bound
+    /// trigger/input sessions match the live subscription.
+    fn on_hotkey_release(
+        &mut self,
+        watch_token: u64,
+        ev: cbx_platform_shared::HotkeyReleaseEvent,
+        cx: &mut App,
+    ) {
+        let Some(binding) = self.hotkey_release_watch.as_ref().cloned() else {
+            return;
+        };
+        if binding.watch_token != watch_token {
+            return;
+        }
+        if self.main_window_hidden
+            || (!self.main_window_opening && !self.is_full_panel_visible(cx))
+            || binding.input_session != self.input.current_session()
+        {
+            self.disarm_hotkey_release_watch();
+            return;
+        }
+        if let Some(expected_trigger) = binding.trigger_session {
+            let live_trigger = self
+                .runtime
+                .trigger_sm
+                .lock()
+                .ok()
+                .and_then(|sm| sm.active_session());
+            if live_trigger != Some(expected_trigger) {
+                self.disarm_hotkey_release_watch();
+                return;
+            }
+        }
+
         if is_hotkey_held() && poll_hotkey_physical_release(ev.main_key_held) {
             self.restore_root_focus_after_hotkey_release(cx);
         }
         let cfg = self.runtime.config().snapshot_config();
-        let outcome = self
-            .runtime
-            .trigger_sm
-            .lock()
-            .map(|mut sm| {
-                sm.on_hotkey_release_event(
-                    cfg.portable.hotkey_trigger_mode,
-                    ev.main_key_held,
-                    ev.modifier_held,
-                    cfg.portable.hold_threshold_ms,
-                    ev.occurred_at,
-                )
-            })
-            .unwrap_or(TriggerOutcome::None);
+        let outcome = if let Some(session) = binding.trigger_session {
+            self.runtime
+                .trigger_sm
+                .lock()
+                .map(|mut sm| {
+                    sm.on_hotkey_release_event(
+                        session,
+                        cfg.portable.hotkey_trigger_mode,
+                        ev.main_key_held,
+                        ev.modifier_held,
+                        cfg.portable.hold_threshold_ms,
+                        ev.occurred_at,
+                    )
+                })
+                .unwrap_or(TriggerOutcome::None)
+        } else {
+            TriggerOutcome::None
+        };
         if outcome == TriggerOutcome::Hide {
+            self.disarm_hotkey_release_watch();
             self.dismiss_panel_explicitly(360, cx);
+            return;
         }
         self.sync_hotkey_release_watch(&cfg, cx);
     }

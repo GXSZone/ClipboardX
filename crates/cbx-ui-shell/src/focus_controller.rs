@@ -67,9 +67,7 @@ impl ShellController {
 
     pub(super) fn enter_standby_for_config(&mut self, cx: &mut App) {
         reset_window_input_arbiter();
-        if self.hotkey_release_watch_spec.take().is_some() {
-            let _ = self.runtime.platform.input.watch_hotkey_release(None);
-        }
+        self.disarm_hotkey_release_watch();
         self.run_input(InputEvent::Hide, cx);
         self.close_hover_preview(cx);
         self.scrub_pooled_hover_preview_for_standby_or_lock(cx);
