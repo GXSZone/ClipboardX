@@ -5,8 +5,12 @@
 mod mutations;
 mod vault;
 
-use cbx_content::parse_query;
-use cbx_domain::{DeletedClipSnapshot, RenderSnapshot, ViewFilterState};
+use cbx_content::{detect_sensitive_credential, parse_query, redact_preview_text};
+use cbx_domain::{
+    DataRevision, DeletedClipSnapshot, FIRST_SCREEN_MAX_ITEMS, FirstScreenProjection,
+    ProjectionRevision, RenderSnapshot, ViewFilterState, detect_otp_code,
+    estimate_clip_summary_bytes, project_summary_for_first_screen,
+};
 use std::ops::BitOr;
 use std::sync::Arc;
 
@@ -23,7 +27,7 @@ use crate::cold_query::query_summaries_with_search_context;
 use crate::hot_index::{DEFAULT_HOT_INDEX_MAX_BYTES, DEFAULT_HOT_INDEX_SOFT_CAP, HotIndex};
 use crate::ingest_coalesce::TransientBorrowTracker;
 use crate::search::SearchContext;
-use crate::snapshot::SnapshotReadHandle;
+use crate::snapshot::{SnapshotReadHandle, SnapshotRevocationGate};
 use crate::vault_service::VaultService;
 
 /// Optional callback invoked with the newly published snapshot `revision` after each state update.
@@ -86,6 +90,9 @@ pub struct CoreEngine {
     pub(super) tags_cache: Arc<[TagSummary]>,
     pub(super) pending_eviction_cache: PendingEvictionStats,
     pub(super) snapshot_cell: Arc<ArcSwap<RenderSnapshot>>,
+    pub(super) first_screen_cell: Arc<ArcSwap<FirstScreenProjection>>,
+    pub(super) revocation_gate: Arc<SnapshotRevocationGate>,
+    pub(super) data_revision: u64,
     pub(super) revision: u64,
     pub(super) wakeup: Option<EngineWakeup>,
 }
@@ -123,7 +130,17 @@ impl CoreEngine {
         let last_observed_data_version = store.data_version().unwrap_or(0);
         let mut borrow_tracker = TransientBorrowTracker::new();
         seed_borrow_tracker_from_hot_index(&mut borrow_tracker, &hot_index);
+        let revocation_gate = Arc::new(SnapshotRevocationGate::new());
+        let init_epochs = revocation_gate.current_epochs();
         let snapshot_cell = Arc::new(ArcSwap::from_pointee(RenderSnapshot::empty()));
+        let first_screen_cell = Arc::new(ArcSwap::from_pointee(
+            FirstScreenProjection::unconfirmed_empty(
+                init_epochs.dataset,
+                init_epochs.vault,
+                init_epochs.privacy,
+                DataRevision(0),
+            ),
+        ));
 
         let mut engine = Self {
             store,
@@ -142,6 +159,9 @@ impl CoreEngine {
             tags_cache,
             pending_eviction_cache,
             snapshot_cell,
+            first_screen_cell,
+            revocation_gate,
+            data_revision: 0,
             revision: 0,
             wakeup,
         };
@@ -167,12 +187,28 @@ impl CoreEngine {
 
     /// Returns a lock-free [`SnapshotReadHandle`] for UI consumers.
     pub fn snapshot_handle(&self) -> SnapshotReadHandle {
-        SnapshotReadHandle::new(Arc::clone(&self.snapshot_cell))
+        SnapshotReadHandle::new(
+            Arc::clone(&self.snapshot_cell),
+            Arc::clone(&self.first_screen_cell),
+            Arc::clone(&self.revocation_gate),
+        )
     }
 
-    /// Returns the most recently published [`RenderSnapshot`].
+    /// Returns the most recently published [`RenderSnapshot`], filtered through the revocation gate.
     pub fn current_snapshot(&self) -> Arc<RenderSnapshot> {
-        self.snapshot_cell.load_full()
+        let raw = self.snapshot_cell.load_full();
+        self.revocation_gate.sanitize_render_snapshot(&raw)
+    }
+
+    /// Returns the bounded default first-screen safe projection, filtered through the revocation gate.
+    pub fn current_first_screen(&self) -> Arc<FirstScreenProjection> {
+        let raw = self.first_screen_cell.load_full();
+        self.revocation_gate.sanitize_first_screen(&raw)
+    }
+
+    /// Returns the shared revocation gate governing epoch and ID-suppression checks.
+    pub fn revocation_gate(&self) -> &Arc<SnapshotRevocationGate> {
+        &self.revocation_gate
     }
 
     pub fn hot_index(&self) -> &HotIndex {
@@ -362,6 +398,9 @@ impl CoreEngine {
     pub fn update_config(&mut self, config: AppConfig) -> Result<(), ClipboardXError> {
         let prev = self.config.clone();
         self.config = config;
+        if should_bump_privacy_epoch_on_config_change(&prev, &self.config) {
+            self.revocation_gate.bump_privacy_epoch();
+        }
         let _ = self.vault.set_lock_config(
             self.config.local.vault_unlock_policy,
             self.config.local.vault_timeout_minutes,
@@ -389,6 +428,8 @@ impl CoreEngine {
     }
 
     pub fn reload_from_storage(&mut self) -> Result<(), ClipboardXError> {
+        self.revocation_gate.bump_dataset_epoch();
+        self.data_revision = 0;
         self.last_observed_data_version = self.store.data_version().unwrap_or(0);
         self.apply_effects(MutationEffects::ALL_STORAGE)
     }
@@ -592,7 +633,60 @@ impl CoreEngine {
         }
     }
 
+    pub(super) fn advance_data_revision(&mut self) {
+        self.data_revision = self.data_revision.saturating_add(1);
+    }
+
+    /// Incrementally publishes the bounded default first-screen safe projection (`<= 40` rows,
+    /// `<= 128 KiB`) directly from in-memory [`HotIndex`] without touching SQLite so hidden-mode
+    /// captures keep the instant summon projection fresh and redacted.
+    pub(super) fn publish_first_screen_projection(&mut self) {
+        let epochs = self.revocation_gate.current_epochs();
+        let hide_favorites = self.config.portable.hide_favorites_in_all;
+        let mask_sensitive = self.config.portable.mask_sensitive_preview;
+        let ctx = SearchContext {
+            active_app: None,
+            now_ms: current_unix_ms(),
+        };
+        let raw_rows = self.hot_index.query(
+            FilterTab::All,
+            None,
+            "",
+            hide_favorites,
+            ctx,
+            FIRST_SCREEN_MAX_ITEMS,
+        );
+        let projected_iter = raw_rows.into_iter().filter_map(|summary| {
+            if self.revocation_gate.is_clip_suppressed(summary.id) {
+                return None;
+            }
+            let redacted = redact_summary_if_sensitive(&summary, mask_sensitive);
+            Some(project_summary_for_first_screen(
+                &summary,
+                redacted.as_deref(),
+            ))
+        });
+        let data_rev = DataRevision(self.data_revision);
+        let proj = FirstScreenProjection::build_bounded(
+            epochs.dataset,
+            epochs.vault,
+            epochs.privacy,
+            data_rev,
+            ProjectionRevision(self.data_revision),
+            projected_iter,
+            self.hot_index.total_db_count(),
+            Arc::clone(&self.groups_cache),
+            Arc::clone(&self.tags_cache),
+            self.pending_eviction_cache,
+            self.vault.exists(),
+            self.vault.has_passphrase_envelope(),
+            self.vault.is_unlocked(),
+        );
+        self.first_screen_cell.store(Arc::new(proj));
+    }
+
     fn publish_background_snapshot(&mut self) -> Result<(), ClipboardXError> {
+        self.publish_first_screen_projection();
         if !self.ui_visible {
             self.snapshot_dirty = true;
             self.bump_revision_and_wake();
@@ -605,8 +699,16 @@ impl CoreEngine {
         self.snapshot_dirty = true;
         self.revision = self.revision.saturating_add(1);
         let next_revision = self.revision;
+        let epochs = self.revocation_gate.current_epochs();
         let snap = RenderSnapshot {
             revision: next_revision,
+            dataset_epoch: epochs.dataset,
+            vault_epoch: epochs.vault,
+            privacy_epoch: epochs.privacy,
+            data_revision: DataRevision(self.data_revision),
+            projection_revision: ProjectionRevision(self.data_revision),
+            projected_bytes: 0,
+            confirmed: false,
             active_tab: self.view_filter.active_tab,
             active_group_id: self.view_filter.active_group_id,
             search_query: Arc::from(self.view_filter.search_query.as_str()),
@@ -631,6 +733,7 @@ impl CoreEngine {
     }
 
     pub(super) fn publish_snapshot(&mut self) -> Result<(), ClipboardXError> {
+        self.publish_first_screen_projection();
         let parsed = parse_query(&self.view_filter.search_query);
         let invalid_regex = cbx_content::validate_query_regex(&parsed)
             .err()
@@ -677,6 +780,7 @@ impl CoreEngine {
                         self.vault_cache_query = Some(vault_query.to_owned());
                     }
                     Err(ClipboardXError::Storage(StorageError::VaultLocked)) => {
+                        self.revocation_gate.bump_vault_epoch();
                         vault_unlocked = false;
                         self.vault_rows_cache = Arc::from([]);
                         self.vault_cache_query = None;
@@ -699,8 +803,17 @@ impl CoreEngine {
         self.snapshot_dirty = false;
         self.revision = self.revision.saturating_add(1);
         let next_revision = self.revision;
+        let epochs = self.revocation_gate.current_epochs();
+        let projected_bytes = clips.iter().map(estimate_clip_summary_bytes).sum();
         let snap = RenderSnapshot {
             revision: next_revision,
+            dataset_epoch: epochs.dataset,
+            vault_epoch: epochs.vault,
+            privacy_epoch: epochs.privacy,
+            data_revision: DataRevision(self.data_revision),
+            projection_revision: ProjectionRevision(self.data_revision),
+            projected_bytes,
+            confirmed: true,
             active_tab: self.view_filter.active_tab,
             active_group_id: self.view_filter.active_group_id,
             search_query: Arc::from(self.view_filter.search_query.as_str()),
@@ -783,4 +896,35 @@ pub fn should_purge_otp_on_config_change(prev: &AppConfig, next: &AppConfig) -> 
     next.portable.auto_expire_otp_seconds > 0
         && (prev.portable.auto_expire_otp_seconds == 0
             || next.portable.auto_expire_otp_seconds < prev.portable.auto_expire_otp_seconds)
+}
+
+/// Returns `true` when updating configuration tightened display-time privacy policies so all
+/// previously published snapshots and cached views must be invalidated immediately.
+pub fn should_bump_privacy_epoch_on_config_change(prev: &AppConfig, next: &AppConfig) -> bool {
+    (!prev.portable.mask_sensitive_preview && next.portable.mask_sensitive_preview)
+        || (!prev.portable.hide_favorites_in_all && next.portable.hide_favorites_in_all)
+        || should_purge_otp_on_config_change(prev, next)
+        || (next.portable.app_blacklist.len() > prev.portable.app_blacklist.len())
+        || (next.portable.app_blacklist != prev.portable.app_blacklist
+            && !next.portable.app_blacklist.is_empty())
+}
+
+/// Computes a display-safe masked preview string when privacy masking is active and `summary`
+/// carries sensitive credentials, tokens, or OTP codes so raw secrets never enter first-screen
+/// projections.
+fn redact_summary_if_sensitive(summary: &ClipSummary, mask_sensitive: bool) -> Option<String> {
+    if !mask_sensitive {
+        return None;
+    }
+    let effective = summary
+        .derived_text
+        .as_deref()
+        .unwrap_or(summary.preview_text.as_str());
+    if let Some(redacted) = redact_preview_text(effective) {
+        return Some(redacted.masked_text);
+    }
+    if detect_sensitive_credential(effective).is_some() || detect_otp_code(effective).is_some() {
+        return Some("••••••••".to_owned());
+    }
+    None
 }

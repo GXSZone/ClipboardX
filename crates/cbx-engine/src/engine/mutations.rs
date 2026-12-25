@@ -44,6 +44,8 @@ impl CoreEngine {
         }
 
         self.upsert_hot_item_from_storage(id)?;
+        self.revocation_gate.unsuppress_clips(&[id]);
+        self.advance_data_revision();
         self.apply_effects(
             MutationEffects::TOTAL_COUNT
                 | MutationEffects::TAGS_AND_EVICTION
@@ -62,6 +64,8 @@ impl CoreEngine {
         self.borrow_tracker
             .record_direct_active_mutation(id, Some(text), current_unix_ms());
         self.upsert_hot_item_from_storage(id)?;
+        self.revocation_gate.unsuppress_clips(&[id]);
+        self.advance_data_revision();
         self.apply_effects(MutationEffects::TOTAL_COUNT | MutationEffects::SNAPSHOT)?;
         Ok(id)
     }
@@ -317,9 +321,14 @@ impl CoreEngine {
                     .map(|it| it.summary.is_top_pinned())
             })
             .unwrap_or(false);
-        self.store.clips().delete_item(id)?;
+        self.revocation_gate.suppress_clips(&[id]);
+        if let Err(err) = self.store.clips().delete_item(id) {
+            self.revocation_gate.unsuppress_clips(&[id]);
+            return Err(err.into());
+        }
         let _ = self.hot_index.remove(id);
         self.borrow_tracker.forget_item(id);
+        self.advance_data_revision();
         let mut effects = MutationEffects::TOTAL_COUNT
             | MutationEffects::TAGS_AND_EVICTION
             | MutationEffects::SNAPSHOT;
@@ -335,7 +344,9 @@ impl CoreEngine {
     ) -> Result<Option<ClipItemId>, ClipboardXError> {
         let restored = clip_ops::restore_deleted_item(&self.store, snapshot)?;
         if let Some(id) = restored {
+            self.revocation_gate.unsuppress_clips(&[id]);
             self.upsert_hot_item_from_storage(id)?;
+            self.advance_data_revision();
             let mut effects = MutationEffects::TOTAL_COUNT
                 | MutationEffects::TAGS_AND_EVICTION
                 | MutationEffects::SNAPSHOT;
@@ -367,8 +378,16 @@ impl CoreEngine {
                 .is_some_and(|s| s.is_top_pinned())
         }) || snapshots.iter().any(|s| s.item.summary.is_top_pinned());
 
-        let deleted = self.store.clips().delete_items_batch(ids)?;
+        self.revocation_gate.suppress_clips(ids);
+        let deleted = match self.store.clips().delete_items_batch(ids) {
+            Ok(count) => count,
+            Err(err) => {
+                self.revocation_gate.unsuppress_clips(ids);
+                return Err(err.into());
+            }
+        };
         if deleted > 0 {
+            self.advance_data_revision();
             self.hot_index.remove_many(ids);
             for &id in ids {
                 self.borrow_tracker.forget_item(id);
@@ -409,6 +428,7 @@ impl CoreEngine {
             match clip_ops::restore_deleted_item(&self.store, snap) {
                 Ok(Some(id)) => {
                     restored_count += 1;
+                    self.revocation_gate.unsuppress_clips(&[id]);
                     if restored_first.is_none() {
                         restored_first = Some(id);
                     }
@@ -459,6 +479,10 @@ impl CoreEngine {
     pub fn clear_unprotected(&mut self) -> Result<usize, ClipboardXError> {
         let was_complete = self.hot_index.is_complete_mirror();
         let deleted = self.store.retention().clear_unprotected()?;
+        if deleted > 0 {
+            self.revocation_gate.bump_dataset_epoch();
+            self.advance_data_revision();
+        }
         self.borrow_tracker.reset();
         let effects = if was_complete {
             self.hot_index.clear_unprotected();
@@ -482,6 +506,8 @@ impl CoreEngine {
             current_unix_ms(),
         )?;
         if deleted > 0 {
+            self.revocation_gate.bump_dataset_epoch();
+            self.advance_data_revision();
             self.apply_effects(
                 MutationEffects::HOT_RELOAD
                     | MutationEffects::TAGS_AND_EVICTION
@@ -497,6 +523,9 @@ impl CoreEngine {
             .retention()
             .prune_retention_returning_ids(&self.config.portable.retention, current_unix_ms())?;
         if outcome.affected_count > 0 {
+            self.revocation_gate
+                .suppress_clips(&outcome.removed_active_ids);
+            self.advance_data_revision();
             let mut effects =
                 MutationEffects::TAGS_AND_EVICTION | MutationEffects::BACKGROUND_SNAPSHOT;
             if self.hot_index.is_complete_mirror() {

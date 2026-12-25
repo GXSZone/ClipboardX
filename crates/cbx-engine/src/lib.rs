@@ -44,8 +44,8 @@ pub use coalescer::{ClipboardCoalescer, CoalesceDecision};
 pub use cold_query::{query_summaries, query_summaries_with_search_context};
 pub use ditto::{DittoImportJob, convert_dib_to_png_isolated, import_ditto_database};
 pub use engine::{
-    CoreEngine, EngineWakeup, should_prune_retention_on_config_change,
-    should_purge_otp_on_config_change,
+    CoreEngine, EngineWakeup, should_bump_privacy_epoch_on_config_change,
+    should_prune_retention_on_config_change, should_purge_otp_on_config_change,
 };
 pub use hot_index::{
     DEFAULT_HOT_INDEX_MAX_BYTES, DEFAULT_HOT_INDEX_SOFT_CAP, HotIndex, compute_haystack_char_mask,
@@ -67,5 +67,5 @@ pub use search::{
 pub use service_sync::LAN_QUICK_DROP_SOURCE_APP;
 #[cfg(feature = "sync")]
 pub use service_sync::{WebDavSyncExecutionResult, WebDavSyncOptions};
-pub use snapshot::SnapshotReadHandle;
+pub use snapshot::{RevocationEpochs, SnapshotReadHandle, SnapshotRevocationGate};
 pub use vault_service::VaultService;

@@ -3,7 +3,7 @@
 
 use cbx_domain::{
     BatchDeleteOutcome, BatchRestoreOutcome, CbxExportStats, CbxImportStats, DeletedClipSnapshot,
-    RenderSnapshot, UndoCaptureBudget, ViewFilterState,
+    FirstScreenProjection, RenderSnapshot, UndoCaptureBudget, ViewFilterState,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 
 use crate::clip_ops::load_merged_plain_text;
 pub use crate::engine::{CoreEngine, EngineWakeup};
-use crate::snapshot::SnapshotReadHandle;
+use crate::snapshot::{SnapshotReadHandle, SnapshotRevocationGate};
 
 type BoxedEngineTask = Box<dyn FnOnce(&mut CoreEngine) + Send + 'static>;
 
@@ -100,9 +100,21 @@ impl CoreEngineActor {
         self.snapshot.clone()
     }
 
-    /// Loads the latest immutable [`RenderSnapshot`] without blocking on the actor thread.
+    /// Loads the latest immutable [`RenderSnapshot`] filtered through the revocation gate
+    /// without blocking on the actor thread.
     pub fn current_snapshot(&self) -> Arc<RenderSnapshot> {
         self.snapshot.load_full()
+    }
+
+    /// Loads the bounded first-screen safe projection (`<= 40` rows, `<= 128 KiB`) without
+    /// blocking on the actor thread.
+    pub fn current_first_screen(&self) -> Arc<FirstScreenProjection> {
+        self.snapshot.load_first_screen()
+    }
+
+    /// Returns the shared revocation gate governing epoch and suppression checks.
+    pub fn revocation_gate(&self) -> Arc<SnapshotRevocationGate> {
+        Arc::clone(self.snapshot.gate())
     }
 
     /// Returns a raw command sender for asynchronous dispatch.
@@ -431,6 +443,7 @@ impl CoreEngineActor {
     }
 
     pub fn lock_vault(&self) -> Result<(), ClipboardXError> {
+        self.snapshot.gate().bump_vault_epoch();
         self.fire_logged("lock_vault", CoreEngine::lock_vault)
     }
 

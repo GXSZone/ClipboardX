@@ -100,7 +100,14 @@ pub use quick_paste::{
 pub use redaction::{
     PreviewRedaction, RedactionLayer, RedactionSpan, SensitiveKind, detect_otp_code,
 };
-pub use render_snapshot::RenderSnapshot;
+pub use render_snapshot::{
+    DataRevision, DatasetEpoch, FIRST_SCREEN_ALIAS_MAX_BYTES, FIRST_SCREEN_MAX_BYTES,
+    FIRST_SCREEN_MAX_ITEMS, FIRST_SCREEN_MAX_TAGS, FIRST_SCREEN_META_JSON_MAX_BYTES,
+    FIRST_SCREEN_OCR_TEXT_MAX_BYTES, FIRST_SCREEN_PREVIEW_TEXT_MAX_BYTES,
+    FIRST_SCREEN_TAG_MAX_BYTES, FirstScreenProjection, PrivacyEpoch, ProjectionRevision,
+    RenderSnapshot, VaultEpoch, estimate_clip_summary_bytes, project_summary_for_first_screen,
+    truncate_utf8_bytes,
+};
 pub use settings::{
     AppConfig, CapsuleExpandTrigger, HotkeyTriggerMode, ListItemStyle, LocalMachineConfig, Locale,
     OcrLanguageStrategy, PasteActionMode, PortablePreferences, RetentionPolicy, SettingsTab,

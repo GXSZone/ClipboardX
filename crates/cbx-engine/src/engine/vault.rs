@@ -10,6 +10,7 @@ impl CoreEngine {
     pub fn expire_vault_if_timed_out(&mut self) -> Result<bool, ClipboardXError> {
         let expired = self.vault.expire_if_timed_out();
         if expired || (self.snapshot_cell.load().vault_unlocked && !self.vault.is_unlocked()) {
+            self.revocation_gate.bump_vault_epoch();
             self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)?;
             return Ok(true);
         }
@@ -44,11 +45,13 @@ impl CoreEngine {
     }
 
     pub fn lock_vault(&mut self) -> Result<(), ClipboardXError> {
+        self.revocation_gate.bump_vault_epoch();
         self.vault.lock();
         self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)
     }
 
     pub fn reset_vault(&mut self) -> Result<(), ClipboardXError> {
+        self.revocation_gate.bump_vault_epoch();
         self.vault.reset_vault()?;
         self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)
     }
@@ -59,6 +62,7 @@ impl CoreEngine {
         next: &[u8],
     ) -> Result<(), ClipboardXError> {
         self.vault.change_passphrase(current, next)?;
+        self.revocation_gate.bump_vault_epoch();
         self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)
     }
 
@@ -68,6 +72,7 @@ impl CoreEngine {
             Err(ClipboardXError::Storage(StorageError::VaultLocked))
         ) && self.snapshot_cell.load().vault_unlocked
         {
+            self.revocation_gate.bump_vault_epoch();
             let _ = self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT);
         }
     }
@@ -123,7 +128,11 @@ impl CoreEngine {
     }
 
     pub fn delete_vault_entry(&mut self, id: VaultEntryId) -> Result<(), ClipboardXError> {
+        self.revocation_gate.suppress_vault_entry(id);
         let res = self.vault.delete_entry(id);
+        if res.is_err() {
+            self.revocation_gate.unsuppress_vault_entry(id);
+        }
         self.run_vault_mutation(res)
     }
 
