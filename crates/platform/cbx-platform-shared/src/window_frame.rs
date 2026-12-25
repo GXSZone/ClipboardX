@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use cbx_domain::{ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole};
+use cbx_domain::{ScreenPoint, ScreenRect, WindowGlassSpec, WindowResizeEdge, WindowRole};
 
 use crate::window_identity::NativeWindowHandle;
 
@@ -50,6 +50,12 @@ pub trait WindowFrameBackend: Send + Sync {
 
     /// Enables or disables OS-level screen-capture / screen-sharing exclusion on the main window.
     fn set_main_window_capture_protection(&self, _enabled: bool) -> bool {
+        false
+    }
+
+    /// Installs, updates, or removes the native translucent glass backdrop behind the main window.
+    /// Returns `true` when native glass is currently shown (`false` when removed or unsupported).
+    fn set_main_window_glass(&self, _glass: Option<WindowGlassSpec>) -> bool {
         false
     }
 

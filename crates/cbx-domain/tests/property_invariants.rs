@@ -2,10 +2,39 @@
 //! multi-monitor display geometry, configuration clamping, and window input arbitration.
 
 use cbx_domain::{
-    AppConfig, BlindDragOrigin, RgbColor, RoundedBox, WindowInputArbiter, WindowInputPhase,
-    clamp_origin_in_work_area, logical_x100_to_phys, phys_to_logical_x100,
+    AppConfig, BlindDragOrigin, GlassStyle, PlatformCapabilities, RgbColor, RoundedBox,
+    WindowInputArbiter, WindowInputPhase, clamp_origin_in_work_area, logical_x100_to_phys,
+    phys_to_logical_x100,
 };
 use proptest::prelude::*;
+
+#[test]
+fn glass_surface_alpha_spans_opaque_to_thin_film_and_clamps_overflow() {
+    let mut cfg = AppConfig::default();
+    assert_eq!(cfg.portable.glass_style, GlassStyle::Regular);
+    assert_eq!(
+        cfg.portable.glass_intensity,
+        AppConfig::GLASS_INTENSITY_DEFAULT
+    );
+    assert!((cfg.glass_surface_alpha() - 0.49).abs() < 1e-4);
+
+    cfg.portable.glass_intensity = 0;
+    assert!((cfg.glass_surface_alpha() - 1.0).abs() < 1e-4);
+
+    cfg.portable.glass_intensity = 100;
+    assert!((cfg.glass_surface_alpha() - 0.15).abs() < 1e-4);
+
+    cfg.portable.glass_intensity = 250;
+    assert!((cfg.glass_surface_alpha() - 0.15).abs() < 1e-4);
+
+    assert!(PlatformCapabilities::macos_cocoa(true).supports_native_window_glass());
+    assert!(!PlatformCapabilities::windows_desktop().supports_native_window_glass());
+    assert!(!PlatformCapabilities::linux_x11().supports_native_window_glass());
+    assert!(
+        !PlatformCapabilities::linux_wayland(false, cbx_domain::ClipboardWatchMode::Unavailable)
+            .supports_native_window_glass()
+    );
+}
 
 proptest! {
     #[test]

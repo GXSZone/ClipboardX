@@ -134,9 +134,9 @@ pub use sync_primitives::{
 pub use sync_schedule::{AutoSyncDirectionToken, AutoSyncTriggerKind, AutoWebDavSyncScheduler};
 pub use sync_status::{SyncDirection, SyncRunReport, WebDavSyncStatusRecord, WebDavSyncTrigger};
 pub use theme::{
-    CATPPUCCIN_LATTE_TOKENS, CATPPUCCIN_MOCHA_TOKENS, DsRadius, DsType, LayoutSpec,
-    MINIMAL_LIGHT_TOKENS, ONE_DARK_TOKENS, RgbColor, ThemeId, ThemeMode, ThemeSignature,
-    ThemeTokens,
+    CATPPUCCIN_LATTE_TOKENS, CATPPUCCIN_MOCHA_TOKENS, DsRadius, DsType, GlassStyle, LayoutSpec,
+    MINIMAL_LIGHT_TOKENS, ONE_DARK_TOKENS, RgbColor, TextRamp, ThemeId, ThemeMode, ThemeSignature,
+    ThemeTokens, WindowGlassSpec,
 };
 pub use tooling::{
     DEFAULT_COLOR_PICKER_GRID_RADIUS, ExplodedWordResult, ExplodedWordToken,

@@ -107,6 +107,9 @@ impl Render for HistoryPanel {
 
         let has_update_badge = self.host.updates().update_status().has_actionable_update();
 
+        let surface_palette = self.glass_fill_alpha.map(|a| palette.glass_uniform(a));
+        let surface = surface_palette.as_ref().unwrap_or(&palette);
+
         let mut right_pane = if layout.show_right || layout.show_slim_locked_vault {
             Some(self.build_right_pane(
                 pre.vault_unlocked,
@@ -114,7 +117,7 @@ impl Render for HistoryPanel {
                 layout.right_pane_width,
                 cached_image,
                 pre.copied_badge.as_deref(),
-                &palette,
+                surface,
                 cx,
             ))
         } else {
@@ -122,7 +125,7 @@ impl Render for HistoryPanel {
         };
 
         let chrome = PanelChromeCtx {
-            palette: &palette,
+            palette: surface,
             drawer_open: drawer.drawer_open,
             in_drawer_transition: drawer.drawer_layout.is_some(),
             extra_chrome_opacity: drawer
@@ -147,8 +150,10 @@ impl Render for HistoryPanel {
             body_gap: layout.body_gap,
         };
 
-        let strips = self.render_history_strips(&chrome, &layout, count_text, &mut right_pane, cx);
-        let overlays = self.render_history_overlays(&chrome, &layout, drawer.left_list_width, cx);
+        let strips =
+            self.render_history_strips(&chrome, &palette, &layout, count_text, &mut right_pane, cx);
+        let overlays =
+            self.render_history_overlays(&chrome, &palette, &layout, drawer.left_list_width, cx);
 
         let subform_focused = self.is_subform_focused(window, cx);
         div()
@@ -163,12 +168,14 @@ impl Render for HistoryPanel {
             .relative()
             .size_full()
             .rounded(px(cbx_domain::LayoutSpec::WINDOW_RADIUS))
-            .bg(palette.bg_window)
+            .when(self.glass_fill_alpha.is_none(), |el| {
+                el.bg(palette.bg_window)
+            })
             .pt(px(layout.pad_top))
             .pb(px(layout.pad_bottom))
             .px(px(layout.body_px))
             .font_family(ui_font_family())
-            .text_color(palette.text_primary)
+            .text_color(surface.text_primary)
             .flex()
             .flex_col()
             .gap(px(layout.outer_gap))
@@ -456,6 +463,7 @@ impl HistoryPanel {
     fn render_history_strips(
         &mut self,
         chrome: &PanelChromeCtx<'_>,
+        opaque_palette: &ThemePalette,
         layout: &HistoryLayoutMetrics,
         count_text: String,
         right_pane: &mut Option<AnyElement>,
@@ -482,7 +490,7 @@ impl HistoryPanel {
         };
         let footer_bar = self.render_footer_bar(chrome, count_text, cx);
         let toast_banner =
-            self.render_toast_banner(slim_visual, ui_scale, layout.body_px, palette, cx);
+            self.render_toast_banner(slim_visual, ui_scale, layout.body_px, opaque_palette, cx);
         HistoryStrips {
             top_bar,
             filter_strip,
@@ -500,11 +508,12 @@ impl HistoryPanel {
     fn render_history_overlays(
         &mut self,
         chrome: &PanelChromeCtx<'_>,
+        opaque_palette: &ThemePalette,
         layout: &HistoryLayoutMetrics,
         left_list_width: f32,
         cx: &mut Context<'_, Self>,
     ) -> HistoryOverlays {
-        let palette = chrome.palette;
+        let palette = opaque_palette;
         let ui_scale = chrome.ui_scale;
         let slim_visual = chrome.slim_visual;
         HistoryOverlays {

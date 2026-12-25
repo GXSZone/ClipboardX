@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cbx_domain::{AppConfig, BadgeTone, RgbColor, ThemeId, ThemeMode, ThemeTokens};
+use cbx_domain::{AppConfig, BadgeTone, RgbColor, TextRamp, ThemeId, ThemeMode, ThemeTokens};
 use gpui_kit::component::{
     Theme as ComponentTheme, ThemeConfig as ComponentThemeConfig, ThemeMode as ComponentThemeMode,
 };
@@ -134,6 +134,11 @@ pub struct ThemePalette {
     pub is_dark: bool,
     pub bg_window: Hsla,
     pub bg_surface: Hsla,
+    /// Detail column island (`L1`, `bg_surface` by default).
+    pub bg_detail_pane: Hsla,
+    /// Content well inside the detail pane: text, code, file list, and image canvas (`L2`,
+    /// `bg_subcard` by default).
+    pub bg_detail_well: Hsla,
     pub bg_subcard: Hsla,
     pub bg_recessed: Hsla,
     pub bg_control_secondary: Hsla,
@@ -228,6 +233,22 @@ impl ThemeSignature {
     }
 }
 
+/// Estimated mid-tone desktop tint behind a translucent glass panel used to guarantee WCAG text
+/// legibility when foreground surface alpha drops.
+const GLASS_BACKDROP_DARK: RgbColor = RgbColor::from_hex(0x1E1F24);
+const GLASS_BACKDROP_LIGHT: RgbColor = RgbColor::from_hex(0xF4F5F7);
+
+/// Surface-alpha breakdown used by [`ThemePalette::glass_layered`] and [`ThemePalette::glass_uniform`].
+#[derive(Clone, Copy)]
+struct GlassAlphas {
+    layer: f32,
+    island: f32,
+    pane: f32,
+    well: f32,
+    control: f32,
+    accent: f32,
+}
+
 impl ThemePalette {
     /// Builds a GPUI palette from the SSOT theme identifier.
     pub fn from_theme_id(theme_id: ThemeId) -> Self {
@@ -257,6 +278,8 @@ impl ThemePalette {
             is_dark,
             bg_window: hex_to_hsla(tokens.bg_window, 1.0),
             bg_surface: hex_to_hsla(tokens.bg_surface, 1.0),
+            bg_detail_pane: hex_to_hsla(tokens.bg_surface, 1.0),
+            bg_detail_well: hex_to_hsla(tokens.bg_subcard, 1.0),
             bg_subcard: hex_to_hsla(tokens.bg_subcard, 1.0),
             bg_recessed: hex_to_hsla(tokens.bg_recessed, 1.0),
             bg_control_secondary: hex_to_hsla(tokens.bg_control_secondary, 1.0),
@@ -437,6 +460,8 @@ impl ThemePalette {
             is_dark: if p < 0.5 { from.is_dark } else { to.is_dark },
             bg_window: lerp_hsla(from.bg_window, to.bg_window, p),
             bg_surface: lerp_hsla(from.bg_surface, to.bg_surface, p),
+            bg_detail_pane: lerp_hsla(from.bg_detail_pane, to.bg_detail_pane, p),
+            bg_detail_well: lerp_hsla(from.bg_detail_well, to.bg_detail_well, p),
             bg_subcard: lerp_hsla(from.bg_subcard, to.bg_subcard, p),
             bg_recessed: lerp_hsla(from.bg_recessed, to.bg_recessed, p),
             bg_control_secondary: lerp_hsla(from.bg_control_secondary, to.bg_control_secondary, p),
@@ -485,6 +510,88 @@ impl ThemePalette {
                     ),
                 )
             }),
+        }
+    }
+
+    /// Returns a glass-tinted copy of this palette that preserves layered Bento hierarchy
+    /// (islands, controls, and active selection step slightly higher in opacity than base layers),
+    /// tailored for the Settings center over a native translucent glass backdrop.
+    pub fn glass_layered(&self, alpha: f32) -> Self {
+        let a = alpha.clamp(0.0, 1.0);
+        let island = (a + 0.12).min(1.0);
+        let control = (a + 0.20).min(1.0);
+        let accent = (a + 0.25).min(1.0);
+        self.glass_tinted(GlassAlphas {
+            layer: a,
+            island,
+            pane: island,
+            well: a,
+            control,
+            accent,
+        })
+    }
+
+    /// Returns a glass-tinted copy of this palette with a uniform translucent film for list rows
+    /// and chrome, a thinner detail-pane island (`0.4 * alpha`), and a fully clear detail content
+    /// well (`0.0`) so text/code/media sit directly on the native glass pane without nested fog.
+    pub fn glass_uniform(&self, alpha: f32) -> Self {
+        let a = alpha.clamp(0.0, 1.0);
+        self.glass_tinted(GlassAlphas {
+            layer: a,
+            island: a,
+            pane: (a * 0.4).min(1.0),
+            well: 0.0,
+            control: a,
+            accent: a,
+        })
+    }
+
+    /// Re-derives the 5-tier text ink ramp against the estimated effective background produced by
+    /// compositing the glass surface tint over a representative light/dark backdrop.
+    fn glass_text_ramp(&self, layer_alpha: f32, island_alpha: f32) -> TextRamp {
+        let backdrop_est = if self.is_dark {
+            GLASS_BACKDROP_DARK
+        } else {
+            GLASS_BACKDROP_LIGHT
+        };
+        let eff_bg = backdrop_est.mix(hsla_to_rgb(self.bg_window), layer_alpha);
+        let eff_card = backdrop_est.mix(hsla_to_rgb(self.bg_surface), island_alpha);
+        TextRamp::derive(eff_bg, eff_card, self.is_dark)
+    }
+
+    fn glass_tinted(&self, alphas: GlassAlphas) -> Self {
+        let tint = |mut color: Hsla, a: f32| {
+            color.a *= a;
+            color
+        };
+        let ramp = self.glass_text_ramp(alphas.layer, alphas.island);
+        Self {
+            bg_window: tint(self.bg_window, alphas.layer),
+            bg_surface: tint(self.bg_surface, alphas.island),
+            bg_detail_pane: tint(self.bg_detail_pane, alphas.pane),
+            bg_detail_well: tint(self.bg_detail_well, alphas.well),
+            bg_subcard: tint(self.bg_subcard, alphas.layer),
+            bg_recessed: tint(self.bg_recessed, alphas.layer),
+            bg_control_secondary: tint(self.bg_control_secondary, alphas.control),
+            bg_hover: tint(self.bg_hover, alphas.control),
+            bg_selected: tint(self.bg_selected, alphas.accent),
+            bg_selected_keycap: tint(self.bg_selected_keycap, alphas.accent),
+            bg_keycap: tint(self.bg_keycap, alphas.control),
+            divider_subtle: tint(self.divider_subtle, alphas.control),
+            toggle_off: tint(self.toggle_off, alphas.control),
+            scrollbar_track: tint(self.scrollbar_track, alphas.layer),
+            scrollbar_thumb: tint(self.scrollbar_thumb, alphas.control),
+            text_primary: hex_to_hsla(ramp.primary, 1.0),
+            text_secondary: hex_to_hsla(ramp.secondary, 1.0),
+            text_tertiary: hex_to_hsla(ramp.tertiary, 1.0),
+            text_muted: hex_to_hsla(ramp.muted, 1.0),
+            text_placeholder: hex_to_hsla(ramp.placeholder, 1.0),
+            accent_blue_soft: tint(self.accent_blue_soft, alphas.accent),
+            accent_green_soft: tint(self.accent_green_soft, alphas.accent),
+            accent_amber_soft: tint(self.accent_amber_soft, alphas.accent),
+            accent_purple_soft: tint(self.accent_purple_soft, alphas.accent),
+            accent_red_soft: tint(self.accent_red_soft, alphas.accent),
+            ..self.clone()
         }
     }
 }
@@ -696,6 +803,13 @@ pub fn wcag_contrast_ratio(a: Hsla, b: Hsla) -> f64 {
 pub fn hex_to_hsla(color: RgbColor, alpha: f32) -> Hsla {
     let [r, g, b, a] = color.as_rgba_f32(alpha);
     Rgba { r, g, b, a }.into()
+}
+
+/// Converts a GPUI `Hsla` color back into an opaque 24-bit [`RgbColor`].
+fn hsla_to_rgb(color: Hsla) -> RgbColor {
+    let rgba: Rgba = color.into();
+    let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    RgbColor::new(to_u8(rgba.r), to_u8(rgba.g), to_u8(rgba.b))
 }
 
 /// Parses `#RRGGBB` string colors for dynamic swatch tiles.
@@ -985,6 +1099,73 @@ mod tests {
                 assert_ne!(resolved_mono, "Consolas");
                 assert_ne!(resolved_mono, "Menlo");
                 assert_ne!(resolved_mono, "gpui-kit-font-that-is-not-installed");
+            }
+        }
+    }
+
+    #[test]
+    fn glass_layered_tints_layers_keeps_controls_legible_and_accents_opaque() {
+        let base = ThemePalette::from_theme_id(ThemeId::ALL[0]);
+        let glass = base.glass_layered(0.5);
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
+
+        assert!(close(glass.bg_window.a, 0.5));
+        assert!(close(glass.bg_subcard.a, 0.5));
+        assert!(close(glass.bg_recessed.a, 0.5));
+        assert!(close(glass.bg_detail_well.a, 0.5));
+        assert!(close(glass.bg_surface.a, 0.62));
+        assert!(close(glass.bg_detail_pane.a, 0.62));
+        assert!(close(glass.bg_hover.a, 0.7));
+        assert!(close(glass.bg_control_secondary.a, 0.7));
+        assert!(close(glass.bg_selected.a, 0.75));
+        assert!(close(glass.accent_blue_soft.a, 0.75));
+        assert!(close(glass.text_primary.a, 1.0));
+        assert!(close(glass.accent_blue.a, 1.0));
+    }
+
+    #[test]
+    fn glass_uniform_thins_detail_pane_clears_well_and_shares_one_alpha_elsewhere() {
+        let base = ThemePalette::from_theme_id(ThemeId::ALL[0]);
+        assert_eq!(base.bg_detail_pane, base.bg_surface);
+        assert_eq!(base.bg_detail_well, base.bg_subcard);
+
+        let glass = base.glass_uniform(0.5);
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
+
+        assert!(close(glass.bg_detail_pane.a, 0.2));
+        assert!(close(glass.bg_detail_well.a, 0.0));
+        for fill in [
+            glass.bg_window,
+            glass.bg_surface,
+            glass.bg_subcard,
+            glass.bg_recessed,
+            glass.bg_control_secondary,
+            glass.bg_hover,
+            glass.bg_selected,
+            glass.bg_keycap,
+            glass.accent_blue_soft,
+        ] {
+            assert!(close(fill.a, 0.5));
+        }
+        assert!(close(glass.text_primary.a, 1.0));
+        assert!(close(glass.accent_blue.a, 1.0));
+    }
+
+    #[test]
+    fn glass_text_stays_legible_over_estimated_glass_backdrop() {
+        for &theme_id in ThemeId::ALL {
+            let base = ThemePalette::from_theme_id(theme_id);
+            let backdrop = if base.is_dark {
+                GLASS_BACKDROP_DARK
+            } else {
+                GLASS_BACKDROP_LIGHT
+            };
+            for glass in [base.glass_layered(0.2), base.glass_uniform(0.2)] {
+                let eff_bg = backdrop.mix(hsla_to_rgb(base.bg_window), 0.2);
+                assert!(hsla_to_rgb(glass.text_primary).contrast_ratio(eff_bg) >= 7.0);
+                assert!(hsla_to_rgb(glass.text_secondary).contrast_ratio(eff_bg) >= 5.5);
+                assert!(hsla_to_rgb(glass.text_tertiary).contrast_ratio(eff_bg) >= 4.5);
+                assert!(hsla_to_rgb(glass.text_placeholder).contrast_ratio(eff_bg) >= 3.0);
             }
         }
     }

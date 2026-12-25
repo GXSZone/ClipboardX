@@ -305,6 +305,7 @@ pub struct HistoryPanel {
     pub(crate) list_state: ListState,
 
     pub(crate) palette: ThemePalette,
+    pub(crate) glass_fill_alpha: Option<f32>,
     pub(crate) is_slim: bool,
     pub(crate) drawer_transition: Option<DrawerTransitionVisual>,
     pub(crate) window_pinned: bool,
@@ -540,6 +541,7 @@ impl HistoryPanel {
             list_state: ListState::new(0, ListAlignment::Top, px(240.0))
                 .with_uniform_item_height(px(initial_stride)),
             palette,
+            glass_fill_alpha: None,
             is_slim,
             drawer_transition: None,
             window_pinned: false,
@@ -610,6 +612,11 @@ impl HistoryPanel {
 
     pub fn is_slim(&self) -> bool {
         self.is_slim
+    }
+
+    /// Updates the foreground tint alpha while the native translucent glass backdrop is active.
+    pub fn set_glass_fill_alpha(&mut self, alpha: Option<f32>) {
+        self.glass_fill_alpha = alpha;
     }
 
     /// Updates continuous slim <-> dual drawer transition visuals during the shell morph animation.

@@ -3,7 +3,10 @@
 //! list item density style (`DefaultTwoLine` / `CompactSingleLine`), proportional global
 //! `UiScale`, and window motion toggles.
 
-use cbx_domain::{AppConfig, LayoutSpec, ListItemStyle, RgbColor, ThemeId, ThemeMode};
+use cbx_domain::{
+    AppConfig, GlassStyle, LayoutSpec, ListItemStyle, PlatformCapabilities, RgbColor, ThemeId,
+    ThemeMode,
+};
 use cbx_ui_primitives::{
     ThemePalette, hex_to_hsla, inter_font_family, mono_font_family, parse_hex_str_hsla,
     reset_blind_drag_click_guard, was_blind_drag_consumed,
@@ -25,6 +28,21 @@ use super::shared::{
 
 const CUSTOM_SURFACE_SWATCHES: &[&str] = &["#EFF2F7", "#F3F1EC", "#F4F6FA", "#14171D"];
 const CUSTOM_ACCENT_SWATCHES: &[&str] = &["#2563EB", "#16A34A", "#7C3AED", "#475569"];
+
+/// Returns `true` when the active platform supports a native translucent glass main-panel backdrop
+/// and should expose the Translucent Glass toggle in Appearance settings.
+pub(super) const fn shows_window_glass_toggle(caps: &PlatformCapabilities) -> bool {
+    caps.supports_native_window_glass()
+}
+
+/// Returns `true` when the Appearance page should show the glass material style and intensity
+/// controls (native glass supported and currently enabled).
+pub(super) const fn shows_window_glass_options(
+    caps: &PlatformCapabilities,
+    window_vibrancy: bool,
+) -> bool {
+    shows_window_glass_toggle(caps) && window_vibrancy
+}
 
 struct CustomColorCardSpec<'a> {
     key: &'static str,
@@ -239,32 +257,40 @@ impl SettingsView {
 
         let ui_scale_card = self.render_ui_scale_card(cfg, s, bold, palette, cx);
 
-        let motion_row = two_col_row(
-            self.config_switch_card(
-                "toggle-vibrancy",
-                &cbx_config::t!("settings.appearance.vibrancy_label"),
-                &cbx_config::t!("settings.appearance.vibrancy_short_sub"),
-                cfg.portable.window_vibrancy,
-                false,
-                s,
-                palette,
-                cx,
-                |c| c.portable.window_vibrancy = !c.portable.window_vibrancy,
-            ),
-            self.config_switch_card(
-                "toggle-smooth-morph",
-                &cbx_config::t!("settings.appearance.smooth_fade_label"),
-                &cbx_config::t!("settings.appearance.smooth_fade_sub"),
-                cfg.portable.smooth_collapse_animation,
-                false,
-                s,
-                palette,
-                cx,
-                |c| c.portable.smooth_collapse_animation = !c.portable.smooth_collapse_animation,
-            ),
-            7.0,
+        let smooth_morph_card = self.config_switch_card(
+            "toggle-smooth-morph",
+            &cbx_config::t!("settings.appearance.smooth_fade_label"),
+            &cbx_config::t!("settings.appearance.smooth_fade_sub"),
+            cfg.portable.smooth_collapse_animation,
+            false,
             s,
+            palette,
+            cx,
+            |c| c.portable.smooth_collapse_animation = !c.portable.smooth_collapse_animation,
         );
+        let motion_row = if shows_window_glass_toggle(&self.cached_capabilities) {
+            two_col_row(
+                self.config_switch_card(
+                    "toggle-vibrancy",
+                    &cbx_config::t!("settings.appearance.vibrancy_label"),
+                    &cbx_config::t!("settings.appearance.vibrancy_short_sub"),
+                    cfg.portable.window_vibrancy,
+                    false,
+                    s,
+                    palette,
+                    cx,
+                    |c| c.portable.window_vibrancy = !c.portable.window_vibrancy,
+                ),
+                smooth_morph_card,
+                7.0,
+                s,
+            )
+        } else {
+            smooth_morph_card
+        };
+        let glass_cards =
+            shows_window_glass_options(&self.cached_capabilities, cfg.portable.window_vibrancy)
+                .then(|| self.render_glass_cards(cfg, s, bold, palette, cx));
 
         div()
             .w_full()
@@ -303,6 +329,7 @@ impl SettingsView {
             .child(list_style_card)
             .child(ui_scale_card)
             .child(motion_row)
+            .when_some(glass_cards, |el, cards| el.child(cards))
             .into_any_element()
     }
 
@@ -697,6 +724,75 @@ impl SettingsView {
             palette,
         )
     }
+
+    fn render_glass_cards(
+        &self,
+        cfg: &AppConfig,
+        ui_scale: f32,
+        bold_weight: FontWeight,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let seg_spec = SegmentedTrackSpec {
+            pill_pad_y: 3.5,
+            pill_pad_x: 7.0,
+            ..SegmentedTrackSpec::settings_compact(ui_scale)
+        };
+        let style_card = bento_horizontal_card(
+            &cbx_config::t!("settings.appearance.glass_style_label"),
+            None,
+            Some(&cbx_config::t!("settings.appearance.glass_style_sub")),
+            self.config_enum_segmented(
+                "glass-style-seg",
+                seg_spec,
+                bold_weight,
+                palette,
+                cfg.portable.glass_style,
+                GlassStyle::ALL
+                    .iter()
+                    .copied()
+                    .map(|style| (cbx_config::t!(style.i18n_key()).into_owned(), style)),
+                |c, style| c.portable.glass_style = style,
+                cx,
+            ),
+            SettingsTypography::CARD_PAD_Y,
+            12.0,
+            11.0,
+            ui_scale,
+            palette,
+        );
+        let intensity_card = bento_horizontal_card(
+            &cbx_config::t!("settings.appearance.glass_intensity_label"),
+            None,
+            Some(&cbx_config::t!("settings.appearance.glass_intensity_sub")),
+            self.config_enum_segmented(
+                "glass-intensity-seg",
+                seg_spec,
+                bold_weight,
+                palette,
+                cfg.portable.glass_intensity,
+                AppConfig::GLASS_INTENSITY_PRESETS
+                    .iter()
+                    .copied()
+                    .map(|pct| (format!("{pct}%"), pct)),
+                |c, pct| c.portable.glass_intensity = pct,
+                cx,
+            ),
+            SettingsTypography::CARD_PAD_Y,
+            12.0,
+            11.0,
+            ui_scale,
+            palette,
+        );
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(spx(ui_scale, 8.0)))
+            .child(style_card)
+            .child(intensity_card)
+            .into_any_element()
+    }
 }
 
 fn miniature_theme_card(
@@ -825,5 +921,28 @@ mod tests {
             ParsedCustomHex::Normalized("#2255AA".to_owned())
         );
         assert_eq!(parse_custom_hex_input("#GGGGGG"), ParsedCustomHex::Invalid);
+    }
+
+    #[test]
+    fn counterexample_window_glass_controls_stay_hidden_on_windows_and_linux() {
+        let macos = PlatformCapabilities::macos_cocoa(true);
+        assert!(shows_window_glass_toggle(&macos));
+        assert!(!shows_window_glass_options(&macos, false));
+        assert!(shows_window_glass_options(&macos, true));
+
+        let unsupported = [
+            PlatformCapabilities::windows_desktop(),
+            PlatformCapabilities::linux_x11(),
+            PlatformCapabilities::linux_wayland(false, cbx_domain::ClipboardWatchMode::Unavailable),
+            PlatformCapabilities::linux_wayland(
+                true,
+                cbx_domain::ClipboardWatchMode::WaylandDataControlEventStream,
+            ),
+        ];
+        for caps in unsupported {
+            assert!(!shows_window_glass_toggle(&caps));
+            assert!(!shows_window_glass_options(&caps, false));
+            assert!(!shows_window_glass_options(&caps, true));
+        }
     }
 }

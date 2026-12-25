@@ -59,12 +59,60 @@ impl Render for AppWorkspaceView {
             motion.capsule_pulse_strength,
             motion.capsule_glass_blend,
         );
-        let shell_bg = blended_glass.bg;
+        let scale = window.scale_factor().max(0.5);
+        let shadow_margin = window_shadow_margin();
+        let positioned_rect = locked_rect
+            .or_else(|| morph_sample.map(|(_, (mx, my, mw, mh, _, _, _))| (mx, my, mw, mh)))
+            .map(|(rx, ry, rw, rh)| {
+                (
+                    snap_to_physical_px(shadow_margin + rx, scale),
+                    snap_to_physical_px(shadow_margin + ry, scale),
+                    snap_to_physical_px(rw, scale),
+                    snap_to_physical_px(rh, scale),
+                )
+            });
+        let glass_rect = positioned_rect.unwrap_or_else(|| {
+            let vp = window.viewport_size();
+            (
+                shadow_margin,
+                shadow_margin,
+                (f32::from(vp.width) - shadow_margin * 2.0).max(0.0),
+                (f32::from(vp.height) - shadow_margin * 2.0).max(0.0),
+            )
+        });
+        let cfg = self.host.config().snapshot_config();
+        let desired_glass = (cfg.portable.window_vibrancy
+            && cbx_ui_core::platform_bridge::static_capabilities().supports_native_window_glass()
+            && !is_capsule_mode
+            && !self.locked_shell_hide_content
+            && motion.capsule_glass_blend <= 0.01)
+            .then_some(WindowGlassSpec {
+                style: cfg.portable.glass_style,
+                dark: palette.is_dark,
+                rect: glass_rect,
+                corner_radius: shell_radius,
+            });
+        let glass_alpha = self
+            .sync_glass_backdrop(desired_glass)
+            .then(|| cfg.glass_surface_alpha());
+        self.history
+            .update(cx, |h, _| h.set_glass_fill_alpha(glass_alpha));
+        if let Some(settings) = self.settings.as_ref() {
+            settings.update(cx, |s, _| s.set_glass_fill_alpha(glass_alpha));
+        }
+
+        let shell_bg =
+            glass_alpha.map_or(blended_glass.bg, |a| palette.bg_window.opacity(a).into());
+        let glass_rim = gpui_kit::Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 1.0,
+            a: if palette.is_dark { 0.16 } else { 0.55 },
+        };
         let shell_shadows = blended_glass.shadows;
 
         let resize_handles_active =
             !is_capsule_mode && locked_rect.is_none() && morph_sample.is_none();
-        let shadow_margin = window_shadow_margin();
         let resize_layout = compute_resize_handle_layout(shadow_margin);
         global_window_chrome().set_main_resize_hit_slop_logical(if resize_handles_active {
             resize_layout.outer_hit_slop
@@ -77,6 +125,9 @@ impl Render for AppWorkspaceView {
             .font_family(ui_font_family())
             .rounded(px(shell_radius))
             .bg(shell_bg)
+            .when(glass_alpha.is_some(), |el| {
+                el.border_1().border_color(glass_rim)
+            })
             .shadow(shell_shadows)
             .on_mouse_down(
                 MouseButton::Left,
@@ -109,21 +160,13 @@ impl Render for AppWorkspaceView {
             this.handle_shell_hover(*hovered, window, cx);
         }));
 
-        let scale = window.scale_factor().max(0.5);
-        if let Some((lx, ly, lw, lh)) = locked_rect {
+        if let Some((lx, ly, lw, lh)) = positioned_rect {
             shell_el = shell_el
                 .absolute()
-                .left(px(snap_to_physical_px(window_shadow_margin() + lx, scale)))
-                .top(px(snap_to_physical_px(window_shadow_margin() + ly, scale)))
-                .w(px(snap_to_physical_px(lw, scale)))
-                .h(px(snap_to_physical_px(lh, scale)));
-        } else if let Some((_, (mx, my, mw, mh, _, _, _))) = morph_sample {
-            shell_el = shell_el
-                .absolute()
-                .left(px(snap_to_physical_px(window_shadow_margin() + mx, scale)))
-                .top(px(snap_to_physical_px(window_shadow_margin() + my, scale)))
-                .w(px(snap_to_physical_px(mw, scale)))
-                .h(px(snap_to_physical_px(mh, scale)));
+                .left(px(lx))
+                .top(px(ly))
+                .w(px(lw))
+                .h(px(lh));
         } else {
             shell_el = shell_el.relative().size_full();
         }

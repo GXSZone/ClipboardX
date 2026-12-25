@@ -848,7 +848,7 @@ pub(super) fn render_masked_sensitive_body(
     div()
         .size_full()
         .rounded(px(spx(ui_scale, 10.0)))
-        .bg(palette.bg_subcard)
+        .bg(palette.bg_detail_well)
         .p(px(spx(ui_scale, 14.0)))
         .flex()
         .flex_col()

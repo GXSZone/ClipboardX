@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AppPasteRule, LayoutSpec, MouseTriggerButton, OsKind, PlatformCapabilities,
+    AppPasteRule, GlassStyle, LayoutSpec, MouseTriggerButton, OsKind, PlatformCapabilities,
     QuickPasteHotkeyPrefix, ThemeId, ThemeMode,
 };
 
@@ -304,6 +304,10 @@ fn default_pin_opacity_percent() -> u8 {
     100
 }
 
+fn default_glass_intensity() -> u8 {
+    AppConfig::GLASS_INTENSITY_DEFAULT
+}
+
 fn default_capsule_collapse_delay_ms() -> u64 {
     0
 }
@@ -568,6 +572,9 @@ pub struct PortablePreferences {
     #[serde(default = "default_ui_scale_percent")]
     pub ui_scale_percent: u16,
     pub window_vibrancy: bool,
+    pub glass_style: GlassStyle,
+    #[serde(default = "default_glass_intensity")]
+    pub glass_intensity: u8,
     #[serde(default = "default_true")]
     pub ignore_confidential_clipboard: bool,
     pub hide_from_screen_capture: bool,
@@ -651,6 +658,8 @@ impl PortablePreferences {
             list_item_style: ListItemStyle::DefaultTwoLine,
             ui_scale_percent: AppConfig::UI_SCALE_DEFAULT,
             window_vibrancy: false,
+            glass_style: GlassStyle::Regular,
+            glass_intensity: AppConfig::GLASS_INTENSITY_DEFAULT,
             ignore_confidential_clipboard: true,
             hide_from_screen_capture: false,
             filter_sensitive_secrets: true,
@@ -711,6 +720,8 @@ impl AppConfig {
     pub const UI_SCALE_PRESETS: &'static [u16] = &[100, 115, 125, 140];
     pub const CAPSULE_COLLAPSE_DELAY_PRESETS_MS: &'static [u64] = &[0, 650, 1000, 2000];
     pub const PIN_OPACITY_PRESETS: &'static [u8] = &[70, 85, 95, 100];
+    pub const GLASS_INTENSITY_DEFAULT: u8 = 60;
+    pub const GLASS_INTENSITY_PRESETS: &'static [u8] = &[20, 40, 60, 80, 100];
     pub const OTP_EXPIRE_PRESETS_SECS: &'static [u32] = &[0, 60, 180, 300];
     pub const WINDOW_HEIGHT_MIN: f32 = 340.0;
     pub const WINDOW_HEIGHT_MAX: f32 = 1400.0;
@@ -869,6 +880,12 @@ impl AppConfig {
         } else {
             WindowBlurBehavior::AutoHide
         }
+    }
+
+    /// Converts `glass_intensity` (`0..=100`) to foreground surface fill alpha (`1.0..=0.15`).
+    pub fn glass_surface_alpha(&self) -> f32 {
+        let strength = f32::from(self.portable.glass_intensity.min(100)) / 100.0;
+        1.0 - strength * 0.85
     }
 
     /// Normalizes legacy configuration fields loaded from disk without overriding custom values.

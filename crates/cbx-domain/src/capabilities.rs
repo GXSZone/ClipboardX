@@ -429,6 +429,7 @@ pub struct PlatformCapabilities {
     pub remember_window_on_launch: bool,
     pub primary_modifier_is_command: bool,
     pub uses_native_tray_menu: bool,
+    pub native_window_glass: bool,
     pub deep_idle_hidden_window_teardown: bool,
     pub secret_store_policy: SecretStorePolicy,
 }
@@ -466,6 +467,7 @@ impl PlatformCapabilities {
             remember_window_on_launch: false,
             primary_modifier_is_command: false,
             uses_native_tray_menu: false,
+            native_window_glass: false,
             deep_idle_hidden_window_teardown: false,
             secret_store_policy: SecretStorePolicy::OsKeyring,
         }
@@ -503,6 +505,7 @@ impl PlatformCapabilities {
             remember_window_on_launch: true,
             primary_modifier_is_command: true,
             uses_native_tray_menu: true,
+            native_window_glass: true,
             deep_idle_hidden_window_teardown: true,
             secret_store_policy: SecretStorePolicy::LocalProtectedFileWithKeyringMigration,
         }
@@ -540,6 +543,7 @@ impl PlatformCapabilities {
             remember_window_on_launch: false,
             primary_modifier_is_command: false,
             uses_native_tray_menu: true,
+            native_window_glass: false,
             deep_idle_hidden_window_teardown: true,
             secret_store_policy: SecretStorePolicy::OsKeyring,
         }
@@ -591,6 +595,7 @@ impl PlatformCapabilities {
             remember_window_on_launch: false,
             primary_modifier_is_command: false,
             uses_native_tray_menu: true,
+            native_window_glass: false,
             deep_idle_hidden_window_teardown: true,
             secret_store_policy: SecretStorePolicy::OsKeyring,
         }
@@ -698,6 +703,12 @@ impl PlatformCapabilities {
 
     pub const fn supports_passive_overlay_key_hook(&self) -> bool {
         self.passive_overlay_key_hook
+    }
+
+    /// Returns whether this platform exposes a native translucent glass main-panel backdrop
+    /// (macOS zero-Metal `NSVisualEffectView`), gating the Settings toggle and style/intensity controls.
+    pub const fn supports_native_window_glass(&self) -> bool {
+        self.native_window_glass
     }
 
     /// Returns whether 60s deep standby should tear down an already-hidden resident main window
