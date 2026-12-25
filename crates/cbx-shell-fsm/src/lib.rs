@@ -5,6 +5,7 @@
 //! triangle aim corridor.
 
 pub mod dock_geometry;
+pub mod focus_policy;
 pub mod focus_stack;
 pub mod fsm;
 pub mod hover_corridor;
@@ -31,6 +32,10 @@ pub use dock_geometry::{
     migrate_capsule_placement_to_monitor, project_drag_rect, resolve_popup_physical_placement,
     resolve_popup_target_work_area, snap_to_physical_px, tray_menu_scaled_size,
     update_placement_after_panel_drag,
+};
+pub use focus_policy::{
+    FocusEffect, FocusInput, FocusPolicyCaps, FocusSurface, PanelExemptions, PanelStage,
+    PointerPress, ShellFocusPolicy,
 };
 pub use focus_stack::{EscResolution, FocusStack, FocusTarget};
 pub use fsm::{
