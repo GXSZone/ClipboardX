@@ -1,6 +1,7 @@
 //! Pure-safe platform contract for external foreground focus capture/restoration, target elevation
 //! verification, caret geometry queries, fullscreen detection, and auxiliary popup coordination.
 
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,8 +28,29 @@ impl FocusVerifyTiming {
     };
 }
 
+/// A foreground-window change observed by the platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForegroundChange {
+    /// When the change happened (not when it was delivered), so a consumer can drop changes
+    /// that predate what it is waiting for.
+    pub occurred_at: Instant,
+    /// Window now in front; `None` when the platform reports none.
+    pub window: Option<ForegroundWindowToken>,
+    /// The new foreground window belongs to this process.
+    pub own_process: bool,
+}
+
+/// Receives [`ForegroundChange`]s on a platform thread; must return without blocking.
+pub type ForegroundChangeSink = Arc<dyn Fn(ForegroundChange) + Send + Sync + 'static>;
+
 /// Platform backend contract for foreground application tracking and auxiliary popup windows.
 pub trait WindowFocusBackend: Send + Sync {
+    /// Starts (`Some`) or stops (`None`) reporting foreground-window changes to `sink`, replacing
+    /// any previous sink. Returns `false` when the platform cannot observe them (Wayland).
+    fn watch_foreground_changes(&self, _sink: Option<ForegroundChangeSink>) -> bool {
+        false
+    }
+
     /// Queries metadata about the currently focused foreground desktop application.
     fn query_active_window_info(&self) -> ActiveWindowInfo {
         ActiveWindowInfo::default()

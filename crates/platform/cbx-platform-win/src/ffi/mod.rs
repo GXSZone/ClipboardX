@@ -3,6 +3,7 @@
 
 #[cfg(target_os = "windows")]
 pub(crate) mod audio;
+pub(crate) mod event_thread;
 pub(crate) mod ime_text;
 pub(crate) mod kbd_hook;
 pub(crate) mod layered_curtain;

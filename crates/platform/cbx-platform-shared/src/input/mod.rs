@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use cbx_domain::{
     AppConfig, HotkeyEventKind, HotkeyTriggerMode, MouseTriggerButton, PassivePanelKeyEvent,
-    PlatformError, QuickPasteHotkeyPrefix, SimulatedKey,
+    PlatformError, QuickPasteHotkeyPrefix, ScreenPoint, SimulatedKey,
 };
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 
@@ -59,6 +59,44 @@ pub type HotkeyRegistrationIssueCallback =
 
 /// Callback invoked when a passive-overlay keystroke is queued from an OS low-level hook thread.
 pub type PassiveOverlayWakeupCallback = Arc<dyn Fn() + Send + Sync + 'static>;
+
+/// Physical pointer button reported by [`InputBackend::watch_pointer_buttons`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PointerButton {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}
+
+impl PointerButton {
+    /// Pointer button that drives a mouse-hold summon trigger.
+    pub const fn for_trigger(trigger: MouseTriggerButton) -> Option<Self> {
+        match trigger {
+            MouseTriggerButton::Disabled => None,
+            MouseTriggerButton::MiddleClickHold => Some(Self::Middle),
+            MouseTriggerButton::SideBackHold => Some(Self::Back),
+            MouseTriggerButton::SideForwardHold => Some(Self::Forward),
+        }
+    }
+}
+
+/// A desktop-wide pointer button press or release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PointerButtonEvent {
+    /// When the button changed state (not when it was delivered).
+    pub occurred_at: Instant,
+    pub button: PointerButton,
+    pub pressed: bool,
+    /// Physical screen position of the pointer.
+    pub position: ScreenPoint,
+    /// The pointer is over one of this process's windows.
+    pub over_own_window: bool,
+}
+
+/// Receives [`PointerButtonEvent`]s on a platform thread; must return without blocking.
+pub type PointerButtonSink = Arc<dyn Fn(PointerButtonEvent) + Send + Sync + 'static>;
 
 /// Active global hotkey subscription handle (unregisters OS shortcuts when dropped).
 pub trait HotkeySubscription {
@@ -242,6 +280,14 @@ pub trait InputBackend: Send + Sync {
     ) -> Option<Result<(), PlatformError>>;
 
     fn send_native_key_tap(&self, key: SimulatedKey) -> Option<Result<(), PlatformError>>;
+
+    /// Starts (`Some`) or stops (`None`) reporting desktop-wide pointer button presses and
+    /// releases to `sink`, replacing any previous sink. Platforms install their global pointer
+    /// observer only while a sink is set. Returns `false` when the platform cannot observe the
+    /// pointer outside its own windows (Wayland).
+    fn watch_pointer_buttons(&self, _sink: Option<PointerButtonSink>) -> bool {
+        false
+    }
 
     /// The focused panel received `ch` while focus sat on an element without text input, and the
     /// search box is taking focus now. Returns `true` when the platform takes over delivery: it

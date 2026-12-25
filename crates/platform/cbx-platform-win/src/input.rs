@@ -300,7 +300,14 @@ impl InputBackend for WinInputBackend {
     fn poll_passive_overlay_key(&self) -> Option<PassivePanelKeyEvent> {
         win_hotkey::poll_passive_overlay_key()
     }
+    fn watch_pointer_buttons(&self, sink: Option<cbx_platform_shared::PointerButtonSink>) -> bool {
+        pointer_watch::watch(sink)
+    }
 }
+
+#[cfg(target_os = "windows")]
+#[path = "input_pointer_watch.rs"]
+mod pointer_watch;
 
 #[cfg(not(target_os = "windows"))]
 impl InputBackend for WinInputBackend {

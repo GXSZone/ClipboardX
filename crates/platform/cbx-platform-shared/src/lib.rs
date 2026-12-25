@@ -114,9 +114,9 @@ pub use input::{
     PASSIVE_SUMMON_VISIBILITY_GRACE_MS, ParsedGlobalHotkey, ParsedHotkeySpec,
     PassiveHookSessionEval, PassiveOverlayEpoch, PassiveOverlaySession,
     PassiveOverlayWakeupCallback, PassiveSessionPhase, PasteShortcut, PlannedHookBinding,
-    QuirkAction, QuirkEngine, QuirkOsFilter, QuirkPlan, QuirkRule,
-    RECENT_SUMMON_MODIFIER_INHERIT_MS, SlotRegistrationPlan, TriggerOutcome, XK_ALT_L, XK_ALT_R,
-    XK_CONTROL_L, XK_CONTROL_R, XK_SHIFT_L, XK_SHIFT_R, XK_SUPER_L, XK_SUPER_R,
+    PointerButton, PointerButtonEvent, PointerButtonSink, QuirkAction, QuirkEngine, QuirkOsFilter,
+    QuirkPlan, QuirkRule, RECENT_SUMMON_MODIFIER_INHERIT_MS, SlotRegistrationPlan, TriggerOutcome,
+    XK_ALT_L, XK_ALT_R, XK_CONTROL_L, XK_CONTROL_R, XK_SHIFT_L, XK_SHIFT_R, XK_SUPER_L, XK_SUPER_R,
     decode_hotkey_modifiers, encode_hotkey_modifiers, is_reserved_system_hotkey,
     is_reserved_system_key, is_safe_posix_override_mode, keymap, macos_virtual_keycode,
     normalize_quirk_app_id, panel_text_input_ready, parse_global_hotkey_spec, parse_hotkey,
@@ -139,7 +139,8 @@ pub use system::{
 };
 pub use unc_path::is_network_unc_path;
 pub use window_focus::{
-    FocusVerifyTiming, WindowFocusBackend, restore_and_verify_foreground, verify_foreground_active,
+    FocusVerifyTiming, ForegroundChange, ForegroundChangeSink, WindowFocusBackend,
+    restore_and_verify_foreground, verify_foreground_active,
 };
 pub use window_frame::{AtomicCurtainOps, AtomicWindowTransitionGuard, WindowFrameBackend};
 pub use window_identity::{KeyInjectionKind, NativeWindowHandle, wayland_window_app_id};

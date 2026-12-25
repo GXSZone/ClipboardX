@@ -897,7 +897,18 @@ mod foreground {
 }
 
 #[cfg(target_os = "windows")]
+#[path = "focus_foreground_watch.rs"]
+mod foreground_watch;
+
+#[cfg(target_os = "windows")]
 impl WindowFocusBackend for WinWindowFocusBackend {
+    fn watch_foreground_changes(
+        &self,
+        sink: Option<cbx_platform_shared::ForegroundChangeSink>,
+    ) -> bool {
+        foreground_watch::watch(sink)
+    }
+
     fn query_active_window_info(&self) -> ActiveWindowInfo {
         foreground::query_active_window_info()
     }
