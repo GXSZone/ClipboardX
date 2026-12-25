@@ -106,14 +106,17 @@ impl VaultService {
     }
 
     /// Unlocks an existing passphrase-sealed vault, optionally caching trusted DEK afterward.
+    /// Rolls back the unlocked session if writing the trusted keyring cache fails so memory state
+    /// and the published snapshot never diverge.
     pub fn unlock_with_passphrase(
         &self,
         passphrase: &[u8],
         cache_trusted: bool,
     ) -> Result<(), ClipboardXError> {
         self.store.unlock_with_passphrase(passphrase)?;
-        if cache_trusted {
-            self.store.enable_trusted_cache(&*self.secret_store)?;
+        if cache_trusted && let Err(err) = self.store.enable_trusted_cache(&*self.secret_store) {
+            self.store.lock();
+            return Err(err.into());
         }
         Ok(())
     }
@@ -284,6 +287,55 @@ mod tests {
         assert!(svc.is_unlocked());
         svc.reset_vault()?;
         assert!(!svc.is_unlocked());
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    struct FailingWriteSecrets;
+
+    impl SecretStore for FailingWriteSecrets {
+        fn get_or_create_master_key(&self) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+            Ok(Zeroizing::new(vec![7u8; 32]))
+        }
+
+        fn save_vault_trusted_dek(&self, _dek: &[u8]) -> Result<(), StorageError> {
+            Err(StorageError::keyring(
+                "simulated keyring write failure".to_owned(),
+            ))
+        }
+
+        fn load_vault_trusted_dek(&self) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
+            Ok(None)
+        }
+
+        fn clear_vault_trusted_dek(&self) -> Result<(), StorageError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn counterexample_unlock_with_passphrase_rolls_back_lock_when_trusted_cache_fails()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!(
+            "cbx_vault_unlock_rb_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&dir)?;
+        let svc = VaultService::new(
+            VaultStore::new(dir.join("vault.db")),
+            Arc::new(FailingWriteSecrets),
+        );
+        svc.init_with_passphrase(b"pass-1234", false)?;
+        svc.lock();
+        assert!(!svc.is_unlocked());
+
+        let err = svc.unlock_with_passphrase(b"pass-1234", true);
+        assert!(err.is_err(), "keyring failure must propagate to caller");
+        assert!(
+            !svc.is_unlocked(),
+            "vault session must lock back on trusted-cache error so DEK never escapes snapshot tracking"
+        );
         let _ = fs::remove_dir_all(dir);
         Ok(())
     }

@@ -622,3 +622,81 @@ fn counterexample_explicit_data_dir_instances_never_share_the_default_lock_file(
     let _ = fs::remove_dir_all(&base);
     Ok(())
 }
+
+#[test]
+fn counterexample_nonexistent_data_dir_hashes_identically_before_and_after_creation() {
+    let win_before = normalize_explicit_data_dir_with(
+        OsKind::Windows,
+        r"C:\tmp\cbx-new\",
+        |p| {
+            if p == Path::new(r"C:\tmp") {
+                Ok(PathBuf::from(r"\\?\C:\tmp"))
+            } else {
+                Err(io::Error::new(io::ErrorKind::NotFound, "not created yet"))
+            }
+        },
+        || Ok(PathBuf::from(r"C:\work")),
+    );
+    let win_after = normalize_explicit_data_dir_with(
+        OsKind::Windows,
+        r"C:/tmp/cbx-new",
+        |_| Ok(PathBuf::from(r"\\?\C:\tmp\cbx-new")),
+        || Ok(PathBuf::from(r"C:\work")),
+    );
+    assert_eq!(
+        data_dir_instance_hash(OsKind::Windows, &win_before),
+        data_dir_instance_hash(OsKind::Windows, &win_after),
+        "Windows extended-length canonicalization must not change the instance hash"
+    );
+
+    let mac_before = normalize_explicit_data_dir_with(
+        OsKind::MacOs,
+        "/var/folders/cbx-new/",
+        |p| {
+            if p == Path::new("/var/folders") {
+                Ok(PathBuf::from("/private/var/folders"))
+            } else {
+                Err(io::Error::new(io::ErrorKind::NotFound, "not created yet"))
+            }
+        },
+        || Ok(PathBuf::from("/Users/test")),
+    );
+    let mac_after = normalize_explicit_data_dir_with(
+        OsKind::MacOs,
+        "/var/folders/cbx-new",
+        |_| Ok(PathBuf::from("/private/var/folders/cbx-new")),
+        || Ok(PathBuf::from("/Users/test")),
+    );
+    assert_eq!(
+        data_dir_instance_hash(OsKind::MacOs, &mac_before),
+        data_dir_instance_hash(OsKind::MacOs, &mac_after),
+        "macOS /var -> /private/var symlink resolution must not change the instance hash"
+    );
+}
+
+#[test]
+fn counterexample_linux_autostart_normalizes_legacy_daemon_to_primary_binary() {
+    let legacy = Path::new("/opt/clipboardx/clipboardx-daemon");
+    let primary = Path::new("/opt/clipboardx/clipboardx");
+    assert_eq!(
+        resolve_autostart_executable_path(OsKind::Linux, legacy, None, |p| p == primary)
+            .ok()
+            .as_deref(),
+        Some(primary)
+    );
+}
+
+proptest! {
+    #[test]
+    fn property_windows_data_dir_hash_ignores_case_slashes_and_extended_prefix(
+        seg1 in "[a-zA-Z0-9_-]{1,12}",
+        seg2 in "[a-zA-Z0-9_-]{1,12}",
+    ) {
+        let plain = format!(r"C:\{seg1}\{seg2}");
+        let forward = format!("c:/{}/{}/", seg1.to_uppercase(), seg2.to_lowercase());
+        let extended = format!(r"\\?\C:\{seg1}\{seg2}\");
+        let h_plain = data_dir_instance_hash(OsKind::Windows, &plain);
+        prop_assert_eq!(h_plain, data_dir_instance_hash(OsKind::Windows, &forward));
+        prop_assert_eq!(h_plain, data_dir_instance_hash(OsKind::Windows, &extended));
+    }
+}

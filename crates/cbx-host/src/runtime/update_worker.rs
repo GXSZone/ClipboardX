@@ -128,6 +128,9 @@ where
     trigger_ui_wakeup(&ui_wakeup);
     let on_done = Arc::new(Mutex::new(Some(on_done)));
     let on_done_err = Arc::clone(&on_done);
+    let status_err = Arc::clone(&status_arc);
+    let ui_tx_err = ui_tx.clone();
+    let ui_wakeup_err = Arc::clone(&ui_wakeup);
     spawn_tracked_task(
         "clipboardx-periodic-update",
         move || {
@@ -146,8 +149,12 @@ where
                         }
                         let _ = ui_tx.send(UiEvent::UpdateStateChanged);
                         trigger_ui_wakeup(&ui_wakeup);
-                    } else if let Ok(mut s) = status_arc.lock() {
-                        *s = UpdateState::UpToDate;
+                    } else {
+                        if let Ok(mut s) = status_arc.lock() {
+                            *s = UpdateState::UpToDate;
+                        }
+                        let _ = ui_tx.send(UiEvent::UpdateStateChanged);
+                        trigger_ui_wakeup(&ui_wakeup);
                     }
                     false
                 }
@@ -181,6 +188,13 @@ where
                 error = %err,
                 "periodic background update check task spawn failed; scheduling retry"
             );
+            if let Ok(mut s) = status_err.lock()
+                && matches!(*s, UpdateState::Checking)
+            {
+                *s = UpdateState::Idle;
+            }
+            let _ = ui_tx_err.send(UiEvent::UpdateStateChanged);
+            trigger_ui_wakeup(&ui_wakeup_err);
             if let Ok(mut cb) = on_done_err.lock()
                 && let Some(finish) = cb.take()
             {

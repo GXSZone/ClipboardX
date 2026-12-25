@@ -178,7 +178,7 @@ pub struct AppRuntime {
     pub last_foreground: Mutex<Option<ForegroundWindowToken>>,
     pub last_foreground_app: Mutex<Option<String>>,
     _watcher: Mutex<Option<Box<dyn ClipboardWatchSubscription>>>,
-    _wakeup_guard: Option<Box<dyn Send>>,
+    _wakeup_guard: Mutex<Option<Box<dyn Send>>>,
     _shutdown_hook_guard: ShutdownHookGuard,
     pub ui: RuntimeUiBridge,
     pub(super) paste_queue: Arc<Mutex<SequentialPasteQueue>>,
@@ -411,7 +411,7 @@ impl AppRuntime {
             last_foreground: Mutex::new(None),
             last_foreground_app: Mutex::new(None),
             _watcher: Mutex::new(ocr_bundle.watcher),
-            _wakeup_guard: wakeup_guard,
+            _wakeup_guard: Mutex::new(wakeup_guard),
             _shutdown_hook_guard: shutdown_hook_guard,
             ui: RuntimeUiBridge {
                 ui_rx: Mutex::new(ui_rx),
@@ -438,17 +438,24 @@ impl AppRuntime {
         self.snapshot.load_full()
     }
 
-    /// Flushes pending config writes, checkpoints and truncates SQLite WAL files via the
-    /// single-writer actor, and drops global OS hotkey and tray registrations before process exit.
+    /// Stops watchers, wakeups, global hotkeys, and tray handles, flushes pending config writes,
+    /// checkpoints SQLite WAL journals, and joins the single-writer engine thread before exit.
     pub fn shutdown_gracefully(&self) {
-        if let Err(err) = self.config_persister.flush_now() {
-            tracing::warn!(error = %err, "shutdown_gracefully config flush failed");
+        if let Ok(mut guard) = self._watcher.lock() {
+            *guard = None;
         }
-        self.engine.checkpoint_wal_truncate();
+        if let Ok(mut guard) = self._wakeup_guard.lock() {
+            *guard = None;
+        }
         if let Ok(mut guard) = self.hotkey_sub.lock() {
             *guard = None;
         }
         self.destroy_tray();
+        if let Err(err) = self.config_persister.flush_now() {
+            tracing::warn!(error = %err, "shutdown_gracefully config flush failed");
+        }
+        self.engine.checkpoint_wal_truncate();
+        self.engine.shutdown();
     }
 
     /// Enqueues a transient user-facing Toast notification and wakes the UI loop immediately.

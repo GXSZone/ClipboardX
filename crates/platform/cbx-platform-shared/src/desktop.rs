@@ -378,24 +378,120 @@ where
     })
 }
 
-/// Returns the explicitly requested data directory of the current process, canonicalized when it
-/// exists so different spellings of one directory share a single instance.
+/// Normalizes an explicit data directory so the hash stays identical before and after the
+/// directory is created on disk, stripping Windows extended-length prefixes and resolving the
+/// deepest existing ancestor when the leaf does not exist yet.
+pub fn normalize_explicit_data_dir_with(
+    os: OsKind,
+    raw: &str,
+    canonicalize: impl Fn(&Path) -> io::Result<PathBuf>,
+    current_dir: impl Fn() -> io::Result<PathBuf>,
+) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let is_abs = match os {
+        OsKind::Windows => Path::new(trimmed).is_absolute(),
+        OsKind::MacOs | OsKind::Linux => trimmed.starts_with('/'),
+    };
+    let abs = if is_abs {
+        PathBuf::from(trimmed)
+    } else if let Ok(cwd) = current_dir() {
+        cwd.join(trimmed)
+    } else {
+        PathBuf::from(trimmed)
+    };
+
+    let resolved = if let Ok(canon) = canonicalize(&abs) {
+        canon.to_string_lossy().into_owned()
+    } else {
+        let mut cursor = abs.as_path();
+        let mut tail = Vec::new();
+        let mut base = None;
+        while let Some(parent) = cursor.parent() {
+            if let Some(name) = cursor.file_name() {
+                tail.push(name.to_string_lossy().into_owned());
+            }
+            if let Ok(canon_parent) = canonicalize(parent) {
+                base = Some(canon_parent.to_string_lossy().into_owned());
+                break;
+            }
+            if parent == cursor {
+                break;
+            }
+            cursor = parent;
+        }
+        if let Some(mut rebuilt) = base {
+            let sep = match os {
+                OsKind::Windows => '\\',
+                OsKind::MacOs | OsKind::Linux => '/',
+            };
+            for seg in tail.into_iter().rev() {
+                if !rebuilt.ends_with(sep) {
+                    rebuilt.push(sep);
+                }
+                rebuilt.push_str(&seg);
+            }
+            rebuilt
+        } else {
+            abs.to_string_lossy().into_owned()
+        }
+    };
+
+    normalize_instance_dir_string(os, &resolved)
+}
+
+fn normalize_instance_dir_string(os: OsKind, raw: &str) -> String {
+    let trimmed = raw.trim();
+    match os {
+        OsKind::Windows => {
+            let replaced = trimmed.replace('/', "\\");
+            let stripped = if let Some(unc) = replaced
+                .strip_prefix(r"\\?\UNC\")
+                .or_else(|| replaced.strip_prefix(r"\\?\unc\"))
+            {
+                format!(r"\\{unc}")
+            } else if let Some(plain) = replaced.strip_prefix(r"\\?\") {
+                plain.to_owned()
+            } else {
+                replaced
+            };
+            // Preserve drive roots such as `C:\` while stripping trailing separators elsewhere.
+            let mut end = stripped.len();
+            while end > 3 && stripped.as_bytes()[end - 1] == b'\\' {
+                end -= 1;
+            }
+            stripped[..end].to_owned()
+        }
+        OsKind::MacOs | OsKind::Linux => {
+            let mut end = trimmed.len();
+            while end > 1 && trimmed.as_bytes()[end - 1] == b'/' {
+                end -= 1;
+            }
+            trimmed[..end].to_owned()
+        }
+    }
+}
+
+/// Returns the explicitly requested data directory of the current process, normalized consistently
+/// whether or not the directory has already been created on disk.
 pub fn current_explicit_data_dir() -> Option<String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let os = OsKind::from_std_env();
     explicit_data_dir_from(&args, |key| std::env::var(key).ok()).map(|raw| {
-        fs::canonicalize(&raw)
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or(raw)
+        normalize_explicit_data_dir_with(os, &raw, |p| fs::canonicalize(p), std::env::current_dir)
     })
 }
 
 /// FNV-1a hash identifying an explicit data directory. Windows paths compare case-insensitively
-/// with `/` and `\` treated alike; Unix paths compare byte-for-byte.
+/// with `/` and `\` treated alike and extended-length prefixes stripped; Unix paths compare
+/// byte-for-byte after trimming redundant trailing slashes.
 pub fn data_dir_instance_hash(os: OsKind, dir: &str) -> u64 {
+    let normalized = normalize_instance_dir_string(os, dir);
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in dir.trim().bytes() {
+    for b in normalized.bytes() {
         let norm = match os {
-            OsKind::Windows if b == b'/' => b'\\',
             OsKind::Windows => b.to_ascii_lowercase(),
             OsKind::MacOs | OsKind::Linux => b,
         };
@@ -661,6 +757,12 @@ pub fn resolve_autostart_executable_path(
                 let candidate = PathBuf::from(raw_appimage);
                 if file_exists(&candidate) {
                     return Ok(candidate);
+                }
+            }
+            if current_exe.file_name().and_then(|n| n.to_str()) == Some("clipboardx-daemon") {
+                let primary = current_exe.with_file_name("clipboardx");
+                if file_exists(&primary) {
+                    return Ok(primary);
                 }
             }
             Ok(current_exe.to_path_buf())

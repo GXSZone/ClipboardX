@@ -282,7 +282,8 @@ fn stage_verified_artifact(
     }
 
     if platform_key.ends_with("-tarball") {
-        let binary_name = current_exe
+        let target_exe = canonical_linux_tarball_target(current_exe);
+        let binary_name = target_exe
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| UpdaterError::install("missing current executable name".to_owned()))?;
@@ -914,6 +915,26 @@ pub(crate) fn ensure_executable_permissions(
         let _ = (path, preserved_mode);
     }
     Ok(())
+}
+
+/// Normalizes a Linux tarball update target so an installation still launched through the legacy
+/// `clipboardx-daemon` compatibility binary updates and relaunches the sibling `clipboardx`
+/// executable whenever present.
+pub(crate) fn canonical_linux_tarball_target(current_exe: &Path) -> PathBuf {
+    canonical_linux_tarball_target_with(current_exe, |path| path.is_file())
+}
+
+pub(crate) fn canonical_linux_tarball_target_with(
+    current_exe: &Path,
+    file_exists: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    if current_exe.file_name().and_then(|name| name.to_str()) == Some("clipboardx-daemon") {
+        let primary = current_exe.with_file_name("clipboardx");
+        if file_exists(&primary) {
+            return primary;
+        }
+    }
+    current_exe.to_path_buf()
 }
 
 pub(crate) fn sanitize_tag(raw: &str) -> String {

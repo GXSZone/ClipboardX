@@ -362,11 +362,12 @@ fn run_maintenance_loop(deps: MaintenanceDeps, wake_rx: Receiver<MaintenanceSign
                 },
             );
             if !spawned {
+                // `on_done` already fires for skipped checks and spawn failures alike; clear
+                // `in_flight` only if the signal channel was full and never queued a completion.
                 state.update_check_in_flight = false;
                 if state.next_update_check_at.is_none() {
                     state.next_update_check_at =
-                        Some(now + next_periodic_update_delay(state.update_first_attempt, false));
-                    state.update_first_attempt = false;
+                        Some(now + next_periodic_update_delay(state.update_first_attempt, true));
                 }
             }
         }

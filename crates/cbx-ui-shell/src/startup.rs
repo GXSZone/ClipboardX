@@ -399,6 +399,9 @@ pub fn run_ui_binary(bin_name: &str) -> ExitCode {
     };
 
     let recovery_notice = startup_guard.take_recovery_notice();
+    let startup_guard = std::rc::Rc::new(std::cell::RefCell::new(Some(startup_guard)));
+    let startup_guard_for_run = std::rc::Rc::clone(&startup_guard);
+    let runtime_for_shutdown = std::rc::Rc::clone(&runtime);
 
     tracing::info!(
         start_minimized,
@@ -412,11 +415,16 @@ pub fn run_ui_binary(bin_name: &str) -> ExitCode {
         runtime.emit_startup_migration_toast_if_any();
         let controller = ShellController::build(runtime, cx);
         ShellController::start(&controller, start_minimized, initial_settings_tab, cx);
-        launch::confirm_startup(&mut startup_guard, &platform.system, recovery_notice);
+        if let Some(guard) = startup_guard_for_run.borrow_mut().as_mut() {
+            launch::confirm_startup(guard, &platform.system, recovery_notice);
+        }
     });
 
-    // Release log file handles and the OS single-instance lock BEFORE spawning any requested
-    // relaunch process so the successor acquires the lock and migrates files with zero contention.
+    // Stop background workers and the single-writer engine BEFORE releasing the update session
+    // lock, log handles, and OS single-instance lock so relaunch/migration sees zero open handles.
+    runtime_for_shutdown.shutdown_gracefully();
+    drop(runtime_for_shutdown);
+    drop(startup_guard);
     drop(log_guard);
     drop(instance_guard);
     if let Err(err) = launch::relaunch_if_requested(&cli_args, platform.system.as_ref()) {

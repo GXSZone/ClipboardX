@@ -438,6 +438,15 @@ fn begin_startup_session_with_paths(
         let mut pending_backup_cleanup_paths = Vec::new();
         if let Some(exe) = current_exe {
             pending_backup_cleanup_paths.push(exe.to_path_buf());
+            if os.is_linux() {
+                let legacy_daemon = exe.with_file_name("clipboardx-daemon");
+                if !pending_backup_cleanup_paths
+                    .iter()
+                    .any(|p| p == &legacy_daemon)
+                {
+                    pending_backup_cleanup_paths.push(legacy_daemon);
+                }
+            }
         }
         if os.is_linux()
             && let Some(appimage) = appimage_env
@@ -617,9 +626,10 @@ fn apply_staged_update_with(
             let staged_binary = staged.executable_path().ok_or_else(|| {
                 UpdaterError::install("staged update is missing tarball executable".to_owned())
             })?;
-            apply_atomic_binary_replacement(staged_binary, current_exe)?;
+            let target_exe = crate::installer::canonical_linux_tarball_target(current_exe);
+            apply_atomic_binary_replacement(staged_binary, &target_exe)?;
             Ok(UpdateApplyOutcome::SwappedPendingExitRelaunch {
-                relaunch_target: current_exe.to_path_buf(),
+                relaunch_target: target_exe,
             })
         }
         SelfUpdateStrategy::AtomicBinarySwap => {
@@ -1179,6 +1189,66 @@ mod tests {
 
             drop(ready_guard);
             let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn counterexample_linux_startup_ready_cleans_legacy_daemon_backup_and_normalizes_target() {
+        let root = std::env::temp_dir().join(format!(
+            "cbx-legacy-daemon-cleanup-ce-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let bin_dir = root.join("bin");
+        let data_dir = root.join("data");
+        assert!(fs::create_dir_all(&bin_dir).is_ok());
+        assert!(fs::create_dir_all(&data_dir).is_ok());
+
+        let primary_exe = bin_dir.join("clipboardx");
+        let legacy_daemon = bin_dir.join("clipboardx-daemon");
+        let legacy_backup = crate::installer::backup_path_for(&legacy_daemon);
+        assert!(fs::write(&primary_exe, b"new-bin").is_ok());
+        assert!(fs::write(&legacy_backup, b"old-daemon").is_ok());
+
+        assert_eq!(
+            crate::installer::canonical_linux_tarball_target(&legacy_daemon),
+            primary_exe,
+            "legacy daemon launch must normalize tarball updates to the sibling primary binary"
+        );
+
+        let mut guard =
+            begin_startup_session_with_paths(&data_dir, OsKind::Linux, Some(&primary_exe), None);
+        assert!(legacy_backup.is_file());
+        guard.confirm_startup_ready();
+        assert!(
+            !legacy_backup.exists(),
+            "legacy clipboardx-daemon.old must be removed once startup is confirmed ready"
+        );
+
+        drop(guard);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn property_canonical_linux_tarball_target_never_points_to_legacy_daemon_when_primary_exists() {
+        for dir in ["/usr/local/bin", "/opt/clipboardx", "/home/user/.local/bin"] {
+            let legacy = Path::new(dir).join("clipboardx-daemon");
+            let primary = Path::new(dir).join("clipboardx");
+            assert_eq!(
+                crate::installer::canonical_linux_tarball_target_with(&legacy, |p| p == primary),
+                primary
+            );
+            assert_eq!(
+                crate::installer::canonical_linux_tarball_target_with(&primary, |_| true),
+                primary
+            );
+            assert_eq!(
+                crate::installer::canonical_linux_tarball_target_with(&legacy, |_| false),
+                legacy
+            );
         }
     }
 }
