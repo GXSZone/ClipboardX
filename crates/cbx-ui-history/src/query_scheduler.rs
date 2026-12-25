@@ -71,6 +71,8 @@ pub(crate) struct SingleFlightQueryCoordinator {
     in_flight: Option<PendingQueryDispatch>,
     latest_pending: Option<PendingQueryDispatch>,
     applied_gen: QueryGeneration,
+    applied_filter: Option<ViewFilterState>,
+    provisional: bool,
     applied_dataset_epoch: DatasetEpoch,
     applied_vault_epoch: VaultEpoch,
     applied_privacy_epoch: PrivacyEpoch,
@@ -85,6 +87,8 @@ impl SingleFlightQueryCoordinator {
             in_flight: None,
             latest_pending: None,
             applied_gen: QueryGeneration(0),
+            applied_filter: None,
+            provisional: false,
             applied_dataset_epoch: DatasetEpoch(0),
             applied_vault_epoch: VaultEpoch(0),
             applied_privacy_epoch: PrivacyEpoch(0),
@@ -97,6 +101,17 @@ impl SingleFlightQueryCoordinator {
         self.in_flight.is_some() || self.latest_pending.is_some()
     }
 
+    /// Returns `true` when the currently displayed rows come from a provisional first-screen
+    /// fallback that has not yet been confirmed against the full normalized query context.
+    pub(crate) const fn is_provisional(&self) -> bool {
+        self.provisional
+    }
+
+    /// Returns the full normalized filter confirmed by the currently applied snapshot, if any.
+    pub(crate) fn applied_filter(&self) -> Option<&ViewFilterState> {
+        self.applied_filter.as_ref()
+    }
+
     /// Returns the `(dataset, vault, privacy)` epochs of the currently rendered snapshot.
     pub(crate) const fn applied_epochs(&self) -> (DatasetEpoch, VaultEpoch, PrivacyEpoch) {
         (
@@ -107,25 +122,30 @@ impl SingleFlightQueryCoordinator {
     }
 
     /// Records epochs/revision when a wait-free already-matching snapshot is applied directly.
-    pub(crate) fn note_direct_snapshot(&mut self, snap: &RenderSnapshot) {
+    pub(crate) fn note_direct_snapshot(&mut self, snap: &RenderSnapshot, filter: ViewFilterState) {
         self.latest_gen = self.latest_gen.saturating_add(1);
         self.in_flight = None;
         self.latest_pending = None;
         self.applied_gen = QueryGeneration(self.latest_gen);
+        self.applied_filter = Some(filter);
+        self.provisional = false;
         self.applied_dataset_epoch = snap.dataset_epoch;
         self.applied_vault_epoch = snap.vault_epoch;
         self.applied_privacy_epoch = snap.privacy_epoch;
         self.applied_projection_revision = snap.projection_revision;
     }
 
-    /// Records epochs when a bounded first-screen projection or safe empty fallback is applied.
-    pub(crate) fn note_projection_epochs(
+    /// Records epochs when a bounded provisional first-screen projection or safe empty fallback
+    /// is applied prior to full-context cold query confirmation.
+    pub(crate) fn note_provisional_projection(
         &mut self,
         dataset: DatasetEpoch,
         vault: VaultEpoch,
         privacy: PrivacyEpoch,
         projection_revision: ProjectionRevision,
     ) {
+        self.applied_filter = None;
+        self.provisional = true;
         self.applied_dataset_epoch = dataset;
         self.applied_vault_epoch = vault;
         self.applied_privacy_epoch = privacy;
@@ -166,12 +186,14 @@ impl SingleFlightQueryCoordinator {
         }
     }
 
-    /// Processes a completed query outcome, returning the UI decision and any coalesced follow-up
-    /// dispatch that should launch next.
+    /// Processes a completed query outcome, validating against both the dispatched filter and
+    /// the view's `current_filter` at completion time, returning the UI decision and any
+    /// coalesced follow-up dispatch that should launch next.
     pub(crate) fn complete(
         &mut self,
         completed_gen: QueryGeneration,
         outcome: QueryOutcome,
+        current_filter: &ViewFilterState,
         live_epochs: (DatasetEpoch, VaultEpoch, PrivacyEpoch),
     ) -> (QueryApplyDecision, Option<PendingQueryDispatch>) {
         let finished_dispatch = if self
@@ -205,10 +227,14 @@ impl SingleFlightQueryCoordinator {
             QueryOutcome::Stale { .. } => QueryApplyDecision::IgnoreStale,
             QueryOutcome::RejectedNotEnqueued { reason } => {
                 self.applied_gen = completed_gen;
+                self.applied_filter = None;
+                self.provisional = true;
                 QueryApplyDecision::ShowRejected { reason }
             }
             QueryOutcome::ComputeFailed { message } => {
                 self.applied_gen = completed_gen;
+                self.applied_filter = None;
+                self.provisional = true;
                 QueryApplyDecision::ShowComputeFailed { message }
             }
             QueryOutcome::Revoked {
@@ -217,6 +243,8 @@ impl SingleFlightQueryCoordinator {
                 privacy_epoch,
             } => {
                 self.applied_gen = completed_gen;
+                self.applied_filter = None;
+                self.provisional = true;
                 self.applied_dataset_epoch = dataset_epoch;
                 self.applied_vault_epoch = vault_epoch;
                 self.applied_privacy_epoch = privacy_epoch;
@@ -224,10 +252,14 @@ impl SingleFlightQueryCoordinator {
                 QueryApplyDecision::ClearRevoked
             }
             QueryOutcome::Applied(snap) => {
-                if !snap.matches_full_filter(&dispatch.request.filter) {
+                if !snap.matches_full_filter(&dispatch.request.filter)
+                    || !snap.matches_full_filter(current_filter)
+                {
                     QueryApplyDecision::IgnoreStale
                 } else if !snap.matches_dataset_and_privacy(live_epochs.0, live_epochs.2) {
                     self.applied_gen = completed_gen;
+                    self.applied_filter = None;
+                    self.provisional = true;
                     self.applied_dataset_epoch = live_epochs.0;
                     self.applied_vault_epoch = VaultEpoch(0);
                     self.applied_privacy_epoch = live_epochs.2;
@@ -246,9 +278,13 @@ impl SingleFlightQueryCoordinator {
                     self.applied_vault_epoch = snap.vault_epoch;
                     self.applied_privacy_epoch = snap.privacy_epoch;
                     if dispatch.request.filter.active_tab == FilterTab::Accounts {
+                        self.applied_filter = None;
+                        self.provisional = true;
                         self.applied_projection_revision = ProjectionRevision(0);
                         QueryApplyDecision::ClearVaultRevokedAndRefresh
                     } else {
+                        self.applied_filter = Some(dispatch.request.filter.clone());
+                        self.provisional = false;
                         self.applied_projection_revision = snap.projection_revision;
                         let mut stripped = (*snap).clone();
                         stripped.vault_rows = Arc::from([]);
@@ -262,6 +298,8 @@ impl SingleFlightQueryCoordinator {
                     }
                 } else {
                     self.applied_gen = completed_gen;
+                    self.applied_filter = Some(dispatch.request.filter.clone());
+                    self.provisional = false;
                     self.applied_dataset_epoch = snap.dataset_epoch;
                     self.applied_vault_epoch = snap.vault_epoch;
                     self.applied_privacy_epoch = snap.privacy_epoch;
@@ -287,12 +325,18 @@ impl HistoryPanel {
         }
     }
 
-    /// Returns `true` when the displayed rows match the latest submitted query with no pending
-    /// search text, in-flight query, or query error.
+    /// Returns `true` when the displayed rows are confirmed against the exact current full
+    /// normalized filter context (tab, group, search query, source app, and pagination limit)
+    /// with no pending search text, in-flight query, provisional projection, or query error.
     pub(crate) fn is_query_settled_for_activation(&self) -> bool {
         self.pending_search_query.is_none()
             && self.list_query_error.is_none()
             && !self.query_coordinator.has_in_flight()
+            && !self.query_coordinator.is_provisional()
+            && self
+                .query_coordinator
+                .applied_filter()
+                .is_some_and(|applied| *applied == self.current_view_filter())
     }
 
     /// Schedules a single-flight asynchronous query for the panel's current filter without ever
@@ -316,7 +360,8 @@ impl HistoryPanel {
             && snap.matches_dataset_and_privacy(live_epochs.0, live_epochs.2)
             && snap.matches_vault_epoch(live_epochs.1)
         {
-            self.query_coordinator.note_direct_snapshot(&snap);
+            self.query_task = None;
+            self.query_coordinator.note_direct_snapshot(&snap, filter);
             self.apply_snapshot_rows(&snap, reset_scroll, anchor, center_on_anchor, cx);
             return;
         }
@@ -367,8 +412,10 @@ impl HistoryPanel {
                 let snap = self.host.history().sanitize_stale_snapshot(&raw_snap);
                 if snap.matches_dataset_and_privacy(live.0, live.2)
                     && snap.matches_vault_epoch(live.1)
+                    && snap.matches_full_filter(&self.current_view_filter())
                 {
-                    self.query_coordinator.note_direct_snapshot(&snap);
+                    let cur = self.current_view_filter();
+                    self.query_coordinator.note_direct_snapshot(&snap, cur);
                     self.apply_snapshot_rows(&snap, reset_scroll, anchor, center_on_anchor, cx);
                 } else {
                     self.clear_revoked_rows(cx);
@@ -385,9 +432,13 @@ impl HistoryPanel {
                 other => other,
             };
             let live = self.host.history().live_epochs();
-            let (decision, follow_up) =
-                self.query_coordinator
-                    .complete(dispatch.request.query_gen, outcome, live);
+            let current_filter = self.current_view_filter();
+            let (decision, follow_up) = self.query_coordinator.complete(
+                dispatch.request.query_gen,
+                outcome,
+                &current_filter,
+                live,
+            );
             self.apply_query_decision(
                 decision,
                 dispatch.reset_scroll,
@@ -448,9 +499,13 @@ impl HistoryPanel {
             other => other,
         };
         let live_epochs = self.host.history().live_epochs();
-        let (decision, next_dispatch) =
-            self.query_coordinator
-                .complete(query_gen, sanitized_outcome, live_epochs);
+        let current_filter = self.current_view_filter();
+        let (decision, next_dispatch) = self.query_coordinator.complete(
+            query_gen,
+            sanitized_outcome,
+            &current_filter,
+            live_epochs,
+        );
 
         let needs_follow_up_refresh = matches!(
             decision,
@@ -812,6 +867,7 @@ mod tests {
         let (dec_a, next_after_a) = coord.complete(
             disp_a.request.query_gen,
             QueryOutcome::Applied(snap_a),
+            &filter_c,
             epochs,
         );
         assert_eq!(dec_a, QueryApplyDecision::IgnoreStale);
@@ -825,6 +881,7 @@ mod tests {
         let (dec_c, next_after_c) = coord.complete(
             disp_c.request.query_gen,
             QueryOutcome::Applied(Arc::clone(&snap_c)),
+            &filter_c,
             epochs,
         );
         assert_eq!(dec_c, QueryApplyDecision::AcceptSnapshot(snap_c));
@@ -835,6 +892,7 @@ mod tests {
         let (dec_late_b, _) = coord.complete(
             QueryGeneration(disp_a.request.query_gen.0 + 1),
             QueryOutcome::Applied(snap_b),
+            &filter_c,
             epochs,
         );
         assert_eq!(dec_late_b, QueryApplyDecision::IgnoreStale);
@@ -843,19 +901,21 @@ mod tests {
         let (dec_late_a, _) = coord.complete(
             disp_a.request.query_gen,
             QueryOutcome::Applied(snap_a_late),
+            &filter_c,
             epochs,
         );
         assert_eq!(dec_late_a, QueryApplyDecision::IgnoreStale);
 
         // Changing only pagination limit, source app, or group makes a mismatched snapshot invalid.
         let filter_d = make_filter(FilterTab::All, None, "gamma", Some("Terminal"), 240);
-        let Some(disp_d) = coord.submit(filter_d, epochs, false, None, false) else {
+        let Some(disp_d) = coord.submit(filter_d.clone(), epochs, false, None, false) else {
             panic!("expected D to launch immediately");
         };
         let wrong_limit_snap = make_snapshot(&filter_c, 1, 1, 1, 14, "wrong-limit");
         let (dec_d, _) = coord.complete(
             disp_d.request.query_gen,
             QueryOutcome::Applied(wrong_limit_snap),
+            &filter_d,
             epochs,
         );
         assert_eq!(dec_d, QueryApplyDecision::IgnoreStale);
@@ -869,7 +929,7 @@ mod tests {
 
         // 1. Enqueue rejection must surface ShowRejected rather than masquerading as compute error.
         let f1 = make_filter(FilterTab::All, None, "q1", None, 120);
-        let Some(d1) = coord.submit(f1, epochs, true, None, false) else {
+        let Some(d1) = coord.submit(f1.clone(), epochs, true, None, false) else {
             return;
         };
         let (dec1, _) = coord.complete(
@@ -877,6 +937,7 @@ mod tests {
             QueryOutcome::RejectedNotEnqueued {
                 reason: QueryRejectReason::QueueFull,
             },
+            &f1,
             epochs,
         );
         assert_eq!(
@@ -888,7 +949,7 @@ mod tests {
 
         // 2. Compute failure must surface ShowComputeFailed with exact message.
         let f2 = make_filter(FilterTab::All, None, "q2", None, 120);
-        let Some(d2) = coord.submit(f2, epochs, true, None, false) else {
+        let Some(d2) = coord.submit(f2.clone(), epochs, true, None, false) else {
             return;
         };
         let (dec2, _) = coord.complete(
@@ -896,6 +957,7 @@ mod tests {
             QueryOutcome::ComputeFailed {
                 message: "sqlite disk I/O error".to_owned(),
             },
+            &f2,
             epochs,
         );
         assert_eq!(
@@ -915,6 +977,7 @@ mod tests {
         let (dec3, _) = coord.complete(
             d3.request.query_gen,
             QueryOutcome::Applied(snap3),
+            &f3,
             revoked_epochs,
         );
         assert_eq!(dec3, QueryApplyDecision::ClearRevoked);
@@ -937,6 +1000,7 @@ mod tests {
         let Some(first) = first else { return };
 
         // Flood 50 rapid filter mutations while the first query is still running.
+        let mut last_filter = first.request.filter.clone();
         for i in 1..=50 {
             let f = make_filter(
                 FilterTab::All,
@@ -949,6 +1013,7 @@ mod tests {
                 Some("Editor"),
                 40 + i,
             );
+            last_filter = f.clone();
             assert!(
                 coord.submit(f, epochs, true, None, false).is_none(),
                 "must never spawn a second concurrent in-flight query"
@@ -960,6 +1025,7 @@ mod tests {
         let (dec0, next) = coord.complete(
             first.request.query_gen,
             QueryOutcome::Applied(snap0),
+            &last_filter,
             epochs,
         );
         assert_eq!(dec0, QueryApplyDecision::IgnoreStale);
@@ -973,6 +1039,7 @@ mod tests {
         let (dec50, after_last) = coord.complete(
             last.request.query_gen,
             QueryOutcome::Applied(Arc::clone(&snap50)),
+            &last_filter,
             epochs,
         );
         assert_eq!(dec50, QueryApplyDecision::AcceptSnapshot(snap50));
@@ -987,6 +1054,7 @@ mod tests {
         let (dec_reg, _) = coord.complete(
             d_next.request.query_gen,
             QueryOutcome::Applied(regressed_snap),
+            &f_next,
             epochs,
         );
         assert_eq!(dec_reg, QueryApplyDecision::IgnoreStale);
@@ -1026,6 +1094,7 @@ mod tests {
             let (decision, _) = coord.complete(
                 disp.request.query_gen,
                 QueryOutcome::Applied(Arc::new(stale)),
+                &acc_filter,
                 live,
             );
             assert_eq!(decision, QueryApplyDecision::ClearVaultRevokedAndRefresh);
@@ -1052,6 +1121,7 @@ mod tests {
             let (decision, _) = coord.complete(
                 disp.request.query_gen,
                 QueryOutcome::Applied(Arc::new(stale)),
+                &all_filter,
                 live,
             );
             match decision {

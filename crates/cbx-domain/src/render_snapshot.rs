@@ -425,19 +425,6 @@ impl RenderSnapshot {
         }
     }
 
-    /// Returns `true` when this snapshot was published for the exact filter coordinates requested
-    /// by the UI (`tab`, `group_id`, and raw `search_query`).
-    pub fn matches_query_filter(
-        &self,
-        tab: FilterTab,
-        group_id: Option<GroupId>,
-        search_query: &str,
-    ) -> bool {
-        self.active_tab == tab
-            && self.active_group_id == group_id
-            && &*self.search_query == search_query
-    }
-
     /// Returns `true` when this snapshot matches every dimension of `filter`, including source app
     /// context and pagination `limit`.
     pub fn matches_full_filter(&self, filter: &ViewFilterState) -> bool {

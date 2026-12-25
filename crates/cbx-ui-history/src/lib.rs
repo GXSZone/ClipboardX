@@ -25,6 +25,8 @@ mod query_scheduler;
 mod right_pane;
 mod shared_ui;
 mod shortcut_dispatch;
+#[cfg(test)]
+mod summon_context_tests;
 mod summon_projection;
 mod tag_editor;
 #[cfg(any(test, feature = "test-support"))]

@@ -31,9 +31,10 @@ impl HistoryPanel {
     ) {
         let prev_scroll = self.list_state.logical_scroll_top();
         let cfg = self.host.config().snapshot_config();
-        let tab = self.active_tab;
-        let query = self.search_query.clone();
-        let group = self.active_group;
+        let full_filter = self.current_view_filter();
+        let tab = full_filter.active_tab;
+        let query = full_filter.search_query.clone();
+        let group = full_filter.active_group_id;
 
         self.pointer_hovered_index = None;
         self.cancel_all_async_cold_loads();
@@ -56,10 +57,12 @@ impl HistoryPanel {
         let first_epochs_ok =
             first.dataset_epoch == live_epochs.0 && first.privacy_epoch == live_epochs.2;
 
-        let snap_matches = snap.confirmed
+        // Require exact full-context match (`tab`, `group`, `search_query`, `active_app`, `limit`)
+        // before treating a retained RenderSnapshot as confirmed for this summon.
+        let snap_matches_full = snap.confirmed
             && snap_epochs_ok
             && (tab != FilterTab::Accounts || snap_vault_ok)
-            && snap.matches_query_filter(tab, group, &query);
+            && snap.matches_full_filter(&full_filter);
         let snap_is_at_least_as_fresh = snap.dataset_epoch == first.dataset_epoch
             && snap.privacy_epoch == first.privacy_epoch
             && snap.projection_revision >= first.projection_revision;
@@ -67,18 +70,12 @@ impl HistoryPanel {
         let mut combined = Vec::new();
         let mut need_async_filter = false;
 
-        if snap_matches
+        if snap_matches_full
             && (!is_default_first_screen
                 || !first.confirmed
                 || !first_epochs_ok
                 || snap_is_at_least_as_fresh)
         {
-            self.query_coordinator.note_projection_epochs(
-                snap.dataset_epoch,
-                snap.vault_epoch,
-                snap.privacy_epoch,
-                snap.projection_revision,
-            );
             self.groups = snap.groups.to_vec();
             let vault_unlocked = snap.vault_unlocked && snap_vault_ok;
             self.vault_initialized = snap.vault_exists;
@@ -129,14 +126,26 @@ impl HistoryPanel {
                 }
                 self.total_count = snap.total_clip_count;
             }
-            if snap.clips.len() < self.fetch_limit
-                && (snap.clips.len() as u64) < snap.total_clip_count
-            {
-                need_async_filter = true;
+
+            if !need_async_filter && self.list_query_error.is_none() {
+                // Exact full-context match: immediately confirmed with zero duplicate query storm
+                // and cancel any superseded background query task from an earlier summon.
+                self.query_task = None;
+                self.query_coordinator
+                    .note_direct_snapshot(&snap, full_filter);
+            } else {
+                self.query_coordinator.note_provisional_projection(
+                    snap.dataset_epoch,
+                    snap.vault_epoch,
+                    snap.privacy_epoch,
+                    snap.projection_revision,
+                );
             }
         } else if is_default_first_screen && first.confirmed && first_epochs_ok {
-            // Instant bounded first-screen safe projection (`<= 40` rows, `<= 128 KiB`).
-            self.query_coordinator.note_projection_epochs(
+            // Instant bounded context-independent first-screen safe projection (`<= 40` rows,
+            // `<= 128 KiB`): rendered immediately as provisional until the full-context cold query
+            // confirms pagination limit and source-app context.
+            self.query_coordinator.note_provisional_projection(
                 first.dataset_epoch,
                 first.vault_epoch,
                 first.privacy_epoch,
@@ -162,10 +171,11 @@ impl HistoryPanel {
             self.total_count = first.total_clip_count;
             need_async_filter = true;
         } else {
-            // No trusted confirmed projection available: show safe input-ready empty state and
-            // enqueue an asynchronous engine refresh without blocking the UI thread.
+            // No trusted confirmed projection matches the full context (e.g. active_app changed,
+            // pagination limit changed, or epochs advanced): render a safe input-ready unconfirmed
+            // state and enqueue an asynchronous full-context engine query without blocking UI.
             let (ds, _vault, priv_ep) = live_epochs;
-            self.query_coordinator.note_projection_epochs(
+            self.query_coordinator.note_provisional_projection(
                 ds,
                 cbx_domain::VaultEpoch(0),
                 priv_ep,
