@@ -11,11 +11,14 @@ use std::thread;
 use std::time::Duration;
 
 use cbx_config::AppPaths;
+use cbx_config::fs_atomic::{
+    KNOWN_DATA_DIR_ATOMIC_BASENAMES, SweepStatus, TempSweepReport, sweep_owned_temp_files_in_dir,
+};
 use cbx_domain::{AppConfig, ClipboardXError, PlatformCapabilities, SecretStorePolicy};
 use cbx_engine::{
     CoreEngine, CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP, EngineWakeup, VaultService,
 };
-use cbx_storage::{BlobStore, HistoryStore, OsSecretStore, VaultStore};
+use cbx_storage::{BlobStore, CasRecoveryReport, HistoryStore, OsSecretStore, VaultStore};
 
 use crate::logging::redact_home_paths;
 
@@ -74,6 +77,81 @@ impl Drop for StorageInitWatchdog {
     }
 }
 
+/// Combined structured report from the startup orphan-artifact recovery pass.
+#[derive(Debug)]
+pub struct StartupArtifactRecoveryReport {
+    pub temp_sweep: TempSweepReport,
+    pub cas_recovery: Result<CasRecoveryReport, cbx_domain::StorageError>,
+}
+
+/// Runs the production startup crash-recovery pass across `paths.data_dir` and `paths.blobs_dir`,
+/// reclaiming only verified owned atomic temporary files and unreferenced CAS artifacts older than
+/// `min_age`.
+pub fn run_startup_artifact_recovery(
+    paths: &AppPaths,
+    history_store: &HistoryStore,
+    min_age: Duration,
+) -> StartupArtifactRecoveryReport {
+    let temp_sweep =
+        sweep_owned_temp_files_in_dir(&paths.data_dir, KNOWN_DATA_DIR_ATOMIC_BASENAMES, min_age);
+    if temp_sweep.status != SweepStatus::Complete {
+        tracing::warn!(
+            status = ?temp_sweep.status,
+            skipped_redirected = temp_sweep.skipped_redirected_entries,
+            skipped_clock_skew = temp_sweep.skipped_clock_skew_files,
+            metadata_errors = temp_sweep.metadata_errors,
+            remove_errors = temp_sweep.remove_errors,
+            "startup data-dir temp sweep finished with partial or failed status"
+        );
+    }
+
+    let cas_recovery = history_store
+        .retention()
+        .recover_cas_artifacts(&paths.blobs_dir, min_age);
+    match &cas_recovery {
+        Ok(report) => {
+            if !report.dangling_refs.is_empty() {
+                tracing::warn!(
+                    dangling_count = report.dangling_refs.len(),
+                    referenced_blobs = report.referenced_blobs,
+                    "startup CAS audit detected missing referenced blobs"
+                );
+            }
+            if report.status != SweepStatus::Complete {
+                tracing::warn!(
+                    status = ?report.status,
+                    skipped_redirected = report.skipped_redirected_entries,
+                    skipped_clock_skew = report.skipped_clock_skew_entries,
+                    skipped_unprotected_orphan_scan = report.skipped_unprotected_orphan_scan,
+                    io_errors = report.io_errors,
+                    "startup CAS recovery finished with partial or failed status"
+                );
+            }
+            if temp_sweep.removed_files > 0
+                || report.removed_temp_files > 0
+                || report.removed_stale_pending_markers > 0
+                || report.removed_orphan_blobs > 0
+            {
+                tracing::info!(
+                    stale_data_tmps = temp_sweep.removed_files,
+                    removed_temp_files = report.removed_temp_files,
+                    removed_stale_pending_markers = report.removed_stale_pending_markers,
+                    removed_orphan_blobs = report.removed_orphan_blobs,
+                    "startup crash recovery reclaimed orphaned artifacts"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "startup CAS recovery scan failed");
+        }
+    }
+
+    StartupArtifactRecoveryReport {
+        temp_sweep,
+        cas_recovery,
+    }
+}
+
 /// Opens storage repositories under the sole storage boundary and spawns a [`CoreEngineActor`].
 pub fn spawn_engine_actor(
     paths: &AppPaths,
@@ -109,40 +187,10 @@ pub fn spawn_engine_actor(
     let blobs = Arc::new(BlobStore::new(paths.blobs_dir.clone())?);
     let history_store = HistoryStore::open(&paths.history_db_path, blobs)?;
 
-    // Startup crash-recovery pass: sweep stale atomic temp files and unreferenced crash-orphaned
-    // CAS artifacts older than 10 minutes without blocking or failing bootstrap on transient IO.
-    let stale_data_tmps =
-        cbx_config::fs_atomic::sweep_stale_temp_files(&paths.data_dir, Duration::from_secs(600));
-    match history_store
-        .retention()
-        .recover_cas_artifacts(&paths.blobs_dir, Duration::from_secs(600))
-    {
-        Ok(report) => {
-            if !report.dangling_refs.is_empty() {
-                tracing::warn!(
-                    dangling_count = report.dangling_refs.len(),
-                    referenced_blobs = report.referenced_blobs,
-                    "startup CAS audit detected missing referenced blobs"
-                );
-            }
-            if stale_data_tmps > 0
-                || report.removed_temp_files > 0
-                || report.removed_stale_pending_markers > 0
-                || report.removed_orphan_blobs > 0
-            {
-                tracing::info!(
-                    stale_data_tmps,
-                    removed_temp_files = report.removed_temp_files,
-                    removed_stale_pending_markers = report.removed_stale_pending_markers,
-                    removed_orphan_blobs = report.removed_orphan_blobs,
-                    "startup crash recovery reclaimed orphaned artifacts"
-                );
-            }
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, "startup CAS recovery scan failed");
-        }
-    }
+    // Startup crash-recovery pass: sweep verified owned atomic temp files and unreferenced
+    // crash-orphaned CAS artifacts older than 10 minutes without blocking bootstrap on transient IO.
+    let _startup_recovery =
+        run_startup_artifact_recovery(paths, &history_store, Duration::from_secs(600));
 
     let sync_credentials = SyncCredentialsStore(Arc::clone(&secret_store));
     let vault_store = VaultStore::new(paths.vault_db_path.clone());

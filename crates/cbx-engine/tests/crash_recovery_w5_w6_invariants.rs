@@ -75,7 +75,8 @@ fn crash_child_entrypoint() -> TestResult {
             // Simulate a staging writer killed mid-write before atomic rename completes.
             let shard = dir.join("blobs").join("ab");
             fs::create_dir_all(&shard)?;
-            let tmp_path = shard.join(".abcdef0123456789.99999.0.tmp");
+            let tmp_hash = format!("ab{}", "0".repeat(62));
+            let tmp_path = shard.join(format!(".{tmp_hash}.blob.99999.0.tmp"));
             fs::write(&tmp_path, b"partial-corrupted-temp-payload")?;
             std::process::exit(137);
         }

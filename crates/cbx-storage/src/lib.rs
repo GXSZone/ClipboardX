@@ -41,7 +41,7 @@ pub use aead_envelope::{
     DEFAULT_ARGON2_M_COST_KIB, DEFAULT_ARGON2_T_COST, MIN_AEAD_PASSPHRASE_BYTES,
     generate_aead_nonce, generate_aead_salt, validate_aead_passphrase,
 };
-pub use cas_recovery::CasRecoveryReport;
+pub use cas_recovery::{CasRecoveryReport, CasRecoveryStatus};
 pub use compress::{compress_lz77, decompress_lz77, is_likely_precompressed};
 pub use crypto::{BlobStore, sha256_hex};
 pub use ditto::{

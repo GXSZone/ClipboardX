@@ -21,7 +21,12 @@ pub use cli_spec::{
 };
 pub use config::ConfigStore;
 pub use fs_atomic::{
-    rename_replacing_with_retry, unique_temp_path, write_bytes_atomic,
+    EntryAgeStatus, KNOWN_DATA_DIR_ATOMIC_BASENAMES, ParsedAtomicTempName, PathOwnershipError,
+    SweepStatus, TempFileActivity, TempSweepReport, evaluate_entry_age, is_valid_blob_hash_hex,
+    is_valid_hex_shard_name, parse_atomic_temp_filename, parse_cas_blob_temp_filename,
+    probe_temp_file_inactive, rename_replacing_with_retry, sweep_owned_temp_files_in_dir,
+    sweep_owned_temp_files_in_dir_with_hook, sweep_stale_temp_files, unique_temp_path,
+    verify_real_child_directory, verify_real_child_file, verify_real_directory, write_bytes_atomic,
     write_bytes_atomic_if_absent, write_bytes_atomic_owner_only,
 };
 pub use paths::{
