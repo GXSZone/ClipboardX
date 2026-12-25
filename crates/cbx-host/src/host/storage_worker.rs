@@ -5,9 +5,9 @@
 //! immediately into a single-writer background [`CoreEngineActor`], keeping UI views completely
 //! isolated from SQLite connections and lock contention.
 
-use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
-use std::thread;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use cbx_config::AppPaths;
@@ -18,7 +18,11 @@ use cbx_domain::{AppConfig, ClipboardXError, PlatformCapabilities, SecretStorePo
 use cbx_engine::{
     CoreEngine, CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP, EngineWakeup, VaultService,
 };
-use cbx_storage::{BlobStore, CasRecoveryReport, HistoryStore, OsSecretStore, VaultStore};
+use cbx_storage::{
+    BlobStore, CasAuditBudget, CasAuditCancelHandle, CasAuditStepOutcome, CasRecoveryReport,
+    HistoryStore, OsSecretStore, SegmentedCasAuditJob, SegmentedCasAuditReport, VaultStore,
+    verify_startup_storage_roots,
+};
 
 use crate::logging::redact_home_paths;
 
@@ -173,17 +177,152 @@ pub fn spawn_engine_actor(
     )
 }
 
+/// Managed handle to the cancellable background startup CAS audit worker.
+///
+/// Cancels and joins the worker deterministically on [`Self::cancel_and_join`] or [`Drop`],
+/// guaranteeing zero lingering audit threads or shard locks on shutdown or data-root switch.
+pub struct StartupAuditWorkerHandle {
+    cancel: CasAuditCancelHandle,
+    thread: Mutex<Option<JoinHandle<SegmentedCasAuditReport>>>,
+    final_report: Arc<Mutex<Option<SegmentedCasAuditReport>>>,
+}
+
+impl StartupAuditWorkerHandle {
+    fn spawn(
+        history_store: HistoryStore,
+        blobs_dir: std::path::PathBuf,
+        blobs_canon: std::path::PathBuf,
+        min_age: Duration,
+        budget: CasAuditBudget,
+    ) -> Self {
+        let cancel = CasAuditCancelHandle::new(blobs_canon.clone());
+        let cancel_bg = cancel.clone();
+        let final_report = Arc::new(Mutex::new(None));
+        let report_bg = Arc::clone(&final_report);
+
+        let handle = match thread::Builder::new()
+            .name("clipboardx-cas-audit".to_owned())
+            .spawn(move || {
+                let mut job = SegmentedCasAuditJob::with_defaults(
+                    history_store,
+                    blobs_dir,
+                    blobs_canon,
+                    min_age,
+                    budget,
+                    cancel_bg.clone(),
+                );
+                let terminal = loop {
+                    match job.step_slice() {
+                        CasAuditStepOutcome::Continue { .. } => {
+                            if cancel_bg.is_cancelled() {
+                                continue;
+                            }
+                            if !budget.inter_slice_yield.is_zero() {
+                                thread::sleep(budget.inter_slice_yield);
+                            }
+                        }
+                        CasAuditStepOutcome::Completed(rep)
+                        | CasAuditStepOutcome::Cancelled(rep)
+                        | CasAuditStepOutcome::Failed(rep) => break rep,
+                    }
+                };
+                if terminal.cas_report.removed_temp_files > 0
+                    || terminal.cas_report.removed_stale_pending_markers > 0
+                    || terminal.cas_report.removed_orphan_blobs > 0
+                {
+                    tracing::info!(
+                        slices = terminal.slices_executed,
+                        removed_tmps = terminal.cas_report.removed_temp_files,
+                        removed_pending = terminal.cas_report.removed_stale_pending_markers,
+                        removed_orphans = terminal.cas_report.removed_orphan_blobs,
+                        "background segmented CAS audit reclaimed orphaned artifacts"
+                    );
+                }
+                if let Ok(mut slot) = report_bg.lock() {
+                    *slot = Some(terminal.clone());
+                }
+                terminal
+            }) {
+            Ok(h) => Some(h),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to spawn background segmented CAS audit thread"
+                );
+                None
+            }
+        };
+
+        Self {
+            cancel,
+            thread: Mutex::new(handle),
+            final_report,
+        }
+    }
+
+    /// Signals cancellation and joins the background audit thread cleanly.
+    pub fn cancel_and_join(&self) -> Option<SegmentedCasAuditReport> {
+        self.cancel.cancel();
+        if let Ok(mut guard) = self.thread.lock()
+            && let Some(h) = guard.take()
+            && let Ok(rep) = h.join()
+        {
+            return Some(rep);
+        }
+        self.last_report()
+    }
+
+    /// Waits for the background audit thread to finish naturally without cancelling it.
+    pub fn wait_for_completion(&self) -> Option<SegmentedCasAuditReport> {
+        if let Ok(mut guard) = self.thread.lock()
+            && let Some(h) = guard.take()
+            && let Ok(rep) = h.join()
+        {
+            return Some(rep);
+        }
+        self.last_report()
+    }
+
+    /// Returns the most recent completed or cancelled audit report, if finished.
+    pub fn last_report(&self) -> Option<SegmentedCasAuditReport> {
+        self.final_report.lock().ok().and_then(|g| g.clone())
+    }
+}
+
+impl Drop for StartupAuditWorkerHandle {
+    fn drop(&mut self) {
+        let _ = self.cancel_and_join();
+    }
+}
+
+/// Tuning parameters for spawning the single-writer engine actor with background segmented CAS audit.
+#[derive(Debug, Clone, Copy)]
+pub struct EngineAuditBootstrapTuning {
+    pub isolated_local_secret: bool,
+    pub queue_limits: cbx_engine::EngineQueueLimits,
+    pub audit_budget: CasAuditBudget,
+}
+
 /// Opens storage repositories under the sole storage boundary and spawns a [`CoreEngineActor`]
-/// with explicit queue capacity and byte-budget limits.
-pub fn spawn_engine_actor_with_limits(
+/// with explicit queue limits plus a managed cancellable background segmented CAS audit handle.
+pub fn spawn_engine_actor_with_audit(
     paths: &AppPaths,
     config: AppConfig,
     caps: &PlatformCapabilities,
-    isolated_local_secret: bool,
     wakeup: Option<EngineWakeup>,
-    queue_limits: cbx_engine::EngineQueueLimits,
+    tuning: EngineAuditBootstrapTuning,
     before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
-) -> Result<(CoreEngineActor, SyncCredentialsStore), ClipboardXError> {
+) -> Result<
+    (
+        CoreEngineActor,
+        SyncCredentialsStore,
+        StartupAuditWorkerHandle,
+    ),
+    ClipboardXError,
+> {
+    let isolated_local_secret = tuning.isolated_local_secret;
+    let queue_limits = tuning.queue_limits;
+    let audit_budget = tuning.audit_budget;
     let redacted_dir = redact_home_paths(&paths.data_dir.display().to_string());
     let _watchdog = StorageInitWatchdog::spawn(
         STORAGE_INIT_WATCHDOG_TIMEOUT,
@@ -207,13 +346,31 @@ pub fn spawn_engine_actor_with_limits(
 
     before_opening_data()?;
 
+    // Mandatory fast synchronous root ownership check: reject redirected/unreadable storage roots
+    // before opening SQLite or reporting engine readiness.
+    let (_data_canon, blobs_canon) =
+        verify_startup_storage_roots(&paths.data_dir, &paths.blobs_dir)?;
+
     let blobs = Arc::new(BlobStore::new(paths.blobs_dir.clone())?);
     let history_store = HistoryStore::open(&paths.history_db_path, blobs)?;
 
-    // Startup crash-recovery pass: sweep verified owned atomic temp files and unreferenced
-    // crash-orphaned CAS artifacts older than 10 minutes without blocking bootstrap on transient IO.
-    let _startup_recovery =
-        run_startup_artifact_recovery(paths, &history_store, Duration::from_secs(600));
+    // Fast top-level temp sweep (only known config/state atomic basenames; never traverses CAS shards).
+    let temp_sweep = sweep_owned_temp_files_in_dir(
+        &paths.data_dir,
+        KNOWN_DATA_DIR_ATOMIC_BASENAMES,
+        Duration::from_secs(600),
+    );
+    if temp_sweep.status != SweepStatus::Complete {
+        tracing::warn!(
+            status = ?temp_sweep.status,
+            skipped_redirected = temp_sweep.skipped_redirected_entries,
+            skipped_clock_skew = temp_sweep.skipped_clock_skew_files,
+            "startup data-dir temp sweep finished with partial or failed status"
+        );
+    }
+
+    let audit_store = history_store.clone();
+    let audit_blobs_dir = paths.blobs_dir.clone();
 
     let sync_credentials = SyncCredentialsStore(Arc::clone(&secret_store));
     let vault_store = VaultStore::new(paths.vault_db_path.clone());
@@ -234,7 +391,41 @@ pub fn spawn_engine_actor_with_limits(
         wakeup,
     )?;
     let actor = CoreEngineActor::spawn_with_limits(engine, queue_limits)?;
-    Ok((actor, sync_credentials))
+    let audit_handle = StartupAuditWorkerHandle::spawn(
+        audit_store,
+        audit_blobs_dir,
+        blobs_canon,
+        Duration::from_secs(600),
+        audit_budget,
+    );
+    Ok((actor, sync_credentials, audit_handle))
+}
+
+/// Opens storage repositories under the sole storage boundary and spawns a [`CoreEngineActor`]
+/// with explicit queue capacity and byte-budget limits.
+pub fn spawn_engine_actor_with_limits(
+    paths: &AppPaths,
+    config: AppConfig,
+    caps: &PlatformCapabilities,
+    isolated_local_secret: bool,
+    wakeup: Option<EngineWakeup>,
+    queue_limits: cbx_engine::EngineQueueLimits,
+    before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
+) -> Result<(CoreEngineActor, SyncCredentialsStore), ClipboardXError> {
+    let (actor, creds, audit_handle) = spawn_engine_actor_with_audit(
+        paths,
+        config,
+        caps,
+        wakeup,
+        EngineAuditBootstrapTuning {
+            isolated_local_secret,
+            queue_limits,
+            audit_budget: CasAuditBudget::default(),
+        },
+        before_opening_data,
+    )?;
+    drop(audit_handle);
+    Ok((actor, creds))
 }
 
 /// Executes a single headless E2EE WebDAV synchronization cycle (`--sync-webdav-once`) without

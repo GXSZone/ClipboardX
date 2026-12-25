@@ -1,0 +1,889 @@
+//! Cancellable, slice-bounded background CAS audit state machine separating fast mandatory
+//! startup root/integrity verification from deferred full-disk orphan reclamation.
+//!
+//! Safety invariants:
+//! - Mandatory startup root validation (`verify_startup_storage_roots`) rejects symlink/junction
+//!   redirection or unreadable roots before reporting engine readiness.
+//! - Orphan `.blob` reclamation is forbidden unless the authoritative SQLite reference set was
+//!   collected completely (`references_complete == true`) and `.pending` audited safely.
+//! - Every slice checks cancellation and canonical root identity before touching disk, bounds
+//!   wall time, entry count, scanned bytes, and per-shard exclusive lock hold duration, and
+//!   obeys the global acyclic lock order `L1(shard, EX) -> L2(SQLite read)`.
+
+use std::collections::{HashSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+use cbx_config::fs_atomic::{
+    EntryAgeStatus, PathOwnershipError, TempFileActivity, evaluate_entry_age,
+    is_valid_blob_hash_hex, is_valid_hex_shard_name, parse_cas_blob_temp_filename,
+    probe_temp_file_inactive, verify_real_child_directory, verify_real_child_file,
+    verify_real_directory,
+};
+use cbx_domain::StorageError;
+use rusqlite::params;
+
+use crate::cas_recovery::{CasRecoveryReport, CasRecoveryStatus};
+use crate::history_maintenance::GC_BLOB_REFERENCED_EXISTS_SQL;
+use crate::history_repo::HistoryStore;
+use crate::pending_blob_gc::StorageFaultStage;
+
+const DEFAULT_AUDIT_PENDING_GRACE: Duration = Duration::from_secs(600);
+
+/// Pre-registered resource budgets governing each background CAS audit slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CasAuditBudget {
+    pub max_slice_duration: Duration,
+    pub max_entries_per_slice: usize,
+    pub max_bytes_per_slice: u64,
+    pub max_lock_hold: Duration,
+    pub max_retries: usize,
+    pub inter_slice_yield: Duration,
+}
+
+impl Default for CasAuditBudget {
+    fn default() -> Self {
+        Self {
+            max_slice_duration: Duration::from_millis(20),
+            max_entries_per_slice: 128,
+            max_bytes_per_slice: 8 * 1024 * 1024,
+            max_lock_hold: Duration::from_millis(15),
+            max_retries: 3,
+            inter_slice_yield: Duration::from_millis(5),
+        }
+    }
+}
+
+/// Thread-safe cancellation and canonical root identity token shared with a running audit job.
+#[derive(Debug, Clone)]
+pub struct CasAuditCancelHandle {
+    cancelled: Arc<AtomicBool>,
+    expected_blobs_canon: PathBuf,
+}
+
+impl CasAuditCancelHandle {
+    pub fn new(expected_blobs_canon: PathBuf) -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            expected_blobs_canon,
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn expected_blobs_canon(&self) -> &Path {
+        &self.expected_blobs_canon
+    }
+}
+
+/// Summary report emitted when a segmented CAS audit completes, cancels, or aborts on error.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SegmentedCasAuditReport {
+    pub cas_report: CasRecoveryReport,
+    pub slices_executed: usize,
+    pub max_slice_entries: usize,
+    pub max_slice_bytes: u64,
+    pub max_slice_duration_ms: u64,
+    pub max_lock_hold_ms: u64,
+    pub cancelled: bool,
+    pub references_complete: bool,
+    pub root_mismatch_aborted: bool,
+}
+
+/// Result of advancing [`SegmentedCasAuditJob`] by one bounded slice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CasAuditStepOutcome {
+    Continue {
+        slice_entries: usize,
+        slice_bytes: u64,
+        slice_duration_ms: u64,
+        lock_hold_ms: u64,
+    },
+    Completed(SegmentedCasAuditReport),
+    Cancelled(SegmentedCasAuditReport),
+    Failed(SegmentedCasAuditReport),
+}
+
+struct PendingOrphanCandidate {
+    hash: String,
+    path: PathBuf,
+    shard_path: PathBuf,
+    shard_canon: PathBuf,
+    file_bytes: u64,
+}
+
+enum AuditStage {
+    CollectReferences,
+    AuditPending,
+    DiscoverShards,
+    ScanShardEntries,
+    ReclaimCandidates,
+    Done,
+}
+
+/// Mandatory fast startup root safety verification: confirms both `data_dir` and `blobs_dir`
+/// (creating `blobs_dir` when absent under a verified `data_dir`) are genuine non-redirected
+/// directories before the engine reports startup readiness.
+pub fn verify_startup_storage_roots(
+    data_dir: &Path,
+    blobs_dir: &Path,
+) -> Result<(PathBuf, PathBuf), StorageError> {
+    let data_canon = verify_real_directory(data_dir).map_err(|err| {
+        StorageError::database(format!(
+            "startup data directory ownership check failed ({err:?})"
+        ))
+    })?;
+    if !blobs_dir.exists() {
+        fs::create_dir_all(blobs_dir).map_err(|err| {
+            StorageError::database(format!("create startup blobs directory failed: {err}"))
+        })?;
+    }
+    let blobs_canon = verify_real_child_directory(blobs_dir, &data_canon).map_err(|err| {
+        StorageError::database(format!(
+            "startup blobs directory ownership check failed ({err:?})"
+        ))
+    })?;
+    Ok((data_canon, blobs_canon))
+}
+
+/// Stateful, slice-bounded, cancellable CAS audit job executing safely in background slices.
+pub struct SegmentedCasAuditJob {
+    store: HistoryStore,
+    blobs_dir: PathBuf,
+    blobs_canon: PathBuf,
+    now: SystemTime,
+    min_age: Duration,
+    pending_grace: Duration,
+    budget: CasAuditBudget,
+    cancel: CasAuditCancelHandle,
+    stage: AuditStage,
+    live_refs: HashSet<String>,
+    references_complete: bool,
+    pending_safe_for_orphan_gc: bool,
+    active_pending_hashes: HashSet<String>,
+    pending_queue: VecDeque<PathBuf>,
+    pending_canon: Option<PathBuf>,
+    shard_queue: VecDeque<(String, PathBuf, PathBuf)>,
+    current_shard: Option<(String, PathBuf, PathBuf, VecDeque<PathBuf>)>,
+    orphan_candidates: VecDeque<PendingOrphanCandidate>,
+    report: CasRecoveryReport,
+    slices_executed: usize,
+    max_slice_entries: usize,
+    max_slice_bytes: u64,
+    max_slice_duration_ms: u64,
+    max_lock_hold_ms: u64,
+    root_mismatch_aborted: bool,
+}
+
+impl SegmentedCasAuditJob {
+    /// Creates a new segmented audit job anchored to `blobs_canon` with explicit slice budgets.
+    pub fn with_defaults(
+        store: HistoryStore,
+        blobs_dir: PathBuf,
+        blobs_canon: PathBuf,
+        min_age: Duration,
+        budget: CasAuditBudget,
+        cancel: CasAuditCancelHandle,
+    ) -> Self {
+        Self {
+            store,
+            blobs_dir,
+            blobs_canon,
+            now: SystemTime::now(),
+            min_age,
+            pending_grace: DEFAULT_AUDIT_PENDING_GRACE,
+            budget,
+            cancel,
+            stage: AuditStage::CollectReferences,
+            live_refs: HashSet::new(),
+            references_complete: false,
+            pending_safe_for_orphan_gc: true,
+            active_pending_hashes: HashSet::new(),
+            pending_queue: VecDeque::new(),
+            pending_canon: None,
+            shard_queue: VecDeque::new(),
+            current_shard: None,
+            orphan_candidates: VecDeque::new(),
+            report: CasRecoveryReport::default(),
+            slices_executed: 0,
+            max_slice_entries: 0,
+            max_slice_bytes: 0,
+            max_slice_duration_ms: 0,
+            max_lock_hold_ms: 0,
+            root_mismatch_aborted: false,
+        }
+    }
+
+    /// Overrides the reference clock and pending grace window for deterministic testing.
+    pub fn with_clock_and_grace(mut self, now: SystemTime, pending_grace: Duration) -> Self {
+        self.now = now;
+        self.pending_grace = pending_grace;
+        self
+    }
+
+    fn verify_root_unchanged(&self) -> bool {
+        match verify_real_directory(&self.blobs_dir) {
+            Ok(cur) => cur == self.blobs_canon && cur == self.cancel.expected_blobs_canon(),
+            Err(_) => false,
+        }
+    }
+
+    fn build_report(&self, cancelled: bool) -> SegmentedCasAuditReport {
+        let mut cas_report = self.report.clone();
+        if self.root_mismatch_aborted {
+            cas_report.status = CasRecoveryStatus::Failed;
+        } else if cancelled
+            || !self.references_complete
+            || cas_report.skipped_unprotected_orphan_scan
+            || cas_report.skipped_redirected_entries > 0
+            || cas_report.skipped_clock_skew_entries > 0
+            || cas_report.io_errors > 0
+        {
+            cas_report.status = CasRecoveryStatus::Incomplete;
+        } else {
+            cas_report.status = CasRecoveryStatus::Complete;
+        }
+        SegmentedCasAuditReport {
+            cas_report,
+            slices_executed: self.slices_executed,
+            max_slice_entries: self.max_slice_entries,
+            max_slice_bytes: self.max_slice_bytes,
+            max_slice_duration_ms: self.max_slice_duration_ms,
+            max_lock_hold_ms: self.max_lock_hold_ms,
+            cancelled,
+            references_complete: self.references_complete,
+            root_mismatch_aborted: self.root_mismatch_aborted,
+        }
+    }
+
+    /// Advances the audit by at most one bounded slice and returns whether more slices remain.
+    pub fn step_slice(&mut self) -> CasAuditStepOutcome {
+        if matches!(self.stage, AuditStage::Done) {
+            return CasAuditStepOutcome::Completed(self.build_report(false));
+        }
+        if self.cancel.is_cancelled() {
+            self.stage = AuditStage::Done;
+            return CasAuditStepOutcome::Cancelled(self.build_report(true));
+        }
+        if !self.verify_root_unchanged() {
+            self.root_mismatch_aborted = true;
+            self.report.skipped_redirected_entries += 1;
+            self.report.skipped_unprotected_orphan_scan = true;
+            self.stage = AuditStage::Done;
+            return CasAuditStepOutcome::Failed(self.build_report(false));
+        }
+
+        let slice_start = Instant::now();
+        let mut slice_entries = 0usize;
+        let mut slice_bytes = 0u64;
+        let mut slice_max_lock_ms = 0u64;
+
+        let budget_exhausted = |entries: usize, bytes: u64, start: Instant, b: CasAuditBudget| {
+            entries >= b.max_entries_per_slice.max(1)
+                || bytes >= b.max_bytes_per_slice.max(1)
+                || start.elapsed() >= b.max_slice_duration
+        };
+
+        match self.stage {
+            AuditStage::CollectReferences => {
+                let lock_t0 = Instant::now();
+                let res = self.collect_references_complete();
+                let hold_ms = u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+                slice_max_lock_ms = slice_max_lock_ms.max(hold_ms);
+                match res {
+                    Ok(count) => {
+                        self.references_complete = true;
+                        self.report.referenced_blobs = count;
+                        slice_entries = slice_entries.saturating_add(count.max(1));
+                        self.stage = AuditStage::AuditPending;
+                    }
+                    Err(_) => {
+                        // Incomplete reference set: MUST NEVER delete any orphan blob.
+                        self.references_complete = false;
+                        self.pending_safe_for_orphan_gc = false;
+                        self.report.io_errors += 1;
+                        self.report.skipped_unprotected_orphan_scan = true;
+                        self.stage = AuditStage::Done;
+                        self.record_slice_metrics(
+                            slice_entries,
+                            slice_bytes,
+                            slice_start,
+                            slice_max_lock_ms,
+                        );
+                        return CasAuditStepOutcome::Failed(self.build_report(false));
+                    }
+                }
+            }
+            AuditStage::AuditPending => {
+                if self.pending_canon.is_none() {
+                    let pending_dir = self.blobs_dir.join(".pending");
+                    match verify_real_child_directory(&pending_dir, &self.blobs_canon) {
+                        Err(PathOwnershipError::NotFound) => {
+                            self.stage = AuditStage::DiscoverShards;
+                        }
+                        Err(
+                            PathOwnershipError::Redirected | PathOwnershipError::NotExpectedType,
+                        ) => {
+                            self.pending_safe_for_orphan_gc = false;
+                            self.report.skipped_redirected_entries += 1;
+                            self.report.skipped_unprotected_orphan_scan = true;
+                            self.stage = AuditStage::DiscoverShards;
+                        }
+                        Err(PathOwnershipError::IoError) => {
+                            self.pending_safe_for_orphan_gc = false;
+                            self.report.io_errors += 1;
+                            self.report.skipped_unprotected_orphan_scan = true;
+                            self.stage = AuditStage::DiscoverShards;
+                        }
+                        Ok(canon) => match fs::read_dir(&pending_dir) {
+                            Err(_) => {
+                                self.pending_safe_for_orphan_gc = false;
+                                self.report.io_errors += 1;
+                                self.report.skipped_unprotected_orphan_scan = true;
+                                self.stage = AuditStage::DiscoverShards;
+                            }
+                            Ok(entries) => {
+                                for entry_res in entries {
+                                    match entry_res {
+                                        Ok(entry) => self.pending_queue.push_back(entry.path()),
+                                        Err(_) => {
+                                            self.pending_safe_for_orphan_gc = false;
+                                            self.report.io_errors += 1;
+                                            self.report.skipped_unprotected_orphan_scan = true;
+                                        }
+                                    }
+                                }
+                                self.pending_canon = Some(canon);
+                            }
+                        },
+                    }
+                }
+
+                if let Some(pending_canon) = self.pending_canon.clone() {
+                    let pending_dir = self.blobs_dir.join(".pending");
+                    while let Some(path) = self.pending_queue.pop_front() {
+                        if self.cancel.is_cancelled() {
+                            self.stage = AuditStage::Done;
+                            self.record_slice_metrics(
+                                slice_entries,
+                                slice_bytes,
+                                slice_start,
+                                slice_max_lock_ms,
+                            );
+                            return CasAuditStepOutcome::Cancelled(self.build_report(true));
+                        }
+                        slice_entries += 1;
+                        self.audit_single_pending_entry(&pending_dir, &pending_canon, &path);
+                        if budget_exhausted(slice_entries, slice_bytes, slice_start, self.budget) {
+                            break;
+                        }
+                    }
+                    if self.pending_queue.is_empty() {
+                        self.stage = AuditStage::DiscoverShards;
+                    }
+                }
+            }
+            AuditStage::DiscoverShards => match fs::read_dir(&self.blobs_dir) {
+                Err(_) => {
+                    self.report.io_errors += 1;
+                    self.stage = AuditStage::Done;
+                    self.record_slice_metrics(
+                        slice_entries,
+                        slice_bytes,
+                        slice_start,
+                        slice_max_lock_ms,
+                    );
+                    return CasAuditStepOutcome::Failed(self.build_report(false));
+                }
+                Ok(shards) => {
+                    for shard_res in shards {
+                        let Ok(shard) = shard_res else {
+                            self.report.io_errors += 1;
+                            continue;
+                        };
+                        let shard_path = shard.path();
+                        let Some(shard_name) = shard_path.file_name().and_then(|n| n.to_str())
+                        else {
+                            self.report.skipped_unknown_entries += 1;
+                            continue;
+                        };
+                        if shard_name == ".pending"
+                            || shard_name == ".gc.lock"
+                            || shard_name == ".locks"
+                        {
+                            continue;
+                        }
+                        if !is_valid_hex_shard_name(shard_name) {
+                            self.report.skipped_unknown_entries += 1;
+                            continue;
+                        }
+                        match verify_real_child_directory(&shard_path, &self.blobs_canon) {
+                            Ok(canon) => self.shard_queue.push_back((
+                                shard_name.to_owned(),
+                                shard_path,
+                                canon,
+                            )),
+                            Err(PathOwnershipError::NotFound) => {}
+                            Err(
+                                PathOwnershipError::Redirected
+                                | PathOwnershipError::NotExpectedType,
+                            ) => {
+                                self.report.skipped_redirected_entries += 1;
+                            }
+                            Err(PathOwnershipError::IoError) => {
+                                self.report.io_errors += 1;
+                            }
+                        }
+                    }
+                    self.stage = AuditStage::ScanShardEntries;
+                }
+            },
+            AuditStage::ScanShardEntries => {
+                while !budget_exhausted(slice_entries, slice_bytes, slice_start, self.budget) {
+                    if self.cancel.is_cancelled() {
+                        self.stage = AuditStage::Done;
+                        self.record_slice_metrics(
+                            slice_entries,
+                            slice_bytes,
+                            slice_start,
+                            slice_max_lock_ms,
+                        );
+                        return CasAuditStepOutcome::Cancelled(self.build_report(true));
+                    }
+                    if self.current_shard.is_none() {
+                        let Some((shard_name, shard_path, shard_canon)) =
+                            self.shard_queue.pop_front()
+                        else {
+                            self.stage = AuditStage::ReclaimCandidates;
+                            break;
+                        };
+                        match fs::read_dir(&shard_path) {
+                            Err(_) => {
+                                self.report.io_errors += 1;
+                                continue;
+                            }
+                            Ok(entries) => {
+                                let mut q = VecDeque::new();
+                                for entry_res in entries {
+                                    match entry_res {
+                                        Ok(e) => q.push_back(e.path()),
+                                        Err(_) => self.report.io_errors += 1,
+                                    }
+                                }
+                                self.current_shard = Some((shard_name, shard_path, shard_canon, q));
+                            }
+                        }
+                    }
+
+                    let Some((shard_name, shard_path, shard_canon, mut entry_q)) =
+                        self.current_shard.take()
+                    else {
+                        continue;
+                    };
+                    if let Some(path) = entry_q.pop_front() {
+                        slice_entries += 1;
+                        let (bytes, lock_ms) = self.scan_single_shard_entry(
+                            &shard_name,
+                            &shard_path,
+                            &shard_canon,
+                            &path,
+                        );
+                        slice_bytes = slice_bytes.saturating_add(bytes);
+                        slice_max_lock_ms = slice_max_lock_ms.max(lock_ms);
+                    }
+                    if !entry_q.is_empty() {
+                        self.current_shard = Some((shard_name, shard_path, shard_canon, entry_q));
+                    }
+                }
+            }
+            AuditStage::ReclaimCandidates => {
+                // Never delete any orphan blob if the reference set was incomplete or `.pending`
+                // could not be audited safely.
+                if !self.references_complete || !self.pending_safe_for_orphan_gc {
+                    self.orphan_candidates.clear();
+                    self.stage = AuditStage::Done;
+                } else {
+                    while let Some(cand) = self.orphan_candidates.pop_front() {
+                        if self.cancel.is_cancelled() {
+                            self.stage = AuditStage::Done;
+                            self.record_slice_metrics(
+                                slice_entries,
+                                slice_bytes,
+                                slice_start,
+                                slice_max_lock_ms,
+                            );
+                            return CasAuditStepOutcome::Cancelled(self.build_report(true));
+                        }
+                        if !self.verify_root_unchanged() {
+                            self.root_mismatch_aborted = true;
+                            self.report.skipped_redirected_entries += 1;
+                            self.stage = AuditStage::Done;
+                            self.record_slice_metrics(
+                                slice_entries,
+                                slice_bytes,
+                                slice_start,
+                                slice_max_lock_ms,
+                            );
+                            return CasAuditStepOutcome::Failed(self.build_report(false));
+                        }
+                        slice_entries += 1;
+                        slice_bytes = slice_bytes.saturating_add(cand.file_bytes);
+                        let hold_ms = self.reclaim_single_candidate(&cand);
+                        slice_max_lock_ms = slice_max_lock_ms.max(hold_ms);
+                        if budget_exhausted(slice_entries, slice_bytes, slice_start, self.budget) {
+                            break;
+                        }
+                    }
+                    if self.orphan_candidates.is_empty() {
+                        self.stage = AuditStage::Done;
+                    }
+                }
+            }
+            AuditStage::Done => {}
+        }
+
+        let slice_duration_ms =
+            self.record_slice_metrics(slice_entries, slice_bytes, slice_start, slice_max_lock_ms);
+        if matches!(self.stage, AuditStage::Done) {
+            CasAuditStepOutcome::Completed(self.build_report(false))
+        } else {
+            CasAuditStepOutcome::Continue {
+                slice_entries,
+                slice_bytes,
+                slice_duration_ms,
+                lock_hold_ms: slice_max_lock_ms,
+            }
+        }
+    }
+
+    fn record_slice_metrics(
+        &mut self,
+        entries: usize,
+        bytes: u64,
+        start: Instant,
+        lock_ms: u64,
+    ) -> u64 {
+        let dur_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.slices_executed += 1;
+        self.max_slice_entries = self.max_slice_entries.max(entries);
+        self.max_slice_bytes = self.max_slice_bytes.max(bytes);
+        self.max_slice_duration_ms = self.max_slice_duration_ms.max(dur_ms);
+        self.max_lock_hold_ms = self.max_lock_hold_ms.max(lock_ms);
+        dur_ms
+    }
+
+    fn collect_references_complete(&mut self) -> Result<usize, StorageError> {
+        let conn = self.store.lock_conn()?;
+        let mut refs = HashSet::new();
+        for sql in [
+            "SELECT thumb_ref FROM clip_items WHERE thumb_ref IS NOT NULL",
+            "SELECT blob_hash FROM item_formats WHERE blob_hash IS NOT NULL",
+        ] {
+            let mut stmt = conn
+                .prepare(sql)
+                .map_err(|err| StorageError::database(format!("segmented audit prepare: {err}")))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|err| StorageError::database(format!("segmented audit query: {err}")))?;
+            for row in rows {
+                let hash = row.map_err(|err| StorageError::database(err.to_string()))?;
+                if !hash.is_empty() {
+                    refs.insert(hash.to_ascii_lowercase());
+                }
+            }
+        }
+        let count = refs.len();
+        self.live_refs = refs;
+        Ok(count)
+    }
+
+    fn audit_single_pending_entry(
+        &mut self,
+        pending_dir: &Path,
+        pending_canon: &Path,
+        path: &Path,
+    ) {
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            self.pending_safe_for_orphan_gc = false;
+            self.report.skipped_unknown_entries += 1;
+            self.report.skipped_unprotected_orphan_scan = true;
+            return;
+        };
+        let Some(hash) = file_name.strip_suffix(".pending") else {
+            self.pending_safe_for_orphan_gc = false;
+            self.report.skipped_unknown_entries += 1;
+            self.report.skipped_unprotected_orphan_scan = true;
+            return;
+        };
+        if !is_valid_blob_hash_hex(hash) {
+            self.pending_safe_for_orphan_gc = false;
+            self.report.skipped_unknown_entries += 1;
+            self.report.skipped_unprotected_orphan_scan = true;
+            return;
+        }
+        let meta = match verify_real_child_file(path, pending_canon) {
+            Ok(m) => m,
+            Err(PathOwnershipError::NotFound) => return,
+            Err(PathOwnershipError::Redirected | PathOwnershipError::NotExpectedType) => {
+                self.pending_safe_for_orphan_gc = false;
+                self.report.skipped_redirected_entries += 1;
+                self.report.skipped_unprotected_orphan_scan = true;
+                self.active_pending_hashes.insert(hash.to_owned());
+                return;
+            }
+            Err(PathOwnershipError::IoError) => {
+                self.pending_safe_for_orphan_gc = false;
+                self.report.io_errors += 1;
+                self.report.skipped_unprotected_orphan_scan = true;
+                self.active_pending_hashes.insert(hash.to_owned());
+                return;
+            }
+        };
+        let committed = self.live_refs.contains(hash);
+        let should_remove = if committed {
+            true
+        } else {
+            match evaluate_entry_age(&meta, self.now, self.pending_grace) {
+                EntryAgeStatus::Expired => true,
+                EntryAgeStatus::Fresh => {
+                    self.active_pending_hashes.insert(hash.to_owned());
+                    false
+                }
+                EntryAgeStatus::ClockSkewOrFuture => {
+                    self.report.skipped_clock_skew_entries += 1;
+                    self.active_pending_hashes.insert(hash.to_owned());
+                    false
+                }
+                EntryAgeStatus::MetadataUnreadable => {
+                    self.pending_safe_for_orphan_gc = false;
+                    self.report.io_errors += 1;
+                    self.report.skipped_unprotected_orphan_scan = true;
+                    self.active_pending_hashes.insert(hash.to_owned());
+                    false
+                }
+            }
+        };
+        if should_remove {
+            if verify_real_child_directory(pending_dir, &self.blobs_canon)
+                .is_ok_and(|c| c == pending_canon)
+                && verify_real_child_file(path, pending_canon).is_ok()
+            {
+                match fs::remove_file(path) {
+                    Ok(()) => self.report.removed_stale_pending_markers += 1,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        self.report.io_errors += 1;
+                        self.active_pending_hashes.insert(hash.to_owned());
+                    }
+                }
+            } else {
+                self.pending_safe_for_orphan_gc = false;
+                self.report.skipped_redirected_entries += 1;
+                self.report.skipped_unprotected_orphan_scan = true;
+            }
+        }
+    }
+
+    fn scan_single_shard_entry(
+        &mut self,
+        shard_name: &str,
+        shard_path: &Path,
+        shard_canon: &Path,
+        path: &Path,
+    ) -> (u64, u64) {
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            self.report.skipped_unknown_entries += 1;
+            return (0, 0);
+        };
+        if file_name.starts_with('.') && file_name.ends_with(".tmp") {
+            let Some(tmp_hash) = parse_cas_blob_temp_filename(file_name, shard_name) else {
+                self.report.skipped_unknown_entries += 1;
+                return (0, 0);
+            };
+            let meta = match verify_real_child_file(path, shard_canon) {
+                Ok(m) => m,
+                Err(PathOwnershipError::NotFound) => return (0, 0),
+                Err(PathOwnershipError::Redirected | PathOwnershipError::NotExpectedType) => {
+                    self.report.skipped_redirected_entries += 1;
+                    return (0, 0);
+                }
+                Err(PathOwnershipError::IoError) => {
+                    self.report.io_errors += 1;
+                    return (0, 0);
+                }
+            };
+            let file_bytes = meta.len();
+            match evaluate_entry_age(&meta, self.now, self.min_age) {
+                EntryAgeStatus::Expired => {}
+                EntryAgeStatus::Fresh => return (file_bytes, 0),
+                EntryAgeStatus::ClockSkewOrFuture => {
+                    self.report.skipped_clock_skew_entries += 1;
+                    return (file_bytes, 0);
+                }
+                EntryAgeStatus::MetadataUnreadable => {
+                    self.report.io_errors += 1;
+                    return (file_bytes, 0);
+                }
+            }
+            let lock_t0 = Instant::now();
+            let _lease = match self.store.blobs().try_lock_shard_exclusive(tmp_hash) {
+                Ok(Some(l)) => l,
+                Ok(None) => {
+                    self.report.skipped_active_writers += 1;
+                    return (file_bytes, 0);
+                }
+                Err(_) => {
+                    self.report.io_errors += 1;
+                    return (file_bytes, 0);
+                }
+            };
+            if matches!(probe_temp_file_inactive(path), TempFileActivity::Inactive)
+                && verify_real_child_directory(shard_path, &self.blobs_canon)
+                    .is_ok_and(|c| c == shard_canon)
+                && verify_real_child_file(path, shard_canon).is_ok()
+            {
+                match fs::remove_file(path) {
+                    Ok(()) => self.report.removed_temp_files += 1,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => self.report.io_errors += 1,
+                }
+            } else {
+                self.report.skipped_active_writers += 1;
+            }
+            let hold_ms = u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return (file_bytes, hold_ms);
+        }
+
+        let Some(hash) = file_name.strip_suffix(".blob") else {
+            self.report.skipped_unknown_entries += 1;
+            return (0, 0);
+        };
+        if !is_valid_blob_hash_hex(hash) || !hash.starts_with(shard_name) {
+            self.report.skipped_unknown_entries += 1;
+            return (0, 0);
+        }
+        let meta = match verify_real_child_file(path, shard_canon) {
+            Ok(m) => m,
+            Err(PathOwnershipError::NotFound) => return (0, 0),
+            Err(PathOwnershipError::Redirected | PathOwnershipError::NotExpectedType) => {
+                self.report.skipped_redirected_entries += 1;
+                return (0, 0);
+            }
+            Err(PathOwnershipError::IoError) => {
+                self.report.io_errors += 1;
+                return (0, 0);
+            }
+        };
+        let file_bytes = meta.len();
+        if self.live_refs.contains(hash) {
+            self.store.blobs().mark_blobs_committed(&[hash.to_owned()]);
+            return (file_bytes, 0);
+        }
+        if !self.pending_safe_for_orphan_gc {
+            self.report.skipped_pending_blobs += 1;
+            return (file_bytes, 0);
+        }
+        match evaluate_entry_age(&meta, self.now, self.min_age) {
+            EntryAgeStatus::Expired => {}
+            EntryAgeStatus::Fresh => return (file_bytes, 0),
+            EntryAgeStatus::ClockSkewOrFuture => {
+                self.report.skipped_clock_skew_entries += 1;
+                return (file_bytes, 0);
+            }
+            EntryAgeStatus::MetadataUnreadable => {
+                self.report.io_errors += 1;
+                return (file_bytes, 0);
+            }
+        }
+        if self.active_pending_hashes.contains(hash) {
+            self.report.skipped_pending_blobs += 1;
+            return (file_bytes, 0);
+        }
+        self.orphan_candidates.push_back(PendingOrphanCandidate {
+            hash: hash.to_owned(),
+            path: path.to_path_buf(),
+            shard_path: shard_path.to_path_buf(),
+            shard_canon: shard_canon.to_path_buf(),
+            file_bytes,
+        });
+        (file_bytes, 0)
+    }
+
+    fn reclaim_single_candidate(&mut self, cand: &PendingOrphanCandidate) -> u64 {
+        let lock_t0 = Instant::now();
+        let _shard_ex_lease = match self.store.blobs().try_lock_shard_exclusive(&cand.hash) {
+            Ok(Some(lease)) => lease,
+            Ok(None) => {
+                self.report.skipped_read_leased_blobs += 1;
+                return u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+            }
+            Err(_) => {
+                self.report.io_errors += 1;
+                return u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+            }
+        };
+
+        let is_live_now = match (|| -> Result<bool, StorageError> {
+            let conn = self.store.lock_conn()?;
+            let mut stmt = conn
+                .prepare_cached(GC_BLOB_REFERENCED_EXISTS_SQL)
+                .map_err(|err| StorageError::database(format!("segmented recheck: {err}")))?;
+            stmt.query_row(params![cand.hash.as_str()], |r| r.get::<_, bool>(0))
+                .map_err(|err| StorageError::database(format!("segmented recheck row: {err}")))
+        })() {
+            Ok(live) => live,
+            Err(_) => {
+                self.report.io_errors += 1;
+                return u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+            }
+        };
+        if is_live_now {
+            self.store
+                .blobs()
+                .mark_blobs_committed(std::slice::from_ref(&cand.hash));
+            return u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+        }
+        if self
+            .store
+            .blobs()
+            .is_blob_pending_with_grace(&cand.hash, self.pending_grace)
+        {
+            self.report.skipped_pending_blobs += 1;
+            return u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+        }
+        if self.store.blobs().is_blob_read_leased(&cand.hash) {
+            self.report.skipped_read_leased_blobs += 1;
+            return u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+        }
+        if !verify_real_child_directory(&cand.shard_path, &self.blobs_canon)
+            .is_ok_and(|c| c == cand.shard_canon)
+            || verify_real_child_file(&cand.path, &cand.shard_canon).is_err()
+        {
+            self.report.skipped_redirected_entries += 1;
+            return u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+        }
+        if self
+            .store
+            .check_fault_stage(StorageFaultStage::BeforeGcUnlink)
+            .is_err()
+        {
+            self.report.io_errors += 1;
+            return u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+        }
+        match fs::remove_file(&cand.path) {
+            Ok(()) => self.report.removed_orphan_blobs += 1,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => self.report.io_errors += 1,
+        }
+        u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+}

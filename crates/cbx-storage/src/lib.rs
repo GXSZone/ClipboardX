@@ -9,6 +9,7 @@
 //! - Policy-driven OS keyring / local protected key management and Ditto streaming migration
 
 pub mod aead_envelope;
+pub mod cas_audit_segmented;
 pub mod cas_recovery;
 pub mod compress;
 pub mod crypto;
@@ -41,6 +42,10 @@ pub use aead_envelope::{
     AEAD_KEY_LEN, AEAD_NONCE_LEN, AEAD_SALT_LEN, AEAD_TAG_LEN, AeadEnvelope, AeadEnvelopeKey,
     DEFAULT_ARGON2_M_COST_KIB, DEFAULT_ARGON2_T_COST, MIN_AEAD_PASSPHRASE_BYTES,
     generate_aead_nonce, generate_aead_salt, validate_aead_passphrase,
+};
+pub use cas_audit_segmented::{
+    CasAuditBudget, CasAuditCancelHandle, CasAuditStepOutcome, SegmentedCasAuditJob,
+    SegmentedCasAuditReport, verify_startup_storage_roots,
 };
 pub use cas_recovery::{CasRecoveryReport, CasRecoveryStatus};
 pub use compress::{compress_lz77, decompress_lz77, is_likely_precompressed};

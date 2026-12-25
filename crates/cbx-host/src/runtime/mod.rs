@@ -72,8 +72,10 @@ use crate::host::background_workers::{
     prune_paste_staging_dir, start_background_clipboard_watcher,
 };
 use crate::host::confidential_scrubber::ConfidentialClipboardScrubber;
-pub use crate::host::storage_worker::SyncCredentialsStore;
-use crate::host::storage_worker::spawn_engine_actor_with_limits;
+pub use crate::host::storage_worker::{
+    EngineAuditBootstrapTuning, StartupAuditWorkerHandle, SyncCredentialsStore,
+    spawn_engine_actor_with_audit,
+};
 
 type UiWakeupCallback = Arc<dyn Fn() + Send + Sync>;
 pub type UiWakeupSlot = Arc<Mutex<Option<UiWakeupCallback>>>;
@@ -142,6 +144,11 @@ impl UpdateState {
 
 pub type PendingToastSlot = Arc<Mutex<Option<(String, Instant)>>>;
 
+struct RuntimeLifecycleGuards {
+    _shutdown_hook: ShutdownHookGuard,
+    startup_audit: StartupAuditWorkerHandle,
+}
+
 /// Shared application runtime coordinating [`CoreEngineActor`], wait-free [`RenderSnapshot`]
 /// reads, cross-platform [`PlatformBundle`] services, and UI-thread GPU image caches.
 pub struct AppRuntime {
@@ -179,7 +186,7 @@ pub struct AppRuntime {
     pub last_foreground_app: Mutex<Option<String>>,
     _watcher: Mutex<Option<Box<dyn ClipboardWatchSubscription>>>,
     _wakeup_guard: Mutex<Option<Box<dyn Send>>>,
-    _shutdown_hook_guard: ShutdownHookGuard,
+    lifecycle_guards: RuntimeLifecycleGuards,
     pub ui: RuntimeUiBridge,
     pub(super) paste_queue: Arc<Mutex<SequentialPasteQueue>>,
     pub(super) dispatch: ClipboardDispatch,
@@ -337,13 +344,16 @@ impl AppRuntime {
         let engine_wakeup =
             build_engine_wakeup(&ui_tx, &ui_wakeup, &auto_sync_worker, &maintenance_worker);
 
-        let (engine, sync_credentials) = spawn_engine_actor_with_limits(
+        let (engine, sync_credentials, startup_audit) = spawn_engine_actor_with_audit(
             &paths,
             config.clone(),
             &caps,
-            isolated_local_secret,
             Some(engine_wakeup),
-            queue_limits,
+            EngineAuditBootstrapTuning {
+                isolated_local_secret,
+                queue_limits,
+                audit_budget: cbx_storage::CasAuditBudget::default(),
+            },
             before_opening_data,
         )?;
         let last_hotkey_issue: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -452,7 +462,10 @@ impl AppRuntime {
             last_foreground_app: Mutex::new(None),
             _watcher: Mutex::new(ocr_bundle.watcher),
             _wakeup_guard: Mutex::new(wakeup_guard),
-            _shutdown_hook_guard: shutdown_hook_guard,
+            lifecycle_guards: RuntimeLifecycleGuards {
+                _shutdown_hook: shutdown_hook_guard,
+                startup_audit,
+            },
             ui: RuntimeUiBridge {
                 ui_rx: Mutex::new(ui_rx),
                 ui_tx,
@@ -486,6 +499,7 @@ impl AppRuntime {
     /// 4. Checkpoint SQLite WAL and shut down the single-writer engine (draining every
     ///    already-accepted interactive write to a terminal reply before joining).
     pub fn shutdown_gracefully(&self) {
+        let _ = self.lifecycle_guards.startup_audit.cancel_and_join();
         if let Ok(mut guard) = self._watcher.lock() {
             *guard = None;
         }
