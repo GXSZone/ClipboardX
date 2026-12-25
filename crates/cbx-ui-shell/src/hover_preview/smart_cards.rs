@@ -53,7 +53,7 @@ impl HoverPreviewPopupView {
                 let info = prep.timestamp_formats.clone().unwrap_or_else(|| {
                     format_unix_timestamp_with_offset(
                         item.full_text.trim(),
-                        self.runtime.platform.system.local_utc_offset_seconds(),
+                        self.port.local_utc_offset_seconds(),
                     )
                 });
                 let rows = [

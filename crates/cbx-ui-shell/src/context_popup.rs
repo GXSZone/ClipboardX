@@ -21,13 +21,14 @@ use gpui_kit::{
 };
 
 use crate::effect_executor::{bump_effect_gen, schedule_hover_popup_restore_main_focus};
+use crate::host_adapters::adapt_view_ports;
 use crate::{ShellAction, ShellController};
-use cbx_host::runtime::AppRuntime;
 use cbx_ui_core::focus_driver::focus_raw_handle;
 use cbx_ui_core::platform_bridge::{
     apply_borderless_window_chrome, bind_gpui_popup_window_role, global_platform_bundle,
     mount_borderless_window_root, resolve_window_role_app_id, window_shadow_margin,
 };
+use cbx_ui_core::view_ports::ContextMenuPort;
 use cbx_ui_history::clean_transform_strip::{
     ContextActionDispatch, SharedTextCleanCallbacks, SharedTextCleanProps,
     compute_text_clean_card_size, render_shared_text_clean_card,
@@ -283,7 +284,7 @@ pub(crate) struct PopupPlacementAnchor {
 /// Standalone borderless popup window hosting the external right-click context menu and its
 /// hover-triggered side-by-side cascading text-cleaning submenu.
 pub(crate) struct ExternalContextPopupView {
-    runtime: Rc<AppRuntime>,
+    port: Rc<dyn ContextMenuPort>,
     menu: BuiltContextMenu,
     clean_submenu_open: bool,
     submenu_on_left: bool,
@@ -312,7 +313,7 @@ impl ExternalContextPopupView {
         reason = "external context popup binds runtime, built menu, placement anchor, action/resize/dismiss/activation callbacks, and GPUI window context"
     )]
     pub(crate) fn new(
-        runtime: Rc<AppRuntime>,
+        port: Rc<dyn ContextMenuPort>,
         menu: BuiltContextMenu,
         placement: Option<PopupPlacementAnchor>,
         on_select: Rc<dyn Fn(ContextMenuAction)>,
@@ -332,7 +333,7 @@ impl ExternalContextPopupView {
                 .map_or(p.main_placed_on_left, |fc| fc.submenu_on_left)
         });
         Self {
-            runtime,
+            port,
             menu,
             clean_submenu_open: false,
             submenu_on_left: initial_submenu_on_left,
@@ -370,7 +371,7 @@ impl ExternalContextPopupView {
             self.sub_offset_y_log = 0.0;
         }
 
-        let ui_scale = self.runtime.config().snapshot_config().ui_scale_factor();
+        let ui_scale = self.port.snapshot_config().ui_scale_factor();
         let (main_w_log, main_h_log) = external_context_menu_visual_size(&self.menu, ui_scale);
         let (sub_w_log, sub_h_log) = compute_text_clean_card_size(ui_scale);
         let gap_log = spx(ui_scale, CASCADING_SUBMENU_GAP);
@@ -556,7 +557,7 @@ impl ExternalContextPopupView {
 
 impl Render for ExternalContextPopupView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let cfg = self.runtime.config().snapshot_config();
+        let cfg = self.port.snapshot_config();
         let ui_scale = cfg.ui_scale_factor();
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         let (main_w, main_h) = external_context_menu_visual_size(&self.menu, ui_scale);
@@ -1049,7 +1050,10 @@ struct ExternalPopupLaunchInputs {
 impl ShellController {
     /// Opens the standalone external context menu window and wires its async open completion.
     fn launch_external_context_popup(&self, input: ExternalPopupLaunchInputs, cx: &mut App) {
-        let runtime = Rc::clone(&self.runtime);
+        let menu_port: Rc<dyn ContextMenuPort> = adapt_view_ports(
+            Rc::clone(&self.runtime) as Rc<dyn cbx_ipc::host::HostPorts>,
+            Arc::clone(&self.runtime.platform),
+        );
         let weak_ctrl = self.weak_self.clone();
         let ExternalPopupLaunchInputs {
             options,
@@ -1111,7 +1115,7 @@ impl ShellController {
 
             let view = cx.new(|cx| {
                 ExternalContextPopupView::new(
-                    runtime,
+                    menu_port,
                     built_menu,
                     placement_anchor,
                     Rc::new(move |act| {

@@ -28,13 +28,13 @@ use crate::effect_executor::{
     schedule_hover_popup_activate, schedule_hover_popup_position,
     schedule_hover_popup_restore_main_focus,
 };
-use cbx_host::runtime::AppRuntime;
 use cbx_ui_core::focus_driver::focus_raw_handle;
 use cbx_ui_core::image_registry::CachedGpuImage;
 use cbx_ui_core::platform_bridge::{
     hover_popup_canvas_size, hover_popup_shadow_margin, uses_custom_hover_popup_shadow,
     uses_fixed_hover_popup_canvas,
 };
+use cbx_ui_core::view_ports::HoverPreviewPort;
 use cbx_ui_history::HoverPreviewContent;
 use cbx_ui_history::preview::PreparedPreview;
 
@@ -77,7 +77,7 @@ pub(crate) fn is_hover_resize_guard_active(
 ///   and `Ctrl`/`Cmd+C` copies selected snippets silently without polluting clipboard history;
 /// - Supports smooth mouse-wheel zoom in/out across all card types with middle-click / pill reset.
 pub struct HoverPreviewPopupView {
-    pub(super) runtime: Rc<AppRuntime>,
+    pub(super) port: Rc<dyn HoverPreviewPort>,
     pub(super) spec: HoverPreviewSpec,
     pub(super) selectable_text: Entity<TextareaState>,
     hover_op_gen: Rc<Cell<u64>>,
@@ -95,13 +95,13 @@ pub struct HoverPreviewPopupView {
 
 impl HoverPreviewPopupView {
     pub fn new(
-        runtime: Rc<AppRuntime>,
+        port: Rc<dyn HoverPreviewPort>,
         spec: HoverPreviewSpec,
         hover_op_gen: Rc<Cell<u64>>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        let cfg = runtime.config().snapshot_config();
+        let cfg = port.snapshot_config();
         let theme_sig = ThemeSignature::from_config(&cfg, window.appearance());
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         let initial_text =
@@ -128,7 +128,7 @@ impl HoverPreviewPopupView {
         focus_raw_handle(&text_focus, window, cx);
         cx.notify();
         Self {
-            runtime,
+            port,
             spec,
             selectable_text,
             hover_op_gen,
@@ -186,10 +186,9 @@ impl HoverPreviewPopupView {
         let next_steps = clamp_hover_zoom_steps(self.zoom_steps + delta_step);
         if next_steps != self.zoom_steps {
             self.zoom_steps = next_steps;
-            self.runtime
-                .config()
+            self.port
                 .persist_hover_zoom_steps(hover_content_is_image(&self.spec.content), next_steps);
-            let global_scale = self.runtime.config().snapshot_config().ui_scale_factor();
+            let global_scale = self.port.snapshot_config().ui_scale_factor();
             self.spec.geometry =
                 compute_spec_geometry_for_scale(&self.spec.content, global_scale, next_steps);
             self.sync_popup_hitbox(window, cx);
@@ -203,7 +202,7 @@ impl HoverPreviewPopupView {
     }
 
     pub(super) fn effective_ui_scale(&self) -> f32 {
-        let global_scale = self.runtime.config().snapshot_config().ui_scale_factor();
+        let global_scale = self.port.snapshot_config().ui_scale_factor();
         effective_hover_ui_scale(global_scale, self.zoom_steps)
     }
 
@@ -214,7 +213,7 @@ impl HoverPreviewPopupView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let cfg = self.runtime.config().snapshot_config();
+        let cfg = self.port.snapshot_config();
         let next_sig = ThemeSignature::from_config(&cfg, window.appearance());
         if next_sig != self.cached_theme_sig {
             self.cached_theme_sig = next_sig;
@@ -258,7 +257,7 @@ impl HoverPreviewPopupView {
     /// shrinking a card under an unmoved cursor never prematurely dismisses the popup, while
     /// deliberate cursor movement (`>= 6px`) releases the guard with zero delay.
     pub fn is_resize_guard_active(&self) -> bool {
-        let cursor = self.runtime.platform.display.cursor_screen_pos();
+        let cursor = self.port.cursor_screen_pos();
         is_hover_resize_guard_active(self.resize_pointer_guard, cursor, Instant::now())
     }
 
@@ -318,12 +317,11 @@ impl HoverPreviewPopupView {
     pub(super) fn reset_zoom(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.zoom_steps != 0 {
             self.zoom_steps = 0;
-            self.runtime
-                .config()
+            self.port
                 .persist_hover_zoom_steps(hover_content_is_image(&self.spec.content), 0);
-            let cursor = self.runtime.platform.display.cursor_screen_pos();
+            let cursor = self.port.cursor_screen_pos();
             self.resize_pointer_guard = Some((cursor, Instant::now()));
-            let global_scale = self.runtime.config().snapshot_config().ui_scale_factor();
+            let global_scale = self.port.snapshot_config().ui_scale_factor();
             self.spec.geometry =
                 compute_spec_geometry_for_scale(&self.spec.content, global_scale, 0);
             self.sync_popup_hitbox(window, cx);
@@ -353,12 +351,11 @@ impl HoverPreviewPopupView {
         let next_steps = clamp_hover_zoom_steps(self.zoom_steps + delta_step);
         if next_steps != self.zoom_steps {
             self.zoom_steps = next_steps;
-            self.runtime
-                .config()
+            self.port
                 .persist_hover_zoom_steps(hover_content_is_image(&self.spec.content), next_steps);
-            let cursor = self.runtime.platform.display.cursor_screen_pos();
+            let cursor = self.port.cursor_screen_pos();
             self.resize_pointer_guard = Some((cursor, Instant::now()));
-            let global_scale = self.runtime.config().snapshot_config().ui_scale_factor();
+            let global_scale = self.port.snapshot_config().ui_scale_factor();
             self.spec.geometry =
                 compute_spec_geometry_for_scale(&self.spec.content, global_scale, next_steps);
             self.sync_popup_hitbox(window, cx);
@@ -373,9 +370,9 @@ impl HoverPreviewPopupView {
         cx: &mut Context<'_, Self>,
     ) {
         let payload = ClipboardPayload::Text { plain: text };
-        if let Err(err) = self.runtime.paste().write_clipboard_with_copy_cue(&payload) {
+        if let Err(err) = self.port.write_clipboard_with_copy_cue(&payload) {
             tracing::warn!(error = %err, "hover preview copy to clipboard failed");
-            self.runtime.shell().push_toast(
+            self.port.push_toast(
                 cbx_config::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
             );
             return;
@@ -475,19 +472,16 @@ impl Render for HoverPreviewPopupView {
                         }),
                     )
                     .on_hover(cx.listener(|this, hovered, window, cx| {
-                        let platform = &this.runtime.platform;
                         if *hovered {
-                            if !window.is_window_active()
-                                && platform.window_focus.is_own_process_foreground()
-                            {
+                            if !window.is_window_active() && this.port.is_own_process_foreground() {
                                 schedule_hover_popup_activate(&this.hover_op_gen, cx);
                             }
                             let text_focus = this.selectable_text.read(cx).focus_handle(cx);
                             if !text_focus.is_focused(window) {
                                 focus_raw_handle(&text_focus, window, cx);
                             }
-                        } else if !platform.input.is_left_mouse_button_down()
-                            && platform.window_focus.is_cursor_over_main_window() == Some(true)
+                        } else if !this.port.is_left_mouse_button_down()
+                            && this.port.is_cursor_over_main_window() == Some(true)
                         {
                             schedule_hover_popup_restore_main_focus(&this.hover_op_gen, cx);
                         }

@@ -616,10 +616,7 @@ fn app_runtime_field_count(root: &std::path::Path) -> usize {
 
 /// Registered `Rc<AppRuntime>` occurrences per UI-layer production file; only shrink.
 const UI_HOST_COUPLING_BASELINE: &[(&str, usize)] = &[
-    ("crates/cbx-ui-shell/src/context_popup.rs", 2),
-    ("crates/cbx-ui-shell/src/hover_preview/mod.rs", 2),
     ("crates/cbx-ui-shell/src/lib.rs", 1),
-    ("crates/cbx-ui-shell/src/pin_sticker.rs", 2),
     ("crates/cbx-ui-shell/src/smoke.rs", 1),
     ("crates/cbx-ui-shell/src/startup.rs", 2),
     ("crates/cbx-ui-shell/src/workspace_view.rs", 3),

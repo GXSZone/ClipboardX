@@ -260,7 +260,11 @@ fn verify_hover_url_preview_wraps(
         opened_on_left: false,
         anchor_row_center_y: 120,
     };
-    let hover_rt = Rc::clone(runtime);
+    let hover_port: Rc<dyn cbx_ui_core::view_ports::HoverPreviewPort> =
+        crate::host_adapters::adapt_view_ports(
+            Rc::clone(runtime) as Rc<dyn cbx_ipc::host::HostPorts>,
+            std::sync::Arc::clone(&runtime.platform),
+        );
     let hover_handle = cx.open_window(
         size(
             px(crate::hover_preview::HOVER_POPUP_CANVAS_WIDTH),
@@ -269,7 +273,7 @@ fn verify_hover_url_preview_wraps(
         move |window, cx| {
             let view = cx.new(|cx| {
                 crate::hover_preview::HoverPreviewPopupView::new(
-                    hover_rt,
+                    hover_port,
                     hover_spec,
                     Rc::new(std::cell::Cell::new(1)),
                     window,
@@ -1028,7 +1032,11 @@ fn counterexample_issue65_hover_preview_persists_independent_image_and_text_zoom
         RefCell<Option<gpui_kit::Entity<crate::hover_preview::HoverPreviewPopupView>>>,
     > = Rc::new(RefCell::new(None));
     let capture = Rc::clone(&view_slot);
-    let rt = Rc::clone(&runtime);
+    let hover_port: Rc<dyn cbx_ui_core::view_ports::HoverPreviewPort> =
+        crate::host_adapters::adapt_view_ports(
+            Rc::clone(&runtime) as Rc<dyn cbx_ipc::host::HostPorts>,
+            std::sync::Arc::clone(&runtime.platform),
+        );
     let initial_spec = crate::hover_preview::HoverPreviewSpec {
         content: img_content.clone(),
         geometry: crate::hover_preview::compute_spec_geometry(&img_content),
@@ -1038,7 +1046,13 @@ fn counterexample_issue65_hover_preview_persists_independent_image_and_text_zoom
     let handle = cx.open_window(size(px(500.0), px(540.0)), move |window, cx| {
         let op_gen = Rc::new(std::cell::Cell::new(1_u64));
         let view = cx.new(|cx| {
-            crate::hover_preview::HoverPreviewPopupView::new(rt, initial_spec, op_gen, window, cx)
+            crate::hover_preview::HoverPreviewPopupView::new(
+                hover_port,
+                initial_spec,
+                op_gen,
+                window,
+                cx,
+            )
         });
         *capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())

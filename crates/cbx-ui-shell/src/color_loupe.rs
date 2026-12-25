@@ -731,7 +731,10 @@ impl ShellController {
         let compositor = cx.compositor_name();
         let options = build_color_loupe_window_options(vis_x, vis_y, scale_est, compositor);
         let (loupe_gen, loupe_token) = bump_effect_gen(&self.color_loupe_gen);
-        let runtime: Rc<dyn ColorLoupePort> = Rc::clone(&self.runtime) as Rc<dyn ColorLoupePort>;
+        let runtime: Rc<dyn ColorLoupePort> = crate::host_adapters::adapt_view_ports(
+            Rc::clone(&self.runtime) as Rc<dyn cbx_ipc::host::HostPorts>,
+            Arc::clone(&self.runtime.platform),
+        );
         let tx = self.action_tx.clone();
         let wake = Rc::clone(&self.wake_drain);
         let plat_reg = Arc::clone(&platform);

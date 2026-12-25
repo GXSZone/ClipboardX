@@ -19,12 +19,12 @@ use gpui_kit::{
 };
 
 use cbx_config::t;
-use cbx_host::runtime::AppRuntime;
 use cbx_ui_core::focus_driver::focus_raw_handle;
 use cbx_ui_core::image_registry::{
     CachedGpuImage, FULL_GPU_MAX_EDGE, png_dimensions, release_gpu_image,
 };
 use cbx_ui_core::platform_bridge::start_sticker_window_drag;
+use cbx_ui_core::view_ports::PinStickerPort;
 use cbx_ui_history::preview::PreparedPreview;
 
 /// Logical outer transparent margin around pinned sticker windows reserved for subtle elevation.
@@ -429,7 +429,7 @@ pub(super) type CloseStickerCallback = Rc<dyn Fn(u64, &mut App)>;
 /// code/text/file notes, and WCAG color swatch cards with derived soft-tint copy chips,
 /// bottom zoom stepper capsules, `Shift+wheel` zoom, `Ctrl/Cmd+wheel` opacity, and double-click close.
 pub struct PinStickerView {
-    pub(super) runtime: Rc<AppRuntime>,
+    pub(super) port: Rc<dyn PinStickerPort>,
     pub(super) payload: PinStickerPayload,
     pub(super) note_textarea: Entity<TextareaState>,
     pub(super) on_close: CloseStickerCallback,
@@ -469,13 +469,13 @@ impl Focusable for PinStickerView {
 
 impl PinStickerView {
     pub fn new(
-        runtime: Rc<AppRuntime>,
+        port: Rc<dyn PinStickerPort>,
         payload: PinStickerPayload,
         on_close: CloseStickerCallback,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        let cfg = runtime.config().snapshot_config();
+        let cfg = port.snapshot_config();
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         let initial_opacity = (f32::from(cfg.portable.pin_default_opacity_percent.clamp(30, 100))
             / 100.0)
@@ -489,7 +489,7 @@ impl PinStickerView {
         let focus_handle = cx.focus_handle();
         focus_raw_handle(&focus_handle, window, cx);
         Self {
-            runtime,
+            port,
             payload,
             note_textarea,
             on_close,
@@ -505,7 +505,7 @@ impl PinStickerView {
     }
 
     pub fn sync_theme(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
-        let cfg = self.runtime.config().snapshot_config();
+        let cfg = self.port.snapshot_config();
         self.palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         cx.notify();
     }
@@ -641,7 +641,7 @@ impl PinStickerView {
             return;
         }
         let id = self.payload.item.summary.id;
-        match self.runtime.paste().execute_paste(id, false, true) {
+        match self.port.execute_paste(id, false, true) {
             Ok(()) => self.set_copied_toast(t!("pin.copied").into_owned(), cx),
             Err(err) => {
                 tracing::warn!(error = %err, "pin sticker copy failed");
@@ -655,7 +655,7 @@ impl PinStickerView {
 
     pub(super) fn copy_plain_snippet(&mut self, text: String, cx: &mut Context<'_, Self>) {
         let payload = ClipboardPayload::Text { plain: text };
-        match self.runtime.paste().write_clipboard_with_copy_cue(&payload) {
+        match self.port.write_clipboard_with_copy_cue(&payload) {
             Ok(()) => self.set_copied_toast(t!("pin.copied").into_owned(), cx),
             Err(err) => {
                 tracing::warn!(error = %err, "pin sticker snippet copy failed");
@@ -742,13 +742,7 @@ impl PinStickerView {
         cx: &mut Context<'_, Self>,
     ) {
         if ev.click_count >= 2 {
-            if self
-                .runtime
-                .config()
-                .snapshot_config()
-                .portable
-                .pin_double_click_close
-            {
+            if self.port.snapshot_config().portable.pin_double_click_close {
                 self.close_self(window, cx);
             }
             cx.stop_propagation();

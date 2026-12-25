@@ -36,15 +36,15 @@ fn open_tray_menu_for_test(
     let (menu_w, menu_h) = tray_menu_scaled_size(ui_scale);
     cx.update(gpui_kit::init);
     let sink = Rc::clone(&received);
+    let tray_port =
+        crate::host_adapters::adapt_view_ports(runtime.clone(), runtime.platform.clone());
     let handle = cx.open_window(
         size(px(menu_w + pad), px(menu_h + pad)),
         move |window, cx| {
             let view = cx.new(|cx| {
                 TrayMenuView::new(
-                    runtime,
-                    Rc::new(move |cmd| {
-                        sink.borrow_mut().push(cmd);
-                    }),
+                    tray_port,
+                    Rc::new(move |cmd| sink.borrow_mut().push(cmd)),
                     Rc::new(|| {}),
                     Rc::new(|| {}),
                     window,
@@ -853,11 +853,12 @@ fn verify_external_context_clean_submenu(
     let built_menu = vcx.read(|cx| history.read(cx).build_context_menu_for_row(0));
     assert!(built_menu.is_some());
     if let Some(menu) = built_menu {
-        let rt_popup = Rc::clone(runtime);
+        let menu_port =
+            crate::host_adapters::adapt_view_ports(runtime.clone(), runtime.platform.clone());
         let popup_handle = cx.open_window(size(px(560.0), px(360.0)), move |window, cx| {
             let view = cx.new(|cx| {
                 crate::context_popup::ExternalContextPopupView::new(
-                    rt_popup,
+                    menu_port,
                     menu,
                     None,
                     Rc::new(|_| {}),

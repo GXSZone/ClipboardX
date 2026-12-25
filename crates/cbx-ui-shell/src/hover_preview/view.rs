@@ -2,7 +2,6 @@
 //! for smart clipboard hover previews (`HoverPreviewPopupView`).
 
 use std::rc::Rc;
-use std::sync::Arc;
 
 use cbx_content::format_bytes;
 use cbx_domain::{ClipItem, ClipKind, SmartSubtype};
@@ -184,12 +183,7 @@ impl HoverPreviewPopupView {
         );
         let hover_semantic_badge = Self::hover_semantic_badge(prep, is_zh, palette);
 
-        let mask_sensitive = self
-            .runtime
-            .config()
-            .snapshot_config()
-            .portable
-            .mask_sensitive_preview
+        let mask_sensitive = self.port.snapshot_config().portable.mask_sensitive_preview
             && prep.semantic.sensitive.is_some()
             && summary.subtype != SmartSubtype::Jwt;
         let hover_source_title: Option<String> = (!mask_sensitive)
@@ -595,7 +589,7 @@ impl HoverPreviewPopupView {
                 }
                 SmartSubtype::Url => {
                     let raw_url = item.full_text.trim().to_owned();
-                    let system = Arc::clone(&self.runtime.platform.system);
+                    let port = Rc::clone(&self.port);
                     let clean_label = t!("url.copy_clean");
                     let clean_chip = self.copy_micro_chip(
                         "hov-copy-clean-url",
@@ -627,7 +621,7 @@ impl HoverPreviewPopupView {
                                     .text_color(palette.accent_blue)
                                     .on_click(move |_, _, cx| {
                                         cx.stop_propagation();
-                                        let _ = system.open_external_url(&raw_url);
+                                        let _ = port.open_external_url(&raw_url);
                                     })
                                     .child(t!("url.open_browser").into_owned()),
                             )
@@ -914,7 +908,7 @@ impl HoverPreviewPopupView {
             let is_copied = params.copied_key == Some(row_id.as_ref());
             let path_copy = path.clone();
             let path_reveal = path.clone();
-            let system = Arc::clone(&self.runtime.platform.system);
+            let port = Rc::clone(&self.port);
             list = list.child(
                 div()
                     .id(row_id)
@@ -992,7 +986,7 @@ impl HoverPreviewPopupView {
                                 .text_color(palette.text_secondary)
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
-                                    let _ = system.reveal_file_in_os(&path_reveal);
+                                    let _ = port.reveal_file_in_os(&path_reveal);
                                 })
                                 .child(t!("preview.reveal_file").into_owned()),
                         )

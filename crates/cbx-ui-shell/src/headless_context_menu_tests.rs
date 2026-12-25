@@ -728,11 +728,15 @@ fn counterexample_headless_source_window_title_renders_only_in_right_preview_and
             opened_on_left: false,
             anchor_row_center_y: 120,
         };
-        let rt_hov = Rc::clone(&runtime);
+        let hover_port: Rc<dyn cbx_ui_core::view_ports::HoverPreviewPort> =
+            crate::host_adapters::adapt_view_ports(
+                Rc::clone(&runtime) as Rc<dyn cbx_ipc::host::HostPorts>,
+                std::sync::Arc::clone(&runtime.platform),
+            );
         let hov_handle = cx.open_window(size(px(480.0), px(520.0)), move |window, cx| {
             let view = cx.new(|cx| {
                 crate::hover_preview::HoverPreviewPopupView::new(
-                    rt_hov,
+                    hover_port,
                     spec,
                     Rc::new(std::cell::Cell::new(1)),
                     window,

@@ -207,7 +207,11 @@ impl ShellController {
         );
 
         let (gen_cell, open_token) = bump_effect_gen(&self.hover_op_gen);
-        let runtime = Rc::clone(&self.runtime);
+        let hover_port: Rc<dyn cbx_ui_core::view_ports::HoverPreviewPort> =
+            crate::host_adapters::adapt_view_ports(
+                Rc::clone(&self.runtime) as Rc<dyn cbx_ipc::host::HostPorts>,
+                Arc::clone(&self.runtime.platform),
+            );
         let hover_op_gen = Rc::clone(&self.hover_op_gen);
         let focus_tx = self.action_tx.clone();
         let wake_focus = Rc::clone(&self.wake_drain);
@@ -233,7 +237,7 @@ impl ShellController {
                 window,
             ));
             let view = cx.new(|cx| {
-                HoverPreviewPopupView::new(runtime, initial_spec, hover_op_gen, window, cx)
+                HoverPreviewPopupView::new(hover_port, initial_spec, hover_op_gen, window, cx)
                     .with_activation_observer(
                         Rc::new(move || {
                             let _ = focus_tx.send(crate::ShellAction::FocusFactsChanged);

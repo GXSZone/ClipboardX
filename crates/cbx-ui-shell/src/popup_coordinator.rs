@@ -808,7 +808,11 @@ impl ShellController {
         );
 
         let (tray_gen, tray_token) = bump_effect_gen(&self.tray_menu_gen);
-        let runtime = Rc::clone(&self.runtime);
+        let tray_port: Rc<dyn cbx_ui_core::view_ports::TrayMenuPort> =
+            crate::host_adapters::adapt_view_ports(
+                Rc::clone(&self.runtime) as Rc<dyn cbx_ipc::host::HostPorts>,
+                Arc::clone(&self.runtime.platform),
+            );
         let tx = self.tray_menu_tx.clone();
         let dismiss_tx = self.action_tx.clone();
         let act_tx = self.action_tx.clone();
@@ -840,7 +844,7 @@ impl ShellController {
 
             let view = cx.new(|cx| {
                 TrayMenuView::new(
-                    runtime,
+                    tray_port,
                     Rc::new(move |act| {
                         let _ = tx.send(act);
                         wake_tray();
@@ -997,7 +1001,11 @@ impl ShellController {
             base_h,
         };
 
-        let runtime = Rc::clone(&self.runtime);
+        let sticker_port: Rc<dyn cbx_ui_core::view_ports::PinStickerPort> =
+            crate::host_adapters::adapt_view_ports(
+                Rc::clone(&self.runtime) as Rc<dyn cbx_ipc::host::HostPorts>,
+                Arc::clone(&self.runtime.platform),
+            );
         let platform = Arc::clone(&self.runtime.platform);
         let close_tx = self.pin_close_tx.clone();
         let wake = Rc::clone(&self.wake_drain);
@@ -1016,7 +1024,8 @@ impl ShellController {
                 let _ = close_tx.send(sid);
                 wake();
             });
-            let view = cx.new(|cx| PinStickerView::new(runtime, payload, on_close, window, cx));
+            let view =
+                cx.new(|cx| PinStickerView::new(sticker_port, payload, on_close, window, cx));
             *built_view_capture.borrow_mut() = Some(view.clone());
             mount_borderless_window_root(view, cbx_domain::LayoutSpec::WINDOW_RADIUS, window, cx)
         });

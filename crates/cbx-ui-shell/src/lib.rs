@@ -20,6 +20,8 @@ mod headless_focus_tests;
 #[cfg(test)]
 mod headless_harness_tests;
 #[cfg(test)]
+mod headless_narrow_ports_tests;
+#[cfg(test)]
 mod headless_passive_overlay_tests;
 #[cfg(test)]
 mod headless_preview_and_batch_tests;
@@ -35,6 +37,7 @@ mod headless_switch_tests;
 mod headless_sync_tests;
 #[cfg(test)]
 mod headless_ui_tests;
+pub(crate) mod host_adapters;
 pub mod hover_preview;
 mod input_executor;
 mod layout_transition;

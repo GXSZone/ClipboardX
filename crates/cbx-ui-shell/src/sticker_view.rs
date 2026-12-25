@@ -326,7 +326,7 @@ impl PinStickerView {
                                 if has_ocr {
                                     this.copy_plain_snippet(ocr_text_top.clone(), cx);
                                 } else {
-                                    this.runtime.ocr().trigger_ocr_now(item_id);
+                                    this.port.trigger_ocr_now(item_id);
                                     this.set_copied_toast(t!("pin.ocr_triggered").into_owned(), cx);
                                 }
                             }))
@@ -454,7 +454,7 @@ impl PinStickerView {
                         if has_ocr {
                             this.copy_plain_snippet(ocr_text.clone(), cx);
                         } else {
-                            this.runtime.ocr().trigger_ocr_now(item_id);
+                            this.port.trigger_ocr_now(item_id);
                             this.set_copied_toast(t!("pin.ocr_triggered").into_owned(), cx);
                         }
                     }),
