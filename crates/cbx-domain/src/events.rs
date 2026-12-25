@@ -100,6 +100,12 @@ pub trait BlobStorePort: Send + Sync {
     fn lock_blob_lifecycle(&self) -> Result<BlobLifecycleLease, StorageError> {
         Ok(BlobLifecycleLease::noop())
     }
+    /// Acquires a shared cross-process CAS lifecycle lease on `<blobs_root>/.gc.lock` so
+    /// independent shard reclaimers can run concurrently while still honoring exclusive external
+    /// lifecycle locks.
+    fn lock_blob_lifecycle_shared(&self) -> Result<BlobLifecycleLease, StorageError> {
+        self.lock_blob_lifecycle()
+    }
     /// Marks a freshly staged blob as pending commit so a concurrent garbage collector in another
     /// process skips it until either [`Self::mark_blobs_committed`] clears the marker or the
     /// safety window expires.
@@ -112,10 +118,29 @@ pub trait BlobStorePort: Send + Sync {
     fn is_blob_pending(&self, _hash: &str) -> bool {
         false
     }
-    /// Acquires an in-process read lease protecting `hash` from concurrent post-delete garbage
-    /// collection while a preview, paste, or export reader is actively accessing the blob.
+    /// Returns `true` when `hash` has a pending-commit marker younger than `grace` (or with an
+    /// unreadable/future modification timestamp).
+    fn is_blob_pending_with_grace(&self, hash: &str, _grace: std::time::Duration) -> bool {
+        self.is_blob_pending(hash)
+    }
+    /// Acquires a cross-store and cross-process shared read lease protecting `hash`'s CAS shard
+    /// from concurrent exclusive reclamation while a reader is actively accessing the blob.
     fn acquire_read_lease(&self, _hash: &str) -> BlobLifecycleLease {
         BlobLifecycleLease::noop()
+    }
+    /// Fallible variant of [`Self::acquire_read_lease`] that surfaces lock timeouts or I/O errors
+    /// when exclusive reclamation holds the shard beyond the configured wait budget.
+    fn acquire_read_lease_checked(&self, hash: &str) -> Result<BlobLifecycleLease, StorageError> {
+        Ok(self.acquire_read_lease(hash))
+    }
+    /// Non-blocking attempt to acquire the cross-process exclusive reclamation lock for `hash`'s
+    /// CAS shard. Returns `Ok(None)` when any active reader or staging writer in any store or
+    /// process currently holds a shared lease on the shard.
+    fn try_lock_shard_exclusive(
+        &self,
+        _hash: &str,
+    ) -> Result<Option<BlobLifecycleLease>, StorageError> {
+        Ok(Some(BlobLifecycleLease::noop()))
     }
     /// Returns `true` when at least one active reader currently holds a read lease on `hash`.
     fn is_blob_read_leased(&self, _hash: &str) -> bool {

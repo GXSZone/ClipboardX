@@ -1,13 +1,17 @@
 //! Crash-recovery scanning and CAS reference auditing for `blobs/` artifacts.
 //!
-//! Coordinates with SQLite authoritative references, cross-process `.gc.lock`, staging `.pending`
-//! markers, and in-process read leases so crashed temporary files and unreferenced blobs are
-//! reclaimed safely without crossing symlinks, NTFS junctions, foreign directories, or ambiguous
-//! staging states.
+//! Operates in two strictly separated stages obeying the global acyclic lock order
+//! `L0(.gc.lock) -> L1(shard.lock) -> L2(SQLite conn)`:
+//! 1. Scan stage (no exclusive shard locks): validates directory ownership, audits `.pending`
+//!    fail-safely, reclaims verified stale shard `.tmp` files, and collects orphan `.blob`
+//!    candidates without unlinking any `.blob` payload yet.
+//! 2. Protected reclamation stage: for each candidate, acquires the cross-process exclusive shard
+//!    lock (`L1(shard, EX)`), re-verifies live SQLite references (`L2`), live `.pending` markers,
+//!    and directory ownership before unlinking.
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use cbx_config::fs_atomic::{
@@ -17,8 +21,11 @@ use cbx_config::fs_atomic::{
     verify_real_directory,
 };
 use cbx_domain::StorageError;
+use rusqlite::params;
 
+use crate::history_maintenance::GC_BLOB_REFERENCED_EXISTS_SQL;
 use crate::history_repo::RetentionRepo;
+use crate::pending_blob_gc::StorageFaultStage;
 
 const DEFAULT_PENDING_GRACE: Duration = Duration::from_secs(600);
 
@@ -41,7 +48,8 @@ pub struct CasRecoveryReport {
     pub removed_stale_pending_markers: usize,
     /// Number of unreferenced, non-pending, non-read-leased `.blob` files removed.
     pub removed_orphan_blobs: usize,
-    /// Number of unreferenced `.blob` files skipped because an in-process read lease is active.
+    /// Number of unreferenced `.blob` files skipped because an active cross-store or cross-process
+    /// read/staging lease protected the shard.
     pub skipped_read_leased_blobs: usize,
     /// Number of unreferenced `.blob` files skipped because a fresh or uncertain `.pending` marker exists.
     pub skipped_pending_blobs: usize,
@@ -59,6 +67,13 @@ pub struct CasRecoveryReport {
     pub skipped_unprotected_orphan_scan: bool,
     /// Number of directory enumeration, metadata, or unlink I/O errors encountered during scanning.
     pub io_errors: usize,
+}
+
+struct OrphanBlobCandidate {
+    hash: String,
+    path: PathBuf,
+    shard_path: PathBuf,
+    shard_canon: PathBuf,
 }
 
 impl RetentionRepo<'_> {
@@ -91,8 +106,8 @@ impl RetentionRepo<'_> {
     }
 
     /// Deterministic variant of [`Self::recover_cas_artifacts_with_pending_grace`] accepting an
-    /// explicit reference clock and a pre-removal hook for verifying clock-skew defenses and
-    /// mid-scan path replacement protection.
+    /// explicit reference clock and a pre-reclaim hook fired after scanning candidates and before
+    /// acquiring the exclusive per-shard reclamation lock.
     pub fn recover_cas_artifacts_with_clock_and_hook(
         &self,
         blobs_dir: &Path,
@@ -122,31 +137,32 @@ impl RetentionRepo<'_> {
             }
         };
 
-        // Hold both SQLite connection lock and cross-process CAS lifecycle lock so concurrent
-        // writers or GC cannot race with reference auditing or artifact cleanup.
-        let conn = self.lock_conn()?;
-        let mut live_refs = HashSet::new();
-        for sql in [
-            "SELECT thumb_ref FROM clip_items WHERE thumb_ref IS NOT NULL",
-            "SELECT blob_hash FROM item_formats WHERE blob_hash IS NOT NULL",
-        ] {
-            let mut stmt = conn.prepare(sql).map_err(|err| {
-                StorageError::database(format!("recover_cas_artifacts prepare: {err}"))
-            })?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(|err| {
-                    StorageError::database(format!("recover_cas_artifacts query: {err}"))
+        // Stage 1a: Collect initial reference audit snapshot and immediately release the SQLite
+        // connection lock so scanning never blocks concurrent writers or inverts lock order.
+        let live_refs = {
+            let conn = self.lock_conn()?;
+            let mut refs = HashSet::new();
+            for sql in [
+                "SELECT thumb_ref FROM clip_items WHERE thumb_ref IS NOT NULL",
+                "SELECT blob_hash FROM item_formats WHERE blob_hash IS NOT NULL",
+            ] {
+                let mut stmt = conn.prepare(sql).map_err(|err| {
+                    StorageError::database(format!("recover_cas_artifacts prepare: {err}"))
                 })?;
-            for row in rows {
-                let hash = row.map_err(|err| StorageError::database(err.to_string()))?;
-                if !hash.is_empty() {
-                    live_refs.insert(hash.to_ascii_lowercase());
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|err| {
+                        StorageError::database(format!("recover_cas_artifacts query: {err}"))
+                    })?;
+                for row in rows {
+                    let hash = row.map_err(|err| StorageError::database(err.to_string()))?;
+                    if !hash.is_empty() {
+                        refs.insert(hash.to_ascii_lowercase());
+                    }
                 }
             }
-        }
-
-        let _lifecycle_lease = self.0.blobs().lock_blob_lifecycle()?;
+            refs
+        };
 
         report.referenced_blobs = live_refs.len();
         for hash in &live_refs {
@@ -156,9 +172,7 @@ impl RetentionRepo<'_> {
         }
         report.dangling_refs.sort();
 
-        // 1. Audit `.pending` markers fail-safely before evaluating any orphan `.blob` files.
-        // Any unreadable, redirected, or unowned `.pending` state halts orphan `.blob` deletion so
-        // an uncertain staging state is never mistaken for unprotected orphans.
+        // Stage 1b: Audit `.pending` markers fail-safely before evaluating orphan `.blob` files.
         let pending_dir = blobs_dir.join(".pending");
         let mut active_pending_hashes = HashSet::new();
         let mut pending_safe_for_orphan_gc = true;
@@ -283,19 +297,18 @@ impl RetentionRepo<'_> {
             },
         }
 
-        // 2. Scan canonical 2-hex shard directories under `blobs_dir`.
-        // Files placed directly in `blobs_dir` root (other than `.gc.lock` and `.pending`) and
-        // non-2-hex directories are never owned CAS artifacts and are always preserved untouched.
+        // Stage 1c: Enumerate canonical 2-hex shards, clean stale `.tmp` files, and gather orphan
+        // `.blob` candidates without unlinking any `.blob` yet.
         let shards = match fs::read_dir(blobs_dir) {
             Ok(shards) => shards,
             Err(_) => {
                 report.status = CasRecoveryStatus::Failed;
                 report.io_errors += 1;
-                drop(conn);
                 return Ok(report);
             }
         };
 
+        let mut orphan_candidates = Vec::new();
         for shard_res in shards {
             let Ok(shard) = shard_res else {
                 report.io_errors += 1;
@@ -306,7 +319,7 @@ impl RetentionRepo<'_> {
                 report.skipped_unknown_entries += 1;
                 continue;
             };
-            if shard_name == ".pending" || shard_name == ".gc.lock" {
+            if shard_name == ".pending" || shard_name == ".gc.lock" || shard_name == ".locks" {
                 continue;
             }
             if !is_valid_hex_shard_name(shard_name) {
@@ -348,10 +361,10 @@ impl RetentionRepo<'_> {
 
                 // Case A: CAS shard atomic temp file `.<64-lower-hex>.blob.<pid>.<seq>.tmp`.
                 if file_name.starts_with('.') && file_name.ends_with(".tmp") {
-                    if parse_cas_blob_temp_filename(file_name, shard_name).is_none() {
+                    let Some(tmp_hash) = parse_cas_blob_temp_filename(file_name, shard_name) else {
                         report.skipped_unknown_entries += 1;
                         continue;
-                    }
+                    };
                     let meta = match verify_real_child_file(&path, &shard_canon) {
                         Ok(meta) => meta,
                         Err(PathOwnershipError::NotFound) => continue,
@@ -378,6 +391,20 @@ impl RetentionRepo<'_> {
                             continue;
                         }
                     }
+                    // Acquire `L1(shard, EX)` before removing a shard temp file so a staging
+                    // writer between `drop(file)` and `rename()` (which still holds `L1(shard, SH)`)
+                    // never loses its temp file mid-commit.
+                    let _shard_ex_lease = match self.0.blobs().try_lock_shard_exclusive(tmp_hash) {
+                        Ok(Some(lease)) => lease,
+                        Ok(None) => {
+                            report.skipped_active_writers += 1;
+                            continue;
+                        }
+                        Err(_) => {
+                            report.io_errors += 1;
+                            continue;
+                        }
+                    };
                     match probe_temp_file_inactive(&path) {
                         TempFileActivity::Inactive => {}
                         TempFileActivity::ActiveWriter => {
@@ -457,26 +484,89 @@ impl RetentionRepo<'_> {
                     report.skipped_pending_blobs += 1;
                     continue;
                 }
-                if self.0.blobs().is_blob_read_leased(hash) {
+
+                orphan_candidates.push(OrphanBlobCandidate {
+                    hash: hash.to_owned(),
+                    path,
+                    shard_path: shard_path.clone(),
+                    shard_canon: shard_canon.clone(),
+                });
+            }
+        }
+
+        // Stage 2: Protected per-candidate reclamation under `L1(shard, EX) -> L2(SQLite read)`.
+        // Re-checks authoritative SQLite references, live `.pending` markers, and directory
+        // ownership inside the exclusive shard lock so concurrent stores or processes that
+        // re-reference or read the candidate can never suffer dangling references or torn reads.
+        for cand in orphan_candidates {
+            on_before_remove(&cand.path);
+
+            let _shard_ex_lease = match self.0.blobs().try_lock_shard_exclusive(&cand.hash) {
+                Ok(Some(lease)) => lease,
+                Ok(None) => {
                     report.skipped_read_leased_blobs += 1;
                     continue;
                 }
-
-                on_before_remove(&path);
-                if !verify_parent_unchanged(&shard_path, &blobs_canon, &shard_canon) {
-                    report.skipped_redirected_entries += 1;
-                    break;
-                }
-                if verify_real_child_file(&path, &shard_canon).is_err() {
-                    report.skipped_redirected_entries += 1;
+                Err(_) => {
+                    report.io_errors += 1;
                     continue;
                 }
+            };
 
-                match fs::remove_file(&path) {
-                    Ok(()) => report.removed_orphan_blobs += 1,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => report.io_errors += 1,
-                }
+            // Re-verify live SQLite references inside `L1(shard, EX)` so commits from independent
+            // `HistoryStore` handles or sibling OS processes are always observed.
+            let is_live_now = {
+                let conn = self.lock_conn()?;
+                let mut stmt =
+                    conn.prepare_cached(GC_BLOB_REFERENCED_EXISTS_SQL)
+                        .map_err(|err| {
+                            StorageError::database(format!("recover_cas_artifacts recheck: {err}"))
+                        })?;
+                stmt.query_row(params![cand.hash.as_str()], |r| r.get::<_, bool>(0))
+                    .map_err(|err| {
+                        StorageError::database(format!("recover_cas_artifacts recheck row: {err}"))
+                    })?
+            };
+            if is_live_now {
+                self.0.blobs().mark_blobs_committed(&[cand.hash]);
+                continue;
+            }
+
+            if self
+                .0
+                .blobs()
+                .is_blob_pending_with_grace(&cand.hash, pending_grace)
+            {
+                report.skipped_pending_blobs += 1;
+                continue;
+            }
+            if self.0.blobs().is_blob_read_leased(&cand.hash) {
+                report.skipped_read_leased_blobs += 1;
+                continue;
+            }
+
+            if !verify_parent_unchanged(&cand.shard_path, &blobs_canon, &cand.shard_canon) {
+                report.skipped_redirected_entries += 1;
+                continue;
+            }
+            if verify_real_child_file(&cand.path, &cand.shard_canon).is_err() {
+                report.skipped_redirected_entries += 1;
+                continue;
+            }
+
+            if self
+                .0
+                .check_fault_stage(StorageFaultStage::BeforeGcUnlink)
+                .is_err()
+            {
+                report.io_errors += 1;
+                continue;
+            }
+
+            match fs::remove_file(&cand.path) {
+                Ok(()) => report.removed_orphan_blobs += 1,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => report.io_errors += 1,
             }
         }
 
@@ -487,7 +577,6 @@ impl RetentionRepo<'_> {
         {
             report.status = CasRecoveryStatus::Incomplete;
         }
-        drop(conn);
         Ok(report)
     }
 }

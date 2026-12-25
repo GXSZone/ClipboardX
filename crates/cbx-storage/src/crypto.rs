@@ -104,11 +104,12 @@ impl BlobStore {
     ) -> Result<String, StorageError> {
         let hash = sha256_hex(plaintext_for_hash);
         let path = self.blob_path(&hash)?;
-        // Hold the cross-process CAS lifecycle lock across "publish pending marker + write blob"
-        // so a garbage collector in another process (the app vs a `--sync-webdav-once` run) either sees the
-        // marker and skips the hash, or runs before the blob exists. The marker bridges the gap
-        // until the caller commits its DB reference and clears it.
-        let _lease = self.lock_blob_lifecycle()?;
+        // Acquire `L0(.gc.lock SH) -> L1(shard.lock SH)` across pending-marker publication and
+        // blob materialization: honors any external exclusive `.gc.lock` lease while allowing
+        // concurrent readers/writers, and strictly excludes concurrent exclusive shard GC.
+        // Never holds SQLite locks, preserving the global acyclic lock order `L0 -> L1 -> L2`.
+        let _lifecycle_lease = self.lock_blob_lifecycle_shared()?;
+        let _shard_lease = self.lock_shard_shared(&hash)?;
         self.mark_blob_pending(&hash)?;
         write_bytes_atomic_if_absent(&path, on_disk_bytes)
             .map_err(|err| StorageError::blob_io(format!("write blob failed: {err}")))?;
@@ -125,21 +126,152 @@ impl BlobStore {
             .join(format!("{hash}.pending")))
     }
 
+    fn shard_lock_path(&self, hash: &str) -> Result<PathBuf, StorageError> {
+        if hash.len() < 4 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(StorageError::blob_io("malformed content hash".to_owned()));
+        }
+        let shard = hash[..2].to_ascii_lowercase();
+        let locks_dir = self.root_dir.join(".locks");
+        fs::create_dir_all(&locks_dir)
+            .map_err(|err| StorageError::blob_io(format!("create blob lock dir failed: {err}")))?;
+        Ok(locks_dir.join(format!("{shard}.lock")))
+    }
+
+    /// Acquires a cross-process shared advisory lock (`L1(shard, SH)`) for the 2-hex CAS shard
+    /// containing `hash`, waiting up to `self.lifecycle_lock_timeout` when an exclusive reclaimer
+    /// currently holds the shard. Released automatically by the OS if the holding process exits.
+    fn lock_shard_shared(&self, hash: &str) -> Result<fs::File, StorageError> {
+        let lock_path = self.shard_lock_path(hash)?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|err| StorageError::blob_io(format!("open shard lock failed: {err}")))?;
+        let deadline = std::time::Instant::now() + self.lifecycle_lock_timeout;
+        let mut backoff = std::time::Duration::from_millis(1);
+        loop {
+            match file.try_lock_shared() {
+                Ok(()) => return Ok(file),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(StorageError::blob_io(format!(
+                            "acquire shared shard lock timed out after {} ms",
+                            self.lifecycle_lock_timeout.as_millis()
+                        )));
+                    }
+                    std::thread::sleep(backoff.min(std::time::Duration::from_millis(10)));
+                    backoff = backoff.saturating_mul(2);
+                }
+                Err(std::fs::TryLockError::Error(err)) => {
+                    return Err(StorageError::blob_io(format!(
+                        "acquire shared shard lock failed: {err}"
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Non-blocking attempt to acquire the cross-process exclusive reclamation lock
+    /// (`L1(shard, EX)`) for `hash`'s 2-hex CAS shard. Returns `Ok(None)` when any reader or
+    /// staging writer across any store or process holds a shared lease on this shard.
+    pub fn try_lock_shard_exclusive(
+        &self,
+        hash: &str,
+    ) -> Result<Option<BlobLifecycleLease>, StorageError> {
+        if self.is_blob_read_leased(hash) {
+            return Ok(None);
+        }
+        let lock_path = self.shard_lock_path(hash)?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|err| StorageError::blob_io(format!("open shard lock failed: {err}")))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(BlobLifecycleLease::new(Box::new(
+                ShardExclusiveGuard { _file: file },
+            )))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(err)) => Err(StorageError::blob_io(format!(
+                "acquire exclusive shard lock failed: {err}"
+            ))),
+        }
+    }
+
     /// Returns `true` when `hash` carries a pending-commit marker younger than
     /// [`PENDING_BLOB_MARKER_GRACE`]. Stale markers (crashed writer) no longer protect the blob.
     pub fn is_blob_pending(&self, hash: &str) -> bool {
+        self.is_blob_pending_with_grace(hash, PENDING_BLOB_MARKER_GRACE)
+    }
+
+    /// Returns `true` when `hash` carries a pending-commit marker younger than `grace` or whose
+    /// modification timestamp is unreadable or in the future.
+    pub fn is_blob_pending_with_grace(&self, hash: &str, grace: std::time::Duration) -> bool {
         let Ok(path) = self.pending_marker_path(hash) else {
             return false;
         };
-        let Ok(meta) = fs::metadata(&path) else {
-            return false;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
         };
-        let age = meta
-            .modified()
-            .ok()
-            .and_then(|mtime| std::time::SystemTime::now().duration_since(mtime).ok())
-            .unwrap_or(std::time::Duration::ZERO);
-        age < PENDING_BLOB_MARKER_GRACE
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return true;
+        }
+        !matches!(
+            cbx_config::fs_atomic::evaluate_entry_age(&meta, std::time::SystemTime::now(), grace),
+            cbx_config::fs_atomic::EntryAgeStatus::Expired
+        )
+    }
+
+    /// Acquires a shared cross-process lease on `<blobs_root>/.gc.lock` (`L0(SH)`). Concurrent
+    /// reclaimers on disjoint shards do not block one another, while an exclusive holder of
+    /// `.gc.lock` still gates reclamation with bounded timeout semantics.
+    pub fn lock_blob_lifecycle_shared(&self) -> Result<BlobLifecycleLease, StorageError> {
+        let lock_path = self.root_dir.join(".gc.lock");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|err| {
+                StorageError::blob_io(format!("open blob lifecycle lock failed: {err}"))
+            })?;
+        let deadline = std::time::Instant::now() + self.lifecycle_lock_timeout;
+        let mut backoff = std::time::Duration::from_millis(1);
+        loop {
+            match file.try_lock_shared() {
+                Ok(()) => {
+                    return Ok(BlobLifecycleLease::new(Box::new(SharedLifecycleGuard {
+                        _file: file,
+                    })));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        tracing::warn!(
+                            timeout_ms = self.lifecycle_lock_timeout.as_millis() as u64,
+                            "shared blob lifecycle lock timed out; exclusive holder owns .gc.lock"
+                        );
+                        return Err(StorageError::blob_io(format!(
+                            "acquire blob lifecycle lock timed out after {} ms: another writer or GC holds .gc.lock",
+                            self.lifecycle_lock_timeout.as_millis()
+                        )));
+                    }
+                    std::thread::sleep(backoff.min(std::time::Duration::from_millis(10)));
+                    backoff = backoff.saturating_mul(2);
+                }
+                Err(std::fs::TryLockError::Error(err)) => {
+                    return Err(StorageError::blob_io(format!(
+                        "acquire blob lifecycle lock failed: {err}"
+                    )));
+                }
+            }
+        }
     }
 
     /// Acquires the cross-process advisory lock guarding CAS blob staging against garbage
@@ -232,9 +364,10 @@ impl BlobStore {
     }
 
     /// Reads and SHA-256-verifies a plaintext or `CXPZ` keyless-compressed blob by hash while
-    /// holding an in-process read lease so concurrent post-delete GC cannot unlink it mid-read.
+    /// holding a cross-store and cross-process shared read lease (`L1(shard, SH)`) so concurrent
+    /// exclusive GC cannot unlink or partially invalidate it mid-read.
     pub fn get_bytes(&self, hash: &str) -> Result<Vec<u8>, StorageError> {
-        let _read_lease = self.acquire_read_lease(hash);
+        let _read_lease = self.acquire_read_lease_checked(hash)?;
         let path = self.blob_path(hash)?;
         let raw = fs::read(&path)
             .map_err(|err| StorageError::blob_io(format!("read blob {hash} failed: {err}")))?;
@@ -410,17 +543,46 @@ impl BlobStore {
         self.blob_path(hash).map(|p| p.is_file()).unwrap_or(false)
     }
 
-    /// Acquires a reference-counted in-process read lease preventing concurrent post-delete GC
-    /// or orphan recovery from unlinking `hash` while this reader holds the returned guard.
+    /// Acquires a cross-store and cross-process shared read lease (`L1(shard, SH)`) protecting
+    /// `hash` from concurrent post-delete GC or orphan recovery across all `BlobStore` handles
+    /// and OS processes. Released automatically on drop or abnormal process exit.
     pub fn acquire_read_lease(&self, hash: &str) -> BlobLifecycleLease {
+        match self.acquire_read_lease_checked(hash) {
+            Ok(lease) => lease,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "cross-process read lease fallback to in-process guard"
+                );
+                let key = hash.to_ascii_lowercase();
+                if let Ok(mut leases) = self.active_read_leases.lock() {
+                    *leases.entry(key.clone()).or_insert(0) += 1;
+                }
+                BlobLifecycleLease::new(Box::new(BlobReadLeaseGuard {
+                    leases: Arc::clone(&self.active_read_leases),
+                    key,
+                    _shard_lock: None,
+                }))
+            }
+        }
+    }
+
+    /// Fallible variant of [`Self::acquire_read_lease`] that acquires the OS shared lock
+    /// `blobs/.locks/<2-hex>.lock` with bounded timeout and surfaces errors explicitly.
+    pub fn acquire_read_lease_checked(
+        &self,
+        hash: &str,
+    ) -> Result<BlobLifecycleLease, StorageError> {
+        let shard_lock = self.lock_shard_shared(hash)?;
         let key = hash.to_ascii_lowercase();
         if let Ok(mut leases) = self.active_read_leases.lock() {
             *leases.entry(key.clone()).or_insert(0) += 1;
         }
-        BlobLifecycleLease::new(Box::new(BlobReadLeaseGuard {
+        Ok(BlobLifecycleLease::new(Box::new(BlobReadLeaseGuard {
             leases: Arc::clone(&self.active_read_leases),
             key,
-        }))
+            _shard_lock: Some(shard_lock),
+        })))
     }
 
     /// Returns `true` when at least one active reader holds a read lease on `hash`.
@@ -479,10 +641,21 @@ impl Drop for NestedLifecycleGuard {
         });
     }
 }
-/// Releases one in-process read lease count for a CAS blob hash on drop.
+/// Releases a shared cross-process `.gc.lock` file handle on drop.
+struct SharedLifecycleGuard {
+    _file: fs::File,
+}
+
+/// Releases an exclusive cross-process shard lock file handle on drop.
+struct ShardExclusiveGuard {
+    _file: fs::File,
+}
+
+/// Releases one in-process read lease count and its cross-process shared shard lock on drop.
 struct BlobReadLeaseGuard {
     leases: Arc<Mutex<HashMap<String, usize>>>,
     key: String,
+    _shard_lock: Option<fs::File>,
 }
 
 impl Drop for BlobReadLeaseGuard {
@@ -501,6 +674,10 @@ impl Drop for BlobReadLeaseGuard {
 impl BlobStorePort for BlobStore {
     fn lock_blob_lifecycle(&self) -> Result<BlobLifecycleLease, StorageError> {
         Self::lock_blob_lifecycle(self)
+    }
+
+    fn lock_blob_lifecycle_shared(&self) -> Result<BlobLifecycleLease, StorageError> {
+        Self::lock_blob_lifecycle_shared(self)
     }
 
     fn mark_blob_pending(&self, hash: &str) -> Result<(), StorageError> {
@@ -555,8 +732,23 @@ impl BlobStorePort for BlobStore {
         Self::is_blob_pending(self, hash)
     }
 
+    fn is_blob_pending_with_grace(&self, hash: &str, grace: std::time::Duration) -> bool {
+        Self::is_blob_pending_with_grace(self, hash, grace)
+    }
+
     fn acquire_read_lease(&self, hash: &str) -> BlobLifecycleLease {
         Self::acquire_read_lease(self, hash)
+    }
+
+    fn acquire_read_lease_checked(&self, hash: &str) -> Result<BlobLifecycleLease, StorageError> {
+        Self::acquire_read_lease_checked(self, hash)
+    }
+
+    fn try_lock_shard_exclusive(
+        &self,
+        hash: &str,
+    ) -> Result<Option<BlobLifecycleLease>, StorageError> {
+        Self::try_lock_shard_exclusive(self, hash)
     }
 
     fn is_blob_read_leased(&self, hash: &str) -> bool {

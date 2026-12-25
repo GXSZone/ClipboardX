@@ -45,6 +45,7 @@ struct PlainMergeInput<'a> {
     exact_plain: Option<&'a str>,
     merge_window_ms: i64,
     hlc: &'a str,
+    prefetched_plain: Option<&'a (i64, String, String)>,
 }
 struct RecentActiveTextRow {
     id: i64,
@@ -131,6 +132,11 @@ impl ClipRepo<'_> {
     ) -> Result<IngestWriteOutcome, StorageError> {
         let effective_formats = resolve_effective_formats(rec);
         let hlc = self.next_hlc_sortable(rec.timestamp_ms);
+        // Pre-fetch the latest active clip's CAS plain-text blob outside the SQLite connection
+        // lock so no write transaction ever acquires a shard read lock (`L1`) while holding
+        // `L2(SQLite conn)`, preserving the global acyclic lock order `L0 -> L1 -> L2`.
+        let prefetched_plain =
+            self.prefetch_latest_active_plain_blob(rec, exact_plain, merge_window_ms)?;
 
         let (outcome, stale_blobs) = {
             let mut conn = self.lock_conn()?;
@@ -155,6 +161,7 @@ impl ClipRepo<'_> {
                     exact_plain,
                     merge_window_ms,
                     hlc: &hlc,
+                    prefetched_plain: prefetched_plain.as_ref(),
                 },
                 &mut stale,
             )? {
@@ -530,6 +537,7 @@ impl ClipRepo<'_> {
         }
         let effective_formats = resolve_effective_formats(rec);
         let hlc = self.next_hlc_sortable(rec.timestamp_ms);
+        let prefetched_plain = self.prefetch_item_plain_blob(target_id.0)?;
 
         let (merged, stale_blobs) = {
             let mut conn = self.lock_conn()?;
@@ -555,7 +563,9 @@ impl ClipRepo<'_> {
             let Some(prev) = row else {
                 return Ok(false);
             };
-            let Some(prev_plain) = self.load_exact_untrimmed_plain_tx(&tx, &prev)? else {
+            let Some(prev_plain) =
+                self.load_exact_untrimmed_plain_tx(&tx, &prev, prefetched_plain.as_ref())?
+            else {
                 return Ok(false);
             };
             if prev_plain != exact_plain {
@@ -619,6 +629,106 @@ impl ClipRepo<'_> {
         .ok_or_else(|| StorageError::not_found(id.to_string()))
     }
 
+    fn prefetch_item_plain_blob(
+        &self,
+        item_id: i64,
+    ) -> Result<Option<(i64, String, String)>, StorageError> {
+        let blob_hash: Option<String> = {
+            let conn = self.lock_conn()?;
+            conn.query_row(
+                "SELECT blob_hash
+                 FROM item_formats
+                 WHERE item_id = ?1 AND tier = 'canonical' AND format_name = ?2
+                   AND inline_data IS NULL AND blob_hash IS NOT NULL
+                 LIMIT 1",
+                params![item_id, CANONICAL_MIME_TEXT_PLAIN],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|err| {
+                StorageError::database(format!("prefetch canonical text/plain blob_hash: {err}"))
+            })?
+        };
+        let Some(hash) = blob_hash else {
+            return Ok(None);
+        };
+        let bytes = self.blobs().get_bytes(&hash)?;
+        Ok(Some((
+            item_id,
+            hash,
+            String::from_utf8_lossy(&bytes).into_owned(),
+        )))
+    }
+
+    fn prefetch_latest_active_plain_blob(
+        &self,
+        rec: &NewClipRecord,
+        exact_plain: Option<&str>,
+        merge_window_ms: i64,
+    ) -> Result<Option<(i64, String, String)>, StorageError> {
+        if exact_plain.is_none()
+            || merge_window_ms <= 0
+            || !matches!(rec.kind, ClipKind::Text | ClipKind::RichText)
+        {
+            return Ok(None);
+        }
+        let candidate: Option<(i64, String)> = {
+            let conn = self.lock_conn()?;
+            let latest: Option<(i64, Option<String>, i64)> = conn
+                .query_row(
+                    "SELECT id, source_app_name, updated_at
+                     FROM clip_items
+                     WHERE lifecycle_state = 'active' AND kind IN ('text', 'rich_text')
+                     ORDER BY updated_at DESC, id DESC
+                     LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(|err| {
+                    StorageError::database(format!("prefetch recent text lookup failed: {err}"))
+                })?;
+            match latest {
+                Some((id, source_app, updated_at_ms))
+                    if rec.timestamp_ms >= updated_at_ms
+                        && rec.timestamp_ms.saturating_sub(updated_at_ms) <= merge_window_ms
+                        && source_apps_compatible(
+                            source_app.as_deref(),
+                            rec.source_app_name.as_deref(),
+                        ) =>
+                {
+                    let blob_hash: Option<String> = conn
+                        .query_row(
+                            "SELECT blob_hash
+                             FROM item_formats
+                             WHERE item_id = ?1 AND tier = 'canonical' AND format_name = ?2
+                               AND inline_data IS NULL AND blob_hash IS NOT NULL
+                             LIMIT 1",
+                            params![id, CANONICAL_MIME_TEXT_PLAIN],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|err| {
+                            StorageError::database(format!(
+                                "prefetch canonical text/plain blob_hash: {err}"
+                            ))
+                        })?;
+                    blob_hash.map(|hash| (id, hash))
+                }
+                _ => None,
+            }
+        };
+        let Some((id, hash)) = candidate else {
+            return Ok(None);
+        };
+        let bytes = self.blobs().get_bytes(&hash)?;
+        Ok(Some((
+            id,
+            hash,
+            String::from_utf8_lossy(&bytes).into_owned(),
+        )))
+    }
+
     fn try_merge_recent_same_plain_tx(
         &self,
         tx: &Transaction<'_>,
@@ -631,6 +741,7 @@ impl ClipRepo<'_> {
             exact_plain,
             merge_window_ms,
             hlc,
+            prefetched_plain,
         } = input;
         let Some(incoming_plain) = exact_plain else {
             return Ok(None);
@@ -669,7 +780,8 @@ impl ClipRepo<'_> {
             return Ok(None);
         }
 
-        let Some(prev_plain) = self.load_exact_untrimmed_plain_tx(tx, &prev)? else {
+        let Some(prev_plain) = self.load_exact_untrimmed_plain_tx(tx, &prev, prefetched_plain)?
+        else {
             return Ok(None);
         };
         // Byte-exact comparison without `.trim()` so leading/trailing code indentation is sacred.
@@ -685,9 +797,12 @@ impl ClipRepo<'_> {
         &self,
         tx: &Transaction<'_>,
         prev: &RecentActiveTextRow,
+        prefetched_plain: Option<&(i64, String, String)>,
     ) -> Result<Option<String>, StorageError> {
         match prev.kind {
-            ClipKind::Text | ClipKind::RichText => self.load_canonical_plain_format_tx(tx, prev.id),
+            ClipKind::Text | ClipKind::RichText => {
+                self.load_canonical_plain_format_tx(tx, prev.id, prefetched_plain)
+            }
             ClipKind::Image | ClipKind::Files => Ok(None),
         }
     }
@@ -696,6 +811,7 @@ impl ClipRepo<'_> {
         &self,
         tx: &Transaction<'_>,
         item_id: i64,
+        prefetched_plain: Option<&(i64, String, String)>,
     ) -> Result<Option<String>, StorageError> {
         let fmt_row: Option<(Option<Vec<u8>>, Option<String>)> = tx
             .query_row(
@@ -717,9 +833,12 @@ impl ClipRepo<'_> {
         if let Some(bytes) = inline_opt {
             return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
         }
-        if let Some(hash) = blob_opt {
-            let bytes = self.blobs().get_bytes(&hash)?;
-            return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
+        if let Some(hash) = blob_opt
+            && let Some((prefetched_id, prefetched_hash, plain)) = prefetched_plain
+            && *prefetched_id == item_id
+            && *prefetched_hash == hash
+        {
+            return Ok(Some(plain.clone()));
         }
         Ok(None)
     }
