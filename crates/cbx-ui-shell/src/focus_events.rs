@@ -212,16 +212,17 @@ impl ShellController {
         self.focus_dirty = true;
     }
 
-    /// The policy's wake-up fired. A timer may fire slightly early; the policy is told the
-    /// instant it asked for.
+    /// The policy's wake-up fired. Stale messages from cancelled or rescheduled timers are
+    /// ignored so the policy clock never advances early.
     pub(crate) fn on_focus_wake(&mut self, armed_for: Instant) {
-        if self
+        if !self
             .focus_wake
             .as_ref()
             .is_some_and(|(armed, _)| *armed == armed_for)
         {
-            self.focus_wake = None;
+            return;
         }
+        self.focus_wake = None;
         self.queue_focus_at(armed_for.max(Instant::now()), FocusInput::Tick);
     }
 
@@ -262,20 +263,42 @@ impl ShellController {
             return;
         }
         self.focus_pumping = true;
+        // On platforms without global pointer release watches (such as Wayland or X11 without
+        // libXi), commit an armed user resize once the primary button is no longer held so
+        // `exemptions.resizing` can never stay stuck at `true`.
+        if !self.pointer_watch_armed
+            && crate::is_main_window_user_resizing()
+            && !self.runtime.platform.input.is_left_mouse_button_down()
+        {
+            self.commit_pending_window_dimensions(cx);
+        }
         for _ in 0..MAX_FOCUS_ROUNDS {
             self.focus_dirty = false;
+            let now = Instant::now();
             let facts = self.sample_focus_facts(cx);
-            let mut inputs = fact_changes(self.focus_facts.as_ref(), &facts);
+            let fact_inputs = fact_changes(self.focus_facts.as_ref(), &facts);
             self.focus_facts = Some(facts);
             let queued = self.focus_queue.pop_front();
-            let at = queued.map_or_else(Instant::now, |(at, _)| at);
-            inputs.extend(queued.map(|(_, input)| input));
-            if inputs.is_empty() {
+            if fact_inputs.is_empty() && queued.is_none() {
                 break;
             }
-            for effect in self.focus.step_batch(at, &inputs) {
-                self.run_focus_effect(effect, cx);
+            // Apply current fact changes at `now` separately from queued historical events (such
+            // as pointer presses stamped by an OS hook) so a newly opened menu's `opened_at` is
+            // never backdated onto an earlier click timestamp.
+            if !fact_inputs.is_empty() {
+                for effect in self.focus.step_batch(now, &fact_inputs) {
+                    self.run_focus_effect(effect, cx);
+                }
             }
+            if let Some((at, input)) = queued {
+                for effect in self.focus.step(at, input) {
+                    self.run_focus_effect(effect, cx);
+                }
+            }
+        }
+        if !self.focus_queue.is_empty() {
+            self.focus_dirty = true;
+            (self.wake_drain)();
         }
         self.sync_pointer_watch();
         self.sync_panel_topmost(cx);
@@ -334,12 +357,26 @@ impl ShellController {
                 .hover_preview_window
                 .as_ref()
                 .is_some_and(|(handle, _)| window_active(*handle, cx).unwrap_or(false));
-        let context_active = self
-            .context_popup_window
-            .is_some_and(|(handle, _)| window_active(handle, cx).unwrap_or(false));
-        let tray_active = self
-            .tray_menu_window
-            .is_some_and(|(handle, _)| window_active(handle, cx).unwrap_or(false));
+        let context_active = match self.context_popup_window {
+            Some((handle, _)) => match window_active(handle, cx) {
+                Some(active) => active,
+                None => {
+                    self.close_external_context_menu(cx);
+                    false
+                }
+            },
+            None => false,
+        };
+        let tray_active = match self.tray_menu_window {
+            Some((handle, _)) => match window_active(handle, cx) {
+                Some(active) => active,
+                None => {
+                    self.close_tray_menu(cx);
+                    false
+                }
+            },
+            None => false,
+        };
         FocusFacts {
             stage,
             exemptions,
@@ -404,6 +441,8 @@ impl ShellController {
                 self.restore_focused_panel(true, cx);
             }
             FocusEffect::CollapseHoverExpanded => {
+                self.close_hover_preview(cx);
+                self.queue_focus(FocusInput::PanelParked);
                 if let Some((handle, view)) = self.active_window.as_ref().cloned() {
                     let _ = handle.update(cx, |_, window, cx| {
                         view.update(cx, |ws, cx| ws.enter_mini_capsule_idle(window, cx));
@@ -464,17 +503,18 @@ impl ShellController {
         let Some(remote_wake) = self.remote_wake.clone() else {
             return;
         };
-        self.pointer_watch_armed = needed;
         let input = &self.runtime.platform.input;
         if needed {
             let tx = self.action_tx.clone();
-            input.watch_pointer_buttons(Some(Arc::new(move |event| {
+            let installed = input.watch_pointer_buttons(Some(Arc::new(move |event| {
                 if tx.send(ShellAction::PointerButton(event)).is_ok() {
                     remote_wake();
                 }
             })));
+            self.pointer_watch_armed = installed;
         } else {
-            input.watch_pointer_buttons(None);
+            let _ = input.watch_pointer_buttons(None);
+            self.pointer_watch_armed = false;
         }
     }
 

@@ -532,9 +532,14 @@ impl AppRuntime {
         next
     }
 
-    /// Acquires a RAII guard indicating an OS modal dialog (open/save file picker) is active.
+    /// Acquires a RAII guard indicating an OS modal dialog (open/save file picker) is active,
+    /// waking the UI loop on both open and close so topmost and focus exemptions stay in sync.
     pub fn enter_modal_dialog(&self) -> ModalDialogGuard {
-        ModalDialogGuard::acquire(Arc::clone(&self.modal_dialog_depth))
+        let wakeup = Arc::clone(&self.ui.ui_wakeup);
+        ModalDialogGuard::acquire_with_notifier(
+            Arc::clone(&self.modal_dialog_depth),
+            Some(Arc::new(move || trigger_ui_wakeup(&wakeup))),
+        )
     }
 
     /// Returns `true` while any OS modal file dialog initiated by the panel is currently open.

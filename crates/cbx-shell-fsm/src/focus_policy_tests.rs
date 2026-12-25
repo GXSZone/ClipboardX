@@ -864,3 +864,34 @@ fn a_panel_parking_as_the_capsule_is_not_dismissed_again_while_its_geometry_sett
             .contains(&FocusEffect::DismissPanel)
     );
 }
+
+#[test]
+fn counterexample_shorter_blur_suppression_never_shortens_active_window() {
+    let clock = Clock::new();
+    let mut p = ShellFocusPolicy::new(STRICT_HOOKED, clock.at(0));
+    p.step_batch(
+        clock.at(100),
+        &[
+            FocusInput::PanelOpened {
+                mode: PanelFocusMode::ActiveInput,
+                has_anchor: true,
+                focused: true,
+            },
+            FocusInput::BlurSuppressedUntil(clock.at(500)),
+            FocusInput::BlurSuppressedUntil(clock.at(200)),
+        ],
+    );
+    let _ = p.step(
+        clock.at(250),
+        FocusInput::Foreground {
+            own_process: false,
+            anchor_in_front: true,
+        },
+    );
+    // At t=400 (past 200+120ms debounce, still before 500ms suppression end), panel must remain open.
+    assert!(
+        !p.step(clock.at(400), FocusInput::Tick)
+            .contains(&FocusEffect::DismissPanel),
+        "shorter suppression window must not overwrite a longer active suppression window"
+    );
+}

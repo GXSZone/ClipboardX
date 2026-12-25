@@ -112,6 +112,7 @@ pub(crate) enum ShellAction {
     ContextPopupAction(cbx_ui_history::ContextMenuAction),
     ContextPopupCardResized(cbx_shell_fsm::HoverCardRect),
     ContextPopupDismissed,
+    TrayMenuDismissed,
     ColorLoupeFinished(crate::color_loupe::ColorLoupeOutcome),
     /// The view expanded the panel on its own (capsule hover, reopen during collapse).
     ExpandSummon(cbx_shell_fsm::SummonKind),
@@ -517,6 +518,9 @@ impl ShellController {
                 }
                 ShellAction::ContextPopupDismissed => {
                     self.close_external_context_menu(cx);
+                }
+                ShellAction::TrayMenuDismissed => {
+                    self.close_tray_menu(cx);
                 }
                 ShellAction::ColorLoupeFinished(outcome) => {
                     self.handle_color_loupe_finished(outcome, cx);

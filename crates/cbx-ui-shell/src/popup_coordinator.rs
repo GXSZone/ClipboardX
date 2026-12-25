@@ -743,7 +743,11 @@ impl ShellController {
         let (tray_gen, tray_token) = bump_effect_gen(&self.tray_menu_gen);
         let runtime = Rc::clone(&self.runtime);
         let tx = self.tray_menu_tx.clone();
+        let dismiss_tx = self.action_tx.clone();
+        let act_tx = self.action_tx.clone();
         let wake_tray = Rc::clone(&self.wake_drain);
+        let wake_dismiss = Rc::clone(&self.wake_drain);
+        let wake_act = Rc::clone(&self.wake_drain);
         let plat_register = Arc::clone(&platform);
         let opened_native_slot: Rc<Cell<Option<NativeWindowHandle>>> = Rc::new(Cell::new(None));
         let opened_native_writer = Rc::clone(&opened_native_slot);
@@ -773,6 +777,14 @@ impl ShellController {
                     Rc::new(move |act| {
                         let _ = tx.send(act);
                         wake_tray();
+                    }),
+                    Rc::new(move || {
+                        let _ = dismiss_tx.send(crate::ShellAction::TrayMenuDismissed);
+                        wake_dismiss();
+                    }),
+                    Rc::new(move || {
+                        let _ = act_tx.send(crate::ShellAction::FocusFactsChanged);
+                        wake_act();
                     }),
                     window,
                     cx,

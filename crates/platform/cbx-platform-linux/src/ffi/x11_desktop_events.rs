@@ -5,16 +5,17 @@
 
 use std::ffi::{c_char, c_int, c_uchar, c_uint, c_ulong, c_void};
 use std::ptr::null_mut;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::thread;
 use std::time::Instant;
 
 use cbx_domain::ForegroundWindowToken;
 use cbx_platform_shared::{
-    ForegroundChange, ForegroundChangeSink, PointerButton, PointerButtonEvent, PointerButtonSink,
+    ForegroundChange, ForegroundChangeSink, NativeWindowHandle, PointerButton, PointerButtonEvent,
+    PointerButtonSink, global_window_roles,
 };
 
-use super::x11::{X11Api, XEvent, load_x11_api, open_x11_display};
+use super::x11::{X11Api, XEvent, close_x11_display, load_x11_api, open_x11_display};
 
 const RTLD_LAZY: c_int = 1;
 const PROPERTY_CHANGE_MASK: i64 = 1 << 22;
@@ -25,12 +26,32 @@ const XA_CARDINAL: c_ulong = 6;
 const XI_ALL_MASTER_DEVICES: c_int = 1;
 const XI_RAW_BUTTON_PRESS: c_int = 15;
 const XI_RAW_BUTTON_RELEASE: c_int = 16;
+const POLLIN: i16 = 0x0001;
+const POLLERR: i16 = 0x0008;
+const POLLHUP: i16 = 0x0010;
+const POLLNVAL: i16 = 0x0020;
+const F_GETFL: c_int = 3;
+const F_SETFL: c_int = 4;
+const O_NONBLOCK: c_int = 0x800;
 /// How far below the root's child under the pointer to look for a window of this process.
 const OWN_WINDOW_SEARCH_DEPTH: usize = 4;
+
+#[repr(C)]
+struct PollFd {
+    fd: c_int,
+    events: i16,
+    revents: i16,
+}
 
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn pipe(fds: *mut c_int) -> c_int;
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+    fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+    fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+    fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+    fn close(fd: c_int) -> c_int;
 }
 
 type QueryExtensionFn =
@@ -84,10 +105,15 @@ struct XiApi {
     select_events: XiSelectEventsFn,
 }
 
+struct EventLoopHandle {
+    raw_buttons: bool,
+    wake_wr: c_int,
+}
+
 static FOREGROUND_SINK: Mutex<Option<ForegroundChangeSink>> = Mutex::new(None);
 static POINTER_SINK: Mutex<Option<PointerButtonSink>> = Mutex::new(None);
-/// Whether the event thread runs, and whether it reports pointer buttons.
-static STARTED: OnceLock<Option<bool>> = OnceLock::new();
+/// Active event thread handle; cleared if the X11 connection drops so later calls can restart.
+static EVENT_LOOP: Mutex<Option<EventLoopHandle>> = Mutex::new(None);
 
 fn sym<T: Copy>(handle: *mut c_void, name: &std::ffi::CStr) -> Option<T> {
     // SAFETY: `handle` is a live `dlopen` handle; the symbol is reinterpreted as the declared
@@ -118,6 +144,32 @@ fn load_xi_api() -> Option<XiApi> {
     })
 }
 
+fn wake_event_loop(wake_wr: c_int) {
+    let byte = 1u8;
+    // SAFETY: `wake_wr` is a non-blocking pipe write end owned by the active event loop.
+    unsafe {
+        let _ = write(wake_wr, (&byte as *const u8).cast::<c_void>(), 1);
+    }
+}
+
+fn create_nonblocking_pipe() -> Option<(c_int, c_int)> {
+    let mut fds = [-1 as c_int; 2];
+    // SAFETY: `fds` is a valid 2-element output array for `pipe(2)`.
+    if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    for fd in fds {
+        // SAFETY: `fd` is an open pipe descriptor created above.
+        unsafe {
+            let flags = fcntl(fd, F_GETFL);
+            if flags >= 0 {
+                let _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+            }
+        }
+    }
+    Some((fds[0], fds[1]))
+}
+
 /// Installs, replaces or removes the foreground-change sink.
 pub(crate) fn watch_foreground(sink: Option<ForegroundChangeSink>) -> bool {
     let start = sink.is_some();
@@ -133,13 +185,33 @@ pub(crate) fn watch_pointer(sink: Option<PointerButtonSink>) -> bool {
     if let Ok(mut slot) = POINTER_SINK.lock() {
         *slot = sink;
     }
-    !start || ensure_started() == Some(true)
+    if start {
+        if let Some((raw_buttons, wake_wr)) = ensure_started() {
+            if raw_buttons {
+                wake_event_loop(wake_wr);
+            }
+            return raw_buttons;
+        }
+        return false;
+    }
+    if let Ok(guard) = EVENT_LOOP.lock()
+        && let Some(handle) = guard.as_ref()
+    {
+        wake_event_loop(handle.wake_wr);
+    }
+    true
 }
 
-/// Starts the event thread once; `None` when no X11 display is reachable, `Some(raw_buttons)`
-/// otherwise.
-fn ensure_started() -> Option<bool> {
-    *STARTED.get_or_init(start_event_thread)
+/// Ensures the event thread is running; returns `(raw_buttons_supported, wake_wr)` when active.
+fn ensure_started() -> Option<(bool, c_int)> {
+    let mut guard = EVENT_LOOP.lock().ok()?;
+    if let Some(handle) = guard.as_ref() {
+        return Some((handle.raw_buttons, handle.wake_wr));
+    }
+    let handle = start_event_thread()?;
+    let res = (handle.raw_buttons, handle.wake_wr);
+    *guard = Some(handle);
+    Some(res)
 }
 
 struct Watch {
@@ -149,17 +221,40 @@ struct Watch {
     root: c_ulong,
     active_atom: c_ulong,
     pid_atom: c_ulong,
+    wake_rd: c_int,
+    wake_wr: c_int,
 }
 
 // SAFETY: The connection is used only by the event thread after it is moved there.
 unsafe impl Send for Watch {}
 
-fn start_event_thread() -> Option<bool> {
+impl Drop for Watch {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = EVENT_LOOP.lock()
+            && guard.as_ref().is_some_and(|h| h.wake_wr == self.wake_wr)
+        {
+            *guard = None;
+        }
+        // SAFETY: `self.dpy` and the pipe descriptors are exclusively owned by this `Watch`.
+        unsafe {
+            close_x11_display(self.api, self.dpy);
+            let _ = close(self.wake_rd);
+            let _ = close(self.wake_wr);
+        }
+    }
+}
+
+fn start_event_thread() -> Option<EventLoopHandle> {
     let api = load_x11_api()?;
     let dpy = open_x11_display(api);
     if dpy.is_null() {
         return None;
     }
+    let Some((wake_rd, wake_wr)) = create_nonblocking_pipe() else {
+        // SAFETY: `dpy` was opened above and is not shared with any other thread.
+        unsafe { close_x11_display(api, dpy) };
+        return None;
+    };
     // SAFETY: `dpy` is a fresh connection owned by this watch.
     let (root, active_atom, pid_atom) = unsafe {
         (
@@ -172,7 +267,15 @@ fn start_event_thread() -> Option<bool> {
     unsafe {
         let _ = (api.select_input)(dpy, root, PROPERTY_CHANGE_MASK as _);
     }
-    let xi = load_xi_api().and_then(|xi| select_raw_buttons(&xi, dpy, root).map(|op| (xi, op)));
+    let initial_pointer = POINTER_SINK.lock().ok().is_some_and(|s| s.is_some());
+    let xi = load_xi_api().and_then(|xi| {
+        probe_xi_opcode(&xi, dpy).map(|op| {
+            if initial_pointer {
+                set_raw_buttons_mask(&xi, dpy, root, true);
+            }
+            (xi, op)
+        })
+    });
     let raw_buttons = xi.is_some();
     // SAFETY: Pushes the subscriptions to the server.
     unsafe {
@@ -185,12 +288,17 @@ fn start_event_thread() -> Option<bool> {
         root,
         active_atom,
         pid_atom,
+        wake_rd,
+        wake_wr,
     };
     match thread::Builder::new()
         .name("clipboardx-x11-desktop-events".to_owned())
-        .spawn(move || run(&watch))
+        .spawn(move || run(watch, initial_pointer))
     {
-        Ok(_) => Some(raw_buttons),
+        Ok(_) => Some(EventLoopHandle {
+            raw_buttons,
+            wake_wr,
+        }),
         Err(err) => {
             tracing::warn!(error = %err, "X11 desktop events are unavailable");
             None
@@ -198,8 +306,8 @@ fn start_event_thread() -> Option<bool> {
     }
 }
 
-/// Subscribes to XInput2 raw button events on the root window; returns the extension opcode.
-fn select_raw_buttons(xi: &XiApi, dpy: *mut c_void, root: c_ulong) -> Option<c_int> {
+/// Probes XInput2 availability on `dpy` and returns the extension opcode.
+fn probe_xi_opcode(xi: &XiApi, dpy: *mut c_void) -> Option<c_int> {
     let (mut opcode, mut event, mut error) = (0, 0, 0);
     let (mut major, mut minor) = (2, 0);
     // SAFETY: Read-only extension queries on a live connection.
@@ -213,13 +321,17 @@ fn select_raw_buttons(xi: &XiApi, dpy: *mut c_void, root: c_ulong) -> Option<c_i
         ) != 0
             && (xi.query_version)(dpy, &mut major, &mut minor) == 0
     };
-    if !available {
-        return None;
-    }
+    available.then_some(opcode)
+}
+
+/// Subscribes to or unsubscribes from XInput2 raw button events on the root window.
+fn set_raw_buttons_mask(xi: &XiApi, dpy: *mut c_void, root: c_ulong, enabled: bool) {
     let mut bits = [0u8; 3];
-    for evtype in [XI_RAW_BUTTON_PRESS, XI_RAW_BUTTON_RELEASE] {
-        let bit = evtype as usize;
-        bits[bit / 8] |= 1 << (bit % 8);
+    if enabled {
+        for evtype in [XI_RAW_BUTTON_PRESS, XI_RAW_BUTTON_RELEASE] {
+            let bit = evtype as usize;
+            bits[bit / 8] |= 1 << (bit % 8);
+        }
     }
     let mut mask = XiEventMask {
         deviceid: XI_ALL_MASTER_DEVICES,
@@ -227,8 +339,9 @@ fn select_raw_buttons(xi: &XiApi, dpy: *mut c_void, root: c_ulong) -> Option<c_i
         mask: bits.as_mut_ptr(),
     };
     // SAFETY: `mask` points at `bits`, alive for the call.
-    let status = unsafe { (xi.select_events)(dpy, root, &mut mask, 1) };
-    (status == 0).then_some(opcode)
+    unsafe {
+        let _ = (xi.select_events)(dpy, root, &mut mask, 1);
+    }
 }
 
 /// Pointer button for an X11 core button number; wheel "buttons" 4-7 are not buttons.
@@ -263,8 +376,8 @@ impl Watch {
                 &mut after,
                 &mut data,
             ) == 0;
-            let value = (ok && items >= 1 && format == 32 && !data.is_null())
-                .then(|| *(data as *const c_ulong));
+            let value = (ok && actual == kind && items >= 1 && format == 32 && !data.is_null())
+                .then(|| std::ptr::read_unaligned(data.cast::<c_ulong>()));
             if !data.is_null() {
                 let _ = (self.api.free)(data.cast());
             }
@@ -273,10 +386,17 @@ impl Watch {
     }
 
     fn window_is_own(&self, window: c_ulong) -> bool {
-        window != 0
-            && self
-                .window_property(window, self.pid_atom, XA_CARDINAL)
-                .is_some_and(|pid| pid as u32 == std::process::id())
+        if window == 0 {
+            return false;
+        }
+        if global_window_roles()
+            .role_of(NativeWindowHandle::X11(window as u64))
+            .is_some()
+        {
+            return true;
+        }
+        self.window_property(window, self.pid_atom, XA_CARDINAL)
+            .is_some_and(|pid| pid as u32 == std::process::id())
     }
 
     fn report_foreground(&self) {
@@ -352,13 +472,16 @@ impl Watch {
         if unsafe { (xi.get_event_data)(self.dpy, cookie_ptr) } == 0 {
             return;
         }
-        // SAFETY: The cookie now owns valid `XIRawEvent` data for raw button event types.
+        // SAFETY: Only inspect `XIRawEvent` fields when `evtype` is a raw button event and
+        // `cookie.data` is non-null; always free the fetched cookie payload afterwards.
         let (evtype, detail) = unsafe {
             let cookie = *cookie_ptr;
-            let detail = if cookie.data.is_null() {
-                0
+            let detail = if matches!(cookie.evtype, XI_RAW_BUTTON_PRESS | XI_RAW_BUTTON_RELEASE)
+                && !cookie.data.is_null()
+            {
+                std::ptr::read_unaligned(cookie.data.cast::<XiRawEventHead>()).detail
             } else {
-                (*(cookie.data as *const XiRawEventHead)).detail
+                0
             };
             (cookie.evtype, detail)
         };
@@ -386,30 +509,93 @@ impl Watch {
     }
 }
 
-fn run(watch: &Watch) {
+fn drain_wake_pipe(fd: c_int) {
+    let mut buf = [0u8; 64];
     loop {
-        // SAFETY: An all-zero `XEvent` is a valid output buffer.
-        let mut event: XEvent = unsafe { std::mem::zeroed() };
-        // SAFETY: Blocks on this thread's own connection until the next event.
-        unsafe {
-            let _ = (watch.api.next_event)(watch.dpy, &mut event);
+        // SAFETY: `fd` is a non-blocking pipe read end.
+        let n = unsafe { read(fd, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
+        if n <= 0 {
+            break;
         }
-        // SAFETY: `event_type` is the common leading field of every event.
-        let event_type = unsafe { event.event_type };
-        match event_type {
-            PROPERTY_NOTIFY => {
-                // SAFETY: The event is a `PropertyNotify`.
-                let (window, atom) = unsafe { (event.property.window, event.property.atom) };
-                if window == watch.root && atom == watch.active_atom {
-                    watch.report_foreground();
-                }
+    }
+}
+
+fn run(watch: Watch, mut raw_buttons_armed: bool) {
+    // SAFETY: `watch.dpy` is owned exclusively by this thread.
+    let x11_fd = unsafe { (watch.api.connection_number)(watch.dpy) };
+    if x11_fd < 0 {
+        return;
+    }
+    loop {
+        // Drain every event already buffered in Xlib before blocking in `poll(2)`.
+        loop {
+            // SAFETY: `watch.dpy` is live and exclusively accessed by this thread.
+            let pending = unsafe { (watch.api.pending)(watch.dpy) };
+            if pending <= 0 {
+                break;
             }
-            GENERIC_EVENT => {
-                if let Some((xi, opcode)) = &watch.xi {
-                    watch.report_raw_button(xi, *opcode, &mut event);
-                }
+            // SAFETY: An all-zero `XEvent` is a valid output buffer.
+            let mut event: XEvent = unsafe { std::mem::zeroed() };
+            // SAFETY: `XPending > 0` ensures an event is ready on this connection.
+            unsafe {
+                let _ = (watch.api.next_event)(watch.dpy, &mut event);
             }
-            _ => {}
+            // SAFETY: `event_type` is the common leading field of every event.
+            let event_type = unsafe { event.event_type };
+            match event_type {
+                PROPERTY_NOTIFY => {
+                    // SAFETY: The event is a `PropertyNotify`.
+                    let (window, atom) = unsafe { (event.property.window, event.property.atom) };
+                    if window == watch.root && atom == watch.active_atom {
+                        watch.report_foreground();
+                    }
+                }
+                GENERIC_EVENT => {
+                    if let Some((xi, opcode)) = &watch.xi {
+                        watch.report_raw_button(xi, *opcode, &mut event);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut fds = [
+            PollFd {
+                fd: x11_fd,
+                events: POLLIN,
+                revents: 0,
+            },
+            PollFd {
+                fd: watch.wake_rd,
+                events: POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `fds` points to a valid 2-element `pollfd` array.
+        let rc = unsafe { poll(fds.as_mut_ptr(), 2, -1) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
+            tracing::warn!("X11 desktop events connection closed; exiting watcher thread");
+            break;
+        }
+        if (fds[1].revents & POLLIN) != 0 {
+            drain_wake_pipe(watch.wake_rd);
+            let want_buttons = POINTER_SINK.lock().ok().is_some_and(|s| s.is_some());
+            if want_buttons != raw_buttons_armed
+                && let Some((xi, _)) = &watch.xi
+            {
+                set_raw_buttons_mask(xi, watch.dpy, watch.root, want_buttons);
+                // SAFETY: Pushes updated XInput2 subscription mask to the X server.
+                unsafe {
+                    let _ = (watch.api.flush)(watch.dpy);
+                }
+                raw_buttons_armed = want_buttons;
+            }
         }
     }
 }

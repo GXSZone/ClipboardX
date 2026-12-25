@@ -382,12 +382,18 @@ impl ShellFocusPolicy {
             FocusInput::ActivationRequested => {
                 self.blur_started_at = None;
                 self.last_window_focused = true;
-                self.suppress_blur_until =
-                    Some(eval_at + millis(ACTIVE_INPUT_PROMOTION_BLUR_SUPPRESS_MS));
+                let until = eval_at + millis(ACTIVE_INPUT_PROMOTION_BLUR_SUPPRESS_MS);
+                self.suppress_blur_until = Some(
+                    self.suppress_blur_until
+                        .map_or(until, |prev| prev.max(until)),
+                );
             }
             FocusInput::BlurSuppressedUntil(until) => {
                 self.blur_started_at = None;
-                self.suppress_blur_until = Some(until);
+                self.suppress_blur_until = Some(
+                    self.suppress_blur_until
+                        .map_or(until, |prev| prev.max(until)),
+                );
             }
             FocusInput::SurfaceActivation { surface, active } => match surface {
                 FocusSurface::MainPanel => self.activation.main = active,

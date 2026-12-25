@@ -22,9 +22,7 @@ impl SettingsView {
         cx.notify();
 
         let history = self.host.history();
-        let modal_guard = self.host.shell().enter_modal_dialog();
         cx.spawn(async move |this, cx| {
-            let _modal_guard = modal_guard;
             let opened = cx
                 .background_executor()
                 .spawn(async move { history.begin_ditto_import(&path) })

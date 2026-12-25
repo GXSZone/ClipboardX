@@ -12,7 +12,7 @@ use cbx_ui_primitives::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, FocusHandle, Focusable, FontWeight, Hsla, KeyDownEvent, MouseButton,
-    MouseDownEvent, Render, Window, div, px,
+    MouseDownEvent, Render, Subscription, Window, div, px,
 };
 
 use cbx_config::t;
@@ -31,8 +31,10 @@ pub enum TrayMenuCommand {
 pub struct TrayMenuView {
     runtime: Rc<dyn TrayMenuPort>,
     on_action: Rc<dyn Fn(TrayMenuCommand)>,
+    on_dismiss: Rc<dyn Fn()>,
     focus_handle: FocusHandle,
     entrance_started_at: Option<Instant>,
+    _activation_sub: Subscription,
 }
 
 impl Focusable for TrayMenuView {
@@ -45,17 +47,24 @@ impl TrayMenuView {
     pub fn new(
         runtime: Rc<dyn TrayMenuPort>,
         on_action: Rc<dyn Fn(TrayMenuCommand)>,
+        on_dismiss: Rc<dyn Fn()>,
+        on_activation_change: Rc<dyn Fn()>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_raw_handle(&focus_handle, window, cx);
+        let _activation_sub = cx.observe_window_activation(window, move |_, _, _| {
+            on_activation_change();
+        });
 
         Self {
             runtime,
             on_action,
+            on_dismiss,
             focus_handle,
             entrance_started_at: Some(Instant::now()),
+            _activation_sub,
         }
     }
 
@@ -66,6 +75,7 @@ impl TrayMenuView {
         cx: &mut Context<'_, Self>,
     ) {
         if ev.keystroke.key.as_str() == "escape" {
+            (self.on_dismiss)();
             window.remove_window();
             cx.stop_propagation();
         }
@@ -190,15 +200,19 @@ impl Render for TrayMenuView {
         let settings_label = t!("tray.settings");
         let quit_label = t!("tray.quit");
 
+        let dismiss_left = Rc::clone(&self.on_dismiss);
+        let dismiss_right = Rc::clone(&self.on_dismiss);
         div()
             .id("tray-menu-shadow-host")
             .debug_selector(|| "tray-menu-shadow-host".to_owned())
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
-            .on_mouse_down(MouseButton::Left, |_, window, _| {
+            .on_mouse_down(MouseButton::Left, move |_, window, _| {
+                dismiss_left();
                 window.remove_window();
             })
-            .on_mouse_down(MouseButton::Right, |_, window, _| {
+            .on_mouse_down(MouseButton::Right, move |_, window, _| {
+                dismiss_right();
                 window.remove_window();
             })
             .size_full()

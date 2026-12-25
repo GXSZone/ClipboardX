@@ -677,12 +677,13 @@ impl Reference {
             FocusInput::ActivationRequested => {
                 self.blur_started_at = None;
                 self.last_window_focused = true;
-                self.suppress_until = Some(t + ACTIVATION_SUPPRESS_MS);
+                let until = t + ACTIVATION_SUPPRESS_MS;
+                self.suppress_until = Some(self.suppress_until.map_or(until, |p| p.max(until)));
             }
             FocusInput::BlurSuppressedUntil(until) => {
                 self.blur_started_at = None;
-                self.suppress_until =
-                    Some(u64::try_from(until.duration_since(self.base).as_millis()).unwrap_or(0));
+                let until = u64::try_from(until.duration_since(self.base).as_millis()).unwrap_or(0);
+                self.suppress_until = Some(self.suppress_until.map_or(until, |p| p.max(until)));
             }
             FocusInput::SurfaceActivation { surface, active } => match surface {
                 FocusSurface::MainPanel => self.main_active = active,

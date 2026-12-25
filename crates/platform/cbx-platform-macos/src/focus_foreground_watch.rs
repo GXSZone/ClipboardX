@@ -3,20 +3,20 @@
 //! forwards to the current sink, if any.
 
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use cbx_domain::ForegroundWindowToken;
 use cbx_platform_shared::{ForegroundChange, ForegroundChangeSink};
 
 use crate::ffi::objc::{
-    AutoreleasePool, class_addMethod, cls, msg_i32_0, msg_ptr0, objc_allocateClassPair,
+    AutoreleasePool, class_addMethod, cls, msg_i32_0, msg_ptr0, msg_void0, objc_allocateClassPair,
     objc_registerClassPair, rust_to_nsstring, sel,
 };
 
 static SINK: Mutex<Option<ForegroundChangeSink>> = Mutex::new(None);
-/// The registered observer instance (kept alive for the process lifetime).
-static OBSERVER: OnceLock<usize> = OnceLock::new();
+/// The registered observer instance (kept alive for the process lifetime once installed).
+static OBSERVER: Mutex<Option<usize>> = Mutex::new(None);
 
 /// Installs, replaces or removes the foreground-change sink.
 pub(super) fn watch(sink: Option<ForegroundChangeSink>) -> bool {
@@ -24,7 +24,25 @@ pub(super) fn watch(sink: Option<ForegroundChangeSink>) -> bool {
     if let Ok(mut slot) = SINK.lock() {
         *slot = sink;
     }
-    !start || OBSERVER.get_or_init(register_observer) != &0
+    if !start {
+        return true;
+    }
+    let Ok(mut obs) = OBSERVER.lock() else {
+        return false;
+    };
+    if obs.is_some() {
+        return true;
+    }
+    let registered = register_observer();
+    if registered != 0 {
+        *obs = Some(registered);
+        true
+    } else {
+        if let Ok(mut slot) = SINK.lock() {
+            *slot = None;
+        }
+        false
+    }
 }
 
 fn frontmost_pid() -> Option<i32> {
@@ -59,7 +77,7 @@ extern "C" fn on_application_activated(_this: *mut c_void, _cmd: *mut c_void, _n
 fn register_observer() -> usize {
     let _pool = AutoreleasePool::new();
     // SAFETY: Defines and instantiates a one-method observer class, then adds it to the shared
-    // workspace notification center; the instance is intentionally never released.
+    // workspace notification center; on failure any allocated observer is released.
     unsafe {
         let mut class = objc_allocateClassPair(
             cls(c"NSObject"),
@@ -69,24 +87,32 @@ fn register_observer() -> usize {
         if class.is_null() {
             class = cls(c"ClipboardXForegroundObserver");
         } else {
-            let _ = class_addMethod(
+            let added = class_addMethod(
                 class,
                 sel(c"cbxApplicationActivated:"),
                 on_application_activated as *const c_void,
                 c"v@:@".as_ptr(),
             );
             objc_registerClassPair(class);
+            if !added.into_bool() {
+                return 0;
+            }
         }
         if class.is_null() {
             return 0;
         }
         let observer = msg_ptr0(msg_ptr0(class, sel(c"alloc")), sel(c"init"));
+        if observer.is_null() {
+            return 0;
+        }
         let Some(name) = rust_to_nsstring("NSWorkspaceDidActivateApplicationNotification") else {
+            msg_void0(observer, sel(c"release"));
             return 0;
         };
         let ws = msg_ptr0(cls(c"NSWorkspace"), sel(c"sharedWorkspace"));
         let center = msg_ptr0(ws, sel(c"notificationCenter"));
-        if observer.is_null() || center.is_null() {
+        if center.is_null() {
+            msg_void0(observer, sel(c"release"));
             return 0;
         }
         crate::ffi::objc::msg_void4_ptr(

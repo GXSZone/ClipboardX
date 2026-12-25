@@ -209,6 +209,8 @@ impl ShellController {
         let (gen_cell, open_token) = bump_effect_gen(&self.hover_op_gen);
         let runtime = Rc::clone(&self.runtime);
         let hover_op_gen = Rc::clone(&self.hover_op_gen);
+        let focus_tx = self.action_tx.clone();
+        let wake_focus = Rc::clone(&self.wake_drain);
         let plat_register = Arc::clone(&platform);
         let built_view_slot: Rc<RefCell<Option<Entity<HoverPreviewPopupView>>>> =
             Rc::new(RefCell::new(None));
@@ -230,6 +232,14 @@ impl ShellController {
             ));
             let view = cx.new(|cx| {
                 HoverPreviewPopupView::new(runtime, initial_spec, hover_op_gen, window, cx)
+                    .with_activation_observer(
+                        Rc::new(move || {
+                            let _ = focus_tx.send(crate::ShellAction::FocusFactsChanged);
+                            wake_focus();
+                        }),
+                        window,
+                        cx,
+                    )
             });
             *built_view_capture.borrow_mut() = Some(view.clone());
             mount_borderless_window_root(view, 12.0, window, cx)

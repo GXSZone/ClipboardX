@@ -670,6 +670,7 @@ impl ShellController {
             });
         }
         self.unbind_color_loupe_handle();
+        self.mark_focus_dirty();
     }
 
     pub(super) fn start_color_loupe_picker(&mut self, cx: &mut App) {
@@ -846,6 +847,7 @@ impl ShellController {
                         .window_focus
                         .unbind_popup_window_role(WindowRole::ColorLoupe, Some(h));
                 }
+                shell.mark_focus_dirty();
             });
         })
         .detach();

@@ -54,6 +54,10 @@ impl DeadlineTimers {
     fn armed_for(&self, kind: ShellDeadline) -> Option<Instant> {
         self.slots[kind.slot()].as_ref().map(|(at, _)| *at)
     }
+
+    pub(crate) fn clear_all(&mut self) {
+        self.slots = Default::default();
+    }
 }
 
 /// When the next idle reclamation step is due, given the quiet-standby start and current tier.
@@ -126,12 +130,13 @@ impl ShellController {
         })
     }
 
-    /// A housekeeping timer fired; the job runs as of the instant it was armed for, since a
-    /// timer may fire slightly early.
+    /// A housekeeping timer fired; stale messages from cancelled or rescheduled timers are
+    /// ignored so backoff intervals and idle tiers never jump ahead.
     pub(crate) fn on_deadline(&mut self, kind: ShellDeadline, armed_for: Instant, cx: &mut App) {
-        if self.deadlines.armed_for(kind) == Some(armed_for) {
-            self.deadlines.slots[kind.slot()] = None;
+        if self.deadlines.armed_for(kind) != Some(armed_for) {
+            return;
         }
+        self.deadlines.slots[kind.slot()] = None;
         let now = armed_for.max(Instant::now());
         match kind {
             ShellDeadline::IdleReclaim => self.advance_idle_reclaim_state(now, cx),

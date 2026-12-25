@@ -189,6 +189,19 @@ pub(super) fn watch(sink: Option<PointerButtonSink>) -> bool {
         )
     };
     if global.is_null() || local.is_null() {
+        // SAFETY: Remove whichever monitor succeeded so partial installation never leaks a live
+        // global/local event monitor.
+        unsafe {
+            if !global.is_null() {
+                objc::msg_void1_ptr(cls(c"NSEvent"), sel(c"removeMonitor:"), global);
+            }
+            if !local.is_null() {
+                objc::msg_void1_ptr(cls(c"NSEvent"), sel(c"removeMonitor:"), local);
+            }
+        }
+        if let Ok(mut slot) = SINK.lock() {
+            *slot = None;
+        }
         return false;
     }
     // Monitor tokens are autoreleased; keep them until removal.

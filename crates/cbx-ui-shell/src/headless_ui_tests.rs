@@ -45,6 +45,8 @@ fn open_tray_menu_for_test(
                     Rc::new(move |cmd| {
                         sink.borrow_mut().push(cmd);
                     }),
+                    Rc::new(|| {}),
+                    Rc::new(|| {}),
                     window,
                     cx,
                 )
@@ -860,6 +862,7 @@ fn verify_external_context_clean_submenu(
                     None,
                     Rc::new(|_| {}),
                     Rc::new(|_| {}),
+                    Rc::new(|| {}),
                     Rc::new(|| {}),
                     window,
                     cx,

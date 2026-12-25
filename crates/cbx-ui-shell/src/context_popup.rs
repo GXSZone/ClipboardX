@@ -16,7 +16,8 @@ use cbx_ui_primitives::{ThemePalette, spx, ui_font_family};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, Context, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, Render, Window, WindowBounds, WindowKind, WindowOptions, div, point, px, size,
+    MouseButton, Render, Subscription, Window, WindowBounds, WindowKind, WindowOptions, div, point,
+    px, size,
 };
 
 use crate::effect_executor::{bump_effect_gen, schedule_hover_popup_restore_main_focus};
@@ -296,6 +297,7 @@ pub(crate) struct ExternalContextPopupView {
     on_card_resized: Rc<dyn Fn(HoverCardRect)>,
     on_dismiss: Rc<dyn Fn()>,
     focus_handle: FocusHandle,
+    _activation_sub: Subscription,
 }
 
 impl Focusable for ExternalContextPopupView {
@@ -307,7 +309,7 @@ impl Focusable for ExternalContextPopupView {
 impl ExternalContextPopupView {
     #[expect(
         clippy::too_many_arguments,
-        reason = "external context popup binds runtime, built menu, placement anchor, action/resize/dismiss callbacks, and GPUI window context"
+        reason = "external context popup binds runtime, built menu, placement anchor, action/resize/dismiss/activation callbacks, and GPUI window context"
     )]
     pub(crate) fn new(
         runtime: Rc<AppRuntime>,
@@ -316,11 +318,15 @@ impl ExternalContextPopupView {
         on_select: Rc<dyn Fn(ContextMenuAction)>,
         on_card_resized: Rc<dyn Fn(HoverCardRect)>,
         on_dismiss: Rc<dyn Fn()>,
+        on_activation_change: Rc<dyn Fn()>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_raw_handle(&focus_handle, window, cx);
+        let _activation_sub = cx.observe_window_activation(window, move |_, _, _| {
+            on_activation_change();
+        });
         let initial_submenu_on_left = placement.is_some_and(|p| {
             p.fixed_canvas
                 .map_or(p.main_placed_on_left, |fc| fc.submenu_on_left)
@@ -340,6 +346,7 @@ impl ExternalContextPopupView {
             on_card_resized,
             on_dismiss,
             focus_handle,
+            _activation_sub,
         }
     }
 
@@ -1047,9 +1054,11 @@ impl ShellController {
         } = input;
         let resize_tx = action_tx.clone();
         let dismiss_tx = action_tx.clone();
+        let focus_tx = action_tx.clone();
         let wake_act = Rc::clone(&wake_drain);
         let wake_resize = Rc::clone(&wake_drain);
         let wake_dis = Rc::clone(&wake_drain);
+        let wake_focus = Rc::clone(&wake_drain);
         let plat_register = Arc::clone(&platform);
 
         let exact_card_slot: Rc<Cell<Option<HoverCardRect>>> = Rc::new(Cell::new(None));
@@ -1097,6 +1106,10 @@ impl ShellController {
                     Rc::new(move || {
                         let _ = dismiss_tx.send(ShellAction::ContextPopupDismissed);
                         wake_dis();
+                    }),
+                    Rc::new(move || {
+                        let _ = focus_tx.send(ShellAction::FocusFactsChanged);
+                        wake_focus();
                     }),
                     window,
                     cx,

@@ -240,10 +240,21 @@ impl ShellController {
         }
     }
 
-    /// Gracefully closes all auxiliary windows, flushes pending config writes, checkpoints both
-    /// SQLite WAL journals, releases OS hotkey and tray handles, and exits the GPUI application.
+    /// Gracefully closes all auxiliary windows, unregisters platform event watches, cancels
+    /// pending shell timers, flushes pending config writes, checkpoints both SQLite WAL journals,
+    /// releases OS hotkey and tray handles, and exits the GPUI application.
     pub(super) fn shutdown_and_quit(&mut self, cx: &mut App) {
         self.runtime.platform.input.set_passive_overlay_wakeup(None);
+        self.runtime
+            .platform
+            .window_focus
+            .watch_foreground_changes(None);
+        self.runtime.platform.input.watch_pointer_buttons(None);
+        self.pointer_watch_armed = false;
+        cbx_platform_shared::global_window_chrome().set_size_move_end_sink(None);
+        self.focus_wake = None;
+        self.deadlines.clear_all();
+        self.remote_wake = None;
         self.close_all_pin_stickers(cx);
         self.destroy_hover_preview(cx);
         self.close_tray_menu(cx);

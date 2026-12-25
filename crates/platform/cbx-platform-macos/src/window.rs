@@ -455,6 +455,14 @@ mod macos_impl {
             if app.is_null() || tracking_mode.is_null() {
                 return;
             }
+            struct SizeMoveGuard;
+            impl Drop for SizeMoveGuard {
+                fn drop(&mut self) {
+                    global_window_chrome().set_main_os_size_move_active(false);
+                }
+            }
+            global_window_chrome().set_main_os_size_move_active(true);
+            let _size_move_guard = SizeMoveGuard;
 
             let start_frame = cg_rect_to_cocoa(msg_rect0(win, sel(c"frame")));
             let start_mouse = start_mouse_override.unwrap_or_else(|| {

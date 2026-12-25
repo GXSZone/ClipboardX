@@ -759,8 +759,14 @@ impl AppWorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        let was_dragging = cbx_ui_primitives::is_blind_dragging();
         if !self.drag.on_mouse_move(ev, window, cx) {
             return;
+        }
+        if !was_dragging && cbx_ui_primitives::is_blind_dragging() {
+            // Wake the shell focus pump so the global pointer-button watch arms immediately when
+            // blind dragging starts from a docked capsule.
+            cx.notify();
         }
         if let Some(pos) = self.runtime.platform.display.cursor_screen_pos() {
             self.drag_velocity.record(pos, Instant::now());

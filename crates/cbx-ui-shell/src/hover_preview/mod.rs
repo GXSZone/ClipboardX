@@ -89,6 +89,7 @@ pub struct HoverPreviewPopupView {
     resize_pointer_guard: Option<(Option<(i32, i32)>, Instant)>,
     copied_feedback: Option<(SharedString, Instant)>,
     feedback_clear_task: Option<Task<()>>,
+    _activation_sub: Option<gpui_kit::Subscription>,
 }
 
 impl HoverPreviewPopupView {
@@ -138,7 +139,22 @@ impl HoverPreviewPopupView {
             resize_pointer_guard: None,
             copied_feedback: None,
             feedback_clear_task: None,
+            _activation_sub: None,
         }
+    }
+
+    /// Subscribes this hover preview window to toolkit activation changes so non-strict platforms
+    /// immediately re-evaluate focus dismissal when the preview window gains or loses focus.
+    pub fn with_activation_observer(
+        mut self,
+        on_activation_change: Rc<dyn Fn()>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
+        self._activation_sub = Some(cx.observe_window_activation(window, move |_, _, _| {
+            on_activation_change();
+        }));
+        self
     }
 
     #[cfg(test)]
