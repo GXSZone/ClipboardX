@@ -20,7 +20,8 @@ use crate::ffi::kbd_hook::{
     LockFreePassiveKeyRing, LowLevelHookAction, LowLevelKeyHandler, LowLevelKeyboardHook,
     PowerAwareMessagePump, PowerResumePumpState, RawKeyInput, TextHandoffRequest, current_tick_ms,
     query_physical_modifiers, request_runtime_hook_chain_refresh, request_text_handoff_reset,
-    set_hotkey_wake_callback, set_passive_wake_callback, signal_passive_wake_lock_free,
+    set_hotkey_wake_callback, set_passive_wake_callback, set_raw_keyboard_watch_from_any_thread,
+    signal_passive_wake_lock_free,
 };
 use crate::ffi::win32_hwnd::is_hwnd_currently_visible_lock_free;
 
@@ -34,6 +35,7 @@ pub(super) fn set_passive_overlay_wakeup(wakeup: Option<PassiveOverlayWakeupCall
 
 pub(super) fn arm_passive_overlay_summon() -> PassiveOverlayEpoch {
     request_runtime_hook_chain_refresh();
+    set_raw_keyboard_watch_from_any_thread(false);
     PASSIVE_OVERLAY_SESSION.arm_summon_at(current_tick_ms(), query_physical_modifiers())
 }
 
@@ -52,6 +54,7 @@ pub(super) fn disarm_passive_overlay_capture() {
     let _ = PASSIVE_OVERLAY_SESSION.disarm();
     PASSIVE_OVERLAY_KEY_RING.clear();
     request_text_handoff_reset();
+    set_raw_keyboard_watch_from_any_thread(true);
 }
 
 pub(super) fn poll_passive_overlay_key() -> Option<PassivePanelKeyEvent> {

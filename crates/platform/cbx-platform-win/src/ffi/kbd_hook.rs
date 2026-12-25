@@ -23,7 +23,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
-    RIDEV_INPUTSINK, RIM_TYPEKEYBOARD, RegisterRawInputDevices,
+    RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEKEYBOARD, RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
@@ -57,6 +57,7 @@ const WATCHDOG_TIMER_INTERVAL_MS: u32 = 2_000;
 const SILENT_UNHOOK_RACE_TOLERANCE_MS: u64 = 250;
 const SILENT_UNHOOK_REINSTALL_COOLDOWN_MS: u64 = 10_000;
 const WM_APP_REFRESH_HOOK_ORDER: u32 = 0x80CB;
+const WM_APP_RAW_KEYBOARD_WATCH: u32 = 0x80D0;
 const HOOK_ORDER_REFRESH_COOLDOWN_MS: u64 = 2_500;
 /// HID usage page/usage for generic keyboard raw input (`UsagePage.Generic`, `Usage.Keyboard`).
 const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
@@ -459,20 +460,7 @@ impl LowLevelKeyboardHook {
                         };
                         if let Some(hwnd) = power_hwnd {
                             RUNTIME_HOOK_CONTROL_HWND.store(hwnd.0 as usize, Ordering::Release);
-                            // Observe physical keyboard input via raw input (WM_INPUT) on the
-                            // watcher window so the watchdog can detect a silently unhooked
-                            // WH_KEYBOARD_LL without being fooled by mouse-only activity.
-                            let rid = RAWINPUTDEVICE {
-                                usUsagePage: HID_USAGE_PAGE_GENERIC,
-                                usUsage: HID_USAGE_GENERIC_KEYBOARD,
-                                dwFlags: RIDEV_INPUTSINK,
-                                hwndTarget: hwnd,
-                            };
-                            // SAFETY: `rid` is a valid RAWINPUTDEVICE for the generic keyboard usage
-                            // page; failure is non-fatal (watchdog simply lacks raw-input evidence).
-                            let _ = unsafe {
-                                RegisterRawInputDevices(&[rid], size_of::<RAWINPUTDEVICE>() as u32)
-                            };
+                            set_raw_keyboard_watch(hwnd, true);
                             // SAFETY: Schedules the silent-unhook watchdog timer on `hwnd`.
                             unsafe {
                                 let _ = SetTimer(
@@ -663,6 +651,50 @@ fn refresh_hook_order_if_cooled_down() {
     });
 }
 
+/// Registers (or removes) raw keyboard input on the watcher window: WM_INPUT gives the silent-
+/// unhook watchdog evidence of physical keys independent of `WH_KEYBOARD_LL`.
+///
+/// While this process has raw keyboard input registered, Windows skips the whole low-level
+/// keyboard hook chain for a moment when one of its windows first takes the foreground (measured:
+/// three consecutive keys never reached any `WH_KEYBOARD_LL` hook). A passive panel session hands
+/// keys over across exactly such a switch, so the watch is suspended for the session; the hook is
+/// re-anchored at every summon anyway.
+fn set_raw_keyboard_watch(hwnd: HWND, on: bool) {
+    let rid = RAWINPUTDEVICE {
+        usUsagePage: HID_USAGE_PAGE_GENERIC,
+        usUsage: HID_USAGE_GENERIC_KEYBOARD,
+        dwFlags: if on { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
+        hwndTarget: if on { hwnd } else { HWND::default() },
+    };
+    // SAFETY: `rid` is a valid RAWINPUTDEVICE for the generic keyboard usage page; failure is
+    // non-fatal (the watchdog simply lacks raw-input evidence).
+    let _ = unsafe { RegisterRawInputDevices(&[rid], size_of::<RAWINPUTDEVICE>() as u32) };
+    THREAD_HOOK_STATE.with(|cell| {
+        if let Ok(mut borrow) = cell.try_borrow_mut()
+            && let Some(state) = borrow.as_mut()
+        {
+            state.raw_keyboard_since_hook_tick = false;
+        }
+    });
+}
+
+/// Suspends (`false`) or resumes (`true`) the raw keyboard watch from any thread.
+pub(crate) fn set_raw_keyboard_watch_from_any_thread(on: bool) {
+    let raw = RUNTIME_HOOK_CONTROL_HWND.load(Ordering::Acquire);
+    if raw != 0 {
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        // SAFETY: `PostMessageW` is thread-safe and ignores a destroyed window.
+        unsafe {
+            let _ = PostMessageW(
+                Some(hwnd),
+                WM_APP_RAW_KEYBOARD_WATCH,
+                WPARAM(usize::from(on)),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
 /// Returns `true` when a `WM_INPUT` packet describes a physical keyboard event (not mouse/HID
 /// noise and not an injected key such as ClipboardX's own synthesized Ctrl+V or Alt-mask).
 /// Pure decision over the packet type and keyboard flags for deterministic unit testing.
@@ -781,6 +813,9 @@ unsafe extern "system" fn power_watcher_wndproc(
         return LRESULT(0);
     } else if msg == WM_APP_REFRESH_HOOK_ORDER {
         refresh_hook_order_if_cooled_down();
+        return LRESULT(0);
+    } else if msg == WM_APP_RAW_KEYBOARD_WATCH {
+        set_raw_keyboard_watch(hwnd, wparam.0 != 0);
         return LRESULT(0);
     } else if msg == handoff::WM_APP_HANDOFF_DRAIN {
         handoff::drain();
