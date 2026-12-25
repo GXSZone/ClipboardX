@@ -1,27 +1,39 @@
 //! Bounded in-process command receipt cache and projection-rebuild health tracker for
 //! [`crate::engine::CoreEngine`].
+//!
+//! Receipts store only compact terminal status summaries for short-lived in-process deduplication
+//! (never undo snapshot payloads, raw clipboard bodies, or vault secrets) and do not promise
+//! persistent cross-restart exact deduplication.
 
 use std::collections::{HashMap, VecDeque};
 
 use cbx_domain::{
-    BatchDeleteOutcome, BatchRestoreOutcome, ClipItemId, CommandId, DeleteItemSummary,
+    BatchDeleteSummary, BatchRestoreOutcome, ClipItemId, CommandId, DeleteItemSummary,
     ProjectionHealth, ProjectionPendingKind, SyncApplyReceipt, VaultEntryId, WriteOutcome,
+    WriteRejectReason,
 };
 
 /// Upper bound on in-process deduplicated command receipts kept in memory.
 pub const MAX_COMMAND_RECEIPTS: usize = 1024;
 
+/// Conservative resident byte ceiling (`512 KiB`) across all cached in-process command receipts.
+pub const MAX_COMMAND_RECEIPTS_BYTES: usize = 512 * 1024;
+
 /// Maximum consecutive projection-rebuild failures before marking projection health degraded.
 pub const MAX_PROJECTION_REBUILD_RETRIES: u32 = 3;
 
-/// Cached terminal receipt kinds for bounded in-process idempotency.
+/// Cached compact terminal receipt kinds for bounded in-process idempotency.
+///
+/// Batch delete receipts record only [`BatchDeleteSummary`] counts and byte totals; undo snapshot
+/// payloads are owned separately by the bounded UI undo stack so receipts never retain deleted
+/// text, images, or thumbnails past undo expiry or eviction.
 #[derive(Debug, Clone)]
 pub(crate) enum StoredCommandReceipt {
     DeleteItem(WriteOutcome<DeleteItemSummary>),
     CreateText(WriteOutcome<ClipItemId>),
     UpdateItemText(WriteOutcome<ClipItemId>),
     PinItem(WriteOutcome<Option<i64>>),
-    BatchDelete(WriteOutcome<BatchDeleteOutcome>),
+    BatchDelete(WriteOutcome<BatchDeleteSummary>),
     RestoreBatch(WriteOutcome<BatchRestoreOutcome>),
     CreateVault(WriteOutcome<VaultEntryId>),
     UpdateVault(WriteOutcome<()>),
@@ -29,48 +41,163 @@ pub(crate) enum StoredCommandReceipt {
     SyncApply(WriteOutcome<SyncApplyReceipt>),
 }
 
-/// Bounded FIFO map storing recent command receipts so duplicate submissions of the same
-/// [`CommandId`] within a process return the original receipt without re-executing mutations.
-#[derive(Debug, Default)]
+fn estimated_reject_reason_bytes(reason: &WriteRejectReason) -> usize {
+    let base = std::mem::size_of::<WriteRejectReason>();
+    match reason {
+        WriteRejectReason::InvalidArgument(msg) => base.saturating_add(msg.len()),
+        _ => base,
+    }
+}
+
+fn estimated_write_outcome_bytes<T>(outcome: &WriteOutcome<T>) -> usize {
+    let base = std::mem::size_of::<WriteOutcome<T>>();
+    match outcome {
+        WriteOutcome::Committed {
+            cleanup_warning, ..
+        } => base.saturating_add(cleanup_warning.as_ref().map_or(0, String::len)),
+        WriteOutcome::CommittedProjectionPending {
+            error,
+            cleanup_warning,
+            ..
+        } => base
+            .saturating_add(error.len())
+            .saturating_add(cleanup_warning.as_ref().map_or(0, String::len)),
+        WriteOutcome::Rejected { reason, .. } => {
+            base.saturating_add(estimated_reject_reason_bytes(reason))
+        }
+        WriteOutcome::NotCommitted { reason, .. } | WriteOutcome::UnknownOutcome { reason, .. } => {
+            base.saturating_add(reason.len())
+        }
+    }
+}
+
+pub(crate) fn estimated_receipt_bytes(receipt: &StoredCommandReceipt) -> usize {
+    let entry_overhead = std::mem::size_of::<(CommandId, StoredCommandReceipt, usize)>();
+    let payload = match receipt {
+        StoredCommandReceipt::DeleteItem(out) => estimated_write_outcome_bytes(out),
+        StoredCommandReceipt::CreateText(out) | StoredCommandReceipt::UpdateItemText(out) => {
+            estimated_write_outcome_bytes(out)
+        }
+        StoredCommandReceipt::PinItem(out) => estimated_write_outcome_bytes(out),
+        StoredCommandReceipt::BatchDelete(out) => estimated_write_outcome_bytes(out),
+        StoredCommandReceipt::RestoreBatch(out) => estimated_write_outcome_bytes(out),
+        StoredCommandReceipt::CreateVault(out) => estimated_write_outcome_bytes(out),
+        StoredCommandReceipt::UpdateVault(out) | StoredCommandReceipt::DeleteVault(out) => {
+            estimated_write_outcome_bytes(out)
+        }
+        StoredCommandReceipt::SyncApply(out) => estimated_write_outcome_bytes(out),
+    };
+    entry_overhead.saturating_add(payload)
+}
+
+/// Bounded FIFO map storing recent compact command receipts so duplicate submissions of the same
+/// [`CommandId`] within the active in-process window return the original terminal status without
+/// re-executing mutations or retaining large undo payloads.
+#[derive(Debug)]
 pub(crate) struct CommandReceiptStore {
+    max_entries: usize,
+    max_bytes: usize,
+    resident_bytes: usize,
+    peak_resident_bytes: usize,
     order: VecDeque<CommandId>,
-    entries: HashMap<CommandId, StoredCommandReceipt>,
+    entries: HashMap<CommandId, (StoredCommandReceipt, usize)>,
+}
+
+impl Default for CommandReceiptStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CommandReceiptStore {
     pub(crate) fn new() -> Self {
-        Self::default()
+        Self::with_limits(MAX_COMMAND_RECEIPTS, MAX_COMMAND_RECEIPTS_BYTES)
     }
 
-    #[cfg(test)]
+    pub(crate) fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1),
+            resident_bytes: 0,
+            peak_resident_bytes: 0,
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
 
+    pub(crate) const fn resident_bytes(&self) -> usize {
+        self.resident_bytes
+    }
+
+    pub(crate) const fn peak_resident_bytes(&self) -> usize {
+        self.peak_resident_bytes
+    }
+
     pub(crate) fn get(&self, id: CommandId) -> Option<&StoredCommandReceipt> {
-        self.entries.get(&id)
+        self.entries.get(&id).map(|(receipt, _)| receipt)
     }
 
     pub(crate) fn record(&mut self, id: CommandId, receipt: StoredCommandReceipt) {
-        if let std::collections::hash_map::Entry::Occupied(mut occupied) = self.entries.entry(id) {
-            occupied.insert(receipt);
+        let bytes = estimated_receipt_bytes(&receipt);
+        if let Some((slot, prev_bytes)) = self.entries.get_mut(&id) {
+            self.resident_bytes = self
+                .resident_bytes
+                .saturating_sub(*prev_bytes)
+                .saturating_add(bytes);
+            *slot = receipt;
+            *prev_bytes = bytes;
+            self.evict_over_budget(Some(id));
+            self.peak_resident_bytes = self.peak_resident_bytes.max(self.resident_bytes);
             return;
         }
-        while self.entries.len() >= MAX_COMMAND_RECEIPTS {
+        if bytes > self.max_bytes {
+            // Do not retain a single oversized error message past the byte ceiling.
+            return;
+        }
+        while self.entries.len() >= self.max_entries
+            || self.resident_bytes.saturating_add(bytes) > self.max_bytes
+        {
             if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
+                if let Some((_, old_bytes)) = self.entries.remove(&oldest) {
+                    self.resident_bytes = self.resident_bytes.saturating_sub(old_bytes);
+                }
             } else {
                 break;
             }
         }
         self.order.push_back(id);
-        self.entries.insert(id, receipt);
+        self.entries.insert(id, (receipt, bytes));
+        self.resident_bytes = self.resident_bytes.saturating_add(bytes);
+        self.peak_resident_bytes = self.peak_resident_bytes.max(self.resident_bytes);
+    }
+
+    fn evict_over_budget(&mut self, keep_id: Option<CommandId>) {
+        while self.entries.len() > self.max_entries || self.resident_bytes > self.max_bytes {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if Some(oldest) == keep_id {
+                self.order.push_back(oldest);
+                if self.entries.len() <= 1 {
+                    break;
+                }
+                continue;
+            }
+            if let Some((_, old_bytes)) = self.entries.remove(&oldest) {
+                self.resident_bytes = self.resident_bytes.saturating_sub(old_bytes);
+            }
+        }
     }
 
     /// Drops cached receipts when switching to a different authoritative dataset.
     pub(crate) fn clear(&mut self) {
         self.order.clear();
         self.entries.clear();
+        self.resident_bytes = 0;
     }
 }
 
@@ -149,14 +276,44 @@ mod tests {
                 }),
             );
             assert!(store.len() <= MAX_COMMAND_RECEIPTS);
+            assert!(store.resident_bytes() <= MAX_COMMAND_RECEIPTS_BYTES);
         }
         assert_eq!(store.len(), MAX_COMMAND_RECEIPTS);
+        assert!(store.peak_resident_bytes() <= MAX_COMMAND_RECEIPTS_BYTES);
         assert!(store.get(CommandId(1)).is_none());
         assert!(
             store
                 .get(CommandId(MAX_COMMAND_RECEIPTS as u64 + 250))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn counterexample_batch_delete_receipt_stores_only_compact_summary_under_tight_byte_cap() {
+        let mut store = CommandReceiptStore::with_limits(16, 4096);
+        for i in 1..=64_u64 {
+            let cid = CommandId(i);
+            store.record(
+                cid,
+                StoredCommandReceipt::BatchDelete(WriteOutcome::Committed {
+                    command_id: cid,
+                    data_revision: DataRevision(i),
+                    projection_revision: ProjectionRevision(i),
+                    cleanup_warning: None,
+                    value: BatchDeleteSummary {
+                        deleted_count: 10,
+                        undo_captured_count: 10,
+                        undo_payload_bytes: 16 * 1024 * 1024,
+                    },
+                }),
+            );
+            assert!(store.len() <= 16);
+            assert!(store.resident_bytes() <= 4096);
+        }
+        assert!(store.peak_resident_bytes() <= 4096);
+        store.clear();
+        assert_eq!(store.len(), 0);
+        assert_eq!(store.resident_bytes(), 0);
     }
 
     #[test]

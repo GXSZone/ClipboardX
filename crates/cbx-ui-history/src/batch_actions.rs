@@ -354,13 +354,17 @@ impl HistoryPanel {
         self.item_cache.remove(&id);
         if let Some(snap) = snapshot {
             let now = Instant::now();
-            self.undo_stack
-                .push_at(UndoBatch::new(vec![snap], now), now);
-            let modifier = primary_shortcut_modifier_label();
-            self.show_undo_toast(
-                cbx_config::t!("toast.deleted_undo_single", modifier = modifier).to_string(),
-                cx,
-            );
+            let live_epochs = self.host.history().live_epochs();
+            if self
+                .undo_stack
+                .push_at(UndoBatch::new(vec![snap], now, live_epochs), now)
+            {
+                let modifier = primary_shortcut_modifier_label();
+                self.show_undo_toast(
+                    cbx_config::t!("toast.deleted_undo_single", modifier = modifier).to_string(),
+                    cx,
+                );
+            }
         }
         self.refresh_items(cx);
     }
@@ -376,7 +380,8 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) {
         let engine = self.host.history();
-        let (dataset_epoch, _, _) = engine.live_epochs();
+        let expected_epochs = engine.live_epochs();
+        let (dataset_epoch, _, _) = expected_epochs;
         let budget = default_batch_undo_budget();
         let ids_for_cache = ids.clone();
         let cmd = cbx_domain::BatchDeleteCommand::new(ids, Some(budget))
@@ -435,22 +440,39 @@ impl HistoryPanel {
                         }
                         if !snapshots.is_empty() {
                             let now = Instant::now();
-                            panel
-                                .undo_stack
-                                .push_at(UndoBatch::new(snapshots, now), now);
-                            let modifier = primary_shortcut_modifier_label();
-                            let msg = if deleted_count == 1 {
-                                cbx_config::t!("toast.deleted_undo_single", modifier = modifier)
+                            let live_epochs = panel.host.history().live_epochs();
+                            let retained = live_epochs == expected_epochs
+                                && panel.undo_stack.push_at(
+                                    UndoBatch::new(snapshots, now, live_epochs),
+                                    now,
+                                );
+                            if retained {
+                                let modifier = primary_shortcut_modifier_label();
+                                let msg = if deleted_count == 1 {
+                                    cbx_config::t!(
+                                        "toast.deleted_undo_single",
+                                        modifier = modifier
+                                    )
                                     .to_string()
-                            } else {
-                                cbx_config::t!(
-                                    "toast.deleted_undo_batch",
-                                    count = deleted_count,
-                                    modifier = modifier
-                                )
-                                .to_string()
-                            };
-                            panel.show_undo_toast(msg, cx);
+                                } else {
+                                    cbx_config::t!(
+                                        "toast.deleted_undo_batch",
+                                        count = deleted_count,
+                                        modifier = modifier
+                                    )
+                                    .to_string()
+                                };
+                                panel.show_undo_toast(msg, cx);
+                            } else if deleted_count > 0 || reset_scroll {
+                                panel.show_toast(
+                                    cbx_config::t!(
+                                        "settings.storage.clear_unpinned_msg",
+                                        count = deleted_count as u64
+                                    )
+                                    .to_string(),
+                                    cx,
+                                );
+                            }
                         } else if deleted_count > 0 || reset_scroll {
                             panel.show_toast(
                                 cbx_config::t!(
@@ -505,7 +527,8 @@ impl HistoryPanel {
     /// command, refreshes the history list, and selects the restored entry.
     pub(super) fn undo_last_delete(&mut self, cx: &mut Context<'_, Self>) {
         let now = Instant::now();
-        let Some(batch) = self.undo_stack.pop_valid_at(now) else {
+        let live_epochs = self.host.history().live_epochs();
+        let Some(batch) = self.undo_stack.pop_valid_at(now, live_epochs) else {
             self.toast_banner = None;
             cx.notify();
             return;

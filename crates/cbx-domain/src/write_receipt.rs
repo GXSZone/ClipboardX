@@ -187,6 +187,48 @@ impl<T> WriteOutcome<T> {
             Self::Rejected { .. } | Self::NotCommitted { .. } | Self::UnknownOutcome { .. } => None,
         }
     }
+
+    /// Maps the committed payload type while preserving command identity, revisions, warnings, and
+    /// all non-committed terminal variants intact.
+    pub fn map_value<U>(self, f: impl FnOnce(T) -> U) -> WriteOutcome<U> {
+        match self {
+            Self::Committed {
+                command_id,
+                data_revision,
+                projection_revision,
+                cleanup_warning,
+                value,
+            } => WriteOutcome::Committed {
+                command_id,
+                data_revision,
+                projection_revision,
+                cleanup_warning,
+                value: f(value),
+            },
+            Self::CommittedProjectionPending {
+                command_id,
+                data_revision,
+                pending,
+                error,
+                cleanup_warning,
+                value,
+            } => WriteOutcome::CommittedProjectionPending {
+                command_id,
+                data_revision,
+                pending,
+                error,
+                cleanup_warning,
+                value: f(value),
+            },
+            Self::Rejected { command_id, reason } => WriteOutcome::Rejected { command_id, reason },
+            Self::NotCommitted { command_id, reason } => {
+                WriteOutcome::NotCommitted { command_id, reason }
+            }
+            Self::UnknownOutcome { command_id, reason } => {
+                WriteOutcome::UnknownOutcome { command_id, reason }
+            }
+        }
+    }
 }
 
 /// Checked single-item deletion command with explicit command id and optional preconditions.

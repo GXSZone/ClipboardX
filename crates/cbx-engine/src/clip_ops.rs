@@ -234,7 +234,28 @@ fn capture_single_item_blobs(
         None
     };
 
-    *total_blob_bytes = staged_total_bytes;
+    let inline_payload_bytes: usize = if format_blobs.is_empty() && thumb_bytes.is_none() {
+        let inline_fmt_bytes: usize = formats.iter().fold(0usize, |acc, f| {
+            acc.saturating_add(f.inline_data.as_ref().map_or(0, Vec::len))
+        });
+        item.full_text
+            .len()
+            .saturating_add(item.summary.ocr_text.len())
+            .saturating_add(item.summary.derived_text.as_ref().map_or(0, String::len))
+            .saturating_add(inline_fmt_bytes)
+    } else {
+        0
+    };
+    let next_total = staged_total_bytes.saturating_add(inline_payload_bytes);
+    if inline_payload_bytes > max_single_blob_bytes {
+        return None;
+    }
+    if let Some(cap) = max_total_blob_bytes
+        && next_total > cap
+    {
+        return None;
+    }
+    *total_blob_bytes = next_total;
     Some(DeletedClipSnapshot {
         item,
         formats,

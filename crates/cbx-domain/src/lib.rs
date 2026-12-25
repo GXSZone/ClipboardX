@@ -90,7 +90,7 @@ pub use native_drag::{NativeDragBadgeVisual, NativeDragData, NativeDragOutcome};
 pub use ocr_plugin::{InstalledOcrPlugin, OcrPluginManifest, OcrPluginProtocol};
 pub use operations::{
     ActivationCancelReason, ActivationOutcome, ActivationPrecondition, BatchDeleteOutcome,
-    BatchRestoreOutcome, CbxExportStats, CbxImportStats, CheckedActivationKind,
+    BatchDeleteSummary, BatchRestoreOutcome, CbxExportStats, CbxImportStats, CheckedActivationKind,
     ClipVersionFingerprint, DEFAULT_SNAPSHOT_QUERY_LIMIT, DeletedClipSnapshot, DittoImportRun,
     DittoImportStats, DittoImportStep, MIN_LEGACY_AEAD_PASSPHRASE_BYTES, NewFormatRecord,
     UndoCaptureBudget, VaultFailureKind, VaultPassphraseChangePlan, ViewFilterState,

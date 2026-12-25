@@ -93,6 +93,65 @@ pub struct DeletedClipSnapshot {
     pub format_blobs: Vec<(String, Vec<u8>)>,
     pub thumb_bytes: Option<Vec<u8>>,
 }
+
+impl DeletedClipSnapshot {
+    /// Returns a conservative in-memory byte estimate covering text fields, inline format payloads,
+    /// captured CAS blobs, thumbnail bytes, and structural overhead using saturating arithmetic.
+    pub fn estimated_bytes(&self) -> usize {
+        let mut total = std::mem::size_of::<Self>();
+        let s = &self.item.summary;
+        total = total
+            .saturating_add(s.content_hash.len())
+            .saturating_add(s.preview_text.len())
+            .saturating_add(s.alias.len())
+            .saturating_add(s.ocr_text.len())
+            .saturating_add(s.thumb_ref.as_ref().map_or(0, String::len))
+            .saturating_add(s.source_app_name.as_ref().map_or(0, String::len))
+            .saturating_add(s.meta_json.len())
+            .saturating_add(s.sync_uuid.len())
+            .saturating_add(s.derived_text.as_ref().map_or(0, String::len))
+            .saturating_add(s.match_snippet.as_ref().map_or(0, String::len))
+            .saturating_add(self.item.full_text.len());
+        for tag in &s.tags {
+            total = total
+                .saturating_add(std::mem::size_of::<String>())
+                .saturating_add(tag.len());
+        }
+        for fmt in &self.item.formats {
+            total = total
+                .saturating_add(std::mem::size_of_val(fmt))
+                .saturating_add(fmt.format_name.len())
+                .saturating_add(fmt.blob_hash.as_ref().map_or(0, String::len));
+        }
+        for fmt in &self.formats {
+            total = total
+                .saturating_add(std::mem::size_of_val(fmt))
+                .saturating_add(fmt.format_name.len())
+                .saturating_add(fmt.inline_data.as_ref().map_or(0, Vec::len))
+                .saturating_add(fmt.blob_hash.as_ref().map_or(0, String::len));
+        }
+        for (hash, bytes) in &self.format_blobs {
+            total = total
+                .saturating_add(std::mem::size_of::<(String, Vec<u8>)>())
+                .saturating_add(hash.len())
+                .saturating_add(bytes.len());
+        }
+        if let Some(thumb) = &self.thumb_bytes {
+            total = total.saturating_add(thumb.len());
+        }
+        total
+    }
+}
+
+/// Compact scalar summary stored in the in-process command deduplication receipt cache for batch
+/// deletions without retaining any undo snapshot payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchDeleteSummary {
+    pub deleted_count: usize,
+    pub undo_captured_count: usize,
+    pub undo_payload_bytes: usize,
+}
+
 pub type BatchDeleteOutcome = (usize, Vec<DeletedClipSnapshot>);
 pub type BatchRestoreOutcome = (usize, Option<ClipItemId>);
 /// Active UI filter criteria driving [`CoreEngine`] snapshot materialization.

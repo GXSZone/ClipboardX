@@ -2,11 +2,11 @@
 //! undo restore, vault writes, and remote sync batch application on [`CoreEngine`].
 
 use cbx_domain::{
-    BatchDeleteCommand, BatchDeleteOutcome, BatchRestoreOutcome, ClipItemId, ClipboardXError,
-    CommandId, CreateTextCommand, CreateVaultEntryCommand, DataRevision, DatasetEpoch,
-    DeleteVaultEntryCommand, PinItemCommand, RestoreDeletedBatchCommand, StorageError,
-    SyncApplyReceipt, UpdateItemTextCommand, UpdateVaultEntryCommand, VaultEntryId, VaultEpoch,
-    WriteOutcome, WriteRejectReason,
+    BatchDeleteCommand, BatchDeleteOutcome, BatchDeleteSummary, BatchRestoreOutcome, ClipItemId,
+    ClipboardXError, CommandId, CreateTextCommand, CreateVaultEntryCommand, DataRevision,
+    DatasetEpoch, DeleteVaultEntryCommand, PinItemCommand, RestoreDeletedBatchCommand,
+    StorageError, SyncApplyReceipt, UpdateItemTextCommand, UpdateVaultEntryCommand, VaultEntryId,
+    VaultEpoch, WriteOutcome, WriteRejectReason,
 };
 use cbx_storage::SyncBatchEvent;
 
@@ -16,6 +16,16 @@ use crate::command_receipts::StoredCommandReceipt;
 use super::{CoreEngine, MutationEffects};
 
 impl CoreEngine {
+    /// Returns `(entry_count, resident_bytes, peak_resident_bytes)` of the bounded in-process
+    /// command deduplication receipt cache.
+    pub fn command_receipt_stats(&self) -> (usize, usize, usize) {
+        (
+            self.command_receipts.len(),
+            self.command_receipts.resident_bytes(),
+            self.command_receipts.peak_resident_bytes(),
+        )
+    }
+
     fn check_dataset_epoch(
         &self,
         _command_id: CommandId,
@@ -380,6 +390,11 @@ impl CoreEngine {
 
     /// Executes an atomic single-transaction batch deletion under [`WriteOutcome`], keeping undo
     /// snapshots and revocation suppression intact even if post-commit projection refresh fails.
+    ///
+    /// Deduplication receipts record only [`BatchDeleteSummary`] metadata; duplicate submissions of
+    /// the same [`CommandId`] within the in-process receipt window return the original terminal
+    /// status with an empty undo snapshot vector so receipts never retain or resurrect expired undo
+    /// payloads.
     pub fn execute_delete_items_batch(
         &mut self,
         cmd: BatchDeleteCommand,
@@ -387,21 +402,23 @@ impl CoreEngine {
         if let Some(StoredCommandReceipt::BatchDelete(cached)) =
             self.command_receipts.get(cmd.command_id)
         {
-            return cached.clone();
+            return cached
+                .clone()
+                .map_value(|summary| (summary.deleted_count, Vec::new()));
         }
         if let Some(reason) = self.check_dataset_epoch(cmd.command_id, cmd.expected_dataset_epoch) {
-            let outcome = WriteOutcome::Rejected {
+            let receipt = WriteOutcome::Rejected {
                 command_id: cmd.command_id,
                 reason,
             };
             self.command_receipts.record(
                 cmd.command_id,
-                StoredCommandReceipt::BatchDelete(outcome.clone()),
+                StoredCommandReceipt::BatchDelete(receipt.clone()),
             );
-            return outcome;
+            return receipt.map_value(|summary| (summary.deleted_count, Vec::new()));
         }
         if cmd.ids.is_empty() {
-            let outcome = WriteOutcome::Rejected {
+            let receipt = WriteOutcome::Rejected {
                 command_id: cmd.command_id,
                 reason: WriteRejectReason::InvalidArgument(
                     "batch delete requires at least one clip id".to_owned(),
@@ -409,9 +426,9 @@ impl CoreEngine {
             };
             self.command_receipts.record(
                 cmd.command_id,
-                StoredCommandReceipt::BatchDelete(outcome.clone()),
+                StoredCommandReceipt::BatchDelete(receipt.clone()),
             );
-            return outcome;
+            return receipt.map_value(|summary| (summary.deleted_count, Vec::new()));
         }
 
         let snapshots = cmd
@@ -432,43 +449,52 @@ impl CoreEngine {
                 Err(StorageError::CommitUncertain(detail)) => {
                     // Commit durability is uncertain: keep revocation suppression active until
                     // authoritative reconciliation resolves what actually committed.
-                    let outcome = WriteOutcome::UnknownOutcome {
+                    let receipt = WriteOutcome::UnknownOutcome {
                         command_id: cmd.command_id,
                         reason: detail.to_string(),
                     };
                     self.command_receipts.record(
                         cmd.command_id,
-                        StoredCommandReceipt::BatchDelete(outcome.clone()),
+                        StoredCommandReceipt::BatchDelete(receipt.clone()),
                     );
-                    return outcome;
+                    return receipt.map_value(|summary| (summary.deleted_count, Vec::new()));
                 }
                 Err(err) => {
                     self.revocation_gate.unsuppress_clips(&cmd.ids);
-                    let outcome = WriteOutcome::NotCommitted {
+                    let receipt = WriteOutcome::NotCommitted {
                         command_id: cmd.command_id,
                         reason: err.to_string(),
                     };
                     self.command_receipts.record(
                         cmd.command_id,
-                        StoredCommandReceipt::BatchDelete(outcome.clone()),
+                        StoredCommandReceipt::BatchDelete(receipt.clone()),
                     );
-                    return outcome;
+                    return receipt.map_value(|summary| (summary.deleted_count, Vec::new()));
                 }
             };
 
-        let value = (deleted, snapshots);
         if deleted == 0 {
             self.revocation_gate.unsuppress_clips(&cmd.ids);
-            let outcome = WriteOutcome::Rejected {
+            let receipt = WriteOutcome::Rejected {
                 command_id: cmd.command_id,
                 reason: WriteRejectReason::NotFound,
             };
             self.command_receipts.record(
                 cmd.command_id,
-                StoredCommandReceipt::BatchDelete(outcome.clone()),
+                StoredCommandReceipt::BatchDelete(receipt.clone()),
             );
-            return outcome;
+            return receipt.map_value(|summary| (summary.deleted_count, Vec::new()));
         }
+
+        let undo_captured_count = snapshots.len();
+        let undo_payload_bytes: usize = snapshots
+            .iter()
+            .fold(0usize, |acc, s| acc.saturating_add(s.estimated_bytes()));
+        let summary = BatchDeleteSummary {
+            deleted_count: deleted,
+            undo_captured_count,
+            undo_payload_bytes,
+        };
 
         self.advance_data_revision();
         self.hot_index.remove_many(&cmd.ids);
@@ -484,17 +510,18 @@ impl CoreEngine {
                 effects = effects | MutationEffects::PIN_ORDERS;
             }
         }
-        let outcome = self.finish_committed_outcome_with_cleanup(
+        let summary_outcome = self.finish_committed_outcome_with_cleanup(
             cmd.command_id,
             effects,
-            value,
+            summary,
             cleanup_warning,
         );
         self.command_receipts.record(
             cmd.command_id,
-            StoredCommandReceipt::BatchDelete(outcome.clone()),
+            StoredCommandReceipt::BatchDelete(summary_outcome.clone()),
         );
-        outcome
+        let mut snapshots_once = Some(snapshots);
+        summary_outcome.map_value(|s| (s.deleted_count, snapshots_once.take().unwrap_or_default()))
     }
 
     /// Restores deleted snapshots under [`WriteOutcome`], refusing stale undo snapshots that

@@ -43,6 +43,15 @@ impl HistoryPanel {
 
         let history = self.host.history();
         let live_epochs = history.live_epochs();
+        self.undo_stack
+            .prune_and_invalidate_at(std::time::Instant::now(), live_epochs);
+        if !self
+            .undo_stack
+            .has_valid_at(std::time::Instant::now(), live_epochs)
+            && self.toast_banner.as_ref().is_some_and(|b| b.undoable)
+        {
+            self.toast_banner = None;
+        }
         let raw_snap = history.render_snapshot();
         let snap = history.sanitize_stale_snapshot(&raw_snap);
         let first = history.first_screen_projection();

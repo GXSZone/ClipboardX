@@ -75,7 +75,8 @@ impl HistoryPanel {
     ) -> bool {
         match action {
             ShortcutAction::UndoDelete => {
-                if self.undo_stack.has_valid_at(Instant::now()) {
+                let live_epochs = self.host.history().live_epochs();
+                if self.undo_stack.has_valid_at(Instant::now(), live_epochs) {
                     self.undo_last_delete(cx);
                     return true;
                 }

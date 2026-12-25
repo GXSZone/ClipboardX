@@ -77,7 +77,10 @@ impl HistoryPanel {
                 .timer(UNDO_TTL.saturating_sub(visual_ttl))
                 .await;
             let _ = weak.update(cx, |panel, _| {
-                panel.undo_stack.prune_expired_at(Instant::now());
+                let live_epochs = panel.host.history().live_epochs();
+                panel
+                    .undo_stack
+                    .prune_and_invalidate_at(Instant::now(), live_epochs);
             });
         }));
         cx.notify();
@@ -291,7 +294,9 @@ impl HistoryPanel {
         self.batch_group_modal_open = false;
         self.scoped_clear_ids = None;
         self.multi_selection.clear();
-        self.undo_stack.prune_expired_at(Instant::now());
+        let live_epochs = self.host.history().live_epochs();
+        self.undo_stack
+            .prune_and_invalidate_at(Instant::now(), live_epochs);
         self.last_synced_preview_sig = None;
         sync_readonly_textarea(&self.preview_textarea, "", window, cx);
         if self.content_editing_id.is_none() {

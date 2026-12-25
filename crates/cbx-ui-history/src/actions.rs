@@ -811,7 +811,8 @@ impl HistoryPanel {
         let in_subform = self.is_subform_focused(window, cx);
 
         if key == "z" && secondary && !mods.shift && !mods.alt {
-            let has_undo = self.undo_stack.has_valid_at(Instant::now());
+            let live_epochs = self.host.history().live_epochs();
+            let has_undo = self.undo_stack.has_valid_at(Instant::now(), live_epochs);
             if should_handle_undo_shortcut(in_subform, search_focused, search_empty, has_undo) {
                 self.undo_last_delete(cx);
                 cx.stop_propagation();

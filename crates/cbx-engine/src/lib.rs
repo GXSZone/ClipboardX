@@ -49,7 +49,9 @@ pub use clip_ops::{
 };
 pub use coalescer::{ClipboardCoalescer, CoalesceDecision};
 pub use cold_query::{query_summaries, query_summaries_with_search_context};
-pub use command_receipts::{MAX_COMMAND_RECEIPTS, MAX_PROJECTION_REBUILD_RETRIES};
+pub use command_receipts::{
+    MAX_COMMAND_RECEIPTS, MAX_COMMAND_RECEIPTS_BYTES, MAX_PROJECTION_REBUILD_RETRIES,
+};
 pub use ditto::{DittoImportJob, convert_dib_to_png_isolated, import_ditto_database};
 pub use engine::{
     CoreEngine, EngineWakeup, should_bump_privacy_epoch_on_config_change,

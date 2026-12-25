@@ -598,6 +598,13 @@ impl HistoryPanel {
         let history = self.host.history();
         let snap = history.sanitize_stale_snapshot(raw_snap);
         let live_epochs = history.live_epochs();
+        let now = std::time::Instant::now();
+        self.undo_stack.prune_and_invalidate_at(now, live_epochs);
+        if !self.undo_stack.has_valid_at(now, live_epochs)
+            && self.toast_banner.as_ref().is_some_and(|b| b.undoable)
+        {
+            self.toast_banner = None;
+        }
         if !snap.matches_dataset_and_privacy(live_epochs.0, live_epochs.2) {
             self.clear_revoked_rows(cx);
             return;
@@ -744,6 +751,10 @@ impl HistoryPanel {
         self.rows = Rc::from([]);
         self.multi_selection.clear();
         self.item_cache.clear();
+        self.undo_stack.clear();
+        if self.toast_banner.as_ref().is_some_and(|b| b.undoable) {
+            self.toast_banner = None;
+        }
         self.pressed_clip_intent = None;
         self.row_icon_drag = None;
         self.cancel_all_async_cold_loads();
