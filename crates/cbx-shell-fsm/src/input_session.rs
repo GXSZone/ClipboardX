@@ -24,13 +24,18 @@ pub type SessionId = u64;
 /// Maximum number of captured keystrokes buffered while the window is still appearing.
 pub const PRE_SHOW_QUEUE_CAP: usize = 64;
 
-/// Platform facts the session needs to choose between passive capture and activation.
+/// Platform facts the session needs to choose between passive capture, activation, and paste
+/// hand-off confirmation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionPolicy {
     /// The platform can capture keys for a visible, non-activated panel through a low-level hook.
     /// Without it a passive summon still shows the panel without forcing activation, and the
     /// window receives keys only once the platform gives it focus.
     pub passive_capture: bool,
+    /// The platform can capture a foreground window token before summoning. On tokenless
+    /// platforms (such as pure Wayland) regular pastes proceed without an anchor token while
+    /// sensitive credential pastes remain fail-closed.
+    pub foreground_window_capture: bool,
 }
 
 /// How a summon wants to take input.
@@ -173,9 +178,10 @@ pub enum InputEffect {
         session: SessionId,
     },
     /// Inject the paste; the platform computes the key chord from its own modifier snapshot.
+    /// `target` is `None` only for regular pastes on platforms without foreground window capture.
     RequestPaste {
         session: SessionId,
-        target: ForegroundWindowToken,
+        target: Option<ForegroundWindowToken>,
         kind: PasteKind,
     },
     AbortPaste {
@@ -199,6 +205,8 @@ pub struct InputSession {
     handoff_pending: bool,
     /// The window reported OS focus while the hand-off was still delivering keys.
     focus_confirmed: bool,
+    /// Tracks whether an IME composition is active even if it started before `TextInputSettled`.
+    ime_composing: bool,
 }
 
 impl InputSession {
@@ -213,6 +221,7 @@ impl InputSession {
             pre_show: Vec::new(),
             handoff_pending: false,
             focus_confirmed: false,
+            ime_composing: false,
         }
     }
 
@@ -349,11 +358,13 @@ impl InputSession {
                 }
             }
             InputEvent::ImeStarted => {
+                self.ime_composing = true;
                 if let InputPhase::Editing { session } = self.phase {
                     self.phase = InputPhase::Composing { session };
                 }
             }
             InputEvent::ImeEnded => {
+                self.ime_composing = false;
                 if let InputPhase::Composing { session } = self.phase {
                     self.phase = InputPhase::Editing { session };
                 }
@@ -403,8 +414,14 @@ impl InputSession {
     /// The panel owns OS focus and no held key is still on its way: stop capturing.
     fn enter_editing(&mut self, fx: &mut Vec<InputEffect>) {
         self.clear_handoff();
-        self.phase = InputPhase::Editing {
-            session: self.session,
+        self.phase = if self.ime_composing {
+            InputPhase::Composing {
+                session: self.session,
+            }
+        } else {
+            InputPhase::Editing {
+                session: self.session,
+            }
         };
         self.disarm(fx);
     }
@@ -482,16 +499,32 @@ impl InputSession {
                 self.focus_confirmed = true;
             }
             (InputPhase::Activating { .. }, true) => self.enter_editing(fx),
+            (InputPhase::Activating { .. }, false) if self.focus_confirmed => {
+                self.clear_handoff();
+                self.ime_composing = false;
+                self.enter_bystander(fx);
+            }
             (InputPhase::Summoning { .. } | InputPhase::Passive { .. }, true)
                 if self.capture_armed =>
             {
                 self.disarm(fx);
                 self.pre_show.clear();
                 fx.push(InputEffect::ClickActivation { activates: true });
-                self.phase = InputPhase::Editing { session };
+                self.phase = if self.ime_composing {
+                    InputPhase::Composing { session }
+                } else {
+                    InputPhase::Editing { session }
+                };
             }
-            (InputPhase::Bystander { .. }, true) => self.phase = InputPhase::Editing { session },
+            (InputPhase::Bystander { .. }, true) => {
+                self.phase = if self.ime_composing {
+                    InputPhase::Composing { session }
+                } else {
+                    InputPhase::Editing { session }
+                };
+            }
             (InputPhase::Editing { .. } | InputPhase::Composing { .. }, false) => {
+                self.ime_composing = false;
                 self.phase = InputPhase::Bystander { session };
             }
             _ => {}
@@ -590,6 +623,7 @@ impl InputSession {
         self.disarm(fx);
         self.pre_show.clear();
         self.clear_handoff();
+        self.ime_composing = false;
         fx.push(InputEffect::ClickActivation { activates: true });
         self.phase = InputPhase::Bystander {
             session: self.session,
@@ -604,6 +638,7 @@ impl InputSession {
         self.disarm(fx);
         self.pre_show.clear();
         self.clear_handoff();
+        self.ime_composing = false;
         if had_focus {
             fx.push(InputEffect::ReleaseFocus {
                 session,
@@ -665,18 +700,20 @@ impl InputSession {
         else {
             return;
         };
-        let target = if confirmed || kind == PasteKind::Regular {
-            self.anchor
-        } else {
-            None
+        let can_paste = match (self.anchor, kind) {
+            (Some(_), PasteKind::Regular) => true,
+            (Some(_), PasteKind::Sensitive) => confirmed,
+            (None, PasteKind::Regular) => !self.policy.foreground_window_capture,
+            (None, PasteKind::Sensitive) => false,
         };
-        match target {
-            Some(target) => fx.push(InputEffect::RequestPaste {
+        if can_paste {
+            fx.push(InputEffect::RequestPaste {
                 session,
-                target,
+                target: self.anchor,
                 kind,
-            }),
-            None => fx.push(InputEffect::AbortPaste { session, kind }),
+            });
+        } else {
+            fx.push(InputEffect::AbortPaste { session, kind });
         }
         if keep_visible {
             fx.push(InputEffect::ClickActivation { activates: true });

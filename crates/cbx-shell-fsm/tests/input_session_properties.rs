@@ -326,6 +326,7 @@ fn run_policy(policy: SessionPolicy) {
 fn property_input_session_invariants_hold_with_passive_capture() {
     run_policy(SessionPolicy {
         passive_capture: true,
+        foreground_window_capture: true,
     });
 }
 
@@ -333,6 +334,15 @@ fn property_input_session_invariants_hold_with_passive_capture() {
 fn property_input_session_invariants_hold_without_passive_capture() {
     run_policy(SessionPolicy {
         passive_capture: false,
+        foreground_window_capture: true,
+    });
+}
+
+#[test]
+fn property_input_session_invariants_hold_on_tokenless_platform() {
+    run_policy(SessionPolicy {
+        passive_capture: false,
+        foreground_window_capture: false,
     });
 }
 
@@ -340,6 +350,7 @@ fn property_input_session_invariants_hold_without_passive_capture() {
 fn property_keys_before_the_window_shows_are_capped_and_keep_the_first_ones() {
     let mut machine = InputSession::new(SessionPolicy {
         passive_capture: true,
+        foreground_window_capture: true,
     });
     let _ = machine.step(InputEvent::Summon {
         kind: SummonKind::Passive,

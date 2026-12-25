@@ -477,7 +477,9 @@ impl LowLevelKeyboardHook {
 
                         run_message_loop();
 
+                        handoff::reset();
                         if let Some(hwnd) = power_hwnd {
+                            set_raw_keyboard_watch(hwnd, false);
                             let _ = RUNTIME_HOOK_CONTROL_HWND.compare_exchange(
                                 hwnd.0 as usize,
                                 0,
@@ -487,6 +489,7 @@ impl LowLevelKeyboardHook {
                             // SAFETY: `hwnd` was created on this thread by `create_power_watcher_window`.
                             unsafe {
                                 let _ = KillTimer(Some(hwnd), WATCHDOG_TIMER_ID);
+                                let _ = KillTimer(Some(hwnd), handoff::HANDOFF_LIVENESS_TIMER_ID);
                                 let _ = DestroyWindow(hwnd);
                             }
                         }
@@ -696,17 +699,19 @@ pub(crate) fn set_raw_keyboard_watch_from_any_thread(on: bool) {
 }
 
 /// Returns `true` when a `WM_INPUT` packet describes a physical keyboard event (not mouse/HID
-/// noise and not an injected key such as ClipboardX's own synthesized Ctrl+V or Alt-mask).
-/// Pure decision over the packet type and keyboard flags for deterministic unit testing.
-pub(crate) const fn is_physical_keyboard_raw_input(raw_type: u32, vkey: u16, flags: u16) -> bool {
-    // RI_KEY_MAKE / RI_KEY_BREAK (bit 0) both represent real physical keyboard activity; only
-    // the overrun sentinel (0xFF make code), empty vkey, and injected flag are filtered out.
+/// noise, not an injected `SendInput` event whose `hDevice` is null, and not the 0xFF overrun
+/// sentinel make code).
+pub(crate) const fn is_physical_keyboard_raw_input(
+    raw_type: u32,
+    device_is_null: bool,
+    make_code: u16,
+    vkey: u16,
+) -> bool {
     const KEYBOARD_OVERRUN_MAKE_CODE: u16 = 0xFF;
-    const LLKHF_INJECTED: u32 = 0x10;
     raw_type == RIM_TYPEKEYBOARD.0
+        && !device_is_null
         && vkey != 0
-        && (flags & KEYBOARD_OVERRUN_MAKE_CODE) != KEYBOARD_OVERRUN_MAKE_CODE
-        && (flags as u32 & LLKHF_INJECTED) == 0
+        && make_code != KEYBOARD_OVERRUN_MAKE_CODE
 }
 
 /// Handles `WM_INPUT` on the watcher window: records physical keyboard activity independent of
@@ -725,13 +730,16 @@ unsafe fn handle_raw_keyboard_input(lparam: LPARAM) -> bool {
             size_of::<RAWINPUTHEADER>() as u32,
         )
     };
-    if read == u32::MAX || read == 0 {
+    let min_bytes =
+        (size_of::<RAWINPUTHEADER>() + size_of::<windows::Win32::UI::Input::RAWKEYBOARD>()) as u32;
+    if read == u32::MAX || read < min_bytes || raw.header.dwType != RIM_TYPEKEYBOARD.0 {
         return false;
     }
-    // SAFETY: `raw.header.dwType` discriminates the active union variant; only read `keyboard`
-    // when the packet is a keyboard report.
-    let (vkey, flags) = unsafe { (raw.data.keyboard.VKey, raw.data.keyboard.Flags) };
-    is_physical_keyboard_raw_input(raw.header.dwType, vkey, flags)
+    let device_is_null = raw.header.hDevice.0.is_null();
+    // SAFETY: `raw.header.dwType == RIM_TYPEKEYBOARD.0` and `read >= min_bytes` guarantee that
+    // the `keyboard` union variant is initialized.
+    let (make_code, vkey) = unsafe { (raw.data.keyboard.MakeCode, raw.data.keyboard.VKey) };
+    is_physical_keyboard_raw_input(raw.header.dwType, device_is_null, make_code, vkey)
 }
 
 fn check_silent_unhook_watchdog() {
@@ -818,7 +826,15 @@ unsafe extern "system" fn power_watcher_wndproc(
         set_raw_keyboard_watch(hwnd, wparam.0 != 0);
         return LRESULT(0);
     } else if msg == handoff::WM_APP_HANDOFF_DRAIN {
-        handoff::drain();
+        match handoff::drain(wparam.0) {
+            handoff::HandoffOutcome::None => {}
+            handoff::HandoffOutcome::Settled => {
+                with_hook_handler(|handler| handler.on_text_handoff_settled());
+            }
+            handoff::HandoffOutcome::Released(held) => {
+                with_hook_handler(|handler| handler.on_text_handoff_released(&held));
+            }
+        }
         return LRESULT(0);
     } else if msg == handoff::WM_APP_HANDOFF_ABORT {
         let held = handoff::abort();
@@ -837,8 +853,14 @@ unsafe extern "system" fn power_watcher_wndproc(
         }
         return LRESULT(0);
     } else if msg == WM_TIMER && wparam.0 == handoff::HANDOFF_LIVENESS_TIMER_ID {
-        if let Some(held) = handoff::on_liveness_timeout() {
-            with_hook_handler(|handler| handler.on_text_handoff_released(&held));
+        match handoff::on_liveness_timeout() {
+            handoff::HandoffOutcome::None => {}
+            handoff::HandoffOutcome::Settled => {
+                with_hook_handler(|handler| handler.on_text_handoff_settled());
+            }
+            handoff::HandoffOutcome::Released(held) => {
+                with_hook_handler(|handler| handler.on_text_handoff_released(&held));
+            }
         }
         return LRESULT(0);
     }
@@ -950,12 +972,18 @@ unsafe extern "system" fn ll_keyboard_hook_proc(
                     hw_mods,
                 );
                 // Keys held for a text hand-off keep their order; nothing else may see them.
-                if handoff::route_real_key(held) == handoff::GateRoute::Hold {
-                    return Some(LowLevelHookAction {
-                        suppress: true,
-                        send_win_mask: false,
-                        text_handoff: None,
-                    });
+                match handoff::route_real_key(held) {
+                    handoff::GateRoute::Hold => {
+                        return Some(LowLevelHookAction {
+                            suppress: true,
+                            send_win_mask: false,
+                            text_handoff: None,
+                        });
+                    }
+                    handoff::GateRoute::OverflowPass => {
+                        return None;
+                    }
+                    handoff::GateRoute::Pass => {}
                 }
                 Some(state.handler.on_key(RawKeyInput {
                     vk: packet.vk,

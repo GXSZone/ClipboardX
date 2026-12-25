@@ -4,6 +4,7 @@ use super::*;
 
 const POLICY: SessionPolicy = SessionPolicy {
     passive_capture: true,
+    foreground_window_capture: true,
 };
 const ANCHOR: ForegroundWindowToken = ForegroundWindowToken(0x42);
 
@@ -283,7 +284,7 @@ fn pinned_paste_keeps_the_panel_as_a_bystander() {
     });
     assert!(done.contains(&InputEffect::RequestPaste {
         session,
-        target: ANCHOR,
+        target: Some(ANCHOR),
         kind: PasteKind::Regular
     }));
     assert_eq!(s.phase(), InputPhase::Bystander { session });
@@ -294,6 +295,7 @@ fn pinned_paste_keeps_the_panel_as_a_bystander() {
 fn platforms_without_passive_capture_show_passively_without_arming() {
     let mut s = InputSession::new(SessionPolicy {
         passive_capture: false,
+        foreground_window_capture: true,
     });
     let fx = s.step(InputEvent::Summon {
         kind: SummonKind::Passive,
@@ -334,4 +336,73 @@ fn focus_mode_follows_the_phase() {
         anchor: None,
     });
     assert_eq!(s.panel_focus_mode(), PanelFocusMode::ActiveInput);
+}
+
+#[test]
+fn counterexample_wayland_tokenless_regular_paste_succeeds_while_sensitive_aborts() {
+    let mut s = InputSession::new(SessionPolicy {
+        passive_capture: false,
+        foreground_window_capture: false,
+    });
+    let _ = s.step(InputEvent::Summon {
+        kind: SummonKind::Active,
+        anchor: None,
+    });
+    let session = s.current_session();
+    let _ = s.step(InputEvent::Shown { session });
+    let _ = s.step(InputEvent::OwnFocus {
+        session,
+        gained: true,
+    });
+    let _ = s.step(InputEvent::Paste {
+        kind: PasteKind::Regular,
+        keep_visible: false,
+    });
+    let done = s.step(InputEvent::ForegroundRestored {
+        session,
+        confirmed: false,
+    });
+    assert!(
+        done.contains(&InputEffect::RequestPaste {
+            session,
+            target: None,
+            kind: PasteKind::Regular
+        }),
+        "tokenless platforms must allow regular auto-paste"
+    );
+
+    // Sensitive credential paste stays fail-closed without an anchor token.
+    let _ = s.step(InputEvent::Summon {
+        kind: SummonKind::Active,
+        anchor: None,
+    });
+    let session2 = s.current_session();
+    let _ = s.step(InputEvent::Shown { session: session2 });
+    let _ = s.step(InputEvent::OwnFocus {
+        session: session2,
+        gained: true,
+    });
+    let sens = s.step(InputEvent::Paste {
+        kind: PasteKind::Sensitive,
+        keep_visible: false,
+    });
+    assert!(sens.contains(&InputEffect::AbortPaste {
+        session: session2,
+        kind: PasteKind::Sensitive
+    }));
+}
+
+#[test]
+fn counterexample_ime_started_before_text_input_settled_enters_composing() {
+    let mut s = shown_passive();
+    let session = s.current_session();
+    let _ = key(&mut s, PassivePanelKeyEvent::TextInputHandoff);
+    let _ = focus(&mut s);
+    let _ = s.step(InputEvent::ImeStarted);
+    let _ = key(&mut s, PassivePanelKeyEvent::TextInputSettled);
+    assert_eq!(
+        s.phase(),
+        InputPhase::Composing { session },
+        "IME composition started during hand-off drain must carry into Composing once settled"
+    );
 }

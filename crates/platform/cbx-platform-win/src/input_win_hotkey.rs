@@ -140,6 +140,8 @@ impl LowLevelKeyHandler for RuntimeHookHandler {
         );
         if session_eval.fail_open_disarmed {
             PASSIVE_OVERLAY_KEY_RING.clear();
+            crate::ffi::kbd_hook::request_text_handoff_reset();
+            crate::ffi::kbd_hook::set_raw_keyboard_watch_from_any_thread(true);
         }
         let dec = self
             .engine
@@ -180,16 +182,16 @@ impl LowLevelKeyHandler for RuntimeHookHandler {
     }
 
     fn on_text_handoff_released(&mut self, held: &[HeldKey]) {
-        // The panel could not take focus: deliver what was typed as literal search text in the
-        // external app's layout, tracking Shift through the held sequence.
+        // The panel could not take focus: deliver printable keys as literal search text in the
+        // external app's layout, tracking Shift/Ctrl/Alt/Meta so modifier chords are never
+        // mistyped as letters, then settle the session hand-off.
         let layout = foreground_text_context().layout;
         let mut mods = HotkeyModifiers::NONE;
         for key in held {
-            if is_shift_vk(key.vk) {
-                mods.shift = !key.key_up;
+            if update_released_mods(&mut mods, key.vk, !key.key_up) {
                 continue;
             }
-            if key.key_up {
+            if key.key_up || mods.ctrl || mods.alt || mods.meta {
                 continue;
             }
             if let KeyText::Text(text) = translate_key(key.vk, key.scan, mods, false, layout) {
@@ -198,12 +200,31 @@ impl LowLevelKeyHandler for RuntimeHookHandler {
                 }
             }
         }
+        PASSIVE_OVERLAY_KEY_RING.push(PassivePanelKeyEvent::TextInputSettled);
         signal_passive_wake_lock_free();
     }
 }
 
-const fn is_shift_vk(vk: u32) -> bool {
-    matches!(vk, 0x10 | 0xA0 | 0xA1)
+const fn update_released_mods(mods: &mut HotkeyModifiers, vk: u32, down: bool) -> bool {
+    match vk {
+        0x10 | 0xA0 | 0xA1 => {
+            mods.shift = down;
+            true
+        }
+        0x11 | 0xA2 | 0xA3 => {
+            mods.ctrl = down;
+            true
+        }
+        0x12 | 0xA4 | 0xA5 => {
+            mods.alt = down;
+            true
+        }
+        0x5B | 0x5C => {
+            mods.meta = down;
+            true
+        }
+        _ => false,
+    }
 }
 
 impl RuntimeHookHandler {

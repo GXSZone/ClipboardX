@@ -81,6 +81,36 @@ pub enum HeldVerdict {
     Pass,
     /// The gate holds the key; the hook must swallow it.
     Hold,
+    /// The gate queue reached [`HANDOFF_QUEUE_CAP`]; pass the key straight through to the OS.
+    OverflowPass,
+}
+
+/// Returns modifier `key_up` events from `dropped` that had no matching modifier `key_down`
+/// earlier in the same slice (meaning the modifier was pressed before the gate engaged and
+/// swallowing its release would leave it stuck in the OS).
+pub fn orphaned_modifier_keyups(dropped: &[HeldKey]) -> Vec<HeldKey> {
+    let mut pressed_in_gate = Vec::new();
+    let mut orphans = Vec::new();
+    for &key in dropped {
+        if !is_win_modifier_vk(key.vk) {
+            continue;
+        }
+        if !key.key_up {
+            pressed_in_gate.push(key.vk);
+        } else if let Some(pos) = pressed_in_gate.iter().position(|&vk| vk == key.vk) {
+            pressed_in_gate.remove(pos);
+        } else {
+            orphans.push(key);
+        }
+    }
+    orphans
+}
+
+const fn is_win_modifier_vk(vk: u32) -> bool {
+    matches!(
+        vk,
+        0x10 | 0x11 | 0x12 | 0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 | 0xA5 | 0x5B | 0x5C
+    )
 }
 
 /// Progress after one re-injected key passed the hook.
@@ -143,8 +173,11 @@ impl KeystrokeHandoffGate {
 
     /// Routes a real key observed by the hook.
     pub fn on_real_key(&mut self, key: HeldKey) -> HeldVerdict {
-        if !self.is_engaged() || self.queue.len() >= HANDOFF_QUEUE_CAP {
+        if !self.is_engaged() {
             return HeldVerdict::Pass;
+        }
+        if self.queue.len() >= HANDOFF_QUEUE_CAP {
+            return HeldVerdict::OverflowPass;
         }
         self.queue.push(key);
         HeldVerdict::Hold
@@ -165,20 +198,25 @@ impl KeystrokeHandoffGate {
         Some(batch)
     }
 
-    /// Records that the injector delivered only `sent` of the last batch: the rest never enters
-    /// the input queue and no longer needs to be waited for.
-    pub fn on_batch_injected(&mut self, sent: usize) {
-        if let GateState::Draining(pending) = self.phase {
-            let pending = pending.min(sent);
-            self.phase = if pending == 0 {
-                if self.queue.is_empty() {
-                    GateState::Open
-                } else {
-                    GateState::Holding
-                }
-            } else {
-                GateState::Draining(pending)
-            };
+    /// Records that the injector delivered only `sent` out of `batch_len` keys in the last batch.
+    /// Re-entrant hook callbacks for the `sent` prefix may already have decremented `pending`, so
+    /// only the `batch_len - sent` unsent keys are subtracted from `pending`.
+    pub fn on_batch_injected(&mut self, batch_len: usize, sent: usize) -> DrainProgress {
+        let GateState::Draining(pending) = self.phase else {
+            return DrainProgress::Ignored;
+        };
+        let unsent = batch_len.saturating_sub(sent);
+        let left = pending.saturating_sub(unsent);
+        if left > 0 {
+            self.phase = GateState::Draining(left);
+            return DrainProgress::InFlight;
+        }
+        if self.queue.is_empty() {
+            self.phase = GateState::Open;
+            DrainProgress::Settled
+        } else {
+            self.phase = GateState::Holding;
+            DrainProgress::DrainAgain
         }
     }
 
@@ -263,14 +301,81 @@ mod tests {
         let mut gate = KeystrokeHandoffGate::new();
         gate.begin(key(1, false));
         let _ = gate.on_real_key(key(2, false));
-        let _ = gate.take_batch();
-        gate.on_batch_injected(1);
+        let batch = gate.take_batch().unwrap_or_default();
+        assert_eq!(
+            gate.on_batch_injected(batch.len(), 1),
+            DrainProgress::InFlight
+        );
         assert_eq!(gate.on_replayed_key(), DrainProgress::Settled);
+
+        // Counterexample: SendInput re-enters the hook for the `sent` prefix BEFORE returning.
+        let mut reentrant = KeystrokeHandoffGate::new();
+        reentrant.begin(key(1, false));
+        let _ = reentrant.on_real_key(key(2, false));
+        let _ = reentrant.on_real_key(key(3, false));
+        let _ = reentrant.on_real_key(key(4, false));
+        let batch = reentrant.take_batch().unwrap_or_default();
+        assert_eq!(batch.len(), 4);
+        assert_eq!(reentrant.on_replayed_key(), DrainProgress::InFlight);
+        assert_eq!(reentrant.on_replayed_key(), DrainProgress::InFlight);
+        assert_eq!(
+            reentrant.on_batch_injected(4, 2),
+            DrainProgress::Settled,
+            "re-entrant partial send must settle once the 2 unsent keys are subtracted"
+        );
+        assert_eq!(reentrant.phase(), HandoffPhase::Open);
+
         let mut empty = KeystrokeHandoffGate::new();
         empty.begin(key(1, false));
         let _ = empty.take_batch();
-        empty.on_batch_injected(0);
+        assert_eq!(empty.on_batch_injected(1, 0), DrainProgress::Settled);
         assert_eq!(empty.phase(), HandoffPhase::Open);
+    }
+
+    #[test]
+    fn counterexample_orphaned_modifier_keyups_returns_only_unpaired_releases() {
+        let dropped = [
+            key(0xA0, true),
+            key(0xA2, false),
+            key(0x41, false),
+            key(0xA2, true),
+            key(0xA4, true),
+        ];
+        assert_eq!(
+            orphaned_modifier_keyups(&dropped),
+            vec![key(0xA0, true), key(0xA4, true)]
+        );
+    }
+
+    #[test]
+    fn property_partial_reentrant_injection_always_settles_with_exact_remaining_count() {
+        for batch_len in 1usize..=8 {
+            for sent in 0usize..=batch_len {
+                for already_replayed in 0usize..=sent {
+                    let mut gate = KeystrokeHandoffGate::new();
+                    gate.begin(key(0, false));
+                    for idx in 1..batch_len {
+                        assert_eq!(gate.on_real_key(key(idx as u32, false)), HeldVerdict::Hold);
+                    }
+                    let taken = gate.take_batch().unwrap_or_default();
+                    assert_eq!(taken.len(), batch_len);
+                    for _ in 0..already_replayed {
+                        let _ = gate.on_replayed_key();
+                    }
+                    let mut progress = gate.on_batch_injected(batch_len, sent);
+                    for _ in already_replayed..sent {
+                        assert_eq!(progress, DrainProgress::InFlight);
+                        progress = gate.on_replayed_key();
+                    }
+                    if sent == batch_len && already_replayed == batch_len {
+                        assert_eq!(gate.phase(), HandoffPhase::Open);
+                    } else {
+                        assert_eq!(progress, DrainProgress::Settled);
+                        assert_eq!(gate.phase(), HandoffPhase::Open);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -293,7 +398,7 @@ mod tests {
         for vk in 1..HANDOFF_QUEUE_CAP as u32 {
             assert_eq!(gate.on_real_key(key(vk, false)), HeldVerdict::Hold);
         }
-        assert_eq!(gate.on_real_key(key(999, false)), HeldVerdict::Pass);
+        assert_eq!(gate.on_real_key(key(999, false)), HeldVerdict::OverflowPass);
     }
 
     #[test]

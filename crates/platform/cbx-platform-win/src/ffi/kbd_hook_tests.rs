@@ -235,28 +235,35 @@ fn counterexample_silent_unhook_watchdog_requires_missed_physical_key_and_cooldo
 
 #[test]
 fn counterexample_raw_input_filter_ignores_mouse_injected_and_overrun_packets() {
-    // Physical keyboard make/break on the keyboard usage page counts as evidence.
-    assert!(is_physical_keyboard_raw_input(RIM_TYPEKEYBOARD.0, 0x41, 0));
+    // Physical keyboard make/break with a real device handle counts as evidence.
     assert!(is_physical_keyboard_raw_input(
         RIM_TYPEKEYBOARD.0,
-        0x41,
-        0x01
+        false,
+        0x1E,
+        0x41
     ));
     // Mouse packets (dwType == 0) never count as keyboard activity.
-    assert!(!is_physical_keyboard_raw_input(0, 0, 0));
-    // Injected keystrokes (LLKHF_INJECTED = 0x10), e.g. our own Ctrl+V synthesis, are ignored.
+    assert!(!is_physical_keyboard_raw_input(0, false, 0, 0));
+    // Synthesized `SendInput` packets arrive with `hDevice == NULL` and must be ignored.
     assert!(!is_physical_keyboard_raw_input(
         RIM_TYPEKEYBOARD.0,
-        0x56,
-        0x10
+        true,
+        0x2F,
+        0x56
     ));
     // Overrun sentinel make code (0xFF) and empty vkey are ignored.
     assert!(!is_physical_keyboard_raw_input(
         RIM_TYPEKEYBOARD.0,
-        0x41,
-        0xFF
+        false,
+        0xFF,
+        0x41
     ));
-    assert!(!is_physical_keyboard_raw_input(RIM_TYPEKEYBOARD.0, 0, 0));
+    assert!(!is_physical_keyboard_raw_input(
+        RIM_TYPEKEYBOARD.0,
+        false,
+        0x1E,
+        0
+    ));
 }
 
 #[test]

@@ -71,35 +71,41 @@ fn query_ime_window(ime_wnd: HWND, command: usize) -> Option<usize> {
 /// Layout and input-method state of the foreground window's thread.
 pub(crate) fn foreground_text_context() -> ForegroundTextContext {
     // SAFETY: Read-only window, thread and layout queries.
-    let (layout, ime_wnd) = unsafe {
+    let (fg, layout) = unsafe {
         let fg = GetForegroundWindow();
         let thread = GetWindowThreadProcessId(fg, None);
-        let ime_wnd = if fg.0.is_null() {
-            HWND::default()
-        } else {
-            ImmGetDefaultIMEWnd(fg)
-        };
-        (GetKeyboardLayout(thread), ime_wnd)
+        (fg, GetKeyboardLayout(thread))
     };
+    let cjk = is_cjk_layout(layout);
+    // Non-CJK layouts never trigger native IME hand-off; skip cross-process IME queries to keep
+    // `WH_KEYBOARD_LL` latency well below `LowLevelHooksTimeout`.
+    if !cjk || fg.0.is_null() {
+        return ForegroundTextContext {
+            layout,
+            cjk,
+            ime: None,
+        };
+    }
+    // SAFETY: Read-only default IME window lookup for a non-null foreground window.
+    let ime_wnd = unsafe { ImmGetDefaultIMEWnd(fg) };
     let ime = if ime_wnd.0.is_null() {
         None
     } else {
-        match (
-            query_ime_window(ime_wnd, IMC_GETOPENSTATUS),
-            query_ime_window(ime_wnd, IMC_GETCONVERSIONMODE),
-        ) {
-            (Some(open), Some(conversion)) => Some(ImeTextState {
-                open: open != 0,
-                native: (conversion as u32 & IME_CMODE_NATIVE.0) != 0,
+        match query_ime_window(ime_wnd, IMC_GETOPENSTATUS) {
+            Some(0) => Some(ImeTextState {
+                open: false,
+                native: false,
             }),
-            _ => None,
+            Some(_) => {
+                query_ime_window(ime_wnd, IMC_GETCONVERSIONMODE).map(|conversion| ImeTextState {
+                    open: true,
+                    native: (conversion as u32 & IME_CMODE_NATIVE.0) != 0,
+                })
+            }
+            None => None,
         }
     };
-    ForegroundTextContext {
-        layout,
-        cjk: is_cjk_layout(layout),
-        ime,
-    }
+    ForegroundTextContext { layout, cjk, ime }
 }
 
 /// Input-method state attached to `hwnd`, a window of the calling thread; `None` while no input

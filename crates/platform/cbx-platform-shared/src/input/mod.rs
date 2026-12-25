@@ -21,7 +21,8 @@ use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use crate::window_identity::NativeWindowHandle;
 pub use handoff::{
     DrainProgress, HANDOFF_QUEUE_CAP, HandoffPhase, HeldKey, HeldVerdict, ImeTextState,
-    KeystrokeHandoffGate, panel_text_input_ready, requires_native_text_input,
+    KeystrokeHandoffGate, orphaned_modifier_keyups, panel_text_input_ready,
+    requires_native_text_input,
 };
 pub use keymap::{
     CanonicalKey, HotkeyModifiers, MACOS_VK_ANSI_V, MACOS_VK_ESCAPE, MACOS_VK_RETURN,

@@ -8,10 +8,11 @@
 
 use std::cell::RefCell;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use cbx_platform_shared::{
-    DrainProgress, HeldKey, HeldVerdict, ImeTextState, KeystrokeHandoffGate, panel_text_input_ready,
+    DrainProgress, HandoffPhase, HeldKey, HeldVerdict, ImeTextState, KeystrokeHandoffGate,
+    orphaned_modifier_keyups, panel_text_input_ready,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -22,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId, KillTimer, PostMessageW, SetTimer,
 };
 
-use super::RUNTIME_HOOK_CONTROL_HWND;
+use super::{CLIPBOARDX_MASK_EXTRA_INFO, RUNTIME_HOOK_CONTROL_HWND};
 use crate::ffi::ime_text::{current_layout_is_cjk, own_window_ime_state};
 
 /// `dwExtraInfo` tag on re-injected keys; the hook counts them instead of routing them.
@@ -46,9 +47,20 @@ const WANTED_NATIVE: u8 = 0b001;
 static AWAITING_PANEL: AtomicBool = AtomicBool::new(false);
 /// Input-method state the panel must reach, encoded by [`encode_wanted`].
 static WANTED_STATE: AtomicU8 = AtomicU8::new(WANTED_ANY);
+/// Monotonic generation bumped on every reset/abort so queued drain messages from an ended
+/// session are ignored.
+static HANDOFF_GEN: AtomicUsize = AtomicUsize::new(1);
 
 thread_local! {
     static GATE: RefCell<KeystrokeHandoffGate> = const { RefCell::new(KeystrokeHandoffGate::new()) };
+}
+
+/// Outcome of a hook-thread drain or timeout step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum HandoffOutcome {
+    None,
+    Settled,
+    Released(Vec<HeldKey>),
 }
 
 const fn encode_wanted(wanted: Option<ImeTextState>) -> u8 {
@@ -80,6 +92,8 @@ pub(super) enum GateRoute {
     Pass,
     /// Held by the gate: swallow.
     Hold,
+    /// Gate queue full: forward straight to the OS without re-entering passive overlay routing.
+    OverflowPass,
 }
 
 fn control_hwnd() -> Option<HWND> {
@@ -131,6 +145,7 @@ pub(super) fn route_real_key(key: HeldKey) -> GateRoute {
     GATE.with(|gate| match gate.borrow_mut().on_real_key(key) {
         HeldVerdict::Hold => GateRoute::Hold,
         HeldVerdict::Pass => GateRoute::Pass,
+        HeldVerdict::OverflowPass => GateRoute::OverflowPass,
     })
 }
 
@@ -142,15 +157,23 @@ pub(super) fn on_replayed_key() -> bool {
         DrainProgress::DrainAgain => {
             // Never inject from inside the hook callback: the next batch goes out from the
             // hook thread's message loop.
-            let _ = post_control(WM_APP_HANDOFF_DRAIN, 0);
+            let generation = HANDOFF_GEN.load(Ordering::Acquire);
+            let _ = post_control(WM_APP_HANDOFF_DRAIN, generation);
             false
         }
-        DrainProgress::Settled => true,
+        DrainProgress::Settled => {
+            disarm_liveness_timer();
+            true
+        }
         DrainProgress::InFlight | DrainProgress::Ignored => false,
     }
 }
 
 fn replay_input(key: HeldKey) -> INPUT {
+    replay_input_with_extra(key, CLIPBOARDX_REPLAY_EXTRA_INFO)
+}
+
+fn replay_input_with_extra(key: HeldKey, extra_info: usize) -> INPUT {
     let mut flags = KEYBD_EVENT_FLAGS(0);
     if key.extended {
         flags |= KEYEVENTF_EXTENDEDKEY;
@@ -166,20 +189,49 @@ fn replay_input(key: HeldKey) -> INPUT {
                 wScan: key.scan as u16,
                 dwFlags: flags,
                 time: 0,
-                dwExtraInfo: CLIPBOARDX_REPLAY_EXTRA_INFO,
+                dwExtraInfo: extra_info,
             },
         },
     }
 }
 
+fn release_orphaned_modifiers(dropped: &[HeldKey]) {
+    let orphans = orphaned_modifier_keyups(dropped);
+    if orphans.is_empty() {
+        return;
+    }
+    let inputs: Vec<INPUT> = orphans
+        .into_iter()
+        .map(|k| replay_input_with_extra(k, CLIPBOARDX_MASK_EXTRA_INFO))
+        .collect();
+    // SAFETY: `inputs` holds fully initialized `INPUT_KEYBOARD` key-up structs for modifiers
+    // whose physical release was swallowed while the gate was engaged.
+    unsafe {
+        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+    }
+}
+
 /// Hook thread: re-injects the held keys in order. The hook callbacks for the injected keys run
 /// re-entrantly on this thread and are counted by [`on_replayed_key`].
-pub(super) fn drain() {
-    disarm_liveness_timer();
+pub(super) fn drain(expected_gen: usize) -> HandoffOutcome {
+    if expected_gen != 0 && expected_gen != HANDOFF_GEN.load(Ordering::Acquire) {
+        return HandoffOutcome::None;
+    }
     AWAITING_PANEL.store(false, Ordering::Release);
+    if !foreground_is_own_process() {
+        let held = abort();
+        return if held.is_empty() {
+            HandoffOutcome::Settled
+        } else {
+            HandoffOutcome::Released(held)
+        };
+    }
     let Some(batch) = GATE.with(|gate| gate.borrow_mut().take_batch()) else {
-        return;
+        disarm_liveness_timer();
+        return HandoffOutcome::None;
     };
+    // Keep the liveness timer armed while draining so any dropped replay event still recovers.
+    arm_liveness_timer();
     let inputs: Vec<INPUT> = batch.iter().copied().map(replay_input).collect();
     // SAFETY: `inputs` holds fully initialized `INPUT_KEYBOARD` structs.
     let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) } as usize;
@@ -189,27 +241,46 @@ pub(super) fn drain() {
             expected = inputs.len(),
             "SendInput accepted only part of the text hand-off batch"
         );
-        GATE.with(|gate| gate.borrow_mut().on_batch_injected(sent));
+        let progress = GATE.with(|gate| gate.borrow_mut().on_batch_injected(inputs.len(), sent));
+        match progress {
+            DrainProgress::Settled => {
+                disarm_liveness_timer();
+                return HandoffOutcome::Settled;
+            }
+            DrainProgress::DrainAgain => {
+                if sent == 0 {
+                    // UIPI or input injection blocked completely: abort rather than spin.
+                    let held = abort();
+                    return if held.is_empty() {
+                        HandoffOutcome::Settled
+                    } else {
+                        HandoffOutcome::Released(held)
+                    };
+                }
+                let generation = HANDOFF_GEN.load(Ordering::Acquire);
+                let _ = post_control(WM_APP_HANDOFF_DRAIN, generation);
+            }
+            DrainProgress::InFlight | DrainProgress::Ignored => {}
+        }
     }
+    HandoffOutcome::None
 }
 
 /// Hook thread: gives the held keys back (the panel cannot take focus).
 pub(super) fn abort() -> Vec<HeldKey> {
     disarm_liveness_timer();
     AWAITING_PANEL.store(false, Ordering::Release);
-    GATE.with(|gate| gate.borrow_mut().abort())
+    let dropped = GATE.with(|gate| gate.borrow_mut().abort());
+    release_orphaned_modifiers(&dropped);
+    dropped
 }
 
 /// Hook thread: drops all hand-off state.
 pub(super) fn reset() {
     disarm_liveness_timer();
     AWAITING_PANEL.store(false, Ordering::Release);
-    GATE.with(|gate| gate.borrow_mut().reset());
-}
-
-/// Whether the gate currently holds or drains keys (hook thread).
-pub(super) fn is_engaged() -> bool {
-    GATE.with(|gate| gate.borrow().is_engaged())
+    let dropped = GATE.with(|gate| gate.borrow_mut().abort());
+    release_orphaned_modifiers(&dropped);
 }
 
 fn foreground_is_own_process() -> bool {
@@ -225,18 +296,30 @@ fn foreground_is_own_process() -> bool {
     }
 }
 
-/// Hook thread: the liveness bound elapsed without a readiness report.
-pub(super) fn on_liveness_timeout() -> Option<Vec<HeldKey>> {
+/// Hook thread: the liveness bound elapsed without a readiness report or drain completion.
+pub(super) fn on_liveness_timeout() -> HandoffOutcome {
     disarm_liveness_timer();
-    if !is_engaged() {
-        return None;
-    }
-    tracing::warn!("text hand-off released by its liveness bound");
-    if foreground_is_own_process() {
-        drain();
-        None
-    } else {
-        Some(abort())
+    let phase = GATE.with(|gate| gate.borrow().phase());
+    match phase {
+        HandoffPhase::Open => HandoffOutcome::None,
+        HandoffPhase::Draining { .. } => {
+            tracing::warn!("text hand-off draining stalled past liveness bound; resetting gate");
+            reset();
+            HandoffOutcome::Settled
+        }
+        HandoffPhase::Holding => {
+            tracing::warn!("text hand-off released by its liveness bound");
+            if foreground_is_own_process() {
+                drain(0)
+            } else {
+                let held = abort();
+                if held.is_empty() {
+                    HandoffOutcome::Settled
+                } else {
+                    HandoffOutcome::Released(held)
+                }
+            }
+        }
     }
 }
 
@@ -258,12 +341,14 @@ pub(crate) fn check_panel_text_ready(hwnd: HWND) {
         panel_text_input_ready(wanted, own_window_ime_state(hwnd))
     };
     if ready && AWAITING_PANEL.swap(false, Ordering::AcqRel) {
-        let _ = post_control(WM_APP_HANDOFF_DRAIN, 0);
+        let generation = HANDOFF_GEN.load(Ordering::Acquire);
+        let _ = post_control(WM_APP_HANDOFF_DRAIN, generation);
     }
 }
 
 /// Any thread: the panel could not take the foreground; return the held keys as text.
 pub(crate) fn request_abort() {
+    HANDOFF_GEN.fetch_add(1, Ordering::AcqRel);
     if AWAITING_PANEL.swap(false, Ordering::AcqRel) {
         let _ = post_control(WM_APP_HANDOFF_ABORT, 0);
     }
@@ -271,6 +356,7 @@ pub(crate) fn request_abort() {
 
 /// Any thread: the input session ended; drop any hand-off state.
 pub(crate) fn request_reset() {
+    HANDOFF_GEN.fetch_add(1, Ordering::AcqRel);
     AWAITING_PANEL.store(false, Ordering::Release);
     let _ = post_control(WM_APP_HANDOFF_RESET, 0);
 }
@@ -278,8 +364,14 @@ pub(crate) fn request_reset() {
 /// Any thread: hand a key the focused panel already received over to the gate, packed as
 /// `vk | shift << 16`; the hook thread starts holding with it.
 pub(crate) fn request_typed_key_handoff(vk: u32, shift: bool) -> bool {
+    WANTED_STATE.store(WANTED_ANY, Ordering::Release);
+    AWAITING_PANEL.store(true, Ordering::Release);
     let packed = (vk as usize & 0xFFFF) | (usize::from(shift) << 16);
-    post_control(WM_APP_HANDOFF_TYPED_KEY, packed)
+    if !post_control(WM_APP_HANDOFF_TYPED_KEY, packed) {
+        AWAITING_PANEL.store(false, Ordering::Release);
+        return false;
+    }
+    true
 }
 
 /// Unpacks [`request_typed_key_handoff`] into the held press/release sequence.

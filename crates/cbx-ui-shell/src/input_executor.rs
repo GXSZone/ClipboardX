@@ -78,7 +78,13 @@ impl ShellController {
             },
             cx,
         );
-        if self.paste_decision.is_none() && !composing {
+        if composing {
+            // Do not dismiss the panel or overwrite paste hand-off while an IME composition is
+            // still uncommitted; discard the queued auto-paste cleanly.
+            self.runtime.paste().discard_pending_auto_paste();
+            return;
+        }
+        if self.paste_decision.is_none() {
             // The session was not tracking a visible panel (for example a pinned panel that
             // never took input); return focus and paste for the current session directly.
             self.runtime.paste().restore_foreground_now();
@@ -110,19 +116,28 @@ impl ShellController {
         self.run_input(InputEvent::Shown { session }, cx);
     }
 
-    /// The main window was activated or deactivated. Activation counts as focus only once the
-    /// OS also puts this process in front: a window can be active inside its own thread while the
-    /// foreground lock keeps keyboard input with another app.
-    pub(crate) fn on_own_focus_changed(&mut self, activated: bool, cx: &mut App) {
-        // Keys the hook captured before focus arrived must reach the session before focus
-        // disarms capture, or the platform drops them with its queue.
-        self.drain_passive_overlay_keys(cx);
-        let gained = activated
+    /// Whether the platform confirms the panel owns OS keyboard focus when GPUI activates it.
+    /// Platforms without strict OS foreground checks (such as pure Wayland) trust toolkit window
+    /// activation directly.
+    fn is_panel_foreground_eligible(&self, window_active: bool) -> bool {
+        if !cbx_ui_core::platform_bridge::static_capabilities().strict_os_foreground_focus {
+            return window_active;
+        }
+        window_active
             && self
                 .runtime
                 .platform
                 .window_focus
-                .is_own_process_foreground();
+                .is_own_process_foreground()
+    }
+
+    /// The main window was activated or deactivated. Activation counts as focus only once the
+    /// OS also puts this process in front on strict foreground platforms.
+    pub(crate) fn on_own_focus_changed(&mut self, activated: bool, cx: &mut App) {
+        // Keys the hook captured before focus arrived must reach the session before focus
+        // disarms capture, or the platform drops them with its queue.
+        self.drain_passive_overlay_keys(cx);
+        let gained = self.is_panel_foreground_eligible(activated);
         if gained {
             self.awaiting_initial_focus = false;
         }
@@ -138,12 +153,17 @@ impl ShellController {
         {
             return;
         }
-        let event = if self
-            .runtime
-            .platform
-            .window_focus
-            .is_own_process_foreground()
-        {
+        let window_active = self
+            .active_window
+            .as_ref()
+            .and_then(|(handle, _)| {
+                handle
+                    .update(cx, |_, window, _| window.is_window_active())
+                    .ok()
+            })
+            .unwrap_or(false);
+        let gained = self.is_panel_foreground_eligible(window_active);
+        let event = if gained {
             InputEvent::OwnFocus {
                 session,
                 gained: true,
@@ -283,7 +303,28 @@ impl ShellController {
                         return;
                     }
                     let search_empty = h.search_query.is_empty();
-                    let _ = h.dispatch_shortcut_action(action, false, search_empty, window, cx);
+                    if !search_empty && !h.is_subform_focused(window, cx) {
+                        if action == ShortcutAction::BackspaceDelete
+                            && h.backspace_search_char_in_place(window, cx)
+                        {
+                            return;
+                        }
+                        if action == ShortcutAction::ToggleSpacePreview {
+                            h.type_search_char_in_place(' ', window, cx);
+                            return;
+                        }
+                    }
+                    // When literal passive typing populated the search box, treat search-yielding
+                    // editing shortcuts (such as Delete) as targeting the search query rather than
+                    // silently deleting the highlighted clipboard item.
+                    let search_focused = !search_empty || h.is_search_focused(window, cx);
+                    let _ = h.dispatch_shortcut_action(
+                        action,
+                        search_focused,
+                        search_empty,
+                        window,
+                        cx,
+                    );
                 });
             }
             PassivePanelKeyEvent::TypeToSearch(ch) => {
@@ -357,15 +398,10 @@ impl ShellController {
             })),
             cx,
         );
-        (already_active
-            && self
-                .runtime
-                .platform
-                .window_focus
-                .is_own_process_foreground())
-        .then_some(InputEvent::OwnFocus {
-            session,
-            gained: true,
-        })
+        self.is_panel_foreground_eligible(already_active)
+            .then_some(InputEvent::OwnFocus {
+                session,
+                gained: true,
+            })
     }
 }

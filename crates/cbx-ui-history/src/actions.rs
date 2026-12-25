@@ -754,6 +754,25 @@ impl HistoryPanel {
         let _ = self.flush_pending_search(cx);
     }
 
+    /// Deletes the trailing character from the search box while keeping the panel passive,
+    /// returning `true` when a character was removed.
+    pub fn backspace_search_char_in_place(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let mut current = self.search_input.read(cx).value().to_string();
+        if current.pop().is_none() {
+            return false;
+        }
+        self.focus_search_in_place(window, cx);
+        self.search_input.update(cx, |state, cx| {
+            state.set_value(current, window, cx);
+        });
+        let _ = self.flush_pending_search(cx);
+        true
+    }
+
     /// Focuses the search box ahead of a text-input hand-off; the input session activates the
     /// window itself.
     pub fn focus_search_for_typing(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {

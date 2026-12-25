@@ -124,6 +124,8 @@ impl ShellController {
             input: InputSession::new(SessionPolicy {
                 passive_capture: cbx_ui_core::platform_bridge::static_capabilities()
                     .supports_passive_overlay_key_hook(),
+                foreground_window_capture: cbx_ui_core::platform_bridge::static_capabilities()
+                    .foreground_window_capture,
             }),
             passive_epoch: 0,
             paste_decision: None,

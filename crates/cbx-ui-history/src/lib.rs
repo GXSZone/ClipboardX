@@ -394,6 +394,27 @@ impl HistoryPanel {
             cx.observe(&group_input, |this, _, cx| this.sync_ime_composition(cx)),
             cx.observe(&tag_input, |this, _, cx| this.sync_ime_composition(cx)),
             cx.observe(&content_input, |this, _, cx| this.sync_ime_composition(cx)),
+            cx.observe(&vault_ui.passphrase_input, |this, _, cx| {
+                this.sync_ime_composition(cx)
+            }),
+            cx.observe(&vault_ui.title_input, |this, _, cx| {
+                this.sync_ime_composition(cx)
+            }),
+            cx.observe(&vault_ui.user_input, |this, _, cx| {
+                this.sync_ime_composition(cx)
+            }),
+            cx.observe(&vault_ui.pass_input, |this, _, cx| {
+                this.sync_ime_composition(cx)
+            }),
+            cx.observe(&vault_ui.url_input, |this, _, cx| {
+                this.sync_ime_composition(cx)
+            }),
+            cx.observe(&vault_ui.totp_input, |this, _, cx| {
+                this.sync_ime_composition(cx)
+            }),
+            cx.observe(&vault_ui.note_input, |this, _, cx| {
+                this.sync_ime_composition(cx)
+            }),
         ];
 
         let search_sub = cx.subscribe_in(&search_input, window, |this, state, ev, _window, cx| {
