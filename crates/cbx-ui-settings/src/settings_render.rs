@@ -11,7 +11,10 @@ impl Render for SettingsView {
         if self.hotkeys.recording_hotkey.is_some() && !window.is_window_active() {
             self.stop_hotkey_recording();
         }
-        let palette = self.palette.clone();
+        let palette = match self.glass_fill_alpha {
+            Some(a) => self.palette.glass_layered(a),
+            None => self.palette.clone(),
+        };
         let cfg = self.host.config().snapshot_config();
         let s = cfg.ui_scale_factor();
 
@@ -174,7 +177,9 @@ impl Render for SettingsView {
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
             .size_full()
             .rounded(px(LayoutSpec::WINDOW_RADIUS))
-            .bg(palette.bg_window)
+            .when(self.glass_fill_alpha.is_none(), |el| {
+                el.bg(palette.bg_window)
+            })
             .font_family(ui_font_family())
             .text_color(palette.text_primary)
             .p(px(spx(s, 12.0)))

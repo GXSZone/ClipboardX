@@ -491,6 +491,46 @@ pub(crate) unsafe fn msg_void1_bool(obj: *mut c_void, s: *mut c_void, a1: bool) 
     unsafe { f(obj, s, ObjcBool::from_bool(a1)) };
 }
 
+pub(crate) unsafe fn msg_void1_f64(obj: *mut c_void, s: *mut c_void, a1: f64) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: Exact non-variadic Objective-C message send `(CGFloat) -> void`.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, f64) =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` match `(CGFloat) -> void`.
+    unsafe { f(obj, s, a1) };
+}
+
+pub(crate) unsafe fn msg_void1_rect(obj: *mut c_void, s: *mut c_void, rect: CgRect) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: Exact non-variadic Objective-C message send `(NSRect) -> void`.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, CgRect) =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` match `(NSRect) -> void`.
+    unsafe { f(obj, s, rect) };
+}
+
+pub(crate) unsafe fn msg_void3_ptr_isize_ptr(
+    obj: *mut c_void,
+    s: *mut c_void,
+    a1: *mut c_void,
+    a2: isize,
+    a3: *mut c_void,
+) {
+    if obj.is_null() {
+        return;
+    }
+    type MsgVoid3Fn =
+        unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, isize, *mut c_void);
+    // SAFETY: Exact non-variadic Objective-C message send `(id, NSInteger, id) -> void`.
+    let f: MsgVoid3Fn = unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj`, `s`, and arguments match `(id, NSInteger, id) -> void`.
+    unsafe { f(obj, s, a1, a2, a3) };
+}
+
 pub(crate) unsafe fn msg_void1_size(obj: *mut c_void, s: *mut c_void, size: CgSize) {
     if obj.is_null() {
         return;
@@ -617,6 +657,17 @@ pub(crate) unsafe fn msg_init_with_size(
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
     // SAFETY: Caller guarantees `obj` is an allocated `NSImage` instance.
     unsafe { f(obj, s, size) }
+}
+
+pub(crate) unsafe fn msg_init_with_frame(obj: *mut c_void, frame: CgRect) -> *mut c_void {
+    if obj.is_null() {
+        return null_mut();
+    }
+    // SAFETY: Exact non-variadic Objective-C message send for `initWithFrame:` (`NSRect` -> id).
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, CgRect) -> *mut c_void =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` is an allocated `NSView` subclass instance.
+    unsafe { f(obj, sel(c"initWithFrame:"), frame) }
 }
 
 pub(crate) unsafe fn msg_init_rgba_bitmap_rep(

@@ -57,6 +57,40 @@ pub enum ThemeMode {
     AlwaysLight,
 }
 
+/// Visual material style for the native translucent glass backdrop on supported macOS releases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GlassStyle {
+    /// Balanced frosted vibrancy (`NSVisualEffectMaterialPopover`).
+    #[default]
+    Regular,
+    /// Clearer desktop-translucency material (`NSVisualEffectMaterialUnderWindowBackground`).
+    Clear,
+}
+
+impl GlassStyle {
+    pub const ALL: &'static [Self] = &[Self::Regular, Self::Clear];
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Regular => "settings.appearance.glass_style_regular",
+            Self::Clear => "settings.appearance.glass_style_clear",
+        }
+    }
+}
+
+/// Desired native translucent glass backdrop geometry and material for the main panel.
+///
+/// Coordinates are in logical window pixels relative to the top-left of the GPUI content area
+/// (`x`, `y`, `width`, `height`), matching the panel's rounded frame inside its shadow canvas.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowGlassSpec {
+    pub style: GlassStyle,
+    pub dark: bool,
+    pub rect: (f32, f32, f32, f32),
+    pub corner_radius: f32,
+}
+
 /// Cache key identifying an active resolved theme configuration for zero-recompute token caching.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ThemeSignature {
@@ -76,6 +110,9 @@ pub struct RgbColor {
 }
 
 impl RgbColor {
+    pub const WHITE: Self = Self::from_hex(0xFFFFFF);
+    pub const INK: Self = Self::from_hex(0x0F172A);
+
     pub const fn new(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b }
     }
@@ -170,6 +207,26 @@ impl RgbColor {
         )
     }
 
+    /// Moves `self` along the line toward `pole` (`WHITE` or `INK`) by the smallest step that
+    /// satisfies `min_ratio` against every surface in `surfaces`.
+    pub fn nudge_for_contrast(self, surfaces: &[Self], pole: Self, min_ratio: f64) -> Self {
+        let passes = |c: Self| surfaces.iter().all(|s| c.contrast_ratio(*s) >= min_ratio);
+        if passes(self) {
+            return self;
+        }
+        let mut lo = 0.0_f32;
+        let mut hi = 1.0_f32;
+        for _ in 0..10 {
+            let mid = (lo + hi) * 0.5;
+            if passes(self.mix(pole, mid)) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        self.mix(pole, hi)
+    }
+
     pub const fn as_rgba_f32(self, alpha: f32) -> [f32; 4] {
         [
             self.r as f32 / 255.0,
@@ -177,6 +234,43 @@ impl RgbColor {
             self.b as f32 / 255.0,
             alpha,
         ]
+    }
+}
+
+/// Derived 5-step text ink ramp guaranteed to stay legible against both the window backdrop and
+/// elevated card surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextRamp {
+    pub primary: RgbColor,
+    pub secondary: RgbColor,
+    pub tertiary: RgbColor,
+    pub muted: RgbColor,
+    pub placeholder: RgbColor,
+}
+
+impl TextRamp {
+    /// Derives primary through placeholder text inks by blending the high-contrast pole toward
+    /// `backdrop` and then nudging each tier until WCAG contrast floors hold against both
+    /// `backdrop` and `card`.
+    pub fn derive(backdrop: RgbColor, card: RgbColor, is_dark: bool) -> Self {
+        let pole = if is_dark {
+            RgbColor::WHITE
+        } else {
+            RgbColor::INK
+        };
+        let surfaces = [backdrop, card];
+        let step = |toward_bg: f32, floor: f64| {
+            pole.mix(backdrop, toward_bg)
+                .nudge_for_contrast(&surfaces, pole, floor)
+        };
+        let tertiary = step(0.40, 4.5);
+        Self {
+            primary: step(0.06, 7.0),
+            secondary: step(0.24, 5.5),
+            tertiary,
+            muted: tertiary,
+            placeholder: step(0.56, 3.0),
+        }
     }
 }
 
@@ -823,5 +917,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn text_ramp_steps_down_on_dark_backdrops_and_picks_up_their_hue() {
+        let midnight_blue = RgbColor::from_hex(0x101828);
+        let card = RgbColor::from_hex(0x1B253B);
+        let ramp = TextRamp::derive(midnight_blue, card, true);
+
+        let lum = |c: RgbColor| c.relative_luminance();
+        assert!(lum(ramp.primary) > lum(ramp.secondary));
+        assert!(lum(ramp.secondary) > lum(ramp.tertiary));
+        assert!(lum(ramp.tertiary) > lum(ramp.placeholder));
+        assert!(ramp.primary.contrast_ratio(card) >= 7.0);
+        assert!(ramp.secondary.contrast_ratio(card) >= 5.5);
+        assert!(ramp.tertiary.contrast_ratio(card) >= 4.5);
+        assert!(ramp.placeholder.contrast_ratio(card) >= 3.0);
+        assert!(ramp.secondary.b > ramp.secondary.r);
     }
 }

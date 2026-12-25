@@ -220,6 +220,11 @@ impl ShellController {
                 if use_passive_key_hook {
                     ws.is_focused = false;
                 }
+                if was_hidden {
+                    ws.glass_backdrop = None;
+                    ws.glass_backdrop_shown = false;
+                    cx.notify();
+                }
             });
             if let Some(h) = bind_gpui_frame_window_role(&plat_in_win, WindowRole::Main, window) {
                 refreshed_native = Some(h);
@@ -552,6 +557,11 @@ impl ShellController {
         if let Some(h) = opened_native {
             platform.window_frame.bind_window_role(WindowRole::Main, h);
         }
+        view.update(cx, |ws, cx| {
+            ws.glass_backdrop = None;
+            ws.glass_backdrop_shown = false;
+            cx.notify();
+        });
         self.main_native_handle = opened_native;
         let _ = platform
             .window_frame

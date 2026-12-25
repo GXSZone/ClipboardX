@@ -334,8 +334,8 @@ mod macos_impl {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use cbx_domain::{
-        BASE_DPI, CUSTOM_SHADOW_MARGIN_LOGICAL, ScreenPoint, ScreenRect, WindowResizeEdge,
-        WindowRole, clamp_origin_in_work_area,
+        BASE_DPI, CUSTOM_SHADOW_MARGIN_LOGICAL, ScreenPoint, ScreenRect, WindowGlassSpec,
+        WindowResizeEdge, WindowRole, clamp_origin_in_work_area,
     };
     use cbx_platform_shared::{NativeWindowHandle, WindowFrameBackend};
     use cbx_platform_shared::{global_window_chrome, global_window_roles};
@@ -362,6 +362,7 @@ mod macos_impl {
     use crate::ffi::ax_cg::{
         K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, cg_event_source_button_state,
     };
+    use crate::ffi::glass::{apply_glass_backdrop, remove_glass_backdrop};
     use crate::ffi::objc::{
         AutoreleasePool, CgPoint, CgRect, CgSize, NSEventTrackingRunLoopMode, cls, msg_bool0,
         msg_isize0, msg_next_event_matching_mask, msg_point0, msg_ptr0, msg_ptr1_f64, msg_rect0,
@@ -634,6 +635,7 @@ mod macos_impl {
                 // MoveToActiveSpace behavior and preserves Accessory activation policy.
                 unsafe {
                     if !cached_main.is_null() && is_nswindow_live(cached_main) {
+                        remove_glass_backdrop(cached_main);
                         apply_collection_behavior_to_nswindow(cached_main, false);
                         preserve_capture_protection_if_enabled(cached_main);
                     }
@@ -675,6 +677,7 @@ mod macos_impl {
                     preserve_capture_protection_if_enabled(win);
                     msg_void0(win, sel(c"orderFrontRegardless"));
                 } else {
+                    remove_glass_backdrop(win);
                     apply_collection_behavior_to_nswindow(win, false);
                     preserve_capture_protection_if_enabled(win);
                     set_window_becomes_key_only_if_needed(win, true);
@@ -683,6 +686,34 @@ mod macos_impl {
                     ensure_accessory_activation_policy();
                 }
                 true
+            }
+        }
+
+        fn set_main_window_glass(&self, glass: Option<WindowGlassSpec>) -> bool {
+            let _pool = AutoreleasePool::new();
+            // SAFETY: Updates or detaches the main `NSWindow`'s `NSVisualEffectView` backdrop.
+            unsafe {
+                let Some(win) = resolve_role_window(WindowRole::Main) else {
+                    return false;
+                };
+                match glass {
+                    Some(spec) => apply_glass_backdrop(
+                        win,
+                        spec.style,
+                        spec.dark,
+                        (
+                            f64::from(spec.rect.0),
+                            f64::from(spec.rect.1),
+                            f64::from(spec.rect.2),
+                            f64::from(spec.rect.3),
+                        ),
+                        f64::from(spec.corner_radius),
+                    ),
+                    None => {
+                        remove_glass_backdrop(win);
+                        false
+                    }
+                }
             }
         }
 

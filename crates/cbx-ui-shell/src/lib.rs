@@ -384,6 +384,8 @@ impl ShellController {
                     view.update(cx, |ws, cx| {
                         ws.commit_user_resize_if_armed(window, cx);
                         let _ = ws.cancel_pending_geometry();
+                        ws.glass_backdrop = None;
+                        ws.glass_backdrop_shown = false;
                         ws.dismiss_transient_popovers(cx);
                         ws.history
                             .update(cx, |h, cx| h.focus_panel_host(window, cx));

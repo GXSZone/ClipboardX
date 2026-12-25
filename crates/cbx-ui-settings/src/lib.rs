@@ -64,6 +64,7 @@ pub struct SettingsView {
     pub(crate) release_notes_expanded: bool,
     pub(crate) credits_expanded: bool,
     palette: ThemePalette,
+    glass_fill_alpha: Option<f32>,
     pending_secret_sync: bool,
     privacy: PrivacyPageState,
     hotkeys: HotkeyPageState,
@@ -212,6 +213,11 @@ fn build_settings_input_entities(
 }
 
 impl SettingsView {
+    /// Updates the foreground tint alpha while the native translucent glass backdrop is active.
+    pub fn set_glass_fill_alpha(&mut self, alpha: Option<f32>) {
+        self.glass_fill_alpha = alpha;
+    }
+
     /// Initializes the nine-page settings center view and binds inline input submission listeners.
     pub fn new(
         runtime: Host,
@@ -314,6 +320,7 @@ impl SettingsView {
             release_notes_expanded: false,
             credits_expanded: false,
             palette,
+            glass_fill_alpha: None,
             pending_secret_sync: false,
             privacy: PrivacyPageState {
                 blacklist_input,

@@ -270,6 +270,11 @@ impl ShellController {
         let _ = bump_effect_gen(&self.window_focus_gen);
         self.main_window_hidden = false;
         self.last_applied_topmost = None;
+        let _ = self
+            .runtime
+            .platform
+            .window_frame
+            .set_main_window_glass(None);
         if let Some((handle, _)) = self.active_window.take() {
             let _ = handle.update(cx, |_, window, _| {
                 window.remove_window();

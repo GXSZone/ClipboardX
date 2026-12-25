@@ -167,7 +167,7 @@ pub(super) fn render_entry_detail_card(
     div()
         .size_full()
         .rounded(px(spx(s, LayoutSpec::RIGHT_SURFACE_RADIUS)))
-        .bg(palette.bg_surface)
+        .bg(palette.bg_detail_pane)
         .overflow_hidden()
         .py(px(spx(s, 12.0)))
         .px(px(spx(s, 14.0)))
@@ -757,7 +757,7 @@ pub(super) fn render_editor_card(
                 .min_h_0()
                 .w_full()
                 .rounded(px(spx(s, LayoutSpec::RIGHT_SURFACE_RADIUS)))
-                .bg(palette.bg_surface)
+                .bg(palette.bg_detail_pane)
                 .overflow_hidden()
                 .child(
                     div()

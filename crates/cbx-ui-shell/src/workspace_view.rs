@@ -12,7 +12,7 @@ use cbx_ui_core::image_registry::ImageRegistry;
 
 use gpui_kit::Subscription;
 
-use cbx_domain::{AppConfig, CapsuleExpandTrigger, LayoutSpec};
+use cbx_domain::{AppConfig, CapsuleExpandTrigger, LayoutSpec, WindowGlassSpec};
 use cbx_platform_shared::{compute_resize_handle_layout, global_window_chrome};
 use cbx_shell_fsm::{
     CapsulePlacement, DragVelocityTracker, ScreenRect, clamp_height_to_work_area,
@@ -107,6 +107,8 @@ pub struct AppWorkspaceView {
     pub(super) active_ui_scale_percent: u16,
     pub(super) rendered_palette: ThemePalette,
     pub(super) theme_transition: Option<ThemeTransition>,
+    pub(super) glass_backdrop: Option<WindowGlassSpec>,
+    pub(super) glass_backdrop_shown: bool,
 
     pub(super) page_transition: Option<PageTransition>,
     /// Reports own-window keyboard focus changes to the shell's input session.
@@ -206,6 +208,8 @@ impl AppWorkspaceView {
             active_ui_scale_percent: cfg.normalized_ui_scale_percent(),
             rendered_palette,
             theme_transition: None,
+            glass_backdrop: None,
+            glass_backdrop_shown: false,
             page_transition: None,
             _activation_observer: activation_observer,
             _focus_fact_observers: focus_fact_observers,
@@ -599,6 +603,7 @@ impl AppWorkspaceView {
                     view.refresh_locale_placeholders(window, cx);
                 });
             }
+            cx.notify();
         }
 
         if toast_changed {
@@ -875,5 +880,13 @@ impl AppWorkspaceView {
             }
         }
         was_dragging
+    }
+
+    pub(super) fn sync_glass_backdrop(&mut self, spec: Option<WindowGlassSpec>) -> bool {
+        if spec != self.glass_backdrop || (spec.is_some() && !self.glass_backdrop_shown) {
+            self.glass_backdrop = spec;
+            self.glass_backdrop_shown = self.platform.window_frame.set_main_window_glass(spec);
+        }
+        self.glass_backdrop_shown
     }
 }

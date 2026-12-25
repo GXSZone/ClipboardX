@@ -498,7 +498,7 @@ fn render_empty_vault_island(ui_scale: f32, palette: &ThemePalette) -> AnyElemen
     div()
         .size_full()
         .rounded(px(spx(ui_scale, LayoutSpec::RIGHT_SURFACE_RADIUS)))
-        .bg(palette.bg_surface)
+        .bg(palette.bg_detail_pane)
         .p(px(spx(ui_scale, 24.0)))
         .flex()
         .flex_col()

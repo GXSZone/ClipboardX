@@ -35,7 +35,7 @@
 | Windows OLE 原生拖出与浮动徽章 | `crates/platform/cbx-platform-win/src/drag.rs`（`src/ffi/ole_data_object.rs`、`src/ffi/ole.rs`） |
 | Windows 托盘/自启/`TaskbarCreated` 自愈/`DisabledHotkeys` 接管 | `crates/platform/cbx-platform-win/src/desktop.rs` |
 | Windows 焦点捕获/还原/辅助弹窗协调 | `crates/platform/cbx-platform-win/src/focus.rs` |
-| macOS 无边框全透明画布、`14pt` 阴影边距、动态 `contentMinSize`、Space 切换、Accessory 策略与盲拖门禁 | `crates/platform/cbx-platform-macos/src/window.rs` |
+| macOS 无边框全透明画布、`14pt` 阴影边距、零 Metal `NSVisualEffectView` 原生半透明玻璃背景（隐藏/销毁即刻卸载）、动态 `contentMinSize`、Space 切换、Accessory 策略与盲拖门禁 | `crates/platform/cbx-platform-macos/src/window.rs` + `crates/platform/cbx-platform-macos/src/ffi/glass.rs` |
 | macOS 放大镜 CoreGraphics 采样、异构双屏 `backingScaleFactor` 与多屏工作区 | `crates/platform/cbx-platform-macos/src/display.rs` |
 | macOS `NSPasteboard` 读写、主线程交接、`ObjcBool` ABI、隐私标记与 UTF-16/TIFF→PNG 解码 | `crates/platform/cbx-platform-macos/src/clipboard.rs` + `crates/platform/cbx-platform-macos/src/ffi/{appkit,objc,objc_abi,pasteboard}.rs` |
 | macOS 原生拖出窗口选择与校验 | `crates/platform/cbx-platform-macos/src/drag.rs` |
