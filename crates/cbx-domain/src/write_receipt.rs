@@ -7,7 +7,10 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{ClipItemId, DataRevision, DatasetEpoch, ProjectionRevision};
+use crate::{
+    ClipItemId, DataRevision, DatasetEpoch, DeletedClipSnapshot, GroupId, ProjectionRevision,
+    UndoCaptureBudget, VaultEntryDraft, VaultEntryId, VaultEpoch,
+};
 
 static NEXT_COMMAND_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -217,4 +220,236 @@ pub struct ProjectionHealth {
     pub degraded: bool,
     pub last_pending_kind: Option<ProjectionPendingKind>,
     pub last_error: Option<String>,
+}
+
+/// Checked text-item creation command with bounded in-process `command_id` deduplication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateTextCommand {
+    pub command_id: CommandId,
+    pub expected_dataset_epoch: Option<DatasetEpoch>,
+    pub text: String,
+    pub alias: String,
+    pub group_id: Option<GroupId>,
+}
+
+impl CreateTextCommand {
+    pub fn new(
+        text: impl Into<String>,
+        alias: impl Into<String>,
+        group_id: Option<GroupId>,
+    ) -> Self {
+        Self {
+            command_id: CommandId::next(),
+            expected_dataset_epoch: None,
+            text: text.into(),
+            alias: alias.into(),
+            group_id,
+        }
+    }
+
+    pub const fn with_dataset_epoch(mut self, epoch: DatasetEpoch) -> Self {
+        self.expected_dataset_epoch = Some(epoch);
+        self
+    }
+}
+
+/// Checked clip text update command carrying optional optimistic `updated_at_ms` conflict detection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateItemTextCommand {
+    pub command_id: CommandId,
+    pub expected_dataset_epoch: Option<DatasetEpoch>,
+    pub id: ClipItemId,
+    pub expected_updated_at_ms: Option<i64>,
+    pub new_text: String,
+}
+
+impl UpdateItemTextCommand {
+    pub fn new(id: ClipItemId, new_text: impl Into<String>) -> Self {
+        Self {
+            command_id: CommandId::next(),
+            expected_dataset_epoch: None,
+            id,
+            expected_updated_at_ms: None,
+            new_text: new_text.into(),
+        }
+    }
+
+    pub const fn with_dataset_epoch(mut self, epoch: DatasetEpoch) -> Self {
+        self.expected_dataset_epoch = Some(epoch);
+        self
+    }
+
+    pub const fn with_expected_updated_at_ms(mut self, updated_at_ms: i64) -> Self {
+        self.expected_updated_at_ms = Some(updated_at_ms);
+        self
+    }
+}
+
+/// Checked pin / unpin command for a single clip item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinItemCommand {
+    pub command_id: CommandId,
+    pub expected_dataset_epoch: Option<DatasetEpoch>,
+    pub id: ClipItemId,
+    pub pin: bool,
+}
+
+impl PinItemCommand {
+    pub fn new(id: ClipItemId, pin: bool) -> Self {
+        Self {
+            command_id: CommandId::next(),
+            expected_dataset_epoch: None,
+            id,
+            pin,
+        }
+    }
+
+    pub const fn with_dataset_epoch(mut self, epoch: DatasetEpoch) -> Self {
+        self.expected_dataset_epoch = Some(epoch);
+        self
+    }
+}
+
+/// Atomic single-transaction batch deletion command with optional bounded undo snapshot capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchDeleteCommand {
+    pub command_id: CommandId,
+    pub expected_dataset_epoch: Option<DatasetEpoch>,
+    pub ids: Vec<ClipItemId>,
+    pub undo_budget: Option<UndoCaptureBudget>,
+}
+
+impl BatchDeleteCommand {
+    pub fn new(ids: Vec<ClipItemId>, undo_budget: Option<UndoCaptureBudget>) -> Self {
+        Self {
+            command_id: CommandId::next(),
+            expected_dataset_epoch: None,
+            ids,
+            undo_budget,
+        }
+    }
+
+    pub const fn with_dataset_epoch(mut self, epoch: DatasetEpoch) -> Self {
+        self.expected_dataset_epoch = Some(epoch);
+        self
+    }
+}
+
+/// Checked undo restoration command guarded against dataset switches and newer modifications.
+#[derive(Debug, Clone)]
+pub struct RestoreDeletedBatchCommand {
+    pub command_id: CommandId,
+    pub expected_dataset_epoch: Option<DatasetEpoch>,
+    pub snapshots: Vec<DeletedClipSnapshot>,
+}
+
+impl RestoreDeletedBatchCommand {
+    pub fn new(snapshots: Vec<DeletedClipSnapshot>) -> Self {
+        Self {
+            command_id: CommandId::next(),
+            expected_dataset_epoch: None,
+            snapshots,
+        }
+    }
+
+    pub const fn with_dataset_epoch(mut self, epoch: DatasetEpoch) -> Self {
+        self.expected_dataset_epoch = Some(epoch);
+        self
+    }
+}
+
+/// Checked vault entry creation command carrying dataset and vault authorization epochs.
+#[derive(Debug, Clone)]
+pub struct CreateVaultEntryCommand {
+    pub command_id: CommandId,
+    pub expected_dataset_epoch: Option<DatasetEpoch>,
+    pub expected_vault_epoch: Option<VaultEpoch>,
+    pub draft: VaultEntryDraft,
+}
+
+impl CreateVaultEntryCommand {
+    pub fn new(draft: VaultEntryDraft) -> Self {
+        Self {
+            command_id: CommandId::next(),
+            expected_dataset_epoch: None,
+            expected_vault_epoch: None,
+            draft,
+        }
+    }
+
+    pub const fn with_epochs(mut self, dataset: DatasetEpoch, vault: VaultEpoch) -> Self {
+        self.expected_dataset_epoch = Some(dataset);
+        self.expected_vault_epoch = Some(vault);
+        self
+    }
+}
+
+/// Checked vault entry update command carrying dataset and vault authorization epochs.
+#[derive(Debug, Clone)]
+pub struct UpdateVaultEntryCommand {
+    pub command_id: CommandId,
+    pub expected_dataset_epoch: Option<DatasetEpoch>,
+    pub expected_vault_epoch: Option<VaultEpoch>,
+    pub id: VaultEntryId,
+    pub draft: VaultEntryDraft,
+}
+
+impl UpdateVaultEntryCommand {
+    pub fn new(id: VaultEntryId, draft: VaultEntryDraft) -> Self {
+        Self {
+            command_id: CommandId::next(),
+            expected_dataset_epoch: None,
+            expected_vault_epoch: None,
+            id,
+            draft,
+        }
+    }
+
+    pub const fn with_epochs(mut self, dataset: DatasetEpoch, vault: VaultEpoch) -> Self {
+        self.expected_dataset_epoch = Some(dataset);
+        self.expected_vault_epoch = Some(vault);
+        self
+    }
+}
+
+/// Checked vault entry deletion command carrying dataset and vault authorization epochs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeleteVaultEntryCommand {
+    pub command_id: CommandId,
+    pub expected_dataset_epoch: Option<DatasetEpoch>,
+    pub expected_vault_epoch: Option<VaultEpoch>,
+    pub id: VaultEntryId,
+}
+
+impl DeleteVaultEntryCommand {
+    pub fn new(id: VaultEntryId) -> Self {
+        Self {
+            command_id: CommandId::next(),
+            expected_dataset_epoch: None,
+            expected_vault_epoch: None,
+            id,
+        }
+    }
+
+    pub const fn with_epochs(mut self, dataset: DatasetEpoch, vault: VaultEpoch) -> Self {
+        self.expected_dataset_epoch = Some(dataset);
+        self.expected_vault_epoch = Some(vault);
+        self
+    }
+}
+
+/// Explicit per-batch receipt for multi-batch imports so a failure on batch `N` preserves batch
+/// `0..N-1` commitments without ever replaying earlier batches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchCommitStepReceipt<T> {
+    pub batch_index: usize,
+    pub committed_batches: usize,
+    pub outcome: WriteOutcome<T>,
+}
+
+/// Summary receipt returned after applying one batch of remote synchronization operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncApplyReceipt {
+    pub applied_ops: usize,
+    pub skipped_ops: usize,
 }

@@ -213,20 +213,59 @@ impl HistoryPanel {
         is_top_pinned: bool,
         cx: &mut Context<'_, Self>,
     ) {
-        let result = if is_top_pinned {
-            self.host.history().unpin_item(id).map(|_| ())
-        } else {
-            self.host.history().pin_item(id).map(|_| ())
-        };
-        if let Err(err) = result {
-            tracing::warn!(
-                error = %err,
-                item_id = id.0,
-                is_top_pinned,
-                "toggle top pin failed"
-            );
-            self.show_toast(err.to_string(), cx);
-            return;
+        let (dataset_epoch, _, _) = self.host.history().live_epochs();
+        let cmd =
+            cbx_domain::PinItemCommand::new(id, !is_top_pinned).with_dataset_epoch(dataset_epoch);
+        match self.host.history().execute_pin_item(cmd) {
+            cbx_domain::WriteOutcome::Committed { .. } => {}
+            cbx_domain::WriteOutcome::CommittedProjectionPending { pending, error, .. } => {
+                tracing::warn!(
+                    ?pending,
+                    error = %error,
+                    item_id = id.0,
+                    "pin toggle committed with pending projection refresh; rebuilding read model"
+                );
+                let history = self.host.history();
+                cx.spawn(async move |weak, cx| {
+                    let _ = cx
+                        .background_executor()
+                        .spawn(async move { history.rebuild_projections() })
+                        .await;
+                    let _ = weak.update(cx, |panel, cx| panel.refresh_items(cx));
+                })
+                .detach();
+            }
+            cbx_domain::WriteOutcome::Rejected { reason, .. } => {
+                tracing::warn!(
+                    reason = %reason.description(),
+                    item_id = id.0,
+                    is_top_pinned,
+                    "toggle top pin rejected"
+                );
+                self.show_toast(reason.description(), cx);
+                return;
+            }
+            cbx_domain::WriteOutcome::NotCommitted { reason, .. } => {
+                tracing::warn!(
+                    reason = %reason,
+                    item_id = id.0,
+                    is_top_pinned,
+                    "toggle top pin failed"
+                );
+                self.show_toast(reason, cx);
+                return;
+            }
+            cbx_domain::WriteOutcome::UnknownOutcome { reason, .. } => {
+                tracing::warn!(
+                    reason = %reason,
+                    item_id = id.0,
+                    is_top_pinned,
+                    "toggle top pin outcome unknown; refreshing view without replaying"
+                );
+                self.show_toast(reason, cx);
+                self.refresh_items(cx);
+                return;
+            }
         }
         self.item_cache.remove(&id);
         self.refresh_items(cx);
@@ -337,14 +376,20 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) {
         let engine = self.host.history();
+        let (dataset_epoch, _, _) = engine.live_epochs();
         let budget = default_batch_undo_budget();
         let ids_for_cache = ids.clone();
+        let cmd = cbx_domain::BatchDeleteCommand::new(ids, Some(budget))
+            .with_dataset_epoch(dataset_epoch);
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let out = engine.delete_items_batch(ids, Some(budget))?;
-                    if out.0 > 0 && out.1.is_empty() {
+                    let out = engine.execute_delete_items_batch(cmd);
+                    if let Some((deleted_count, snaps)) = out.value()
+                        && *deleted_count > 0
+                        && snaps.is_empty()
+                    {
                         match engine.reclaim_disk_space() {
                             Ok(outcome) if outcome.wal_checkpoint_busy => {
                                 tracing::info!(
@@ -360,12 +405,22 @@ impl HistoryPanel {
                             }
                         }
                     }
-                    Ok::<_, cbx_domain::ClipboardXError>(out)
+                    if out.needs_projection_rebuild() {
+                        let _ = engine.rebuild_projections();
+                    }
+                    out
                 })
                 .await;
             let _ = this.update(cx, |panel, cx| {
-                match result {
-                    Ok((deleted_count, snapshots)) => {
+                match outcome {
+                    cbx_domain::WriteOutcome::Committed {
+                        value: (deleted_count, snapshots),
+                        ..
+                    }
+                    | cbx_domain::WriteOutcome::CommittedProjectionPending {
+                        value: (deleted_count, snapshots),
+                        ..
+                    } => {
                         for id in &ids_for_cache {
                             panel.item_cache.remove(id);
                         }
@@ -407,9 +462,18 @@ impl HistoryPanel {
                             );
                         }
                     }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "{log_context}");
-                        panel.show_toast(err.to_string(), cx);
+                    cbx_domain::WriteOutcome::Rejected { reason, .. } => {
+                        tracing::warn!(reason = %reason.description(), "{log_context}");
+                        panel.show_toast(reason.description(), cx);
+                    }
+                    cbx_domain::WriteOutcome::NotCommitted { reason, .. } => {
+                        tracing::warn!(reason = %reason, "{log_context}");
+                        panel.show_toast(reason, cx);
+                    }
+                    cbx_domain::WriteOutcome::UnknownOutcome { reason, .. } => {
+                        tracing::warn!(reason = %reason, "{log_context} (unknown outcome; reconciling without replay)");
+                        panel.show_toast(reason, cx);
+                        panel.refresh_items(cx);
                     }
                 }
                 cx.notify();
@@ -451,13 +515,29 @@ impl HistoryPanel {
 
         let reversed_snapshots: Vec<_> = batch.items.into_iter().rev().collect();
         let engine = self.host.history();
+        let (dataset_epoch, _, _) = engine.live_epochs();
+        let cmd = cbx_domain::RestoreDeletedBatchCommand::new(reversed_snapshots)
+            .with_dataset_epoch(dataset_epoch);
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let outcome = cx
                 .background_executor()
-                .spawn(async move { engine.restore_deleted_items_batch(reversed_snapshots) })
+                .spawn(async move {
+                    let out = engine.execute_restore_deleted_batch(cmd);
+                    if out.needs_projection_rebuild() {
+                        let _ = engine.rebuild_projections();
+                    }
+                    out
+                })
                 .await;
-            let _ = this.update(cx, |panel, cx| match result {
-                Ok((restored_count, restored_first)) => {
+            let _ = this.update(cx, |panel, cx| match outcome {
+                cbx_domain::WriteOutcome::Committed {
+                    value: (restored_count, restored_first),
+                    ..
+                }
+                | cbx_domain::WriteOutcome::CommittedProjectionPending {
+                    value: (restored_count, restored_first),
+                    ..
+                } => {
                     panel.item_cache.clear();
                     panel.refresh_items(cx);
                     if let Some(restored_id) = restored_first {
@@ -473,9 +553,18 @@ impl HistoryPanel {
                         panel.show_toast(msg, cx);
                     }
                 }
-                Err(err) => {
-                    tracing::warn!(error = %err, "restore deleted clip batch failed");
-                    panel.show_toast(err.to_string(), cx);
+                cbx_domain::WriteOutcome::Rejected { reason, .. } => {
+                    tracing::warn!(reason = %reason.description(), "restore deleted clip batch rejected");
+                    panel.show_toast(reason.description(), cx);
+                }
+                cbx_domain::WriteOutcome::NotCommitted { reason, .. } => {
+                    tracing::warn!(reason = %reason, "restore deleted clip batch rolled back");
+                    panel.show_toast(reason, cx);
+                }
+                cbx_domain::WriteOutcome::UnknownOutcome { reason, .. } => {
+                    tracing::warn!(reason = %reason, "restore deleted clip batch unknown outcome; reconciling");
+                    panel.show_toast(reason, cx);
+                    panel.refresh_items(cx);
                 }
             });
         })
@@ -492,18 +581,64 @@ impl HistoryPanel {
         if self.vault_ui.confirm_delete_id == Some(id) {
             self.vault_ui.confirm_delete_id = None;
             self.vault_delete_confirm_task = None;
-            if let Err(err) = self.host.history().delete_vault_entry(id) {
-                tracing::warn!(error = %err, "delete vault entry failed");
-                self.show_toast(
-                    cbx_config::t!(
-                        "settings.about.diag_action_failed_toast",
-                        error = err.to_string()
-                    )
-                    .into_owned(),
-                    cx,
-                );
-                cx.notify();
-                return;
+            let (dataset_epoch, vault_epoch, _) = self.host.history().live_epochs();
+            let cmd = cbx_domain::DeleteVaultEntryCommand::new(id)
+                .with_epochs(dataset_epoch, vault_epoch);
+            match self.host.history().execute_delete_vault_entry(cmd) {
+                cbx_domain::WriteOutcome::Committed { .. } => {}
+                cbx_domain::WriteOutcome::CommittedProjectionPending { pending, error, .. } => {
+                    tracing::warn!(
+                        ?pending,
+                        error = %error,
+                        vault_entry_id = id.0,
+                        "vault delete committed with pending projection refresh; rebuilding"
+                    );
+                    let history = self.host.history();
+                    cx.spawn(async move |weak, cx| {
+                        let _ = cx
+                            .background_executor()
+                            .spawn(async move { history.rebuild_projections() })
+                            .await;
+                        let _ = weak.update(cx, |panel, cx| panel.refresh_items(cx));
+                    })
+                    .detach();
+                }
+                cbx_domain::WriteOutcome::Rejected { reason, .. } => {
+                    tracing::warn!(reason = %reason.description(), "delete vault entry rejected");
+                    self.show_toast(
+                        cbx_config::t!(
+                            "settings.about.diag_action_failed_toast",
+                            error = reason.description()
+                        )
+                        .into_owned(),
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
+                cbx_domain::WriteOutcome::NotCommitted { reason, .. } => {
+                    tracing::warn!(reason = %reason, "delete vault entry failed");
+                    self.show_toast(
+                        cbx_config::t!("settings.about.diag_action_failed_toast", error = reason)
+                            .into_owned(),
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
+                cbx_domain::WriteOutcome::UnknownOutcome { reason, .. } => {
+                    tracing::warn!(
+                        reason = %reason,
+                        "delete vault entry outcome unknown; refreshing view without replaying"
+                    );
+                    self.show_toast(
+                        cbx_config::t!("settings.about.diag_action_failed_toast", error = reason)
+                            .into_owned(),
+                        cx,
+                    );
+                    self.refresh_items(cx);
+                    return;
+                }
             }
             if self
                 .revealed_vault_secret

@@ -6,11 +6,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use cbx_domain::{
-    BatchDeleteOutcome, BatchRestoreOutcome, CapturedClipboardEvent, CbxExportStats,
-    CbxImportStats, ClipItem, ClipItemId, ClipboardPayload, ClipboardXError, DatasetEpoch,
-    DeleteItemCommand, DeleteItemSummary, DeletedClipSnapshot, DiskReclaimOutcome, DittoImportRun,
-    FilterTab, FirstScreenProjection, GroupId, PinMoveDirection, PortablePreferences, PrivacyEpoch,
-    ProjectionRevision, QueryOutcome, QueryRequest, RenderSnapshot, UndoCaptureBudget,
+    BatchDeleteCommand, BatchDeleteOutcome, BatchRestoreOutcome, CapturedClipboardEvent,
+    CbxExportStats, CbxImportStats, ClipItem, ClipItemId, ClipboardPayload, ClipboardXError,
+    CreateTextCommand, CreateVaultEntryCommand, DatasetEpoch, DeleteItemCommand, DeleteItemSummary,
+    DeleteVaultEntryCommand, DeletedClipSnapshot, DiskReclaimOutcome, DittoImportRun, FilterTab,
+    FirstScreenProjection, GroupId, PinItemCommand, PinMoveDirection, PortablePreferences,
+    PrivacyEpoch, ProjectionRevision, QueryOutcome, QueryRequest, RenderSnapshot,
+    RestoreDeletedBatchCommand, UndoCaptureBudget, UpdateItemTextCommand, UpdateVaultEntryCommand,
     VaultEntryDraft, VaultEntryId, VaultEpoch, VaultFailureKind, VaultPassphraseChangePlan,
     VaultSecretDetail, ViewFilterState, WriteOutcome,
 };
@@ -107,6 +109,31 @@ pub trait HistoryService: Send + Sync {
     ) -> Result<Option<DeletedClipSnapshot>, ClipboardXError>;
     /// Deletes one item under the explicit five-state [`WriteOutcome`] receipt contract.
     fn execute_delete_item(&self, cmd: DeleteItemCommand) -> WriteOutcome<DeleteItemSummary>;
+    /// Creates a manual text clip under the five-state [`WriteOutcome`] receipt contract.
+    fn execute_create_text(&self, cmd: CreateTextCommand) -> WriteOutcome<ClipItemId>;
+    /// Updates a clip's text under the five-state [`WriteOutcome`] receipt contract.
+    fn execute_update_item_text(&self, cmd: UpdateItemTextCommand) -> WriteOutcome<ClipItemId>;
+    /// Pins or unpins a clip under the five-state [`WriteOutcome`] receipt contract.
+    fn execute_pin_item(&self, cmd: PinItemCommand) -> WriteOutcome<Option<i64>>;
+    /// Atomically deletes a batch of clips under the five-state [`WriteOutcome`] receipt contract.
+    fn execute_delete_items_batch(
+        &self,
+        cmd: BatchDeleteCommand,
+    ) -> WriteOutcome<BatchDeleteOutcome>;
+    /// Restores a deleted batch under [`WriteOutcome`], rejecting stale/conflicting undo.
+    fn execute_restore_deleted_batch(
+        &self,
+        cmd: RestoreDeletedBatchCommand,
+    ) -> WriteOutcome<BatchRestoreOutcome>;
+    /// Creates a vault entry under [`WriteOutcome`] with dataset & vault epoch checks.
+    fn execute_create_vault_entry(
+        &self,
+        cmd: CreateVaultEntryCommand,
+    ) -> WriteOutcome<VaultEntryId>;
+    /// Updates a vault entry under [`WriteOutcome`] with dataset & vault epoch checks.
+    fn execute_update_vault_entry(&self, cmd: UpdateVaultEntryCommand) -> WriteOutcome<()>;
+    /// Deletes a vault entry under [`WriteOutcome`] with dataset & vault epoch checks.
+    fn execute_delete_vault_entry(&self, cmd: DeleteVaultEntryCommand) -> WriteOutcome<()>;
     /// Rebuilds derived read projections from authoritative SQLite state without replaying writes.
     fn rebuild_projections(&self) -> Result<ProjectionRevision, ClipboardXError>;
     /// Deletes items, capturing undo snapshots within `undo_budget`.

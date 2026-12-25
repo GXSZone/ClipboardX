@@ -313,6 +313,54 @@ impl HistoryService for EngineHistory {
     ) -> cbx_domain::WriteOutcome<cbx_domain::DeleteItemSummary> {
         self.engine.execute_delete_item(cmd)
     }
+    fn execute_create_text(
+        &self,
+        cmd: cbx_domain::CreateTextCommand,
+    ) -> cbx_domain::WriteOutcome<ClipItemId> {
+        self.engine.execute_create_text(cmd)
+    }
+    fn execute_update_item_text(
+        &self,
+        cmd: cbx_domain::UpdateItemTextCommand,
+    ) -> cbx_domain::WriteOutcome<ClipItemId> {
+        self.engine.execute_update_item_text(cmd)
+    }
+    fn execute_pin_item(
+        &self,
+        cmd: cbx_domain::PinItemCommand,
+    ) -> cbx_domain::WriteOutcome<Option<i64>> {
+        self.engine.execute_pin_item(cmd)
+    }
+    fn execute_delete_items_batch(
+        &self,
+        cmd: cbx_domain::BatchDeleteCommand,
+    ) -> cbx_domain::WriteOutcome<BatchDeleteOutcome> {
+        self.engine.execute_delete_items_batch(cmd)
+    }
+    fn execute_restore_deleted_batch(
+        &self,
+        cmd: cbx_domain::RestoreDeletedBatchCommand,
+    ) -> cbx_domain::WriteOutcome<BatchRestoreOutcome> {
+        self.engine.execute_restore_deleted_batch(cmd)
+    }
+    fn execute_create_vault_entry(
+        &self,
+        cmd: cbx_domain::CreateVaultEntryCommand,
+    ) -> cbx_domain::WriteOutcome<VaultEntryId> {
+        self.engine.execute_create_vault_entry(cmd)
+    }
+    fn execute_update_vault_entry(
+        &self,
+        cmd: cbx_domain::UpdateVaultEntryCommand,
+    ) -> cbx_domain::WriteOutcome<()> {
+        self.engine.execute_update_vault_entry(cmd)
+    }
+    fn execute_delete_vault_entry(
+        &self,
+        cmd: cbx_domain::DeleteVaultEntryCommand,
+    ) -> cbx_domain::WriteOutcome<()> {
+        self.engine.execute_delete_vault_entry(cmd)
+    }
     fn rebuild_projections(&self) -> Result<cbx_domain::ProjectionRevision, ClipboardXError> {
         self.engine.rebuild_projections()
     }

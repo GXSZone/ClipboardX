@@ -4,6 +4,7 @@
 
 mod mutations;
 mod vault;
+mod write_commands;
 
 use cbx_content::{detect_sensitive_credential, parse_query, redact_preview_text};
 use cbx_domain::{

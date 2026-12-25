@@ -2,10 +2,13 @@
 //! SQLite locks via a compact closure command channel ([`EngineCommand`]).
 
 use cbx_domain::{
-    BatchDeleteOutcome, BatchRestoreOutcome, CbxExportStats, CbxImportStats, DeleteItemCommand,
-    DeleteItemSummary, DeletedClipSnapshot, FirstScreenProjection, ProjectionHealth,
-    ProjectionRevision, QueryOutcome, QueryRejectReason, QueryRequest, RenderSnapshot,
-    UndoCaptureBudget, ViewFilterState, WriteOutcome, WriteRejectReason,
+    BatchDeleteCommand, BatchDeleteOutcome, BatchRestoreOutcome, CbxExportStats, CbxImportStats,
+    CommandId, CreateTextCommand, CreateVaultEntryCommand, DatasetEpoch, DeleteItemCommand,
+    DeleteItemSummary, DeleteVaultEntryCommand, DeletedClipSnapshot, FirstScreenProjection,
+    PinItemCommand, ProjectionHealth, ProjectionRevision, QueryOutcome, QueryRejectReason,
+    QueryRequest, RenderSnapshot, RestoreDeletedBatchCommand, SyncApplyReceipt, UndoCaptureBudget,
+    UpdateItemTextCommand, UpdateVaultEntryCommand, ViewFilterState, WriteOutcome,
+    WriteRejectReason,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -547,21 +550,111 @@ impl CoreEngineActor {
     /// Executes a checked single-item deletion under the five-state [`WriteOutcome`] contract,
     /// explicitly distinguishing queue/closed rejection from lost reply (`UnknownOutcome`).
     pub fn execute_delete_item(&self, cmd: DeleteItemCommand) -> WriteOutcome<DeleteItemSummary> {
-        let command_id = cmd.command_id;
+        self.exec_write_outcome(cmd.command_id, 256, move |e| e.execute_delete_item(cmd))
+    }
+
+    /// Executes a checked text-item creation command under [`WriteOutcome`].
+    pub fn execute_create_text(&self, cmd: CreateTextCommand) -> WriteOutcome<ClipItemId> {
+        let bytes = cmd
+            .text
+            .len()
+            .saturating_add(cmd.alias.len())
+            .saturating_add(256);
+        self.exec_write_outcome(cmd.command_id, bytes, move |e| e.execute_create_text(cmd))
+    }
+
+    /// Executes a checked text-item update command under [`WriteOutcome`].
+    pub fn execute_update_item_text(&self, cmd: UpdateItemTextCommand) -> WriteOutcome<ClipItemId> {
+        let bytes = cmd.new_text.len().saturating_add(256);
+        self.exec_write_outcome(cmd.command_id, bytes, move |e| {
+            e.execute_update_item_text(cmd)
+        })
+    }
+
+    /// Executes a checked pin/unpin command under [`WriteOutcome`].
+    pub fn execute_pin_item(&self, cmd: PinItemCommand) -> WriteOutcome<Option<i64>> {
+        self.exec_write_outcome(cmd.command_id, 256, move |e| e.execute_pin_item(cmd))
+    }
+
+    /// Executes an atomic single-transaction batch deletion command under [`WriteOutcome`].
+    pub fn execute_delete_items_batch(
+        &self,
+        cmd: BatchDeleteCommand,
+    ) -> WriteOutcome<BatchDeleteOutcome> {
+        let bytes = cmd.ids.len().saturating_mul(16).saturating_add(256);
+        self.exec_write_outcome(cmd.command_id, bytes, move |e| {
+            e.execute_delete_items_batch(cmd)
+        })
+    }
+
+    /// Executes a checked undo-restore batch command under [`WriteOutcome`].
+    pub fn execute_restore_deleted_batch(
+        &self,
+        cmd: RestoreDeletedBatchCommand,
+    ) -> WriteOutcome<BatchRestoreOutcome> {
+        let bytes = cmd.snapshots.len().saturating_mul(1024).saturating_add(256);
+        self.exec_write_outcome(cmd.command_id, bytes, move |e| {
+            e.execute_restore_deleted_batch(cmd)
+        })
+    }
+
+    /// Executes a checked encrypted vault entry creation command under [`WriteOutcome`].
+    pub fn execute_create_vault_entry(
+        &self,
+        cmd: CreateVaultEntryCommand,
+    ) -> WriteOutcome<VaultEntryId> {
+        self.exec_write_outcome(cmd.command_id, 512, move |e| {
+            e.execute_create_vault_entry(cmd)
+        })
+    }
+
+    /// Executes a checked encrypted vault entry update command under [`WriteOutcome`].
+    pub fn execute_update_vault_entry(&self, cmd: UpdateVaultEntryCommand) -> WriteOutcome<()> {
+        self.exec_write_outcome(cmd.command_id, 512, move |e| {
+            e.execute_update_vault_entry(cmd)
+        })
+    }
+
+    /// Executes a checked encrypted vault entry deletion command under [`WriteOutcome`].
+    pub fn execute_delete_vault_entry(&self, cmd: DeleteVaultEntryCommand) -> WriteOutcome<()> {
+        self.exec_write_outcome(cmd.command_id, 256, move |e| {
+            e.execute_delete_vault_entry(cmd)
+        })
+    }
+
+    /// Executes a remote sync apply batch under [`WriteOutcome`].
+    pub fn execute_sync_apply_batch(
+        &self,
+        command_id: CommandId,
+        expected_dataset_epoch: Option<DatasetEpoch>,
+        events: Vec<cbx_storage::SyncBatchEvent>,
+    ) -> WriteOutcome<SyncApplyReceipt> {
+        let bytes = events.len().saturating_mul(512).saturating_add(256);
+        self.exec_write_outcome(command_id, bytes, move |e| {
+            e.execute_sync_apply_batch(command_id, expected_dataset_epoch, &events)
+        })
+    }
+
+    fn exec_write_outcome<T: Send + 'static>(
+        &self,
+        command_id: CommandId,
+        estimated_bytes: usize,
+        f: impl FnOnce(&mut CoreEngine) -> WriteOutcome<T> + Send + 'static,
+    ) -> WriteOutcome<T> {
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
         let cancel_gen = self.accounting.current_cancel_generation();
         let send_res = self.accounting.try_enqueue(
             &self.work_tx,
             WorkEnvelope {
                 class: EngineTaskClass::InteractiveWrite,
-                estimated_bytes: 256,
+                estimated_bytes,
                 cancel_gen,
                 task: Box::new(move |engine| {
-                    let outcome = engine.execute_delete_item(cmd);
+                    let outcome = f(engine);
                     if reply_tx.send(outcome).is_err() {
                         tracing::debug!(
                             command_id = command_id.0,
-                            "delete command caller dropped before receipt delivery"
+                            "write command caller dropped before receipt delivery"
                         );
                     }
                 }),
@@ -580,7 +673,7 @@ impl CoreEngineActor {
             Ok(outcome) => outcome,
             Err(_) => WriteOutcome::UnknownOutcome {
                 command_id,
-                reason: "engine reply channel closed before delete receipt arrived".to_owned(),
+                reason: "engine reply channel closed before write receipt arrived".to_owned(),
             },
         }
     }

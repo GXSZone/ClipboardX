@@ -147,6 +147,9 @@ pub use workflow::{
     AppPasteFormatMode, AppPasteRule, AppPasteShortcutMode, MouseTriggerButton, TextTransformKind,
 };
 pub use write_receipt::{
-    CommandId, DeleteItemCommand, DeleteItemSummary, ProjectionHealth, ProjectionPendingKind,
-    WriteOutcome, WriteRejectReason,
+    BatchCommitStepReceipt, BatchDeleteCommand, CommandId, CreateTextCommand,
+    CreateVaultEntryCommand, DeleteItemCommand, DeleteItemSummary, DeleteVaultEntryCommand,
+    PinItemCommand, ProjectionHealth, ProjectionPendingKind, RestoreDeletedBatchCommand,
+    SyncApplyReceipt, UpdateItemTextCommand, UpdateVaultEntryCommand, WriteOutcome,
+    WriteRejectReason,
 };

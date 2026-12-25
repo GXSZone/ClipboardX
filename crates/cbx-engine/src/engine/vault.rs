@@ -66,7 +66,7 @@ impl CoreEngine {
         self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)
     }
 
-    fn sync_snapshot_if_vault_locked<T>(&mut self, res: &Result<T, ClipboardXError>) {
+    pub(super) fn sync_snapshot_if_vault_locked<T>(&mut self, res: &Result<T, ClipboardXError>) {
         if matches!(
             res,
             Err(ClipboardXError::Storage(StorageError::VaultLocked))

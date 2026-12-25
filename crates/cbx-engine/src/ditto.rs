@@ -152,6 +152,8 @@ pub struct DittoImportJob {
     reader: DittoReader,
     state: Option<DittoImportState>,
     groups_applied: bool,
+    batch_index: usize,
+    committed_batches: usize,
 }
 
 impl DittoImportJob {
@@ -161,7 +163,90 @@ impl DittoImportJob {
             reader: DittoReader::open(path)?,
             state: Some(DittoImportState::starting_now()),
             groups_applied: false,
+            batch_index: 0,
+            committed_batches: 0,
         })
+    }
+
+    /// Advances one bounded batch and returns an explicit [`cbx_domain::BatchCommitStepReceipt`].
+    ///
+    /// A failure on batch `N` never replays previously committed batches `0..N-1`; once a batch
+    /// fails or finishes, subsequent calls reject cleanly rather than re-running earlier batches.
+    pub fn step_with_receipt(&mut self) -> cbx_domain::BatchCommitStepReceipt<DittoImportStep> {
+        let command_id = cbx_domain::CommandId::next();
+        let current_batch = self.batch_index;
+        if self.state.is_none() {
+            return cbx_domain::BatchCommitStepReceipt {
+                batch_index: current_batch,
+                committed_batches: self.committed_batches,
+                outcome: cbx_domain::WriteOutcome::Rejected {
+                    command_id,
+                    reason: cbx_domain::WriteRejectReason::InvalidArgument(
+                        "Ditto import job already terminated; refusing to replay prior batches"
+                            .to_owned(),
+                    ),
+                },
+            };
+        }
+
+        let res = self.advance();
+        match res {
+            Ok(DittoImportStep::Progress { processed, total }) => {
+                self.batch_index += 1;
+                self.committed_batches += 1;
+                let rev = self.actor.current_snapshot().data_revision;
+                cbx_domain::BatchCommitStepReceipt {
+                    batch_index: current_batch,
+                    committed_batches: self.committed_batches,
+                    outcome: cbx_domain::WriteOutcome::Committed {
+                        command_id,
+                        data_revision: rev,
+                        projection_revision: cbx_domain::ProjectionRevision(rev.0),
+                        value: DittoImportStep::Progress { processed, total },
+                    },
+                }
+            }
+            Ok(DittoImportStep::Finished(stats)) => {
+                self.batch_index += 1;
+                let outcome = match self.actor.rebuild_projections() {
+                    Ok(proj_rev) => cbx_domain::WriteOutcome::Committed {
+                        command_id,
+                        data_revision: cbx_domain::DataRevision(proj_rev.0),
+                        projection_revision: proj_rev,
+                        value: DittoImportStep::Finished(stats),
+                    },
+                    Err(err) => cbx_domain::WriteOutcome::CommittedProjectionPending {
+                        command_id,
+                        data_revision: self.actor.current_snapshot().data_revision,
+                        pending: cbx_domain::ProjectionPendingKind::HotIndexReload,
+                        error: err.to_string(),
+                        value: DittoImportStep::Finished(stats),
+                    },
+                };
+                cbx_domain::BatchCommitStepReceipt {
+                    batch_index: current_batch,
+                    committed_batches: self.committed_batches,
+                    outcome,
+                }
+            }
+            Err(err) => {
+                // Ensure read models reflect all previously committed batches `0..N-1`.
+                if let Err(rebuild_err) = self.actor.rebuild_projections() {
+                    tracing::warn!(
+                        error = %rebuild_err,
+                        "post-failure Ditto projection rebuild failed"
+                    );
+                }
+                cbx_domain::BatchCommitStepReceipt {
+                    batch_index: current_batch,
+                    committed_batches: self.committed_batches,
+                    outcome: cbx_domain::WriteOutcome::NotCommitted {
+                        command_id,
+                        reason: err.to_string(),
+                    },
+                }
+            }
+        }
     }
 
     fn advance(&mut self) -> Result<DittoImportStep, ClipboardXError> {

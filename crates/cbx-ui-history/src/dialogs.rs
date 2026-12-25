@@ -454,35 +454,99 @@ impl HistoryPanel {
             return;
         }
 
-        let target_id = if as_new {
+        let saved_id = if as_new {
             let (alias, gid) = self
                 .selected_item
                 .as_ref()
                 .map(|it| (it.summary.alias.clone(), it.summary.group_id))
                 .unwrap_or_default();
-            self.host.history().create_text_item(next_text, alias, gid)
+            let (dataset_epoch, _, _) = self.host.history().live_epochs();
+            let cmd = cbx_domain::CreateTextCommand::new(next_text, alias, gid)
+                .with_dataset_epoch(dataset_epoch);
+            match self.host.history().execute_create_text(cmd) {
+                cbx_domain::WriteOutcome::Committed { value: id, .. } => id,
+                cbx_domain::WriteOutcome::CommittedProjectionPending {
+                    value: id,
+                    pending,
+                    error,
+                    ..
+                } => {
+                    tracing::warn!(
+                        ?pending,
+                        error = %error,
+                        "create edited clip committed with pending projection refresh; rebuilding"
+                    );
+                    let history = self.host.history();
+                    cx.spawn(async move |weak, cx| {
+                        let _ = cx
+                            .background_executor()
+                            .spawn(async move { history.rebuild_projections() })
+                            .await;
+                        let _ = weak.update(cx, |panel, cx| panel.refresh_items(cx));
+                    })
+                    .detach();
+                    id
+                }
+                cbx_domain::WriteOutcome::Rejected { reason, .. } => {
+                    tracing::warn!(
+                        reason = %reason.description(),
+                        item_id = source_id.0,
+                        "create edited clip rejected; preserving open editor"
+                    );
+                    self.show_toast(
+                        cbx_config::t!("editor.save_failed_toast", error = reason.description())
+                            .into_owned(),
+                        cx,
+                    );
+                    return;
+                }
+                cbx_domain::WriteOutcome::NotCommitted { reason, .. } => {
+                    tracing::warn!(
+                        reason = %reason,
+                        item_id = source_id.0,
+                        "create edited clip rolled back; preserving open editor"
+                    );
+                    self.show_toast(
+                        cbx_config::t!("editor.save_failed_toast", error = reason).into_owned(),
+                        cx,
+                    );
+                    return;
+                }
+                cbx_domain::WriteOutcome::UnknownOutcome { reason, .. } => {
+                    tracing::warn!(
+                        reason = %reason,
+                        item_id = source_id.0,
+                        "create edited clip outcome unknown; refreshing view without replaying"
+                    );
+                    self.show_toast(
+                        cbx_config::t!("editor.save_failed_toast", error = reason).into_owned(),
+                        cx,
+                    );
+                    self.refresh_items(cx);
+                    return;
+                }
+            }
         } else {
-            self.host
+            match self
+                .host
                 .history()
                 .set_derived_text(source_id, Some(next_text))
-                .map(|()| source_id)
-        };
-
-        let saved_id = match target_id {
-            Ok(id) => id,
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    item_id = source_id.0,
-                    as_new,
-                    "content edit save failed; preserving open editor"
-                );
-                self.show_toast(
-                    cbx_config::t!("editor.save_failed_toast", error = err.to_string())
-                        .into_owned(),
-                    cx,
-                );
-                return;
+            {
+                Ok(()) => source_id,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        item_id = source_id.0,
+                        as_new,
+                        "content edit save failed; preserving open editor"
+                    );
+                    self.show_toast(
+                        cbx_config::t!("editor.save_failed_toast", error = err.to_string())
+                            .into_owned(),
+                        cx,
+                    );
+                    return;
+                }
             }
         };
 

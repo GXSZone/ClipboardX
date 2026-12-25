@@ -166,17 +166,64 @@ impl HistoryPanel {
         if let Err(ref err) = clipboard_res {
             tracing::warn!(error = %err, "failed to write sampled screen color to clipboard");
         }
-        let history_res =
-            self.host
-                .history()
-                .create_text_item(hex.clone(), String::new(), self.active_group);
-        if let Err(ref err) = history_res {
-            tracing::warn!(error = %err, "failed to persist sampled screen color into history");
-        }
+        let (dataset_epoch, _, _) = self.host.history().live_epochs();
+        let cmd = cbx_domain::CreateTextCommand::new(hex.clone(), String::new(), self.active_group)
+            .with_dataset_epoch(dataset_epoch);
+        let outcome = self.host.history().execute_create_text(cmd);
+        let mut needs_refresh = false;
+        let (created_id, history_res): (Option<cbx_domain::ClipItemId>, Result<(), String>) =
+            match outcome {
+                cbx_domain::WriteOutcome::Committed { value: id, .. } => {
+                    needs_refresh = true;
+                    (Some(id), Ok(()))
+                }
+                cbx_domain::WriteOutcome::CommittedProjectionPending {
+                    value: id,
+                    pending,
+                    error,
+                    ..
+                } => {
+                    tracing::warn!(
+                        ?pending,
+                        error = %error,
+                        "sampled screen color committed with pending projection refresh; rebuilding"
+                    );
+                    let history = self.host.history();
+                    cx.spawn(async move |weak, cx| {
+                        let _ = cx
+                            .background_executor()
+                            .spawn(async move { history.rebuild_projections() })
+                            .await;
+                        let _ = weak.update(cx, |panel, cx| panel.refresh_items(cx));
+                    })
+                    .detach();
+                    needs_refresh = true;
+                    (Some(id), Ok(()))
+                }
+                cbx_domain::WriteOutcome::Rejected { reason, .. } => {
+                    let msg = reason.description();
+                    tracing::warn!(reason = %msg, "sampled screen color persist rejected");
+                    (None, Err(msg))
+                }
+                cbx_domain::WriteOutcome::NotCommitted { reason, .. } => {
+                    tracing::warn!(reason = %reason, "failed to persist sampled screen color");
+                    (None, Err(reason))
+                }
+                cbx_domain::WriteOutcome::UnknownOutcome { reason, .. } => {
+                    tracing::warn!(
+                        reason = %reason,
+                        "sampled screen color persist outcome unknown; refreshing view without replay"
+                    );
+                    needs_refresh = true;
+                    (None, Err(reason))
+                }
+            };
 
-        let created_id = history_res.as_ref().ok().copied();
-        if created_id.is_some() {
-            if self.active_tab != FilterTab::All && self.active_tab != FilterTab::Color {
+        if needs_refresh {
+            if created_id.is_some()
+                && self.active_tab != FilterTab::All
+                && self.active_tab != FilterTab::Color
+            {
                 self.active_tab = FilterTab::All;
                 self.retarget_tab_spring(FilterTab::All);
             }
@@ -198,10 +245,7 @@ impl HistoryPanel {
                 .as_ref()
                 .map(|_| ())
                 .map_err(ToString::to_string),
-            history_res
-                .as_ref()
-                .map(|_| ())
-                .map_err(ToString::to_string),
+            history_res,
         );
         self.show_toast(feedback, cx);
     }

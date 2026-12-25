@@ -311,14 +311,53 @@ impl HistoryPanel {
             return;
         }
 
-        let res = if let Some(id) = self.vault_ui.editing_id {
-            self.host.history().update_vault_entry(id, draft)
+        let (dataset_epoch, vault_epoch, _) = self.host.history().live_epochs();
+        let outcome: cbx_domain::WriteOutcome<()> = if let Some(id) = self.vault_ui.editing_id {
+            let cmd = cbx_domain::UpdateVaultEntryCommand::new(id, draft)
+                .with_epochs(dataset_epoch, vault_epoch);
+            self.host.history().execute_update_vault_entry(cmd)
         } else {
-            self.host.history().create_vault_entry(draft).map(|_| ())
+            let cmd = cbx_domain::CreateVaultEntryCommand::new(draft)
+                .with_epochs(dataset_epoch, vault_epoch);
+            match self.host.history().execute_create_vault_entry(cmd) {
+                cbx_domain::WriteOutcome::Committed {
+                    command_id,
+                    data_revision,
+                    projection_revision,
+                    ..
+                } => cbx_domain::WriteOutcome::Committed {
+                    command_id,
+                    data_revision,
+                    projection_revision,
+                    value: (),
+                },
+                cbx_domain::WriteOutcome::CommittedProjectionPending {
+                    command_id,
+                    data_revision,
+                    pending,
+                    error,
+                    ..
+                } => cbx_domain::WriteOutcome::CommittedProjectionPending {
+                    command_id,
+                    data_revision,
+                    pending,
+                    error,
+                    value: (),
+                },
+                cbx_domain::WriteOutcome::Rejected { command_id, reason } => {
+                    cbx_domain::WriteOutcome::Rejected { command_id, reason }
+                }
+                cbx_domain::WriteOutcome::NotCommitted { command_id, reason } => {
+                    cbx_domain::WriteOutcome::NotCommitted { command_id, reason }
+                }
+                cbx_domain::WriteOutcome::UnknownOutcome { command_id, reason } => {
+                    cbx_domain::WriteOutcome::UnknownOutcome { command_id, reason }
+                }
+            }
         };
 
-        match res {
-            Ok(()) => {
+        match outcome {
+            cbx_domain::WriteOutcome::Committed { .. } => {
                 self.vault_ui.editor_open = false;
                 self.vault_ui.editing_id = None;
                 self.vault_ui.editor_error = None;
@@ -331,8 +370,43 @@ impl HistoryPanel {
                 );
                 self.refresh_items(cx);
             }
-            Err(err) => {
-                self.vault_ui.editor_error = Some(err.to_string());
+            cbx_domain::WriteOutcome::CommittedProjectionPending { pending, error, .. } => {
+                tracing::warn!(
+                    ?pending,
+                    error = %error,
+                    "vault editor save committed with pending projection refresh; rebuilding"
+                );
+                self.vault_ui.editor_open = false;
+                self.vault_ui.editing_id = None;
+                self.vault_ui.editor_error = None;
+                self.revealed_vault_secret = None;
+                self.vault_ui.reveal_password = false;
+                self.focus_for_trigger(
+                    cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
+                    window,
+                    cx,
+                );
+                let history = self.host.history();
+                cx.spawn(async move |weak, cx| {
+                    let _ = cx
+                        .background_executor()
+                        .spawn(async move { history.rebuild_projections() })
+                        .await;
+                    let _ = weak.update(cx, |panel, cx| panel.refresh_items(cx));
+                })
+                .detach();
+            }
+            cbx_domain::WriteOutcome::Rejected { reason, .. } => {
+                self.vault_ui.editor_error = Some(reason.description());
+                cx.notify();
+            }
+            cbx_domain::WriteOutcome::NotCommitted { reason, .. } => {
+                self.vault_ui.editor_error = Some(reason);
+                cx.notify();
+            }
+            cbx_domain::WriteOutcome::UnknownOutcome { reason, .. } => {
+                self.vault_ui.editor_error = Some(reason);
+                self.refresh_items(cx);
                 cx.notify();
             }
         }

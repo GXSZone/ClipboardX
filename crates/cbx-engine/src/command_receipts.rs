@@ -4,7 +4,8 @@
 use std::collections::{HashMap, VecDeque};
 
 use cbx_domain::{
-    CommandId, DeleteItemSummary, ProjectionHealth, ProjectionPendingKind, WriteOutcome,
+    BatchDeleteOutcome, BatchRestoreOutcome, ClipItemId, CommandId, DeleteItemSummary,
+    ProjectionHealth, ProjectionPendingKind, SyncApplyReceipt, VaultEntryId, WriteOutcome,
 };
 
 /// Upper bound on in-process deduplicated command receipts kept in memory.
@@ -17,6 +18,15 @@ pub const MAX_PROJECTION_REBUILD_RETRIES: u32 = 3;
 #[derive(Debug, Clone)]
 pub(crate) enum StoredCommandReceipt {
     DeleteItem(WriteOutcome<DeleteItemSummary>),
+    CreateText(WriteOutcome<ClipItemId>),
+    UpdateItemText(WriteOutcome<ClipItemId>),
+    PinItem(WriteOutcome<Option<i64>>),
+    BatchDelete(WriteOutcome<BatchDeleteOutcome>),
+    RestoreBatch(WriteOutcome<BatchRestoreOutcome>),
+    CreateVault(WriteOutcome<VaultEntryId>),
+    UpdateVault(WriteOutcome<()>),
+    DeleteVault(WriteOutcome<()>),
+    SyncApply(WriteOutcome<SyncApplyReceipt>),
 }
 
 /// Bounded FIFO map storing recent command receipts so duplicate submissions of the same
