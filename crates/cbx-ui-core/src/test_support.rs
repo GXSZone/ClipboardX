@@ -3,7 +3,8 @@
 /// Serializes headless GPUI tests (shared locale, OS clipboard and `WindowInputArbiter`) and
 /// resets transient input guards before each test begins.
 pub fn acquire_headless_ui_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    let guard = cbx_host::test_support::acquire_headless_ui_test_lock();
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     cbx_ui_primitives::reset_window_input_arbiter();
     guard
 }

@@ -634,7 +634,7 @@ impl AppWorkspaceView {
         let phys_h = (target_height * scale).round() as i32;
         let edge_margin_phys = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
         let needs_curtain = morph.to_x.abs() > 0.5 || morph.to_y.abs() > 0.5;
-        let platform = Arc::clone(&self.runtime.platform);
+        let platform = Arc::clone(&self.platform);
 
         let uses_atomic_curtain = static_capabilities().atomic_window_transition;
         self.window_geom_task = Some(cx.spawn(async move |this, cx| {
@@ -732,7 +732,7 @@ impl AppWorkspaceView {
         let phys_w = (visual_w * scale).round() as i32;
         let phys_h = (visual_h * scale).round() as i32;
         let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
-        let platform = Arc::clone(&self.runtime.platform);
+        let platform = Arc::clone(&self.platform);
         self.window_geom_task = Some(cx.spawn(async move |this, cx| {
             let still_valid = this
                 .read_with(cx, |ws, _| ws.geom_gen == geom_token)
@@ -779,7 +779,7 @@ impl AppWorkspaceView {
         let slim_w = self.slim_width();
         let scale = window.scale_factor().max(0.5);
         let win_handle = window.window_handle();
-        let platform = Arc::clone(&self.runtime.platform);
+        let platform = Arc::clone(&self.platform);
         let (pre_origin, phys_start_w, phys_start_h, start_w) =
             Self::current_physical_visual_metrics(window, slim_w, cur_h, scale);
         match target {

@@ -875,7 +875,7 @@ impl ShellController {
                         if history_changed {
                             view.update(cx, |ws, cx| {
                                 ws.history_snapshot_dirty = true;
-                                if !ws.runtime.history().render_snapshot().vault_unlocked {
+                                if !ws.host.history().render_snapshot().vault_unlocked {
                                     ws.history.update(cx, |h, cx| {
                                         h.clear_vault_editor_if_locked(window, cx);
                                     });

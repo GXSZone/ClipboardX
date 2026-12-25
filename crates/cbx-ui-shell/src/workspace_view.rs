@@ -1,11 +1,14 @@
 //! Unified floating workspace view hosting the history panel, inline settings center,
 //! floating liquid-glass mini-capsule chrome, borderless 8-edge resize handles, and blind-drag handling.
 
-use cbx_client::Host;
-use cbx_ui_core::image_registry::ImageRegistry;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+
+use cbx_client::Host;
+use cbx_platform::PlatformBundle;
+use cbx_ui_core::image_registry::ImageRegistry;
 
 use gpui_kit::Subscription;
 
@@ -32,7 +35,6 @@ use crate::capsule::{
 };
 use crate::effect_executor::{BlindDragTracker, sync_native_shadow_region_scaled};
 use crate::layout_transition::{PageTransition, ShellMorphAnim, ThemeTransition};
-use cbx_host::runtime::AppRuntime;
 use cbx_ui_core::image_registry::CachedGpuImage;
 use cbx_ui_core::platform_bridge::{global_platform_bundle, window_shadow_margin};
 use cbx_ui_history::HistoryPanel;
@@ -51,7 +53,8 @@ use crate::{
 /// Unified single floating window workspace hosting the dual-form frosted capsule,
 /// slim single-column panel (`336x440`), and dual-pane / Settings panel (`700x440`).
 pub struct AppWorkspaceView {
-    pub(super) runtime: Rc<AppRuntime>,
+    pub(super) host: Host,
+    pub(super) platform: Arc<PlatformBundle>,
     pub(super) on_action: Rc<dyn Fn(ShellAction)>,
     pub(super) page: ActivePage,
     pub(super) stage: FloatingStage,
@@ -114,22 +117,23 @@ pub struct AppWorkspaceView {
 
 impl AppWorkspaceView {
     pub(super) fn new(
-        runtime: Rc<AppRuntime>,
+        host: Host,
+        platform: Arc<PlatformBundle>,
         images: Rc<ImageRegistry>,
         on_action: Rc<dyn Fn(ShellAction)>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        let cfg = runtime.config().snapshot_config();
+        let cfg = host.config().snapshot_config();
         let active_theme_sig = ThemeSignature::from_config(&cfg, window.appearance());
         let rendered_palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         sync_component_theme(&rendered_palette, Some(window), cx);
 
-        let history_rt = Rc::clone(&runtime);
+        let history_host = host.clone();
         let action_for_panel = Rc::clone(&on_action);
         let history = cx.new(|cx| {
             HistoryPanel::new(
-                Host::new(history_rt),
+                history_host,
                 Rc::clone(&images),
                 Rc::new(move |req| action_for_panel(ShellAction::Panel(req))),
                 window,
@@ -149,7 +153,8 @@ impl AppWorkspaceView {
         ];
 
         Self {
-            runtime,
+            host,
+            platform,
             on_action,
             page: ActivePage::History,
             stage: FloatingStage::FullPanel,
@@ -209,13 +214,24 @@ impl AppWorkspaceView {
 
     /// Creates a standalone workspace view without a resident `ShellController`
     /// for `--smoke-test` startup checks and headless GPUI UI tests.
-    pub fn new_standalone(
-        runtime: Rc<AppRuntime>,
+    pub fn new_standalone_with_host(
+        host: Host,
+        platform: Arc<PlatformBundle>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        let images = Rc::new(ImageRegistry::new(runtime.history(), runtime.desktop()));
-        Self::new(runtime, images, Rc::new(|_| {}), window, cx)
+        let images = Rc::new(ImageRegistry::new(host.history(), host.desktop()));
+        Self::new(host, platform, images, Rc::new(|_| {}), window, cx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_standalone(
+        runtime: Rc<cbx_host::runtime::AppRuntime>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
+        let platform = Arc::clone(&runtime.platform);
+        Self::new_standalone_with_host(Host::new(runtime), platform, window, cx)
     }
 
     #[cfg(test)]
@@ -275,21 +291,15 @@ impl AppWorkspaceView {
     }
 
     pub(super) fn dual_width(&self) -> f32 {
-        self.runtime
-            .config()
-            .snapshot_config()
-            .effective_dual_width()
+        self.host.config().snapshot_config().effective_dual_width()
     }
 
     pub(super) fn slim_width(&self) -> f32 {
-        self.runtime
-            .config()
-            .snapshot_config()
-            .effective_slim_width()
+        self.host.config().snapshot_config().effective_slim_width()
     }
 
     pub(super) fn base_height(&self) -> f32 {
-        self.runtime
+        self.host
             .config()
             .snapshot_config()
             .effective_window_height()
@@ -298,10 +308,7 @@ impl AppWorkspaceView {
     pub(super) fn base_height_for_monitor(&self, scale: f32) -> f32 {
         clamp_height_to_work_area(
             self.base_height(),
-            self.runtime
-                .platform
-                .display
-                .main_window_monitor_work_area(),
+            self.platform.display.main_window_monitor_work_area(),
             scale,
         )
     }
@@ -323,7 +330,7 @@ impl AppWorkspaceView {
     }
 
     pub fn is_transient_hold_exempt(&self, cx: &App) -> bool {
-        self.runtime.shell().has_active_modal_dialog()
+        self.host.shell().has_active_modal_dialog()
             || crate::is_main_window_user_resizing()
             || self.history.read(cx).is_transient_hold_exempt(cx)
     }
@@ -439,8 +446,7 @@ impl AppWorkspaceView {
             || (desired.1 - self.last_synced_min_visual_size.1).abs() > 0.5
         {
             self.last_synced_min_visual_size = desired;
-            self.runtime
-                .platform
+            self.platform
                 .window_frame
                 .set_main_window_min_visual_size(desired.0, desired.1);
         }
@@ -449,8 +455,7 @@ impl AppWorkspaceView {
             || (desired_max.1 - self.last_synced_max_visual_size.1).abs() > 0.5
         {
             self.last_synced_max_visual_size = desired_max;
-            self.runtime
-                .platform
+            self.platform
                 .window_frame
                 .set_main_window_max_visual_size(desired_max.0, desired_max.1);
         }
@@ -493,10 +498,10 @@ impl AppWorkspaceView {
             return existing.clone();
         }
         let weak_close = cx.weak_entity();
-        let settings_rt = Rc::clone(&self.runtime);
+        let settings_host = self.host.clone();
         let created = cx.new(|cx| {
             SettingsView::new(
-                Host::new(settings_rt),
+                settings_host,
                 Rc::new(move |win, app| {
                     let _ = weak_close.update(app, |ws, cx| ws.exit_settings(win, cx));
                 }),
@@ -568,7 +573,7 @@ impl AppWorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         if config_changed {
-            let cfg = self.runtime.config().snapshot_config();
+            let cfg = self.host.config().snapshot_config();
             self.capsule_expand_trigger = cfg.portable.capsule_expand_trigger;
             self.sync_theme_transition(window, cx);
             let next_scale_pct = cfg.normalized_ui_scale_percent();
@@ -615,7 +620,7 @@ impl AppWorkspaceView {
                         cx.notify();
                     });
                 }
-                if !self.runtime.history().render_snapshot().vault_unlocked {
+                if !self.host.history().render_snapshot().vault_unlocked {
                     self.history.update(cx, |view, cx| {
                         view.clear_vault_editor_if_locked(window, cx);
                     });
@@ -650,10 +655,10 @@ impl AppWorkspaceView {
         }
         if !USER_RESIZE_ARMED.swap(false, Ordering::AcqRel) {
             if let Some(h) = self.pending_height_persist.take() {
-                self.runtime.config().persist_window_height(Some(h));
+                self.host.config().persist_window_height(Some(h));
             }
             if let Some((is_slim, w)) = self.pending_width_persist.take() {
-                self.runtime.config().persist_window_width(is_slim, Some(w));
+                self.host.config().persist_window_width(is_slim, Some(w));
             }
             return;
         }
@@ -672,11 +677,11 @@ impl AppWorkspaceView {
             let h_changed = (clamped_h - self.base_height()).abs() >= 1.0 || pending_h.is_some();
             self.last_observed_visual_height = clamped_h;
             if h_changed {
-                self.runtime.config().persist_window_height(Some(clamped_h));
+                self.host.config().persist_window_height(Some(clamped_h));
                 any_geometry_persisted = true;
             }
         } else if let Some(h) = pending_h {
-            self.runtime.config().persist_window_height(Some(h));
+            self.host.config().persist_window_height(Some(h));
             any_geometry_persisted = true;
         }
 
@@ -694,7 +699,7 @@ impl AppWorkspaceView {
             self.last_observed_width_is_slim = cur_is_slim;
             self.last_observed_visual_width = clamped_w;
             if w_changed {
-                self.runtime
+                self.host
                     .config()
                     .persist_window_width(cur_is_slim, Some(clamped_w));
                 self.pre_expand_origin = None;
@@ -704,20 +709,16 @@ impl AppWorkspaceView {
                 any_geometry_persisted = true;
             }
         } else if let Some((is_slim, w)) = pending_w {
-            self.runtime.config().persist_window_width(is_slim, Some(w));
+            self.host.config().persist_window_width(is_slim, Some(w));
             any_geometry_persisted = true;
         }
 
         // Persist the resting top-left visual origin as well so resizing from the left or top
         // edges/corners never snaps the window back to its pre-resize origin on subsequent summons.
         if any_geometry_persisted
-            && let Some(origin) = self
-                .runtime
-                .platform
-                .window_frame
-                .main_window_visual_origin()
+            && let Some(origin) = self.platform.window_frame.main_window_visual_origin()
         {
-            self.runtime.config().persist_window_origin(origin);
+            self.host.config().persist_window_origin(origin);
         }
     }
 
@@ -768,7 +769,7 @@ impl AppWorkspaceView {
             // blind dragging starts from a docked capsule.
             cx.notify();
         }
-        if let Some(pos) = self.runtime.platform.display.cursor_screen_pos() {
+        if let Some(pos) = self.platform.display.cursor_screen_pos() {
             self.drag_velocity.record(pos, Instant::now());
         }
         if self.shell_morph.is_some() || self.hover_open_task.is_some() {
@@ -787,18 +788,13 @@ impl AppWorkspaceView {
             self.hover_entered_at = None;
             self.hover_left_at = None;
             let scale = window.scale_factor().max(0.5);
-            let auto_snap = self
-                .runtime
-                .config()
-                .snapshot_config()
-                .portable
-                .auto_edge_snap;
+            let auto_snap = self.host.config().snapshot_config().portable.auto_edge_snap;
             let snap_phys = if auto_snap {
                 (CAPSULE_SNAP_THRESHOLD_LOGICAL * scale).round() as i32
             } else {
                 0
             };
-            let platform = &self.runtime.platform;
+            let platform = &self.platform;
             if self.stage == FloatingStage::MiniCapsuleIdle {
                 let phys_margin = (CAPSULE_DOCK_MARGIN_LOGICAL * scale).round() as i32;
                 if let (Some(cur_rect), Some(work)) = (
@@ -862,7 +858,7 @@ impl AppWorkspaceView {
                     cx.notify();
                 }
             } else if let Some((pl, pt, pr, pb)) = platform.window_frame.main_window_visual_rect() {
-                self.runtime.config().persist_window_origin((pl, pt));
+                self.host.config().persist_window_origin((pl, pt));
                 let (next_placement, next_offset) = update_placement_after_panel_drag(
                     ScreenRect::from_tuple((pl, pt, pr, pb)),
                     platform

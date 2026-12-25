@@ -242,7 +242,15 @@ fn spawn_smoke_window_lifecycle(
                         (window_shadow_margin() * scale).round() as i32,
                         (LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
                     );
-                let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt_first, window, cx));
+                let plat_first = Arc::clone(&rt_first.platform);
+                let view = cx.new(|cx| {
+                    AppWorkspaceView::new_standalone_with_host(
+                        cbx_client::Host::new(rt_first),
+                        plat_first,
+                        window,
+                        cx,
+                    )
+                });
                 mount_borderless_window_root(view, LayoutSpec::WINDOW_RADIUS, window, cx)
             })
         });
@@ -324,7 +332,15 @@ fn spawn_smoke_window_lifecycle(
                         (window_shadow_margin() * scale).round() as i32,
                         (LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
                     );
-                let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt_second, window, cx));
+                let plat_second = Arc::clone(&rt_second.platform);
+                let view = cx.new(|cx| {
+                    AppWorkspaceView::new_standalone_with_host(
+                        cbx_client::Host::new(rt_second),
+                        plat_second,
+                        window,
+                        cx,
+                    )
+                });
                 mount_borderless_window_root(view, LayoutSpec::WINDOW_RADIUS, window, cx)
             })
         });

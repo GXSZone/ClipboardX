@@ -446,7 +446,7 @@ impl AppWorkspaceView {
         let interrupted_morph = self.shell_morph.map(|m| (m, m.sample(now)));
         let target_slim = !self.history.read(cx).is_slim();
 
-        let cfg = self.runtime.config().snapshot_config();
+        let cfg = self.host.config().snapshot_config();
         let metrics = ToggleCompactMetrics {
             now,
             cur_h: self.current_visual_height(window),
@@ -620,7 +620,7 @@ impl AppWorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let platform = Arc::clone(&self.runtime.platform);
+        let platform = Arc::clone(&self.platform);
         let (pre_origin, phys_start_w, phys_start_h, start_slim_w) =
             Self::current_physical_visual_metrics(window, m.slim_w, m.cur_h, m.scale);
         let phys_w = (m.dual_w * m.scale).round() as i32;
@@ -690,7 +690,7 @@ impl AppWorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> SlimCollapsePrep {
-        let platform = Arc::clone(&self.runtime.platform);
+        let platform = Arc::clone(&self.platform);
         let (cur_origin, phys_dual_w, phys_cur_h, start_dual_w) =
             Self::current_physical_visual_metrics(window, m.dual_w, m.cur_h, m.scale);
         let phys_slim_w = (m.slim_w * m.scale).round() as i32;
@@ -739,7 +739,7 @@ impl AppWorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let platform = Arc::clone(&self.runtime.platform);
+        let platform = Arc::clone(&self.platform);
         let win_handle = window.window_handle();
         let (cur_origin, target_origin, to_x, to_y) =
             (prep.cur_origin, prep.target_origin, prep.to_x, prep.to_y);
@@ -845,7 +845,7 @@ impl AppWorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let cfg = self.runtime.config().snapshot_config();
+        let cfg = self.host.config().snapshot_config();
         let next_sig = ThemeSignature::from_config(&cfg, window.appearance());
         if next_sig == self.active_theme_sig {
             return;

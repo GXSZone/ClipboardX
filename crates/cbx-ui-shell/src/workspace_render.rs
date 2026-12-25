@@ -22,7 +22,7 @@ impl Render for AppWorkspaceView {
         self.render_count = self.render_count.wrapping_add(1);
         let now = Instant::now();
         if !self.has_active_animations() {
-            let cfg = self.runtime.config().snapshot_config();
+            let cfg = self.host.config().snapshot_config();
             let resolved = ThemeSignature::from_config(&cfg, window.appearance());
             if resolved != self.active_theme_sig && self.theme_transition.is_none() {
                 self.sync_theme_transition(window, cx);
@@ -83,7 +83,7 @@ impl Render for AppWorkspaceView {
                 cx.listener(|this, ev: &MouseDownEvent, window, _| {
                     this.hover_open_task = None;
                     this.drag_velocity.reset();
-                    if let Some(pos) = this.runtime.platform.display.cursor_screen_pos() {
+                    if let Some(pos) = this.platform.display.cursor_screen_pos() {
                         this.drag_velocity.record(pos, Instant::now());
                     }
                     this.drag.on_mouse_down(ev.position, window.scale_factor());
@@ -157,8 +157,7 @@ impl AppWorkspaceView {
         let user_resizing_now = crate::is_main_window_user_resizing();
         let os_visual_size = if self.stage == FloatingStage::MiniCapsuleIdle {
             let scale = window.scale_factor().max(0.5);
-            self.runtime
-                .platform
+            self.platform
                 .window_frame
                 .main_window_visual_rect()
                 .map(|(l, t, r, b)| {
@@ -229,7 +228,7 @@ impl AppWorkspaceView {
         if max_changed {
             self.last_synced_max_visual_size = max;
         }
-        let platform = Arc::clone(&self.runtime.platform);
+        let platform = Arc::clone(&self.platform);
         cx.spawn(async move |_, _| {
             if min_changed {
                 platform
@@ -365,7 +364,7 @@ impl AppWorkspaceView {
         match self.stage {
             FloatingStage::MiniCapsuleIdle => {
                 let act = Rc::clone(&self.on_action);
-                let queue_snap = self.runtime.paste().paste_queue_snapshot();
+                let queue_snap = self.host.paste().paste_queue_snapshot();
                 render_idle_mini_capsule(
                     self.capsule_placement.is_horizontal(),
                     motion.capsule_scale,
@@ -436,7 +435,7 @@ impl AppWorkspaceView {
                 };
                 if motion.capsule_glass_blend > 0.01 {
                     let act = Rc::clone(&self.on_action);
-                    let queue_snap = self.runtime.paste().paste_queue_snapshot();
+                    let queue_snap = self.host.paste().paste_queue_snapshot();
                     let capsule_overlay = render_idle_mini_capsule(
                         self.capsule_placement.is_horizontal(),
                         1.0,
@@ -475,7 +474,7 @@ impl AppWorkspaceView {
         let now = Instant::now();
         if hovered {
             if self.stage == FloatingStage::MiniCapsuleIdle {
-                self.runtime.capture().remember_foreground_window();
+                self.host.capture().remember_foreground_window();
                 (self.on_action)(ShellAction::WakeStandby);
                 self.is_pointer_over = true;
                 if !self.suppress_hover_until_leave
@@ -530,7 +529,6 @@ impl AppWorkspaceView {
             }
             cx.notify();
         } else if self
-            .runtime
             .platform
             .window_focus
             .is_cursor_over_main_window()

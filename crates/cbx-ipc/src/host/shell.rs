@@ -23,4 +23,8 @@ pub trait ShellPort {
     fn open_in_external_editor(&self, id: ClipItemId);
     /// Whether an external editor session is open.
     fn has_active_external_editor(&self) -> bool;
+    /// Marks the global hotkey trigger state machine hidden after panel collapse or hide.
+    fn mark_trigger_hidden(&self) {}
+    /// Marks the global hotkey trigger state machine shown after panel summon or expansion.
+    fn mark_trigger_shown(&self) {}
 }

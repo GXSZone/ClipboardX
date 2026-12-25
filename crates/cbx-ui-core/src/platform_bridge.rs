@@ -2,10 +2,21 @@
 //! [`cbx_shell_fsm::policy`], and GPUI window shell interactions.
 
 use std::num::NonZeroUsize;
+use std::process::Command;
+use std::sync::{Arc, OnceLock};
 
-use cbx_domain::{PlatformCapabilities, WindowResizeEdge, WindowRole};
-use cbx_platform_shared::NativeWindowHandle;
-use cbx_shell_fsm::uses_wayland_client_decorations;
+use cbx_domain::{
+    AppConfig, PlatformCapabilities, WindowBlurBehavior, WindowResizeEdge, WindowRole,
+};
+pub use cbx_platform::{PlatformBundle, global_platform_bundle};
+use cbx_platform_shared::{NativeWindowHandle, wayland_window_app_id};
+use cbx_shell_fsm::{
+    hover_popup_canvas_size_for, hover_popup_shadow_margin_for, is_panel_initially_focused_for,
+    platform_meta_key_label_for, primary_shortcut_modifier_label_for, resolve_main_panel_app_id,
+    should_remember_window_on_launch_for, should_use_toolkit_window_move_for_blind_drag,
+    uses_custom_hover_popup_shadow_for, uses_fixed_hover_popup_canvas_for,
+    uses_wayland_client_decorations,
+};
 use cbx_ui_primitives::{BorderlessWindowRoot, ui_weight_bold_for};
 use gpui_kit::{
     AnyView, App, AppContext, Corners, Entity, FontWeight, ResizeEdge, Window,
@@ -13,16 +24,126 @@ use gpui_kit::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-pub use cbx_host::platform_bundle::{
-    PlatformBundle, capture_protection_supported, configure_background_child_command,
-    effective_blur_behavior, global_platform_bundle, hover_popup_canvas_size,
-    hover_popup_shadow_margin, is_panel_initially_focused, live_capabilities,
-    platform_meta_key_label, prefer_semibold_for_ui_bold, primary_modifier_is_command,
-    primary_shortcut_modifier_label, resolve_runtime_platform_bundle, resolve_window_role_app_id,
-    should_remember_window_on_launch, static_capabilities, supports_edge_capsule_docking,
-    supports_trusted_vault_keyring, uses_custom_hover_popup_shadow, uses_fixed_hover_popup_canvas,
-    uses_strict_os_foreground_focus, uses_toolkit_window_move_for_blind_drag, window_shadow_margin,
-};
+/// Resolves the [`PlatformBundle`] for a runtime or isolated test harness.
+pub fn resolve_runtime_platform_bundle(isolated: bool) -> Arc<PlatformBundle> {
+    if isolated {
+        Arc::new(PlatformBundle::detect())
+    } else {
+        Arc::clone(global_platform_bundle())
+    }
+}
+
+/// Process-lifetime immutable subset of desktop capabilities cached on first access.
+pub fn static_capabilities() -> &'static PlatformCapabilities {
+    static CAPS: OnceLock<PlatformCapabilities> = OnceLock::new();
+    CAPS.get_or_init(|| global_platform_bundle().capabilities())
+}
+
+/// Queries live desktop capabilities (including dynamic accessibility trust status).
+pub fn live_capabilities() -> PlatformCapabilities {
+    global_platform_bundle().capabilities()
+}
+
+/// Returns `true` when the active desktop session supports client-driven screen-edge capsule docking.
+pub fn supports_edge_capsule_docking() -> bool {
+    static_capabilities().edge_capsule_docking
+}
+
+/// Resolves runtime focus-loss behavior with Wayland graceful degradation.
+pub fn effective_blur_behavior(cfg: &AppConfig) -> WindowBlurBehavior {
+    cfg.effective_blur_behavior(static_capabilities())
+}
+
+/// Returns `true` when the active runtime has a stable OS credential store for trusted vault unlock.
+pub fn supports_trusted_vault_keyring() -> bool {
+    static_capabilities().supports_trusted_vault_keyring()
+}
+
+/// Returns the outer transparent shadow expansion margin in logical pixels around custom-shadow windows.
+pub fn window_shadow_margin() -> f32 {
+    static_capabilities().custom_shadow_margin_logical
+}
+
+/// Returns the outer transparent shadow margin for the hover preview popup window.
+pub fn hover_popup_shadow_margin() -> f32 {
+    hover_popup_shadow_margin_for(static_capabilities())
+}
+
+/// Returns whether the hover preview popup uses a fixed maximum-size canvas.
+pub fn uses_fixed_hover_popup_canvas() -> bool {
+    uses_fixed_hover_popup_canvas_for(static_capabilities())
+}
+
+/// Returns whether the hover preview popup renders GPUI custom shadows inside its outer margin.
+pub fn uses_custom_hover_popup_shadow() -> bool {
+    uses_custom_hover_popup_shadow_for(static_capabilities())
+}
+
+/// Resolves the logical visual canvas `(width, height)` for a hover preview popup card.
+pub fn hover_popup_canvas_size(card_w: f32, card_h: f32, fixed_w: f32, fixed_h: f32) -> (f32, f32) {
+    hover_popup_canvas_size_for(static_capabilities(), card_w, card_h, fixed_w, fixed_h)
+}
+
+/// Returns whether bold UI headings should use `FontWeight::SEMIBOLD` (600).
+pub fn prefer_semibold_for_ui_bold() -> bool {
+    static_capabilities().prefer_semibold_for_ui_bold
+}
+
+/// Returns whether the OS supports excluding ClipboardX windows from screen capture.
+pub fn capture_protection_supported() -> bool {
+    static_capabilities().capture_protection_supported
+}
+
+/// Returns whether the platform's primary shortcut modifier key is Command (`Cmd`).
+pub fn primary_modifier_is_command() -> bool {
+    static_capabilities().primary_modifier_is_command
+}
+
+/// Returns the platform primary shortcut modifier label (`"Cmd"` or `"Ctrl"`).
+pub fn primary_shortcut_modifier_label() -> &'static str {
+    primary_shortcut_modifier_label_for(static_capabilities())
+}
+
+/// Returns the platform meta/super modifier key token (`"Cmd"` or `"Win"`).
+pub fn platform_meta_key_label() -> &'static str {
+    platform_meta_key_label_for(static_capabilities())
+}
+
+/// Returns `true` when the GPUI application should initialize in headless accessory windowing mode.
+pub fn should_remember_window_on_launch() -> bool {
+    should_remember_window_on_launch_for(static_capabilities())
+}
+
+/// Returns `true` when blind-drag fallback should invoke GPUI's `Window::start_window_move()`.
+pub fn uses_toolkit_window_move_for_blind_drag() -> bool {
+    should_use_toolkit_window_move_for_blind_drag(static_capabilities())
+}
+
+/// Evaluates whether the floating panel should be treated as focused immediately after opening.
+pub fn is_panel_initially_focused(os_fg: bool, has_visual_rect: bool) -> bool {
+    is_panel_initially_focused_for(static_capabilities(), os_fg, has_visual_rect)
+}
+
+/// Returns whether the platform relies strictly on OS foreground process state for focus checks.
+pub fn uses_strict_os_foreground_focus() -> bool {
+    static_capabilities().strict_os_foreground_focus
+}
+
+/// Resolves the `WindowOptions::app_id` for a specific [`WindowRole`] on native Wayland.
+pub fn resolve_window_role_app_id(compositor_name: &str, role: WindowRole) -> Option<String> {
+    if role == WindowRole::Main {
+        resolve_main_panel_app_id(compositor_name)
+    } else {
+        wayland_window_app_id(compositor_name, role)
+    }
+}
+
+/// Configures a short-lived background helper child process via [`SystemBackend`] without `target_os`.
+pub fn configure_background_child_command(cmd: &mut Command) {
+    global_platform_bundle()
+        .system
+        .configure_background_child_command(cmd);
+}
 
 /// Returns the heading font weight appropriate for the active OS rasterizer.
 pub fn ui_weight_bold() -> FontWeight {

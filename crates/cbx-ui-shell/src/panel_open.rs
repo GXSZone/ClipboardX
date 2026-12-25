@@ -432,12 +432,15 @@ impl ShellController {
                 window,
             ));
             sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
-            let rt = Rc::clone(&runtime);
+            let host =
+                cbx_client::Host::new(Rc::clone(&runtime) as Rc<dyn cbx_ipc::host::HostPorts>);
+            let plat_ws = Arc::clone(&runtime.platform);
             let act_tx = tx.clone();
             let wake = Rc::clone(&wake_actions);
             let view = cx.new(|cx| {
                 let mut ws = AppWorkspaceView::new(
-                    rt,
+                    host,
+                    plat_ws,
                     Rc::clone(&images),
                     Rc::new(move |act| {
                         let _ = act_tx.send(act);

@@ -198,21 +198,14 @@ impl AppWorkspaceView {
             h.focus_panel_host(window, cx);
             h.set_drawer_transition(None, cx);
         });
-        if self
-            .runtime
-            .platform
-            .window_focus
-            .is_own_process_foreground()
-        {
-            let runtime = std::rc::Rc::clone(&self.runtime);
+        if self.platform.window_focus.is_own_process_foreground() {
+            let host = self.host.clone();
             cx.spawn(async move |_, _| {
-                runtime.paste().restore_foreground_now();
+                host.paste().restore_foreground_now();
             })
             .detach();
         }
-        if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
-            sm.mark_hidden();
-        }
+        self.host.shell().mark_trigger_hidden();
 
         let now = Instant::now();
         let scale = window.scale_factor().max(0.5);
@@ -240,7 +233,7 @@ impl AppWorkspaceView {
         let phys_cap_margin = (CAPSULE_DOCK_MARGIN_LOGICAL * scale).round() as i32;
         let phys_overhang = (CAPSULE_OVERHANG_ALLOWANCE_LOGICAL * scale).round() as i32;
         let (default_cap_w, default_cap_h) = self.capsule_placement.capsule_logical_size();
-        let platform = &self.runtime.platform;
+        let platform = &self.platform;
 
         let (target_vis_origin, to_x, to_y, cap_w, cap_h, glide_window) =
             if let (Some(panel_rect), Some(work)) = (
@@ -323,16 +316,13 @@ impl AppWorkspaceView {
             h.set_drawer_transition(None, cx);
         });
         (self.on_action)(ShellAction::Input(InputEvent::Hide));
-        self.runtime
-            .platform
+        self.platform
             .window_frame
             .set_main_window_no_activate_click(true);
-        if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
-            sm.mark_hidden();
-        }
+        self.host.shell().mark_trigger_hidden();
 
         let fallback_scale = window.scale_factor().max(0.5);
-        let platform = &self.runtime.platform;
+        let platform = &self.platform;
         let work_opt = platform
             .display
             .main_window_monitor_work_area()
@@ -411,19 +401,17 @@ impl AppWorkspaceView {
         self.pending_stage_transition = true;
         self.capsule_hover_pop_start = None;
         (self.on_action)(ShellAction::Input(InputEvent::Hide));
-        self.runtime
-            .platform
+        self.platform
             .window_frame
             .set_main_window_no_activate_click(true);
-        self.runtime
-            .platform
+        self.platform
             .window_frame
             .set_main_window_min_visual_size(CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_WIDTH);
         self.last_synced_min_visual_size = (CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_WIDTH);
         let scale = window.scale_factor().max(0.5);
         let win_handle = window.window_handle();
         let (phys_w, phys_h) = self.capsule_placement.capsule_physical_size(scale);
-        let platform = Arc::clone(&self.runtime.platform);
+        let platform = Arc::clone(&self.platform);
 
         // Hold the still-oversized OS panel frame pinned to the exact target liquid-glass capsule
         // rect (`locked_shell_hide_content = true`, `glass_blend = 1.0`, `radius = 999`) while the
@@ -613,9 +601,7 @@ impl AppWorkspaceView {
             SpringState::with_velocity(1.0, 1.0, -2.5, SpringConfig::capsule_bounce()),
             Instant::now(),
         ));
-        if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
-            sm.mark_hidden();
-        }
+        self.host.shell().mark_trigger_hidden();
         cx.notify();
         true
     }
@@ -666,9 +652,7 @@ impl AppWorkspaceView {
         self.locked_shell_rect = None;
         self.locked_shell_hide_content = false;
         let baseline = self.render_count;
-        if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
-            sm.mark_hidden();
-        }
+        self.host.shell().mark_trigger_hidden();
         cx.notify();
         Some(baseline)
     }
@@ -744,8 +728,8 @@ impl AppWorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.runtime.history().set_ui_visible(true);
-        self.runtime.sync().notify_panel_summoned_for_sync();
+        self.host.history().set_ui_visible(true);
+        self.host.sync().notify_panel_summoned_for_sync();
         let now = Instant::now();
         if !from_hover {
             self.is_focused = true;
@@ -771,9 +755,7 @@ impl AppWorkspaceView {
         self.pending_stage_transition = true;
         self.hover_expanded_panel = from_hover;
         self.reset_history_for_panel_summon(cx);
-        if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
-            sm.mark_shown();
-        }
+        self.host.shell().mark_trigger_shown();
 
         let target_w = if self.page == ActivePage::Settings || !self.history.read(cx).is_slim() {
             self.dual_width()
@@ -783,8 +765,8 @@ impl AppWorkspaceView {
         let capsule_scale = window.scale_factor().max(0.5);
         let win_handle = window.window_handle();
 
-        let cfg = self.runtime.config().snapshot_config();
-        let platform = Arc::clone(&self.runtime.platform);
+        let cfg = self.host.config().snapshot_config();
+        let platform = Arc::clone(&self.platform);
         let opening_settings = self.page == ActivePage::Settings;
         let use_passive_key_hook =
             !opening_settings && static_capabilities().supports_passive_overlay_key_hook();
@@ -801,7 +783,7 @@ impl AppWorkspaceView {
         }
         let keep_topmost = cbx_shell_fsm::resolve_visible_panel_topmost(
             opening_settings,
-            self.runtime.shell().has_active_modal_dialog(),
+            self.host.shell().has_active_modal_dialog(),
             self.window_pinned,
         );
         let primary_logical = cx.primary_display().map(|d| {
@@ -1061,11 +1043,7 @@ impl AppWorkspaceView {
                 Self::current_physical_visual_metrics(window, dual_w, cur_h, scale);
             let phys_slim_w = (slim_w * scale).round() as i32;
             let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
-            let work_area = self
-                .runtime
-                .platform
-                .display
-                .main_window_monitor_work_area();
+            let work_area = self.platform.display.main_window_monitor_work_area();
             let (target_origin, to_x, to_y) = if let Some(origin) = cur_origin {
                 let (tx, ty, lx, ly) = compute_slim_collapse_target(
                     origin,

@@ -7,9 +7,16 @@
 
 use cbx_domain::{NativeDragBadgeVisual, NativeDragData, NativeDragOutcome};
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Returns the process-lifetime shared [`PlatformBundle`] singleton so host runtime services and
+/// UI platform bridges share a single [`SelfWriteSuppressor`] and [`QuirkEngine`] instance.
+pub fn global_platform_bundle() -> &'static Arc<PlatformBundle> {
+    static BUNDLE: OnceLock<Arc<PlatformBundle>> = OnceLock::new();
+    BUNDLE.get_or_init(|| Arc::new(PlatformBundle::detect()))
+}
 
 use cbx_domain::{
     AppPasteFormatMode, AppPasteRule, AutofillAction, ClipboardEventHandler, ClipboardPayload,

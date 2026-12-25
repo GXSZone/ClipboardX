@@ -5,7 +5,7 @@ use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use cbx_domain::{AppConfig, PlatformCapabilities, WindowBlurBehavior, WindowRole};
-pub use cbx_platform::PlatformBundle;
+pub use cbx_platform::{PlatformBundle, global_platform_bundle};
 use cbx_platform_shared::wayland_window_app_id;
 use cbx_shell_fsm::{
     hover_popup_canvas_size_for, hover_popup_shadow_margin_for, is_panel_initially_focused_for,
@@ -13,14 +13,6 @@ use cbx_shell_fsm::{
     should_remember_window_on_launch_for, should_use_toolkit_window_move_for_blind_drag,
     uses_custom_hover_popup_shadow_for, uses_fixed_hover_popup_canvas_for,
 };
-
-/// Returns a process-lifetime shared [`PlatformBundle`] for OS queries, runtime services,
-/// and window actions so the production process maintains a single [`SelfWriteSuppressor`]
-/// and [`QuirkEngine`] instance.
-pub fn global_platform_bundle() -> &'static Arc<PlatformBundle> {
-    static BUNDLE: OnceLock<Arc<PlatformBundle>> = OnceLock::new();
-    BUNDLE.get_or_init(|| Arc::new(PlatformBundle::detect()))
-}
 
 /// Resolves the [`PlatformBundle`] for [`crate::runtime::AppRuntime`].
 ///

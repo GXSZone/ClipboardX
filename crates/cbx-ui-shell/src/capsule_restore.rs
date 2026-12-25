@@ -51,8 +51,8 @@ impl AppWorkspaceView {
         }
         let cross_monitor_summon = !from_hover
             && is_cross_monitor_cursor_summon(
-                self.runtime.platform.as_ref(),
-                self.runtime
+                self.platform.as_ref(),
+                self.host
                     .config()
                     .snapshot_config()
                     .portable
@@ -80,9 +80,7 @@ impl AppWorkspaceView {
             )
         };
         let _ = self.cancel_pending_geometry();
-        if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
-            sm.mark_shown();
-        }
+        self.host.shell().mark_trigger_shown();
         let target_w = if self.page == ActivePage::Settings || !self.history.read(cx).is_slim() {
             self.dual_width()
         } else {
@@ -126,7 +124,7 @@ impl AppWorkspaceView {
         primary_logical: Option<(f32, f32)>,
         cfg: &AppConfig,
     ) -> RestorePanelGeometry {
-        let platform = Arc::clone(&self.runtime.platform);
+        let platform = Arc::clone(&self.platform);
         let cap_work = platform.display.main_window_monitor_work_area();
         let cross_cursor_work = (!from_hover && cfg.portable.follow_cursor_monitor)
             .then(|| platform.display.cursor_monitor_work_area())

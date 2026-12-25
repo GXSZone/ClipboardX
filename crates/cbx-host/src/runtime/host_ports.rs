@@ -966,6 +966,16 @@ impl ShellPort for AppRuntime {
     fn has_active_external_editor(&self) -> bool {
         AppRuntime::has_active_external_editor(self)
     }
+    fn mark_trigger_hidden(&self) {
+        if let Ok(mut sm) = self.trigger_sm.lock() {
+            sm.mark_hidden();
+        }
+    }
+    fn mark_trigger_shown(&self) {
+        if let Ok(mut sm) = self.trigger_sm.lock() {
+            sm.mark_shown();
+        }
+    }
 }
 
 /// Desktop port backed by the platform bundle.

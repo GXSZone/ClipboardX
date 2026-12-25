@@ -619,7 +619,6 @@ const UI_HOST_COUPLING_BASELINE: &[(&str, usize)] = &[
     ("crates/cbx-ui-shell/src/lib.rs", 1),
     ("crates/cbx-ui-shell/src/smoke.rs", 1),
     ("crates/cbx-ui-shell/src/startup.rs", 2),
-    ("crates/cbx-ui-shell/src/workspace_view.rs", 3),
 ];
 
 /// Registered `AppRuntime` struct field count; must never grow.
