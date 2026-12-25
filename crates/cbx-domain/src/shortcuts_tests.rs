@@ -404,6 +404,16 @@ fn property_passive_panel_key_event_u64_codec_is_lossless_bijection() {
         assert_eq!(PassivePanelKeyEvent::from_non_zero_u64(encoded), Some(ev));
     }
 
+    for ev in [
+        PassivePanelKeyEvent::TextInputHandoff,
+        PassivePanelKeyEvent::TextInputSettled,
+    ] {
+        let encoded = ev.to_non_zero_u64();
+        assert_ne!(encoded, 0);
+        assert!(seen_encoded.insert(encoded));
+        assert_eq!(PassivePanelKeyEvent::from_non_zero_u64(encoded), Some(ev));
+    }
+    assert_eq!(PassivePanelKeyEvent::from_non_zero_u64(4u64 << 32), None);
     // Zero and invalid tags/payloads must decode cleanly to None without panicking.
     assert_eq!(PassivePanelKeyEvent::from_non_zero_u64(0), None);
     assert_eq!(PassivePanelKeyEvent::from_non_zero_u64(u64::MAX), None);

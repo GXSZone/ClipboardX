@@ -9,10 +9,20 @@ use cbx_platform_shared::{HotkeyModifiers, PlannedHookBinding, is_reserved_syste
 
 use crate::ffi::kbd_hook::{
     RawKeyInput, VK_ESCAPE_U32, VK_F1_U32, VK_F12_U32, format_canonical_hotkey, is_modifier_vk,
-    vk_to_canonical_key, vk_to_panel_key,
+    is_text_candidate_vk, vk_to_canonical_key, vk_to_panel_key,
 };
 
 const SWALLOWED_VK_TTL: Duration = Duration::from_secs(3);
+
+/// A text key typed into the passive panel; the hook handler decides, from the external app's
+/// keyboard layout and input method, whether it becomes literal search text or a text-input
+/// hand-off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PassiveTextKey {
+    pub(super) vk: u32,
+    pub(super) mods: HotkeyModifiers,
+    pub(super) alt_gr: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct HookDecision {
@@ -20,6 +30,7 @@ pub(super) struct HookDecision {
     pub(super) send_win_mask: bool,
     pub(super) emit: Option<HotkeyEventKind>,
     pub(super) passive_key: Option<PassivePanelKeyEvent>,
+    pub(super) passive_text: Option<PassiveTextKey>,
 }
 
 impl HookDecision {
@@ -28,12 +39,14 @@ impl HookDecision {
         send_win_mask: false,
         emit: None,
         passive_key: None,
+        passive_text: None,
     };
 }
 
 const fn allows_passive_auto_repeat(ev: PassivePanelKeyEvent) -> bool {
     match ev {
         PassivePanelKeyEvent::TypeToSearch(_) => true,
+        PassivePanelKeyEvent::TextInputHandoff | PassivePanelKeyEvent::TextInputSettled => false,
         PassivePanelKeyEvent::Action(act) => matches!(
             act,
             ShortcutAction::SelectPrev
@@ -83,6 +96,16 @@ impl HookDecisionEngine {
         self.swallowed_vks.clear();
     }
 
+    /// Latches `vk` so its key-up is swallowed: the handler consumed a passive text key.
+    pub(super) fn latch_swallowed(&mut self, vk: u32) {
+        let now = Instant::now();
+        if let Some((_, since)) = self.swallowed_vks.iter_mut().find(|(v, _)| *v == vk) {
+            *since = now;
+        } else {
+            self.swallowed_vks.push((vk, now));
+        }
+    }
+
     pub(super) fn process(
         &mut self,
         input: RawKeyInput,
@@ -122,6 +145,7 @@ impl HookDecisionEngine {
                     send_win_mask: false,
                     emit: None,
                     passive_key: None,
+                    passive_text: None,
                 };
             }
             return HookDecision::PASS;
@@ -147,6 +171,7 @@ impl HookDecisionEngine {
                     send_win_mask: false,
                     emit: None,
                     passive_key: None,
+                    passive_text: None,
                 };
             }
 
@@ -158,48 +183,71 @@ impl HookDecisionEngine {
                 send_win_mask: binding.modifiers.meta || binding.modifiers.alt,
                 emit: Some(binding.event),
                 passive_key: None,
+                passive_text: None,
             };
         }
 
-        if passive_overlay_active && let Some(panel_key) = vk_to_panel_key(input.vk) {
-            let mods = input.logical_mods;
-            let is_alt_gr = mods.ctrl && mods.alt && !(residual_mods.ctrl || residual_mods.alt);
-            let primary = mods.ctrl && !is_alt_gr;
-            let alt = mods.alt && !is_alt_gr;
-            if let Some(routed) = classify_passive_overlay_key_with_residual(
-                panel_key,
-                primary,
-                mods.shift,
-                alt,
-                mods.meta,
-                residual_mods.ctrl,
-                residual_mods.shift,
-                residual_mods.alt,
-                residual_mods.meta,
-            ) {
-                let mask_residual_menu =
-                    (mods.meta && residual_mods.meta) || (mods.alt && residual_mods.alt);
-                if let Some((_, since)) = self
-                    .swallowed_vks
-                    .iter_mut()
-                    .find(|(vk, _)| *vk == input.vk)
-                {
-                    *since = now;
-                    return HookDecision {
-                        suppress: true,
-                        send_win_mask: false,
-                        emit: None,
-                        passive_key: allows_passive_auto_repeat(routed).then_some(routed),
-                    };
-                }
-                self.swallowed_vks.push((input.vk, now));
+        if !passive_overlay_active {
+            return HookDecision::PASS;
+        }
+        let mods = input.logical_mods;
+        let is_alt_gr = mods.ctrl && mods.alt && !(residual_mods.ctrl || residual_mods.alt);
+        let primary = mods.ctrl && !is_alt_gr;
+        let alt = mods.alt && !is_alt_gr;
+        if let Some(panel_key) = vk_to_panel_key(input.vk)
+            && let Some(PassivePanelKeyEvent::Action(action)) =
+                classify_passive_overlay_key_with_residual(
+                    panel_key,
+                    primary,
+                    mods.shift,
+                    alt,
+                    mods.meta,
+                    residual_mods.ctrl,
+                    residual_mods.shift,
+                    residual_mods.alt,
+                    residual_mods.meta,
+                )
+        {
+            let routed = PassivePanelKeyEvent::Action(action);
+            let mask_residual_menu =
+                (mods.meta && residual_mods.meta) || (mods.alt && residual_mods.alt);
+            if let Some((_, since)) = self
+                .swallowed_vks
+                .iter_mut()
+                .find(|(vk, _)| *vk == input.vk)
+            {
+                *since = now;
                 return HookDecision {
                     suppress: true,
-                    send_win_mask: mask_residual_menu,
+                    send_win_mask: false,
                     emit: None,
-                    passive_key: Some(routed),
+                    passive_key: allows_passive_auto_repeat(routed).then_some(routed),
+                    passive_text: None,
                 };
             }
+            self.swallowed_vks.push((input.vk, now));
+            return HookDecision {
+                suppress: true,
+                send_win_mask: mask_residual_menu,
+                emit: None,
+                passive_key: Some(routed),
+                passive_text: None,
+            };
+        }
+        // Text keys: the handler translates them in the external app's layout. Until it
+        // decides, the key is tentatively swallowed; the handler latches it when consumed.
+        if is_text_candidate_vk(input.vk) && !mods.meta && !primary && !alt {
+            return HookDecision {
+                suppress: true,
+                send_win_mask: false,
+                emit: None,
+                passive_key: None,
+                passive_text: Some(PassiveTextKey {
+                    vk: input.vk,
+                    mods,
+                    alt_gr: is_alt_gr,
+                }),
+            };
         }
 
         HookDecision::PASS

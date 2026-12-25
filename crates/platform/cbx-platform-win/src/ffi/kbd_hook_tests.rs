@@ -56,6 +56,12 @@ fn counterexample_partial_send_input_recovers_modifiers_the_truncated_prefix_cha
 }
 
 use super::*;
+use cbx_domain::SimulatedKey;
+use cbx_platform_shared::{HeldModifierKeys, PasteShortcut};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LCONTROL, VK_LSHIFT, VK_RETURN,
+    VK_TAB, VK_V,
+};
 
 #[test]
 fn classify_hook_injection_separates_hardware_external_remapper_and_self_tags() {
@@ -73,46 +79,21 @@ fn classify_hook_injection_separates_hardware_external_remapper_and_self_tags() 
 }
 
 #[test]
-fn passive_search_char_replay_maps_ascii_keys_and_shift_state() {
-    assert_eq!(panel_search_char_to_vk_shift('a'), Some((0x41, false)));
-    assert_eq!(panel_search_char_to_vk_shift('G'), Some((0x47, true)));
-    assert_eq!(panel_search_char_to_vk_shift('7'), Some((0x37, false)));
-    assert_eq!(panel_search_char_to_vk_shift('!'), Some((0x31, true)));
-    assert_eq!(panel_search_char_to_vk_shift('?'), Some((0xBF, true)));
-    assert_eq!(panel_search_char_to_vk_shift('中'), None);
-
-    let lowercase = build_search_char_inputs('g', false).expect("lowercase mapping");
-    assert_eq!(lowercase.len(), 2);
-    // SAFETY: `build_search_char_inputs` initializes every entry as `INPUT_KEYBOARD`.
-    unsafe {
-        assert_eq!(lowercase[0].Anonymous.ki.wVk, VIRTUAL_KEY(0x47));
-        assert_eq!(lowercase[0].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
-        assert_eq!(lowercase[1].Anonymous.ki.wVk, VIRTUAL_KEY(0x47));
-        assert_eq!(lowercase[1].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
-        assert!(
-            lowercase
-                .iter()
-                .all(|input| input.Anonymous.ki.dwExtraInfo == CLIPBOARDX_MASK_EXTRA_INFO)
-        );
+fn text_candidate_keys_cover_layout_text_keys_but_not_controls() {
+    for vk in [
+        0x20, 0x30, 0x39, 0x41, 0x5A, 0x60, 0x6F, 0xBA, 0xC0, 0xDB, 0xDF, 0xE2,
+    ] {
+        assert!(is_text_candidate_vk(vk), "vk 0x{vk:02X}");
     }
-
-    let shifted = build_search_char_inputs('G', false).expect("shifted mapping");
-    assert_eq!(shifted.len(), 4);
-    // SAFETY: Every generated input is `INPUT_KEYBOARD`.
-    unsafe {
-        assert_eq!(shifted[0].Anonymous.ki.wVk, VK_LSHIFT);
-        assert_eq!(shifted[0].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
-        assert_eq!(shifted[1].Anonymous.ki.wVk, VIRTUAL_KEY(0x47));
-        assert_eq!(shifted[2].Anonymous.ki.wVk, VIRTUAL_KEY(0x47));
-        assert_eq!(shifted[2].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
-        assert_eq!(shifted[3].Anonymous.ki.wVk, VK_LSHIFT);
-        assert_eq!(shifted[3].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+    for vk in [
+        0x08, 0x09, 0x0D, 0x1B, 0x25, 0x28, 0x2E, 0x70, 0x7B, 0xA0, 0xE8,
+    ] {
+        assert!(!is_text_candidate_vk(vk), "vk 0x{vk:02X}");
     }
-
-    let already_shifted =
-        build_search_char_inputs('G', true).expect("shift already physically held");
-    assert_eq!(already_shifted.len(), 2);
-    assert!(build_search_char_inputs('中', false).is_none());
+    assert_eq!(
+        classify_hook_injection(LLKHF_INJECTED.0, CLIPBOARDX_REPLAY_EXTRA_INFO),
+        KeyInjectionKind::SelfSynthesized
+    );
 }
 
 #[test]

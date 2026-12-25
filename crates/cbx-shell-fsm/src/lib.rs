@@ -47,8 +47,8 @@ pub use hover_corridor::{
     evaluate_fullscreen_capsule_action, next_hover_bridge_action, point_in_triangle,
 };
 pub use input_session::{
-    CancelReason, InputEffect, InputEvent, InputPhase, InputSession, KeyStroke, PasteKind,
-    REPLAY_QUEUE_CAP, SessionId, SessionPolicy, SummonKind,
+    CancelReason, InputEffect, InputEvent, InputPhase, InputSession, KeyStroke, PRE_SHOW_QUEUE_CAP,
+    PasteKind, SessionId, SessionPolicy, SummonKind,
 };
 pub use mouse_hold::{MOUSE_HOLD_MAX_DRIFT_LOGICAL_PX, MouseHoldOutcome, MouseHoldTriggerFsm};
 pub use paste_queue::{PasteQueueSnapshot, QueueAdvanceOutcome, SequentialPasteQueue};

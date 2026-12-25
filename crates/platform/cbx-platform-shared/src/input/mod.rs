@@ -1,6 +1,7 @@
 //! Pure-safe platform contract for zero-`enigo` synthetic paste/key injection, physical key/pointer
 //! state queries, global hotkey registration, and `Toggle`/`HoldToPeek`/`SmartHybrid` trigger FSM.
 
+pub mod handoff;
 pub mod keymap;
 pub mod passive_session;
 pub mod paste_chord;
@@ -18,6 +19,10 @@ use cbx_domain::{
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 
 use crate::window_identity::NativeWindowHandle;
+pub use handoff::{
+    DrainProgress, HANDOFF_QUEUE_CAP, HandoffPhase, HeldKey, HeldVerdict, ImeTextState,
+    KeystrokeHandoffGate, panel_text_input_ready, requires_native_text_input,
+};
 pub use keymap::{
     CanonicalKey, HotkeyModifiers, MACOS_VK_ANSI_V, MACOS_VK_ESCAPE, MACOS_VK_RETURN,
     MACOS_VK_SPACE, MACOS_VK_TAB, ParsedHotkeySpec, PasteShortcut, XK_ALT_L, XK_ALT_R,
@@ -238,17 +243,13 @@ pub trait InputBackend: Send + Sync {
 
     fn send_native_key_tap(&self, key: SimulatedKey) -> Option<Result<(), PlatformError>>;
 
-    /// Returns whether the platform can replay a printable `ch` captured by its passive-overlay
-    /// keyboard hook after the panel is promoted to active input.
-    fn supports_search_char_replay(&self, _ch: char) -> bool {
+    /// The focused panel received `ch` while focus sat on an element without text input, and the
+    /// search box is taking focus now. Returns `true` when the platform takes over delivery: it
+    /// holds `ch` and every key typed after it, then re-injects them in order once the search
+    /// box has an attached input method, so the system IME composes them. `false` means the
+    /// caller inserts `ch` literally.
+    fn hand_off_typed_char(&self, _ch: char) -> bool {
         false
-    }
-
-    /// Replays a printable search character through the native input queue after the panel has
-    /// been promoted to active input, allowing the OS IME to compose the first keystroke.
-    /// Returns `None` when replay is unsupported or native focus is not owned by the panel.
-    fn replay_search_char(&self, _ch: char) -> Option<Result<(), PlatformError>> {
-        None
     }
 
     fn register_global_hotkeys(

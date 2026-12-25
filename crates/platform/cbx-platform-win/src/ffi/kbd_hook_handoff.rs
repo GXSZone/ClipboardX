@@ -1,0 +1,343 @@
+//! Text-input hand-off from the runtime `WH_KEYBOARD_LL` hook to the panel taking OS focus.
+//!
+//! The ordered gate ([`KeystrokeHandoffGate`]) lives on the hook thread. Other threads talk to
+//! it only through messages posted to the hook control window: the panel's UI thread reports
+//! readiness (focus plus a matching input-method context), the activation path reports a
+//! refused activation, and session teardown resets it. Re-injection happens on the hook thread,
+//! so the hook callbacks for re-injected keys run on the same thread that counts them.
+
+use std::cell::RefCell;
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+use cbx_platform_shared::{
+    DrainProgress, HeldKey, HeldVerdict, ImeTextState, KeystrokeHandoffGate, panel_text_input_ready,
+};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowThreadProcessId, KillTimer, PostMessageW, SetTimer,
+};
+
+use super::RUNTIME_HOOK_CONTROL_HWND;
+use crate::ffi::ime_text::{current_layout_is_cjk, own_window_ime_state};
+
+/// `dwExtraInfo` tag on re-injected keys; the hook counts them instead of routing them.
+pub(crate) const CLIPBOARDX_REPLAY_EXTRA_INFO: usize = 0x4342_5852;
+pub(super) const WM_APP_HANDOFF_DRAIN: u32 = 0x80CC;
+pub(super) const WM_APP_HANDOFF_ABORT: u32 = 0x80CD;
+pub(super) const WM_APP_HANDOFF_RESET: u32 = 0x80CE;
+pub(super) const WM_APP_HANDOFF_TYPED_KEY: u32 = 0x80CF;
+pub(super) const HANDOFF_LIVENESS_TIMER_ID: usize = 0xCB02;
+/// Liveness bound: if the panel never reports a ready input context, held keys are released
+/// anyway (into the panel when it is in front, otherwise back as literal text) instead of
+/// being held forever.
+const HANDOFF_LIVENESS_MS: u32 = 800;
+
+const WANTED_ANY: u8 = 0;
+const WANTED_FLAG: u8 = 0b100;
+const WANTED_OPEN: u8 = 0b010;
+const WANTED_NATIVE: u8 = 0b001;
+
+/// Set while a hand-off waits for the panel to become ready.
+static AWAITING_PANEL: AtomicBool = AtomicBool::new(false);
+/// Input-method state the panel must reach, encoded by [`encode_wanted`].
+static WANTED_STATE: AtomicU8 = AtomicU8::new(WANTED_ANY);
+
+thread_local! {
+    static GATE: RefCell<KeystrokeHandoffGate> = const { RefCell::new(KeystrokeHandoffGate::new()) };
+}
+
+const fn encode_wanted(wanted: Option<ImeTextState>) -> u8 {
+    match wanted {
+        None => WANTED_ANY,
+        Some(state) => {
+            WANTED_FLAG
+                | if state.open { WANTED_OPEN } else { 0 }
+                | if state.native { WANTED_NATIVE } else { 0 }
+        }
+    }
+}
+
+const fn decode_wanted(raw: u8) -> Option<ImeTextState> {
+    if raw & WANTED_FLAG == 0 {
+        None
+    } else {
+        Some(ImeTextState {
+            open: raw & WANTED_OPEN != 0,
+            native: raw & WANTED_NATIVE != 0,
+        })
+    }
+}
+
+/// What the hook callback does with a key while a hand-off may be active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GateRoute {
+    /// Normal routing.
+    Pass,
+    /// Held by the gate: swallow.
+    Hold,
+}
+
+fn control_hwnd() -> Option<HWND> {
+    let raw = RUNTIME_HOOK_CONTROL_HWND.load(Ordering::Acquire);
+    (raw != 0).then_some(HWND(raw as *mut core::ffi::c_void))
+}
+
+fn post_control(msg: u32, wparam: usize) -> bool {
+    let Some(hwnd) = control_hwnd() else {
+        return false;
+    };
+    // SAFETY: `PostMessageW` is thread-safe and ignores a destroyed window.
+    unsafe { PostMessageW(Some(hwnd), msg, WPARAM(wparam), LPARAM(0)).is_ok() }
+}
+
+fn arm_liveness_timer() {
+    if let Some(hwnd) = control_hwnd() {
+        // SAFETY: Runs on the hook thread that owns the control window.
+        unsafe {
+            let _ = SetTimer(
+                Some(hwnd),
+                HANDOFF_LIVENESS_TIMER_ID,
+                HANDOFF_LIVENESS_MS,
+                None,
+            );
+        }
+    }
+}
+
+fn disarm_liveness_timer() {
+    if let Some(hwnd) = control_hwnd() {
+        // SAFETY: Runs on the hook thread that owns the control window.
+        unsafe {
+            let _ = KillTimer(Some(hwnd), HANDOFF_LIVENESS_TIMER_ID);
+        }
+    }
+}
+
+/// Hook thread: starts holding with `first` and waits for the panel to reach `wanted`.
+pub(super) fn begin(first: HeldKey, wanted: Option<ImeTextState>) {
+    WANTED_STATE.store(encode_wanted(wanted), Ordering::Release);
+    AWAITING_PANEL.store(true, Ordering::Release);
+    GATE.with(|gate| gate.borrow_mut().begin(first));
+    arm_liveness_timer();
+}
+
+/// Hook thread: routes a real key while the gate may be engaged.
+pub(super) fn route_real_key(key: HeldKey) -> GateRoute {
+    GATE.with(|gate| match gate.borrow_mut().on_real_key(key) {
+        HeldVerdict::Hold => GateRoute::Hold,
+        HeldVerdict::Pass => GateRoute::Pass,
+    })
+}
+
+/// Hook thread: counts a re-injected key. Returns `true` when every held key has reached the
+/// panel.
+pub(super) fn on_replayed_key() -> bool {
+    let progress = GATE.with(|gate| gate.borrow_mut().on_replayed_key());
+    match progress {
+        DrainProgress::DrainAgain => {
+            // Never inject from inside the hook callback: the next batch goes out from the
+            // hook thread's message loop.
+            let _ = post_control(WM_APP_HANDOFF_DRAIN, 0);
+            false
+        }
+        DrainProgress::Settled => true,
+        DrainProgress::InFlight | DrainProgress::Ignored => false,
+    }
+}
+
+fn replay_input(key: HeldKey) -> INPUT {
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if key.extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if key.key_up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(key.vk as u16),
+                wScan: key.scan as u16,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: CLIPBOARDX_REPLAY_EXTRA_INFO,
+            },
+        },
+    }
+}
+
+/// Hook thread: re-injects the held keys in order. The hook callbacks for the injected keys run
+/// re-entrantly on this thread and are counted by [`on_replayed_key`].
+pub(super) fn drain() {
+    disarm_liveness_timer();
+    AWAITING_PANEL.store(false, Ordering::Release);
+    let Some(batch) = GATE.with(|gate| gate.borrow_mut().take_batch()) else {
+        return;
+    };
+    let inputs: Vec<INPUT> = batch.iter().copied().map(replay_input).collect();
+    // SAFETY: `inputs` holds fully initialized `INPUT_KEYBOARD` structs.
+    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) } as usize;
+    if sent < inputs.len() {
+        tracing::warn!(
+            sent,
+            expected = inputs.len(),
+            "SendInput accepted only part of the text hand-off batch"
+        );
+        GATE.with(|gate| gate.borrow_mut().on_batch_injected(sent));
+    }
+}
+
+/// Hook thread: gives the held keys back (the panel cannot take focus).
+pub(super) fn abort() -> Vec<HeldKey> {
+    disarm_liveness_timer();
+    AWAITING_PANEL.store(false, Ordering::Release);
+    GATE.with(|gate| gate.borrow_mut().abort())
+}
+
+/// Hook thread: drops all hand-off state.
+pub(super) fn reset() {
+    disarm_liveness_timer();
+    AWAITING_PANEL.store(false, Ordering::Release);
+    GATE.with(|gate| gate.borrow_mut().reset());
+}
+
+/// Whether the gate currently holds or drains keys (hook thread).
+pub(super) fn is_engaged() -> bool {
+    GATE.with(|gate| gate.borrow().is_engaged())
+}
+
+fn foreground_is_own_process() -> bool {
+    // SAFETY: Read-only foreground and process queries.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        pid == std::process::id()
+    }
+}
+
+/// Hook thread: the liveness bound elapsed without a readiness report.
+pub(super) fn on_liveness_timeout() -> Option<Vec<HeldKey>> {
+    disarm_liveness_timer();
+    if !is_engaged() {
+        return None;
+    }
+    tracing::warn!("text hand-off released by its liveness bound");
+    if foreground_is_own_process() {
+        drain();
+        None
+    } else {
+        Some(abort())
+    }
+}
+
+/// Panel UI thread: called after messages that can complete the panel's readiness (focus,
+/// activation, paint, input-method notifications). Posts the drain once `hwnd` is in front and
+/// its input context matches what the hand-off waits for.
+pub(crate) fn check_panel_text_ready(hwnd: HWND) {
+    if !AWAITING_PANEL.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: Read-only foreground query.
+    if unsafe { GetForegroundWindow() } != hwnd {
+        return;
+    }
+    let wanted = decode_wanted(WANTED_STATE.load(Ordering::Acquire));
+    let ready = if wanted.is_none() && !current_layout_is_cjk() {
+        true
+    } else {
+        panel_text_input_ready(wanted, own_window_ime_state(hwnd))
+    };
+    if ready && AWAITING_PANEL.swap(false, Ordering::AcqRel) {
+        let _ = post_control(WM_APP_HANDOFF_DRAIN, 0);
+    }
+}
+
+/// Any thread: the panel could not take the foreground; return the held keys as text.
+pub(crate) fn request_abort() {
+    if AWAITING_PANEL.swap(false, Ordering::AcqRel) {
+        let _ = post_control(WM_APP_HANDOFF_ABORT, 0);
+    }
+}
+
+/// Any thread: the input session ended; drop any hand-off state.
+pub(crate) fn request_reset() {
+    AWAITING_PANEL.store(false, Ordering::Release);
+    let _ = post_control(WM_APP_HANDOFF_RESET, 0);
+}
+
+/// Any thread: hand a key the focused panel already received over to the gate, packed as
+/// `vk | shift << 16`; the hook thread starts holding with it.
+pub(crate) fn request_typed_key_handoff(vk: u32, shift: bool) -> bool {
+    let packed = (vk as usize & 0xFFFF) | (usize::from(shift) << 16);
+    post_control(WM_APP_HANDOFF_TYPED_KEY, packed)
+}
+
+/// Unpacks [`request_typed_key_handoff`] into the held press/release sequence.
+pub(super) fn typed_key_sequence(packed: usize, shift_vk: u32, shift_scan: u32) -> Vec<HeldKey> {
+    let vk = (packed & 0xFFFF) as u32;
+    let shift = packed & (1 << 16) != 0;
+    let press = |vk: u32, scan: u32, key_up: bool| HeldKey {
+        vk,
+        scan,
+        extended: false,
+        key_up,
+    };
+    let mut keys = Vec::with_capacity(4);
+    if shift {
+        keys.push(press(shift_vk, shift_scan, false));
+    }
+    keys.push(press(vk, 0, false));
+    keys.push(press(vk, 0, true));
+    if shift {
+        keys.push(press(shift_vk, shift_scan, true));
+    }
+    keys
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wanted_state_round_trips() {
+        for wanted in [
+            None,
+            Some(ImeTextState {
+                open: true,
+                native: true,
+            }),
+            Some(ImeTextState {
+                open: true,
+                native: false,
+            }),
+            Some(ImeTextState {
+                open: false,
+                native: false,
+            }),
+        ] {
+            assert_eq!(decode_wanted(encode_wanted(wanted)), wanted);
+        }
+    }
+
+    #[test]
+    fn typed_key_sequence_wraps_shift_only_when_needed() {
+        let plain = typed_key_sequence(0x41, 0xA0, 0x2A);
+        assert_eq!(plain.len(), 2);
+        assert!(!plain[0].key_up && plain[1].key_up);
+        let shifted = typed_key_sequence(0x41 | (1 << 16), 0xA0, 0x2A);
+        assert_eq!(
+            shifted.iter().map(|k| (k.vk, k.key_up)).collect::<Vec<_>>(),
+            vec![(0xA0, false), (0x41, false), (0x41, true), (0xA0, true)]
+        );
+    }
+}

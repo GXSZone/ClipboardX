@@ -1,5 +1,13 @@
 //! Single owner of keyboard input for the floating panel: summon, passive capture, activation,
-//! IME composition, first-key replay, hide, and the paste hand-off back to the external target.
+//! the text-input hand-off, IME composition, hide, and the paste hand-off back to the external
+//! target.
+//!
+//! In the passive phase the platform hook routes navigation keys and literal search text into
+//! the panel while the external app keeps OS focus. When a typed key needs the system input
+//! method the platform holds it (and every later key) and reports a hand-off; the session then
+//! focuses the search box and activates the window, and enters editing only once the platform
+//! reports that every held key reached the focused panel. The platform owns key order; the
+//! session never stores keys for replay.
 //!
 //! Every summon starts a new session with a fresh monotonic id. Effects carry the id of the session
 //! that produced them and the executor runs an effect only while [`InputSession::admits`] still
@@ -13,8 +21,8 @@ use crate::policy::PanelFocusMode;
 /// Monotonic summon session id (`0` = no summon yet).
 pub type SessionId = u64;
 
-/// Maximum number of captured keystrokes held for replay while activation is pending.
-pub const REPLAY_QUEUE_CAP: usize = 64;
+/// Maximum number of captured keystrokes buffered while the window is still appearing.
+pub const PRE_SHOW_QUEUE_CAP: usize = 64;
 
 /// Platform facts the session needs to choose between passive capture and activation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,9 +65,6 @@ pub enum CancelReason {
 pub struct KeyStroke {
     pub seq: u64,
     pub key: PassivePanelKeyEvent,
-    /// The platform can replay this key into the activated panel so the native IME composes it;
-    /// otherwise a search character is inserted literally.
-    pub native_replay: bool,
 }
 
 /// Observable input phase.
@@ -75,7 +80,7 @@ pub enum InputPhase {
     /// Visible without activation; where capture is armed the passive hook routes keys to the
     /// panel.
     Passive { session: SessionId },
-    /// Activation requested; captured keys wait in the replay queue.
+    /// Activation requested; during a text-input hand-off the platform holds the typed keys.
     Activating { session: SessionId },
     /// The panel holds OS keyboard focus.
     Editing { session: SessionId },
@@ -108,12 +113,10 @@ pub enum InputEvent {
     Hide,
     /// The panel window gained or lost OS keyboard focus.
     OwnFocus { session: SessionId, gained: bool },
-    /// A key captured by the passive hook; `native_replay` tells whether the platform can
-    /// replay it after activation.
+    /// A key event routed by the passive hook, including text-input hand-off progress.
     PassiveKey {
         session: SessionId,
         key: PassivePanelKeyEvent,
-        native_replay: bool,
     },
     /// Something inside the panel needs real keyboard focus (click into a field, settings).
     Promote,
@@ -154,18 +157,12 @@ pub enum InputEffect {
         session: SessionId,
         stroke: KeyStroke,
     },
-    /// Move panel focus to the search box before the first character is replayed.
+    /// Move panel focus to the search box ahead of a text-input hand-off.
     FocusSearch {
         session: SessionId,
     },
     RequestActivation {
         session: SessionId,
-    },
-    /// Deliver captured keys after activation, in order: actions go to the panel, replayable
-    /// characters are replayed natively, the rest are inserted literally.
-    ReplayKeys {
-        session: SessionId,
-        strokes: Vec<KeyStroke>,
     },
     /// Give OS focus back to `target` (or just relinquish it when unknown).
     ReleaseFocus {
@@ -198,8 +195,10 @@ pub struct InputSession {
     next_seq: u64,
     /// Keys captured before the window was confirmed visible.
     pre_show: Vec<KeyStroke>,
-    /// Keys captured while activation is pending.
-    replay: Vec<KeyStroke>,
+    /// A text-input hand-off is in progress: the platform still holds typed keys.
+    handoff_pending: bool,
+    /// The window reported OS focus while the hand-off was still delivering keys.
+    focus_confirmed: bool,
 }
 
 impl InputSession {
@@ -212,7 +211,8 @@ impl InputSession {
             capture_armed: false,
             next_seq: 0,
             pre_show: Vec::new(),
-            replay: Vec::new(),
+            handoff_pending: false,
+            focus_confirmed: false,
         }
     }
 
@@ -323,12 +323,8 @@ impl InputSession {
             InputEvent::OwnFocus { session, gained } if self.admits(session) => {
                 self.on_own_focus(gained, &mut fx);
             }
-            InputEvent::PassiveKey {
-                session,
-                key,
-                native_replay,
-            } if self.admits(session) => {
-                let stroke = self.mint_stroke(key, native_replay);
+            InputEvent::PassiveKey { session, key } if self.admits(session) => {
+                let stroke = self.mint_stroke(key);
                 self.on_key(stroke, &mut fx);
             }
             InputEvent::Promote => {
@@ -341,7 +337,7 @@ impl InputSession {
             }
             InputEvent::ActivationFailed { session } if self.admits(session) => {
                 if matches!(self.phase, InputPhase::Activating { .. }) {
-                    self.replay.clear();
+                    self.clear_handoff();
                     if self.capture_armed {
                         fx.push(InputEffect::ClickActivation { activates: false });
                         self.phase = InputPhase::Passive { session };
@@ -391,13 +387,26 @@ impl InputSession {
         fx
     }
 
-    fn mint_stroke(&mut self, key: PassivePanelKeyEvent, native_replay: bool) -> KeyStroke {
+    fn mint_stroke(&mut self, key: PassivePanelKeyEvent) -> KeyStroke {
         self.next_seq = self.next_seq.wrapping_add(1);
         KeyStroke {
             seq: self.next_seq,
             key,
-            native_replay,
         }
+    }
+
+    const fn clear_handoff(&mut self) {
+        self.handoff_pending = false;
+        self.focus_confirmed = false;
+    }
+
+    /// The panel owns OS focus and no held key is still on its way: stop capturing.
+    fn enter_editing(&mut self, fx: &mut Vec<InputEffect>) {
+        self.clear_handoff();
+        self.phase = InputPhase::Editing {
+            session: self.session,
+        };
+        self.disarm(fx);
     }
 
     fn disarm(&mut self, fx: &mut Vec<InputEffect>) {
@@ -424,7 +433,7 @@ impl InputSession {
         }
         self.disarm(fx);
         self.pre_show.clear();
-        self.replay.clear();
+        self.clear_handoff();
         self.session = self.session.wrapping_add(1).max(1);
         self.anchor = anchor;
         let passive = kind != SummonKind::Active;
@@ -467,18 +476,12 @@ impl InputSession {
     fn on_own_focus(&mut self, gained: bool, fx: &mut Vec<InputEffect>) {
         let session = self.session;
         match (self.phase, gained) {
-            (InputPhase::Activating { .. }, true) => {
-                self.phase = InputPhase::Editing { session };
-                // Replay before capture stops: replayed keys enter the window's input queue ahead
-                // of anything typed after the hook lets keys through again.
-                if !self.replay.is_empty() {
-                    fx.push(InputEffect::ReplayKeys {
-                        session,
-                        strokes: std::mem::take(&mut self.replay),
-                    });
-                }
-                self.disarm(fx);
+            // Capture stays armed until the platform has delivered every held key: disarming
+            // earlier would drop keys the user typed while the window was switching.
+            (InputPhase::Activating { .. }, true) if self.handoff_pending => {
+                self.focus_confirmed = true;
             }
+            (InputPhase::Activating { .. }, true) => self.enter_editing(fx),
             (InputPhase::Summoning { .. } | InputPhase::Passive { .. }, true)
                 if self.capture_armed =>
             {
@@ -502,7 +505,7 @@ impl InputSession {
                 kind: SummonKind::Passive | SummonKind::Hover,
                 ..
             } => {
-                if self.pre_show.len() < REPLAY_QUEUE_CAP {
+                if self.pre_show.len() < PRE_SHOW_QUEUE_CAP {
                     self.pre_show.push(stroke);
                 }
             }
@@ -513,25 +516,34 @@ impl InputSession {
                         self.begin_activation(fx);
                     }
                 }
+                // Literal text keeps the panel passive: the external app stays in front.
                 PassivePanelKeyEvent::TypeToSearch(_) => {
-                    if stroke.native_replay {
+                    fx.push(InputEffect::RouteToPanel { session, stroke });
+                }
+                PassivePanelKeyEvent::TextInputHandoff => self.begin_handoff(fx),
+                PassivePanelKeyEvent::TextInputSettled => {}
+            },
+            InputPhase::Activating { .. } => match stroke.key {
+                // Keys routed before the hand-off started, or released back as literal text
+                // after a refused activation, still belong to the panel.
+                PassivePanelKeyEvent::Action(_) | PassivePanelKeyEvent::TypeToSearch(_) => {
+                    fx.push(InputEffect::RouteToPanel { session, stroke });
+                }
+                PassivePanelKeyEvent::TextInputHandoff => {
+                    if !self.handoff_pending {
+                        self.handoff_pending = true;
                         fx.push(InputEffect::FocusSearch { session });
-                        self.replay.push(stroke);
-                    } else {
-                        fx.push(InputEffect::RouteToPanel { session, stroke });
                     }
-                    self.begin_activation(fx);
+                }
+                PassivePanelKeyEvent::TextInputSettled => {
+                    if self.handoff_pending {
+                        self.handoff_pending = false;
+                        if self.focus_confirmed {
+                            self.enter_editing(fx);
+                        }
+                    }
                 }
             },
-            InputPhase::Activating { .. } => {
-                let replays_natively = matches!(stroke.key, PassivePanelKeyEvent::TypeToSearch(_))
-                    && stroke.native_replay;
-                if self.replay.is_empty() && !replays_natively {
-                    fx.push(InputEffect::RouteToPanel { session, stroke });
-                } else if self.replay.len() < REPLAY_QUEUE_CAP {
-                    self.replay.push(stroke);
-                }
-            }
             // Capture is off here; anything still draining belongs to nobody and is dropped.
             InputPhase::Dormant
             | InputPhase::Summoning {
@@ -545,9 +557,20 @@ impl InputSession {
         }
     }
 
-    /// Requests activation. Passive capture stays armed until the window reports focus, so keys
-    /// typed while the OS is still switching windows are queued instead of reaching the external
-    /// app.
+    /// The platform holds a typed key that needs the system input method: focus the search box
+    /// and activate.
+    fn begin_handoff(&mut self, fx: &mut Vec<InputEffect>) {
+        self.handoff_pending = true;
+        self.focus_confirmed = false;
+        fx.push(InputEffect::FocusSearch {
+            session: self.session,
+        });
+        self.begin_activation(fx);
+    }
+
+    /// Requests activation. Passive capture stays armed until the window reports focus (and, for
+    /// a hand-off, until every held key arrived), so keys typed while the OS is still switching
+    /// windows never reach the external app.
     fn begin_activation(&mut self, fx: &mut Vec<InputEffect>) {
         let session = self.session;
         fx.push(InputEffect::ClickActivation { activates: true });
@@ -566,7 +589,7 @@ impl InputSession {
     fn enter_bystander(&mut self, fx: &mut Vec<InputEffect>) {
         self.disarm(fx);
         self.pre_show.clear();
-        self.replay.clear();
+        self.clear_handoff();
         fx.push(InputEffect::ClickActivation { activates: true });
         self.phase = InputPhase::Bystander {
             session: self.session,
@@ -580,7 +603,7 @@ impl InputSession {
         let was_visible = self.is_visible();
         self.disarm(fx);
         self.pre_show.clear();
-        self.replay.clear();
+        self.clear_handoff();
         if had_focus {
             fx.push(InputEffect::ReleaseFocus {
                 session,
@@ -618,7 +641,7 @@ impl InputSession {
             return;
         }
         self.disarm(fx);
-        self.replay.clear();
+        self.clear_handoff();
         fx.push(InputEffect::ReleaseFocus {
             session,
             target: self.anchor,

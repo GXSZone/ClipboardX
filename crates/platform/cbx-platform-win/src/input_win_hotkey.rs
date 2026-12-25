@@ -5,20 +5,22 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use cbx_domain::{CapturedHotkeyEvent, HotkeyCaptureSubscription};
 use cbx_domain::{HotkeyEventKind, PassivePanelKeyEvent, PlatformError};
 use cbx_platform_shared::{
-    GlobalHotkeyDispatchSlot, GlobalHotkeySlots, HotkeyRegistrationIssueCallback,
-    HotkeySubscription, NativeWindowHandle, PassiveOverlayEpoch, PassiveOverlaySession,
-    PassiveOverlayWakeupCallback, PlannedHookBinding, global_window_roles, is_reserved_system_key,
-    parse_global_hotkey_spec, plan_and_register_global_hotkeys, resolve_hotkey_event,
+    GlobalHotkeyDispatchSlot, GlobalHotkeySlots, HeldKey, HotkeyModifiers,
+    HotkeyRegistrationIssueCallback, HotkeySubscription, NativeWindowHandle, PassiveOverlayEpoch,
+    PassiveOverlaySession, PassiveOverlayWakeupCallback, PlannedHookBinding, global_window_roles,
+    is_reserved_system_key, parse_global_hotkey_spec, plan_and_register_global_hotkeys,
+    requires_native_text_input, resolve_hotkey_event,
 };
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
-use super::hook_engine::{CaptureDecisionEngine, HookDecisionEngine};
+use super::hook_engine::{CaptureDecisionEngine, HookDecisionEngine, PassiveTextKey};
+use crate::ffi::ime_text::{KeyText, foreground_text_context, translate_key};
 use crate::ffi::kbd_hook::{
     LockFreePassiveKeyRing, LowLevelHookAction, LowLevelKeyHandler, LowLevelKeyboardHook,
-    PowerAwareMessagePump, PowerResumePumpState, RawKeyInput, current_tick_ms,
-    query_physical_modifiers, request_runtime_hook_chain_refresh, set_hotkey_wake_callback,
-    set_passive_wake_callback, signal_passive_wake_lock_free,
+    PowerAwareMessagePump, PowerResumePumpState, RawKeyInput, TextHandoffRequest, current_tick_ms,
+    query_physical_modifiers, request_runtime_hook_chain_refresh, request_text_handoff_reset,
+    set_hotkey_wake_callback, set_passive_wake_callback, signal_passive_wake_lock_free,
 };
 use crate::ffi::win32_hwnd::is_hwnd_currently_visible_lock_free;
 
@@ -49,6 +51,7 @@ pub(super) fn commit_passive_overlay_visible(
 pub(super) fn disarm_passive_overlay_capture() {
     let _ = PASSIVE_OVERLAY_SESSION.disarm();
     PASSIVE_OVERLAY_KEY_RING.clear();
+    request_text_handoff_reset();
 }
 
 pub(super) fn poll_passive_overlay_key() -> Option<PassivePanelKeyEvent> {
@@ -154,14 +157,83 @@ impl LowLevelKeyHandler for RuntimeHookHandler {
         if let Some(pev) = dec.passive_key {
             push_passive_overlay_key(pev);
         }
-        LowLevelHookAction {
+        let action = LowLevelHookAction {
             suppress: dec.suppress,
             send_win_mask: dec.send_win_mask,
+            text_handoff: None,
+        };
+        match dec.passive_text {
+            Some(text) => self.route_passive_text(text, action),
+            None => action,
         }
     }
 
     fn on_power_resume(&mut self) {
         self.engine.reset_latched_state();
+    }
+
+    fn on_text_handoff_settled(&mut self) {
+        push_passive_overlay_key(PassivePanelKeyEvent::TextInputSettled);
+    }
+
+    fn on_text_handoff_released(&mut self, held: &[HeldKey]) {
+        // The panel could not take focus: deliver what was typed as literal search text in the
+        // external app's layout, tracking Shift through the held sequence.
+        let layout = foreground_text_context().layout;
+        let mut mods = HotkeyModifiers::NONE;
+        for key in held {
+            if is_shift_vk(key.vk) {
+                mods.shift = !key.key_up;
+                continue;
+            }
+            if key.key_up {
+                continue;
+            }
+            if let KeyText::Text(text) = translate_key(key.vk, key.scan, mods, false, layout) {
+                for ch in text.chars() {
+                    PASSIVE_OVERLAY_KEY_RING.push(PassivePanelKeyEvent::TypeToSearch(ch));
+                }
+            }
+        }
+        signal_passive_wake_lock_free();
+    }
+}
+
+const fn is_shift_vk(vk: u32) -> bool {
+    matches!(vk, 0x10 | 0xA0 | 0xA1)
+}
+
+impl RuntimeHookHandler {
+    /// Turns a passive text key into literal search text in the external app's layout, or into
+    /// a text-input hand-off when that app's input method composes letters (or the key is dead).
+    fn route_passive_text(
+        &mut self,
+        text: PassiveTextKey,
+        mut action: LowLevelHookAction,
+    ) -> LowLevelHookAction {
+        let target = foreground_text_context();
+        match translate_key(text.vk, 0, text.mods, text.alt_gr, target.layout) {
+            KeyText::Nothing => {
+                action.suppress = false;
+            }
+            KeyText::DeadKey => {
+                push_passive_overlay_key(PassivePanelKeyEvent::TextInputHandoff);
+                action.text_handoff = Some(TextHandoffRequest { wanted: None });
+            }
+            KeyText::Text(chars) => {
+                if requires_native_text_input(target.cjk, target.ime) {
+                    push_passive_overlay_key(PassivePanelKeyEvent::TextInputHandoff);
+                    action.text_handoff = Some(TextHandoffRequest { wanted: target.ime });
+                } else {
+                    self.engine.latch_swallowed(text.vk);
+                    for ch in chars.chars() {
+                        PASSIVE_OVERLAY_KEY_RING.push(PassivePanelKeyEvent::TypeToSearch(ch));
+                    }
+                    signal_passive_wake_lock_free();
+                }
+            }
+        }
+        action
     }
 }
 
@@ -204,6 +276,7 @@ impl LowLevelKeyHandler for CaptureHookHandler {
         LowLevelHookAction {
             suppress: dec.suppress,
             send_win_mask: dec.send_win_mask,
+            text_handoff: None,
         }
     }
 }

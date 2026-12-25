@@ -63,8 +63,9 @@ pub trait DesktopPort: Send + Sync {
     fn set_main_window_capture_protection(&self, enabled: bool) -> bool;
     /// Lets clicks reach the panel without activating it.
     fn set_main_window_no_activate_click(&self, enabled: bool);
-    /// Re-types `ch` into the search field after a passive-overlay handoff.
-    fn replay_search_char(&self, ch: char) -> Option<Result<(), PlatformError>>;
+    /// Hands `ch`, received while focus sat outside a text field, to the platform so the search
+    /// box's input method composes it with the keys typed after it; `false` means insert it.
+    fn hand_off_typed_char(&self, ch: char) -> bool;
     /// Runs a native drag of `data` with an optional badge; blocks until it ends.
     fn start_native_drag_with_badge(
         &self,

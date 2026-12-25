@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 
-use cbx_domain::{PassivePanelKeyEvent, PlatformError, SimulatedKey};
+use cbx_domain::{PassivePanelKeyEvent, PlatformError};
 use cbx_platform_shared::{
-    ChordKey, HeldModifierKeys, HookStreamModifierTracker, HotkeyModifiers, KeyInjectionKind,
-    PassiveOverlayWakeupCallback, PasteShortcut, plan_modifier_aware_paste_steps,
+    HeldKey, HookStreamModifierTracker, HotkeyModifiers, ImeTextState, KeyInjectionKind,
+    PassiveOverlayWakeupCallback,
 };
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -19,9 +19,7 @@ use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentThreadId, INFINITE, SetEvent, WaitForSingleObject,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
-    VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB, VK_V,
+    VK_CONTROL, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
@@ -29,8 +27,8 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_INJECTED, MSG, PM_NOREMOVE, PeekMessageW,
-    PostMessageW, PostThreadMessageW, RegisterClassW, SetTimer, SetWindowsHookExW,
+    HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_INJECTED, MSG, PM_NOREMOVE,
+    PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassW, SetTimer, SetWindowsHookExW,
     TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WINDOW_EX_STYLE, WM_HOTKEY, WM_INPUT,
     WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
     WS_EX_TOOLWINDOW, WS_POPUP,
@@ -207,7 +205,7 @@ static PASSIVE_WAKE_CALLBACK: Mutex<Option<PassiveOverlayWakeupCallback>> = Mute
 static HOTKEY_WAKE_CALLBACK: Mutex<Option<PassiveOverlayWakeupCallback>> = Mutex::new(None);
 static PASSIVE_WAKE_EVENT_RAW: AtomicUsize = AtomicUsize::new(0);
 static PASSIVE_WAKE_THREAD_INIT: OnceLock<()> = OnceLock::new();
-static RUNTIME_HOOK_CONTROL_HWND: AtomicUsize = AtomicUsize::new(0);
+pub(super) static RUNTIME_HOOK_CONTROL_HWND: AtomicUsize = AtomicUsize::new(0);
 
 /// Ensures the background passive-overlay / global-hotkey wakeup relay thread and its Win32
 /// auto-reset event exist before any `WH_KEYBOARD_LL` or `WM_HOTKEY` pump runs.
@@ -306,7 +304,7 @@ pub(crate) fn request_runtime_hook_chain_refresh() {
 /// Tag placed in `KEYBDINPUT::dwExtraInfo` so our hook callback ignores our own synthesized keys.
 pub(crate) const CLIPBOARDX_MASK_EXTRA_INFO: usize = 0x4342_584D;
 /// Unassigned virtual key used to suppress Start-menu and `Alt` menu-bar focus activation.
-const VK_WIN_MASK: u16 = 0xE8;
+pub(super) const VK_WIN_MASK: u16 = 0xE8;
 const POWER_WATCHER_CLASS_UTF16: &[u16] = &[
     b'C' as u16,
     b'l' as u16,
@@ -339,7 +337,7 @@ pub(crate) const fn is_power_resume_event(msg: u32, wparam: usize) -> bool {
 
 /// Classifies `KBDLLHOOKSTRUCT` `(flags, dwExtraInfo)` into hardware, external remapper, or self.
 pub(crate) const fn classify_hook_injection(flags_raw: u32, extra_info: usize) -> KeyInjectionKind {
-    if extra_info == CLIPBOARDX_MASK_EXTRA_INFO {
+    if extra_info == CLIPBOARDX_MASK_EXTRA_INFO || extra_info == CLIPBOARDX_REPLAY_EXTRA_INFO {
         KeyInjectionKind::SelfSynthesized
     } else if (flags_raw & LLKHF_INJECTED.0) != 0 {
         KeyInjectionKind::ExternalInjected
@@ -357,15 +355,28 @@ pub(crate) struct RawKeyInput {
     pub(crate) logical_mods: HotkeyModifiers,
 }
 
+/// Asks the hook to start holding keys for a text-input hand-off, beginning with the current
+/// key; the panel must reach `wanted` (the external app's input-method state) first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TextHandoffRequest {
+    pub(crate) wanted: Option<ImeTextState>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LowLevelHookAction {
     pub(crate) suppress: bool,
     pub(crate) send_win_mask: bool,
+    pub(crate) text_handoff: Option<TextHandoffRequest>,
 }
 
 pub(crate) trait LowLevelKeyHandler: Send + 'static {
     fn on_key(&mut self, input: RawKeyInput) -> LowLevelHookAction;
     fn on_power_resume(&mut self) {}
+    /// Every key held for a text-input hand-off reached the panel.
+    fn on_text_handoff_settled(&mut self) {}
+    /// The hand-off was released without the panel taking focus; `held` are the keys it held,
+    /// in order, for the handler to deliver another way.
+    fn on_text_handoff_released(&mut self, _held: &[HeldKey]) {}
 }
 
 struct HookThreadState {
@@ -771,6 +782,30 @@ unsafe extern "system" fn power_watcher_wndproc(
     } else if msg == WM_APP_REFRESH_HOOK_ORDER {
         refresh_hook_order_if_cooled_down();
         return LRESULT(0);
+    } else if msg == handoff::WM_APP_HANDOFF_DRAIN {
+        handoff::drain();
+        return LRESULT(0);
+    } else if msg == handoff::WM_APP_HANDOFF_ABORT {
+        let held = handoff::abort();
+        with_hook_handler(|handler| handler.on_text_handoff_released(&held));
+        return LRESULT(0);
+    } else if msg == handoff::WM_APP_HANDOFF_RESET {
+        handoff::reset();
+        return LRESULT(0);
+    } else if msg == handoff::WM_APP_HANDOFF_TYPED_KEY {
+        let keys = handoff::typed_key_sequence(wparam.0, u32::from(VK_LSHIFT.0), LSHIFT_SCAN_CODE);
+        if let Some((first, rest)) = keys.split_first() {
+            handoff::begin(*first, None);
+            for key in rest {
+                let _ = handoff::route_real_key(*key);
+            }
+        }
+        return LRESULT(0);
+    } else if msg == WM_TIMER && wparam.0 == handoff::HANDOFF_LIVENESS_TIMER_ID {
+        if let Some(held) = handoff::on_liveness_timeout() {
+            with_hook_handler(|handler| handler.on_text_handoff_released(&held));
+        }
+        return LRESULT(0);
     }
     // SAFETY: Delegates default message handling to `DefWindowProcW`.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -791,7 +826,30 @@ fn run_message_loop() {
     }
 }
 
-fn parse_raw_hook_packet(wparam: WPARAM, lparam: LPARAM) -> Option<(u32, bool, KeyInjectionKind)> {
+/// Key event fields the hook callback needs from one `KBDLLHOOKSTRUCT`.
+#[derive(Debug, Clone, Copy)]
+struct HookPacket {
+    vk: u32,
+    scan: u32,
+    extended: bool,
+    is_key_down: bool,
+    extra_info: usize,
+    injection: KeyInjectionKind,
+}
+
+const LSHIFT_SCAN_CODE: u32 = 0x2A;
+
+fn with_hook_handler(f: impl FnOnce(&mut dyn LowLevelKeyHandler)) {
+    THREAD_HOOK_STATE.with(|cell| {
+        if let Ok(mut borrow) = cell.try_borrow_mut()
+            && let Some(state) = borrow.as_mut()
+        {
+            f(state.handler.as_mut());
+        }
+    });
+}
+
+fn parse_raw_hook_packet(wparam: WPARAM, lparam: LPARAM) -> Option<HookPacket> {
     let msg = wparam.0 as u32;
     let is_key_down = match msg {
         WM_KEYDOWN | WM_SYSKEYDOWN => true,
@@ -804,11 +862,14 @@ fn parse_raw_hook_packet(wparam: WPARAM, lparam: LPARAM) -> Option<(u32, bool, K
     // SAFETY: For `WH_KEYBOARD_LL` with `nCode == HC_ACTION`, Windows guarantees `lparam`
     // points to a valid `KBDLLHOOKSTRUCT` for the duration of the hook callback.
     let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-    Some((
-        kb.vkCode,
+    Some(HookPacket {
+        vk: kb.vkCode,
+        scan: kb.scanCode,
+        extended: (kb.flags.0 & LLKHF_EXTENDED.0) != 0,
         is_key_down,
-        classify_hook_injection(kb.flags.0, kb.dwExtraInfo),
-    ))
+        extra_info: kb.dwExtraInfo,
+        injection: classify_hook_injection(kb.flags.0, kb.dwExtraInfo),
+    })
 }
 
 pub(crate) fn query_physical_modifiers() -> HotkeyModifiers {
@@ -820,161 +881,66 @@ pub(crate) fn query_physical_modifiers() -> HotkeyModifiers {
     }
 }
 
-static MASK_TX: OnceLock<mpsc::SyncSender<()>> = OnceLock::new();
-
-fn ensure_win_menu_mask_worker() -> &'static mpsc::SyncSender<()> {
-    MASK_TX.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<()>(8);
-        let _ = thread::Builder::new()
-            .name("clipboardx-win-mask".to_owned())
-            .spawn(move || {
-                while rx.recv().is_ok() {
-                    send_win_menu_mask();
-                }
-            });
-        tx
-    })
-}
-
-fn schedule_win_menu_mask() {
-    if let Some(tx) = MASK_TX.get() {
-        let _ = tx.try_send(());
-    }
-}
-
-fn build_win_menu_mask_inputs() -> [INPUT; 2] {
-    [
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(VK_WIN_MASK),
-                    wScan: 0,
-                    dwFlags: KEYBD_EVENT_FLAGS(0),
-                    time: 0,
-                    dwExtraInfo: CLIPBOARDX_MASK_EXTRA_INFO,
-                },
-            },
-        },
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(VK_WIN_MASK),
-                    wScan: 0,
-                    dwFlags: KEYEVENTF_KEYUP,
-                    time: 0,
-                    dwExtraInfo: CLIPBOARDX_MASK_EXTRA_INFO,
-                },
-            },
-        },
-    ]
-}
-
-static MENU_MASK_SEND_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn send_win_menu_mask() {
-    let inputs = build_win_menu_mask_inputs();
-    if let Err(sent) = send_batch_recovering_on_partial(&inputs) {
-        let failures = MENU_MASK_SEND_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
-        tracing::debug!(
-            sent,
-            expected = inputs.len(),
-            failures,
-            "Win32 SendInput did not inject full menu-mask sequence"
-        );
-    }
-}
-
-/// Final key state each virtual key is left in by `inputs`: `None` when untouched, otherwise
-/// `true` for held down and `false` for released.
-fn final_key_states(inputs: &[INPUT]) -> [Option<bool>; 256] {
-    let mut states = [None; 256];
-    for input in inputs {
-        if input.r#type != INPUT_KEYBOARD {
-            continue;
-        }
-        // SAFETY: `r#type == INPUT_KEYBOARD`, so `Anonymous` holds an initialized `KEYBDINPUT`.
-        let ki = unsafe { input.Anonymous.ki };
-        let vk = ki.wVk.0 as usize;
-        if (1..=0xFF).contains(&vk) {
-            states[vk] = Some((ki.dwFlags & KEYEVENTF_KEYUP).0 == 0);
-        }
-    }
-    states
-}
-
-/// Recovery events needed after Windows injected only `inputs[..sent]`: for every key whose
-/// state after the truncated prefix differs from the state the complete batch would have left,
-/// one event restores the intended state. A paste chord that stops after releasing the user's
-/// held `Shift` therefore presses it again, and one that stops after pressing `V` releases it,
-/// instead of leaving modifiers stuck or permanently released.
-pub(crate) fn recovery_inputs_after_partial_send(inputs: &[INPUT], sent: usize) -> Vec<INPUT> {
-    let intended = final_key_states(inputs);
-    let actual = final_key_states(&inputs[..sent.min(inputs.len())]);
-    (1usize..=0xFF)
-        .filter_map(|vk| match (actual[vk], intended[vk]) {
-            (Some(actual), Some(intended)) if actual != intended => {
-                Some(make_keyboard_input(VIRTUAL_KEY(vk as u16), !intended))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-/// Injects the whole batch, or when Windows accepts only a prefix, injects the recovery events
-/// above and reports how many events were accepted.
-fn send_batch_recovering_on_partial(inputs: &[INPUT]) -> Result<(), u32> {
-    // SAFETY: `inputs` is a contiguous slice of fully initialized `INPUT_KEYBOARD` structs.
-    let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
-    if sent as usize == inputs.len() {
-        return Ok(());
-    }
-    let recovery = recovery_inputs_after_partial_send(inputs, sent as usize);
-    if !recovery.is_empty() {
-        // SAFETY: The recovery slice holds initialized `INPUT_KEYBOARD` structs for keys our own
-        // truncated prefix changed.
-        unsafe {
-            let _ = SendInput(&recovery, size_of::<INPUT>() as i32);
-        }
-    }
-    Err(sent)
-}
-
 unsafe extern "system" fn ll_keyboard_hook_proc(
     code: i32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
     if code == HC_ACTION as i32
-        && let Some((vk, is_key_down, injection)) = parse_raw_hook_packet(wparam, lparam)
-        && !injection.is_self_synthesized()
+        && let Some(packet) = parse_raw_hook_packet(wparam, lparam)
     {
-        let hw_mods = query_physical_modifiers();
-        let now_ms = current_tick_ms();
-        let action = THREAD_HOOK_STATE.with(|cell| {
-            let Ok(mut borrow) = cell.try_borrow_mut() else {
-                return None;
-            };
-            let state = borrow.as_mut()?;
-            state.last_hook_tick_ms = now_ms;
-            let logical_mods = state
-                .mod_tracker
-                .observe_key(vk, is_key_down, injection, hw_mods);
-            Some(state.handler.on_key(RawKeyInput {
-                vk,
-                is_key_down,
-                injection,
-                logical_mods,
-            }))
-        });
-
-        if let Some(act) = action {
-            if act.send_win_mask {
-                schedule_win_menu_mask();
+        if packet.extra_info == CLIPBOARDX_REPLAY_EXTRA_INFO {
+            if handoff::on_replayed_key() {
+                with_hook_handler(|handler| handler.on_text_handoff_settled());
             }
-            if act.suppress {
-                return LRESULT(1);
+        } else if !packet.injection.is_self_synthesized() {
+            let held = HeldKey {
+                vk: packet.vk,
+                scan: packet.scan,
+                extended: packet.extended,
+                key_up: !packet.is_key_down,
+            };
+            let hw_mods = query_physical_modifiers();
+            let now_ms = current_tick_ms();
+            let action = THREAD_HOOK_STATE.with(|cell| {
+                let Ok(mut borrow) = cell.try_borrow_mut() else {
+                    return None;
+                };
+                let state = borrow.as_mut()?;
+                state.last_hook_tick_ms = now_ms;
+                let logical_mods = state.mod_tracker.observe_key(
+                    packet.vk,
+                    packet.is_key_down,
+                    packet.injection,
+                    hw_mods,
+                );
+                // Keys held for a text hand-off keep their order; nothing else may see them.
+                if handoff::route_real_key(held) == handoff::GateRoute::Hold {
+                    return Some(LowLevelHookAction {
+                        suppress: true,
+                        send_win_mask: false,
+                        text_handoff: None,
+                    });
+                }
+                Some(state.handler.on_key(RawKeyInput {
+                    vk: packet.vk,
+                    is_key_down: packet.is_key_down,
+                    injection: packet.injection,
+                    logical_mods,
+                }))
+            });
+
+            if let Some(act) = action {
+                if let Some(request) = act.text_handoff {
+                    handoff::begin(held, request.wanted);
+                    return LRESULT(1);
+                }
+                if act.send_win_mask {
+                    schedule_win_menu_mask();
+                }
+                if act.suppress {
+                    return LRESULT(1);
+                }
             }
         }
     }
@@ -1170,111 +1136,22 @@ impl Drop for PowerAwareMessagePump {
     }
 }
 
-fn make_keyboard_input_with_flags(vk: VIRTUAL_KEY, key_up: bool, extended: bool) -> INPUT {
-    let mut flags = KEYBD_EVENT_FLAGS(0);
-    if extended {
-        flags |= KEYEVENTF_EXTENDEDKEY;
-    }
-    if key_up {
-        flags |= KEYEVENTF_KEYUP;
-    }
-    INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                wScan: 0,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: CLIPBOARDX_MASK_EXTRA_INFO,
-            },
-        },
-    }
-}
-
-fn make_keyboard_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
-    make_keyboard_input_with_flags(vk, key_up, false)
-}
-
-fn sample_held_modifier_keys() -> HeldModifierKeys {
-    HeldModifierKeys {
-        left_ctrl: is_vk_down(i32::from(VK_LCONTROL.0)),
-        right_ctrl: is_vk_down(i32::from(VK_RCONTROL.0)),
-        left_shift: is_vk_down(i32::from(VK_LSHIFT.0)),
-        right_shift: is_vk_down(i32::from(VK_RSHIFT.0)),
-        left_alt: is_vk_down(i32::from(VK_LMENU.0)),
-        right_alt: is_vk_down(i32::from(VK_RMENU.0)),
-        left_meta: is_vk_down(i32::from(VK_LWIN.0)),
-        right_meta: is_vk_down(i32::from(VK_RWIN.0)),
-    }
-}
-
-fn chord_key_to_win32_vk(key: ChordKey) -> (VIRTUAL_KEY, bool) {
-    match key {
-        ChordKey::LeftCtrl => (VK_LCONTROL, false),
-        ChordKey::RightCtrl => (VK_RCONTROL, true),
-        ChordKey::LeftShift => (VK_LSHIFT, false),
-        ChordKey::RightShift => (VK_RSHIFT, false),
-        ChordKey::LeftAlt => (VK_LMENU, false),
-        ChordKey::RightAlt => (VK_RMENU, true),
-        ChordKey::LeftMeta => (VK_LWIN, true),
-        ChordKey::RightMeta => (VK_RWIN, true),
-        ChordKey::KeyV => (VK_V, false),
-    }
-}
-
-fn build_paste_inputs_for_state(shortcut: PasteShortcut, held: HeldModifierKeys) -> Vec<INPUT> {
-    plan_modifier_aware_paste_steps(shortcut, held)
-        .into_iter()
-        .map(|step| {
-            let (vk, extended) = chord_key_to_win32_vk(step.key);
-            make_keyboard_input_with_flags(vk, !step.press, extended)
-        })
-        .collect()
-}
-
-fn build_key_tap_inputs(key: SimulatedKey) -> [INPUT; 2] {
-    let vk = match key {
-        SimulatedKey::Tab => VK_TAB,
-        SimulatedKey::Enter => VK_RETURN,
-    };
-    [
-        make_keyboard_input(vk, false),
-        make_keyboard_input(vk, true),
-    ]
-}
-
-/// Synthesizes an atomic modifier-preserving Win32 `Ctrl+V` or `Ctrl+Shift+V` paste chord via
-/// `SendInput`, temporarily releasing conflicting held modifiers and restoring them afterward so
-/// physically held hotkey chords (such as `Ctrl+Shift+G`) stay armed across consecutive taps.
-pub(crate) fn send_native_paste_chord(shortcut: PasteShortcut) -> Result<(), PlatformError> {
-    let inputs = build_paste_inputs_for_state(shortcut, sample_held_modifier_keys());
-    if let Err(sent) = send_batch_recovering_on_partial(&inputs) {
-        return Err(PlatformError::input_simulation(format!(
-            "SendInput({shortcut:?}) injected {sent}/{} events",
-            inputs.len()
-        )));
-    }
-    Ok(())
-}
-
-/// Synthesizes an atomic Win32 `Tab` or `Enter` key tap via `SendInput`.
-pub(crate) fn send_native_key_tap(key: SimulatedKey) -> Result<(), PlatformError> {
-    let inputs = build_key_tap_inputs(key);
-    if let Err(sent) = send_batch_recovering_on_partial(&inputs) {
-        return Err(PlatformError::input_simulation(format!(
-            "SendInput({key:?}) injected {sent}/{} events",
-            inputs.len()
-        )));
-    }
-    Ok(())
-}
-
-#[path = "kbd_hook_replay.rs"]
-mod replay;
+#[path = "kbd_hook_inject.rs"]
+mod inject;
 #[cfg(test)]
-pub(crate) use replay::build_search_char_inputs;
-pub(crate) use replay::{send_foreground_unlock_key, send_search_char_tap};
+use inject::recovery_inputs_after_partial_send;
+#[cfg(test)]
+use inject::{build_key_tap_inputs, build_paste_inputs_for_state, build_win_menu_mask_inputs};
+use inject::{ensure_win_menu_mask_worker, schedule_win_menu_mask};
+pub(crate) use inject::{send_native_key_tap, send_native_paste_chord};
+
+#[path = "kbd_hook_handoff.rs"]
+mod handoff;
+pub(crate) use handoff::{
+    CLIPBOARDX_REPLAY_EXTRA_INFO, check_panel_text_ready,
+    request_abort as request_text_handoff_abort, request_reset as request_text_handoff_reset,
+    request_typed_key_handoff,
+};
 
 #[path = "kbd_hook_keymap.rs"]
 mod kbd_hook_keymap;
@@ -1282,7 +1159,7 @@ mod kbd_hook_keymap;
 pub(crate) use kbd_hook_keymap::VK_DELETE_U32;
 pub(crate) use kbd_hook_keymap::{
     VK_ESCAPE_U32, VK_F1_U32, VK_F12_U32, format_canonical_hotkey, is_modifier_vk,
-    panel_search_char_to_vk_shift, vk_to_canonical_key, vk_to_panel_key,
+    is_text_candidate_vk, vk_to_canonical_key, vk_to_panel_key,
 };
 
 #[cfg(test)]

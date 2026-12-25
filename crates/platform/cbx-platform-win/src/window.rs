@@ -98,11 +98,14 @@ mod frame {
         ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED,
         LoadImageW, MA_NOACTIVATE, MINMAXINFO, PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOW,
         SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER,
-        SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowPos, ShowWindow, WM_ENTERSIZEMOVE,
-        WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_MOUSEACTIVATE, WM_NCDESTROY,
-        WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETICON,
+        SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetWindowPos, ShowWindow, WM_ACTIVATE,
+        WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_NOTIFY,
+        WM_MOUSEACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETFOCUS,
+        WM_SETICON,
     };
     use windows::core::PCWSTR;
+
+    use crate::ffi::kbd_hook::{check_panel_text_ready, request_text_handoff_abort};
 
     use crate::ffi::layered_curtain;
     use crate::ffi::win32_hwnd::{
@@ -335,7 +338,25 @@ mod frame {
             }
         }
         // SAFETY: Forwards the message to the original toolkit `WNDPROC` and retires on `WM_NCDESTROY`.
-        unsafe { forward_to_original_wndproc(hwnd, msg, wparam, lparam) }
+        let result = unsafe { forward_to_original_wndproc(hwnd, msg, wparam, lparam) };
+        if completes_text_input_readiness(msg, wparam.0) {
+            // The toolkit has handled focus, activation, paint (where it attaches the input
+            // method to a focused text field) or an input-method state change.
+            check_panel_text_ready(hwnd);
+        }
+        result
+    }
+
+    const IMN_SETCONVERSIONMODE: usize = 0x0006;
+    const IMN_SETOPENSTATUS: usize = 0x0008;
+
+    /// Messages after which the panel may have become ready for a pending text hand-off.
+    const fn completes_text_input_readiness(msg: u32, wparam: usize) -> bool {
+        match msg {
+            WM_SETFOCUS | WM_ACTIVATE | WM_PAINT => true,
+            WM_IME_NOTIFY => matches!(wparam, IMN_SETCONVERSIONMODE | IMN_SETOPENSTATUS),
+            _ => false,
+        }
     }
 
     pub(super) fn configure_custom_shadow_window(phys_shadow_margin: i32, phys_corner_radius: i32) {
@@ -727,8 +748,13 @@ mod frame {
             }
         }
         // Passive capture swallowed the key that asked for activation, so the foreground lock
-        // treats ClipboardX as a background process; fall back to the shared-input request.
-        let _ = force_foreground_window(hwnd);
+        // treats ClipboardX as a background process; `force_foreground_window` first makes it the
+        // source of the latest input event.
+        if force_foreground_window(hwnd) {
+            check_panel_text_ready(hwnd);
+        } else {
+            request_text_handoff_abort();
+        }
     }
 
     pub(super) fn show_main_window_no_activate(keep_topmost: bool) {

@@ -21,62 +21,107 @@ fn shown_passive() -> InputSession {
 
 fn key(s: &mut InputSession, key: PassivePanelKeyEvent) -> Vec<InputEffect> {
     let session = s.current_session();
-    s.step(InputEvent::PassiveKey {
+    s.step(InputEvent::PassiveKey { session, key })
+}
+
+fn focus(s: &mut InputSession) -> Vec<InputEffect> {
+    let session = s.current_session();
+    s.step(InputEvent::OwnFocus {
         session,
-        key,
-        native_replay: true,
+        gained: true,
     })
 }
 
-fn replayed_chars(fx: &[InputEffect]) -> Vec<PassivePanelKeyEvent> {
-    fx.iter()
-        .filter_map(|e| match e {
-            InputEffect::ReplayKeys { strokes, .. } => Some(strokes.iter().map(|s| s.key)),
-            _ => None,
-        })
-        .flatten()
-        .collect()
+#[test]
+fn counterexample_literal_typing_keeps_the_panel_passive() {
+    let mut s = shown_passive();
+    let session = s.current_session();
+    let fx = key(&mut s, PassivePanelKeyEvent::TypeToSearch('a'));
+    assert!(matches!(
+        fx.as_slice(),
+        [InputEffect::RouteToPanel { stroke, .. }]
+            if stroke.key == PassivePanelKeyEvent::TypeToSearch('a')
+    ));
+    assert!(
+        !fx.contains(&InputEffect::RequestActivation { session }),
+        "literal text must not activate: the external app (an extension popup) stays in front"
+    );
+    assert_eq!(s.phase(), InputPhase::Passive { session });
+    assert!(s.is_capture_armed());
 }
 
 #[test]
-fn counterexample_every_key_typed_before_activation_is_replayed_in_order() {
+fn counterexample_handoff_keeps_capture_until_every_held_key_arrived() {
+    // Focus first, then the platform reports the held keys delivered.
     let mut s = shown_passive();
-    let first = key(&mut s, PassivePanelKeyEvent::TypeToSearch('a'));
-    assert!(
-        !first.contains(&InputEffect::DisarmPassiveCapture),
-        "capture stays armed until the window reports focus, or keys leak to the external app"
-    );
-    assert!(s.is_capture_armed());
-    assert!(first.contains(&InputEffect::RequestActivation {
-        session: s.current_session()
-    }));
-    let _ = key(&mut s, PassivePanelKeyEvent::TypeToSearch('b'));
-    let _ = key(
-        &mut s,
-        PassivePanelKeyEvent::Action(ShortcutAction::SelectNext),
-    );
-    let _ = key(&mut s, PassivePanelKeyEvent::TypeToSearch('c'));
     let session = s.current_session();
-    let fx = s.step(InputEvent::OwnFocus {
-        session,
-        gained: true,
-    });
+    let fx = key(&mut s, PassivePanelKeyEvent::TextInputHandoff);
     assert_eq!(
-        fx.last(),
-        Some(&InputEffect::DisarmPassiveCapture),
-        "replay must be issued before capture stops so later keys queue behind it"
-    );
-    assert!(!s.is_capture_armed());
-    assert_eq!(
-        replayed_chars(&fx),
+        fx,
         vec![
-            PassivePanelKeyEvent::TypeToSearch('a'),
-            PassivePanelKeyEvent::TypeToSearch('b'),
-            PassivePanelKeyEvent::Action(ShortcutAction::SelectNext),
-            PassivePanelKeyEvent::TypeToSearch('c'),
-        ],
-        "keys typed while activation is pending must all arrive, in order"
+            InputEffect::FocusSearch { session },
+            InputEffect::ClickActivation { activates: true },
+            InputEffect::RequestActivation { session },
+        ]
     );
+    let on_focus = focus(&mut s);
+    assert!(
+        !on_focus.contains(&InputEffect::DisarmPassiveCapture),
+        "disarming before the held keys arrived would drop what the user typed meanwhile"
+    );
+    assert_eq!(s.phase(), InputPhase::Activating { session });
+    assert!(s.is_capture_armed());
+    let settled = key(&mut s, PassivePanelKeyEvent::TextInputSettled);
+    assert_eq!(settled, vec![InputEffect::DisarmPassiveCapture]);
+    assert_eq!(s.phase(), InputPhase::Editing { session });
+
+    // The held keys arrive before the focus report: editing starts with the focus report.
+    let mut s = shown_passive();
+    let session = s.current_session();
+    let _ = key(&mut s, PassivePanelKeyEvent::TextInputHandoff);
+    assert!(key(&mut s, PassivePanelKeyEvent::TextInputSettled).is_empty());
+    assert_eq!(s.phase(), InputPhase::Activating { session });
+    assert_eq!(focus(&mut s), vec![InputEffect::DisarmPassiveCapture]);
+    assert_eq!(s.phase(), InputPhase::Editing { session });
+}
+
+#[test]
+fn counterexample_refused_handoff_returns_to_passive_and_keeps_released_text() {
+    let mut s = shown_passive();
+    let session = s.current_session();
+    let _ = key(&mut s, PassivePanelKeyEvent::TextInputHandoff);
+    // Keys routed before the hand-off started still reach the panel while activating.
+    assert!(matches!(
+        key(
+            &mut s,
+            PassivePanelKeyEvent::Action(ShortcutAction::SelectNext)
+        )
+        .as_slice(),
+        [InputEffect::RouteToPanel { .. }]
+    ));
+    let fx = s.step(InputEvent::ActivationFailed { session });
+    assert!(fx.contains(&InputEffect::ClickActivation { activates: false }));
+    assert!(
+        s.is_capture_armed(),
+        "capture never dropped during the hand-off"
+    );
+    assert_eq!(s.phase(), InputPhase::Passive { session });
+    // The platform gives the held keys back as literal text.
+    assert!(matches!(
+        key(&mut s, PassivePanelKeyEvent::TypeToSearch('n')).as_slice(),
+        [InputEffect::RouteToPanel { .. }]
+    ));
+    // A late settle from the abandoned hand-off changes nothing.
+    assert!(key(&mut s, PassivePanelKeyEvent::TextInputSettled).is_empty());
+    assert_eq!(s.phase(), InputPhase::Passive { session });
+}
+
+#[test]
+fn promote_without_handoff_enters_editing_on_focus() {
+    let mut s = shown_passive();
+    let session = s.current_session();
+    let _ = s.step(InputEvent::Promote);
+    assert_eq!(focus(&mut s), vec![InputEffect::DisarmPassiveCapture]);
     assert_eq!(s.phase(), InputPhase::Editing { session });
 }
 
@@ -153,26 +198,6 @@ fn counterexample_keys_captured_before_the_window_shows_are_not_lost() {
         [InputEffect::RouteToPanel { stroke, .. }]
             if stroke.key == PassivePanelKeyEvent::Action(ShortcutAction::SelectNext)
     ));
-}
-
-#[test]
-fn counterexample_activation_failure_drops_the_whole_replay_queue() {
-    let mut s = shown_passive();
-    let _ = key(&mut s, PassivePanelKeyEvent::TypeToSearch('x'));
-    let _ = key(&mut s, PassivePanelKeyEvent::TypeToSearch('y'));
-    let session = s.current_session();
-    let fx = s.step(InputEvent::ActivationFailed { session });
-    assert!(fx.contains(&InputEffect::ClickActivation { activates: false }));
-    assert!(
-        s.is_capture_armed(),
-        "capture never dropped while activation was pending"
-    );
-    assert_eq!(s.phase(), InputPhase::Passive { session });
-    let later = s.step(InputEvent::OwnFocus {
-        session,
-        gained: true,
-    });
-    assert!(replayed_chars(&later).is_empty());
 }
 
 #[test]

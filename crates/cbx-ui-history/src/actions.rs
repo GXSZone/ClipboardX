@@ -725,18 +725,12 @@ impl HistoryPanel {
         self.type_search_char(ch, window, cx);
     }
 
-    /// Focuses the search box (requesting active input) and types `ch`: when the window is active
-    /// and the platform can replay the key, the physical key is replayed so the OS IME composes
-    /// it; otherwise the character is inserted literally and the filter runs immediately.
+    /// Focuses the search box and types `ch`. When the focused window received `ch` outside a
+    /// text field, the platform may take the key over so the search box's input method
+    /// composes it; otherwise the character is inserted literally and the filter runs at once.
     pub fn type_search_char(&mut self, ch: char, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.focus_for_trigger(SearchFocusTrigger::ExplicitShortcut, window, cx);
-        if window.is_window_active()
-            && self
-                .host
-                .desktop()
-                .replay_search_char(ch)
-                .is_some_and(|res| res.is_ok())
-        {
+        if window.is_window_active() && self.host.desktop().hand_off_typed_char(ch) {
             return;
         }
         self.search_input.update(cx, |state, cx| {
@@ -745,9 +739,25 @@ impl HistoryPanel {
         let _ = self.flush_pending_search(cx);
     }
 
-    /// Focuses the search box ahead of characters that will be replayed once the window is active.
+    /// Types `ch`, routed by the passive hook, into the search box literally; the panel keeps
+    /// its OS focus state.
+    pub fn type_search_char_in_place(
+        &mut self,
+        ch: char,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.focus_search_in_place(window, cx);
+        self.search_input.update(cx, |state, cx| {
+            state.insert(ch.to_string(), window, cx);
+        });
+        let _ = self.flush_pending_search(cx);
+    }
+
+    /// Focuses the search box ahead of a text-input hand-off; the input session activates the
+    /// window itself.
     pub fn focus_search_for_typing(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.focus_for_trigger(SearchFocusTrigger::ExplicitShortcut, window, cx);
+        self.focus_search_in_place(window, cx);
     }
 }
 

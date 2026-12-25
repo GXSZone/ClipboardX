@@ -1,7 +1,7 @@
 //! Headless GPUI counterexample regression tests for Issue #63:
 //! deterministic `NativeWindowHandle` extraction, zero split-brain 3-state `PanelFocusMode`
 //! (`PassiveOverlay` / `ActiveInput` / `PinnedBystander`), and residual summon-modifier
-//! passive keyboard navigation + type-to-search promotion.
+//! passive keyboard navigation + passive type-to-search.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -21,12 +21,12 @@ use cbx_ui_core::platform_bridge::extract_native_window_handle;
 use cbx_ui_core::test_support::acquire_headless_ui_test_lock;
 use cbx_ui_core::test_support::{click_debug_selector, redraw_headless};
 
-fn verify_native_replay_focuses_without_raw_insert(
+fn verify_handoff_focus_leaves_input_to_the_native_path(
     vcx: &mut VisualTestContext,
     history: &gpui_kit::Entity<cbx_ui_history::HistoryPanel>,
 ) {
-    // 5. Native replay path focuses the search input without hard-inserting the captured
-    // character; the replayed OS key then arrives through normal text input (e.g. IME composition).
+    // 5. A text-input hand-off only focuses the search input: the held OS keys then arrive
+    // through normal text input (e.g. IME composition), nothing is inserted directly.
     vcx.update(|window, cx| {
         history.update(cx, |h, cx| {
             h.focus_search_for_typing(window, cx);
@@ -36,7 +36,7 @@ fn verify_native_replay_focuses_without_raw_insert(
     assert_eq!(
         vcx.read(|cx| history.read(cx).test_search_query_str().to_owned()),
         "b",
-        "focusing for native replay must not insert the captured character directly"
+        "focusing for a hand-off must not insert anything"
     );
     vcx.simulate_input("x");
     vcx.run_until_parked();
@@ -214,12 +214,17 @@ fn counterexample_issue63_headless_passive_overlay_routes_navigation_and_avoids_
         PassiveOverlayPollDecision::YieldPinnedToBystander
     );
 
-    // 4. Passive TypeToSearch promotes search focus and inserts typed query characters cleanly.
+    // 4. Passive TypeToSearch focuses search in place and inserts the character literally.
+    let _ = cbx_ui_primitives::take_active_input_promotion_request();
     vcx.update(|window, cx| {
         history.update(cx, |h, cx| {
-            h.promote_and_type_into_search('b', window, cx);
+            h.type_search_char_in_place('b', window, cx);
         });
     });
+    assert!(
+        !cbx_ui_primitives::take_active_input_promotion_request(),
+        "passive literal typing must not ask for activation"
+    );
     vcx.run_until_parked();
     redraw_headless(&mut vcx);
     assert!(vcx.update(|window, cx| history.read(cx).test_is_search_focused(window, cx)));
@@ -228,7 +233,7 @@ fn counterexample_issue63_headless_passive_overlay_routes_navigation_and_avoids_
         "b"
     );
 
-    verify_native_replay_focuses_without_raw_insert(&mut vcx, &history);
+    verify_handoff_focus_leaves_input_to_the_native_path(&mut vcx, &history);
 
     runtime.shell().shutdown_gracefully();
     runtime.history().shutdown();

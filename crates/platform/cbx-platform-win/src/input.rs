@@ -49,10 +49,23 @@ mod sim {
         VK_XBUTTON1, VK_XBUTTON2,
     };
 
-    pub(super) use crate::ffi::kbd_hook::{
-        send_native_key_tap, send_native_paste_chord, send_search_char_tap,
-    };
+    pub(super) use crate::ffi::kbd_hook::{send_native_key_tap, send_native_paste_chord};
     use crate::ffi::win32_hwnd::is_vk_down;
+
+    /// Hands `ch`, already received by the focused panel without an input method, to the
+    /// text hand-off gate so the search box's IME composes it together with the keys after it.
+    pub(super) fn hand_off_typed_char(ch: char) -> bool {
+        use crate::ffi::ime_text::{current_layout_is_cjk, current_thread_layout, key_for_char};
+        // Without an input method on the layout the literal character is already exact.
+        if !current_layout_is_cjk() || !crate::ffi::win32_hwnd::main_window_is_foreground() {
+            return false;
+        }
+        let Some((vk, needs_shift)) = key_for_char(ch, current_thread_layout()) else {
+            return false;
+        };
+        let synth_shift = needs_shift && !is_vk_down(i32::from(VK_SHIFT.0));
+        crate::ffi::kbd_hook::request_typed_key_handoff(vk, synth_shift)
+    }
 
     pub(super) fn is_hotkey_modifier_held(hotkey_spec: &str) -> bool {
         is_modifier_held_with(hotkey_spec, is_vk_down)
@@ -245,15 +258,8 @@ impl InputBackend for WinInputBackend {
         Some(sim::send_native_key_tap(key))
     }
 
-    fn supports_search_char_replay(&self, ch: char) -> bool {
-        crate::ffi::kbd_hook::panel_search_char_to_vk_shift(ch).is_some()
-    }
-
-    fn replay_search_char(&self, ch: char) -> Option<Result<(), PlatformError>> {
-        if !crate::ffi::win32_hwnd::main_window_is_foreground() {
-            return None;
-        }
-        sim::send_search_char_tap(ch)
+    fn hand_off_typed_char(&self, ch: char) -> bool {
+        sim::hand_off_typed_char(ch)
     }
 
     fn register_global_hotkeys(

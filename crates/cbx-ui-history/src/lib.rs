@@ -62,7 +62,7 @@ use crate::preview::{PreparedPreview, clamp_textarea_preview_text};
 use crate::preview_cache::{BoundedPreviewCache, ImageViewportState, search_placeholder_for_tab};
 use crate::undo::DeletedClipUndoStack;
 use cbx_client::Host;
-use cbx_ui_core::focus_driver::{focus_raw_handle, focus_text_input};
+use cbx_ui_core::focus_driver::{focus_raw_handle, focus_text_input, focus_text_input_in_place};
 use cbx_ui_core::image_registry::ImageRegistry;
 use cbx_ui_core::image_registry::{
     CachedGpuImage, ImagePreviewLoadTier, resolve_image_preview_load_tier,
@@ -742,6 +742,16 @@ impl HistoryPanel {
     ) {
         if should_focus_search_input(trigger, allows_search_focus()) {
             focus_text_input(&self.search_input, None, window, cx);
+        } else {
+            focus_raw_handle(&self.focus_handle, window, cx);
+        }
+    }
+
+    /// Like [`Self::focus_for_trigger`] for an explicit shortcut, without requesting active
+    /// input: used for keys the passive hook routes into the panel.
+    pub fn focus_search_in_place(&self, window: &mut Window, cx: &mut App) {
+        if should_focus_search_input(SearchFocusTrigger::ExplicitShortcut, allows_search_focus()) {
+            focus_text_input_in_place(&self.search_input, window, cx);
         } else {
             focus_raw_handle(&self.focus_handle, window, cx);
         }

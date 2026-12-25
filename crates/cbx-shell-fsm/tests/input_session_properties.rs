@@ -4,17 +4,19 @@
 //!    before the window hides.
 //! 2. A captured key is delivered at most once.
 //! 3. Results and effects from an older session never act.
-//! 4. While composing, no key, replay or paste is issued.
-//! 5. Delivery keeps receipt order; replays never exceed the cap; a failed activation drops the
-//!    whole queue.
+//! 4. While composing, no key or paste is issued.
+//! 5. Delivery keeps receipt order.
 //! 6. A sensitive paste only goes to a target the platform confirmed.
 //! 7. A paste is only injected after the foreground restore result for the same session.
+//! 8. While a text-input hand-off is pending, gaining focus never disarms capture: the platform
+//!    still holds keys the user typed during the switch.
+//! 9. Literal search text never requests activation.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use cbx_domain::{ForegroundWindowToken, PassivePanelKeyEvent, ShortcutAction};
 use cbx_shell_fsm::{
-    CancelReason, InputEffect, InputEvent, InputPhase, InputSession, PasteKind, REPLAY_QUEUE_CAP,
+    CancelReason, InputEffect, InputEvent, InputPhase, InputSession, PRE_SHOW_QUEUE_CAP, PasteKind,
     SessionId, SessionPolicy, SummonKind,
 };
 use proptest::prelude::*;
@@ -28,7 +30,7 @@ enum Op {
     ShowFailed(bool),
     Hide,
     OwnFocus(bool, bool),
-    Key(bool, u8, bool),
+    Key(bool, u8),
     Promote,
     ActivationFailed(bool),
     ImeStarted,
@@ -50,7 +52,7 @@ fn arb_op() -> impl Strategy<Value = Op> {
         1 => arb_stale().prop_map(Op::ShowFailed),
         2 => Just(Op::Hide),
         4 => (arb_stale(), any::<bool>()).prop_map(|(a, b)| Op::OwnFocus(a, b)),
-        6 => (arb_stale(), 0u8..6, any::<bool>()).prop_map(|(a, k, r)| Op::Key(a, k, r)),
+        6 => (arb_stale(), 0u8..8).prop_map(|(a, k)| Op::Key(a, k)),
         2 => Just(Op::Promote),
         1 => arb_stale().prop_map(Op::ActivationFailed),
         1 => Just(Op::ImeStarted),
@@ -69,7 +71,9 @@ fn key_for(k: u8) -> PassivePanelKeyEvent {
         2 => PassivePanelKeyEvent::Action(ShortcutAction::NextFilterTab),
         3 => PassivePanelKeyEvent::TypeToSearch('a'),
         4 => PassivePanelKeyEvent::TypeToSearch('é'),
-        _ => PassivePanelKeyEvent::TypeToSearch('中'),
+        5 => PassivePanelKeyEvent::TypeToSearch('中'),
+        6 => PassivePanelKeyEvent::TextInputHandoff,
+        _ => PassivePanelKeyEvent::TextInputSettled,
     }
 }
 
@@ -107,13 +111,12 @@ fn materialize(op: Op, session: &InputSession) -> (InputEvent, bool) {
             let (session, s) = pick(stale);
             (InputEvent::OwnFocus { session, gained }, s)
         }
-        Op::Key(stale, k, native_replay) => {
+        Op::Key(stale, k) => {
             let (session, s) = pick(stale);
             (
                 InputEvent::PassiveKey {
                     session,
                     key: key_for(k),
-                    native_replay,
                 },
                 s,
             )
@@ -152,7 +155,6 @@ const fn effect_session(fx: &InputEffect) -> Option<SessionId> {
         | InputEffect::RouteToPanel { session, .. }
         | InputEffect::FocusSearch { session }
         | InputEffect::RequestActivation { session }
-        | InputEffect::ReplayKeys { session, .. }
         | InputEffect::ReleaseFocus { session, .. }
         | InputEffect::Hide { session }
         | InputEffect::RequestPaste { session, .. } => Some(*session),
@@ -167,10 +169,8 @@ const fn effect_session(fx: &InputEffect) -> Option<SessionId> {
 struct Ledger {
     delivered: HashSet<u64>,
     last_delivered: u64,
-    /// Receipt sequence numbers handed out so far (one per admitted key).
-    minted: u64,
-    /// Keys received up to this sequence number were queued when an activation failed.
-    dropped_through: u64,
+    /// A text-input hand-off began and has not settled, failed or ended yet.
+    handoff_open: bool,
 }
 
 fn check_step(
@@ -218,9 +218,7 @@ fn check_step(
         prop_assert!(
             !fx.iter().any(|e| matches!(
                 e,
-                InputEffect::RouteToPanel { .. }
-                    | InputEffect::ReplayKeys { .. }
-                    | InputEffect::RequestPaste { .. }
+                InputEffect::RouteToPanel { .. } | InputEffect::RequestPaste { .. }
             )),
             "delivery while composing: {fx:?}"
         );
@@ -233,19 +231,6 @@ fn check_step(
                 prop_assert!(ledger.delivered.insert(stroke.seq), "key delivered twice");
                 prop_assert!(stroke.seq > ledger.last_delivered, "key reordered");
                 ledger.last_delivered = stroke.seq;
-            }
-            InputEffect::ReplayKeys { strokes, .. } => {
-                prop_assert!(!strokes.is_empty());
-                prop_assert!(strokes.len() <= REPLAY_QUEUE_CAP);
-                for stroke in strokes {
-                    prop_assert!(
-                        stroke.seq > ledger.dropped_through,
-                        "key from a failed activation replayed"
-                    );
-                    prop_assert!(ledger.delivered.insert(stroke.seq), "key delivered twice");
-                    prop_assert!(stroke.seq > ledger.last_delivered, "key reordered");
-                    ledger.last_delivered = stroke.seq;
-                }
             }
             // 6 + 7. Paste only after the restore result for the same session.
             InputEffect::RequestPaste { session, kind, .. } => {
@@ -270,11 +255,47 @@ fn check_step(
             _ => {}
         }
     }
-    if let InputEvent::ActivationFailed { session } = event
-        && before.admits(session)
-        && matches!(before.phase(), InputPhase::Activating { .. })
+    // 8. A pending hand-off keeps capture through the focus report.
+    if ledger.handoff_open && matches!(event, InputEvent::OwnFocus { gained: true, .. }) && !stale {
+        prop_assert!(
+            !fx.contains(&InputEffect::DisarmPassiveCapture),
+            "focus disarmed capture while held keys were still on their way: {fx:?}"
+        );
+    }
+    // 9. Literal text never activates.
+    if let InputEvent::PassiveKey {
+        key: PassivePanelKeyEvent::TypeToSearch(_),
+        ..
+    } = event
     {
-        ledger.dropped_through = ledger.minted;
+        prop_assert!(
+            !fx.iter()
+                .any(|e| matches!(e, InputEffect::RequestActivation { .. })),
+            "literal text requested activation: {fx:?}"
+        );
+    }
+    // Track the hand-off the session is waiting on.
+    let started = matches!(
+        event,
+        InputEvent::PassiveKey {
+            key: PassivePanelKeyEvent::TextInputHandoff,
+            session,
+        } if before.admits(session)
+            && matches!(before.phase(), InputPhase::Passive { .. } | InputPhase::Activating { .. })
+    );
+    let settled = matches!(
+        event,
+        InputEvent::PassiveKey {
+            key: PassivePanelKeyEvent::TextInputSettled,
+            session,
+        } if before.admits(session) && matches!(before.phase(), InputPhase::Activating { .. })
+    );
+    if !matches!(after.phase(), InputPhase::Activating { .. }) {
+        ledger.handoff_open = false;
+    } else if started {
+        ledger.handoff_open = true;
+    } else if settled {
+        ledger.handoff_open = false;
     }
     Ok(())
 }
@@ -290,11 +311,6 @@ fn run_policy(policy: SessionPolicy) {
         for op in ops {
             let (event, stale) = materialize(op, &session);
             let before = session.clone();
-            if let InputEvent::PassiveKey { session: id, .. } = event
-                && before.admits(id)
-            {
-                ledger.minted += 1;
-            }
             let fx = session.step(event);
             check_step(&before, &session, event, stale, &fx, &mut ledger)?;
         }
@@ -321,7 +337,7 @@ fn property_input_session_invariants_hold_without_passive_capture() {
 }
 
 #[test]
-fn property_replay_queue_is_capped_and_keeps_the_first_keys() {
+fn property_keys_before_the_window_shows_are_capped_and_keep_the_first_ones() {
     let mut machine = InputSession::new(SessionPolicy {
         passive_capture: true,
     });
@@ -330,37 +346,27 @@ fn property_replay_queue_is_capped_and_keeps_the_first_keys() {
         anchor: None,
     });
     let session = machine.current_session();
-    let _ = machine.step(InputEvent::Shown { session });
-    let mut received = HashMap::new();
-    for i in 0..(REPLAY_QUEUE_CAP + 10) {
-        let ch = char::from_u32(0x4e00 + u32::try_from(i).unwrap_or(0)).unwrap_or('x');
-        let _ = received.insert(i, ch);
+    let sent: Vec<char> = (0..(PRE_SHOW_QUEUE_CAP + 10))
+        .map(|i| char::from_u32(0x4e00 + u32::try_from(i).unwrap_or(0)).unwrap_or('x'))
+        .collect();
+    for ch in &sent {
         let _ = machine.step(InputEvent::PassiveKey {
             session,
-            key: PassivePanelKeyEvent::TypeToSearch(ch),
-            native_replay: true,
+            key: PassivePanelKeyEvent::TypeToSearch(*ch),
         });
     }
-    let fx = machine.step(InputEvent::OwnFocus {
-        session,
-        gained: true,
-    });
-    let replayed: Vec<_> = fx
+    let fx = machine.step(InputEvent::Shown { session });
+    let delivered: Vec<PassivePanelKeyEvent> = fx
         .iter()
         .filter_map(|e| match e {
-            InputEffect::ReplayKeys { strokes, .. } => Some(strokes.clone()),
+            InputEffect::RouteToPanel { stroke, .. } => Some(stroke.key),
             _ => None,
         })
-        .flatten()
         .collect();
-    assert_eq!(replayed.len(), REPLAY_QUEUE_CAP);
-    for (i, stroke) in replayed.iter().enumerate() {
-        assert_eq!(
-            Some(&stroke.key),
-            received
-                .get(&i)
-                .map(|ch| PassivePanelKeyEvent::TypeToSearch(*ch))
-                .as_ref()
-        );
-    }
+    let expected: Vec<PassivePanelKeyEvent> = sent[..PRE_SHOW_QUEUE_CAP]
+        .iter()
+        .map(|ch| PassivePanelKeyEvent::TypeToSearch(*ch))
+        .collect();
+    assert_eq!(delivered, expected);
+    assert_eq!(machine.phase(), InputPhase::Passive { session });
 }

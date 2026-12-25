@@ -205,20 +205,8 @@ impl ShellController {
             {
                 continue;
             }
-            let native_replay = matches!(
-                key,
-                PassivePanelKeyEvent::TypeToSearch(ch)
-                    if self.runtime.platform.input.supports_search_char_replay(ch)
-            );
             let session = self.input.current_session();
-            self.run_input(
-                InputEvent::PassiveKey {
-                    session,
-                    key,
-                    native_replay,
-                },
-                cx,
-            );
+            self.run_input(InputEvent::PassiveKey { session, key }, cx);
         }
         if take_active_input_promotion_request() {
             self.run_input(InputEvent::Promote, cx);
@@ -255,12 +243,6 @@ impl ShellController {
             }
             InputEffect::RequestActivation { session } => {
                 self.request_panel_activation(session, cx)
-            }
-            InputEffect::ReplayKeys { strokes, .. } => {
-                for stroke in strokes {
-                    self.deliver_stroke(stroke, cx);
-                }
-                None
             }
             InputEffect::ReleaseFocus { session, target } => {
                 self.runtime.paste().restore_foreground_now();
@@ -303,8 +285,12 @@ impl ShellController {
                 });
             }
             PassivePanelKeyEvent::TypeToSearch(ch) => {
-                self.with_history_panel(cx, |h, window, cx| h.type_search_char(ch, window, cx));
+                self.with_history_panel(cx, |h, window, cx| {
+                    h.type_search_char_in_place(ch, window, cx);
+                });
             }
+            // Hand-off progress is consumed by the input session and never routed.
+            PassivePanelKeyEvent::TextInputHandoff | PassivePanelKeyEvent::TextInputSettled => {}
         }
     }
 

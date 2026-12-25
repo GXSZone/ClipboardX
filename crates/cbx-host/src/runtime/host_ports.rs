@@ -964,8 +964,8 @@ impl DesktopPort for PlatformDesktop {
             .window_frame
             .set_main_window_no_activate_click(enabled);
     }
-    fn replay_search_char(&self, ch: char) -> Option<Result<(), PlatformError>> {
-        self.0.input.replay_search_char(ch)
+    fn hand_off_typed_char(&self, ch: char) -> bool {
+        self.0.input.hand_off_typed_char(ch)
     }
     fn start_native_drag_with_badge(
         &self,

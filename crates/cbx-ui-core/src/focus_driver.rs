@@ -41,6 +41,14 @@ pub fn focus_text_input(
     });
 }
 
+/// Focuses a single-line [`InputState`] without asking for active input: the window keeps its
+/// OS focus state and the input session alone decides whether the panel activates.
+pub fn focus_text_input_in_place(input: &Entity<InputState>, window: &mut Window, cx: &mut App) {
+    input.update(cx, |state, cx| {
+        state.focus(window, cx);
+    });
+}
+
 /// Focuses a multi-line [`TextareaState`] and updates `stack` when provided.
 pub fn focus_textarea(
     textarea: &Entity<TextareaState>,

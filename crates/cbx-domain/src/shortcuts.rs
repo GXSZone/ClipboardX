@@ -500,20 +500,34 @@ impl ShortcutAction {
 pub enum PassivePanelKeyEvent {
     /// Dispatches a canonical in-panel navigation or command shortcut.
     Action(ShortcutAction),
-    /// Promotes the panel into active-input mode, focuses the search box, and appends `char`.
+    /// Appends `char` to the search box literally; the panel stays passive.
     TypeToSearch(char),
+    /// A typed key needs the system input method: the hook now holds it and every later key,
+    /// and the panel must focus its search box and take OS focus.
+    TextInputHandoff,
+    /// Every key held for the text-input hand-off reached the focused panel.
+    TextInputSettled,
 }
 
 impl PassivePanelKeyEvent {
     const TAG_ACTION: u64 = 1;
     const TAG_QUICK_PASTE: u64 = 2;
     const TAG_TYPE_TO_SEARCH: u64 = 3;
+    const TAG_TEXT_INPUT: u64 = 4;
+    const TEXT_INPUT_HANDOFF: u32 = 1;
+    const TEXT_INPUT_SETTLED: u32 = 2;
 
     /// Losslessly encodes `self` into a non-zero `u64` for lock-free atomic ring buffers (`0` is
     /// reserved for empty slots).
     pub const fn to_non_zero_u64(self) -> u64 {
         match self {
             Self::TypeToSearch(ch) => (Self::TAG_TYPE_TO_SEARCH << 32) | (ch as u32 as u64),
+            Self::TextInputHandoff => {
+                (Self::TAG_TEXT_INPUT << 32) | (Self::TEXT_INPUT_HANDOFF as u64)
+            }
+            Self::TextInputSettled => {
+                (Self::TAG_TEXT_INPUT << 32) | (Self::TEXT_INPUT_SETTLED as u64)
+            }
             Self::Action(ShortcutAction::QuickPasteIndex(idx)) => {
                 (Self::TAG_QUICK_PASTE << 32) | (idx as u64)
             }
@@ -546,6 +560,11 @@ impl PassivePanelKeyEvent {
             Self::TAG_ACTION => match find_shortcut_by_wire_code(payload) {
                 Some(action) => Some(Self::Action(action)),
                 None => None,
+            },
+            Self::TAG_TEXT_INPUT => match payload {
+                Self::TEXT_INPUT_HANDOFF => Some(Self::TextInputHandoff),
+                Self::TEXT_INPUT_SETTLED => Some(Self::TextInputSettled),
+                _ => None,
             },
             _ => None,
         }

@@ -20,7 +20,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::AttachThreadInput;
-use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CallWindowProcW, DefWindowProcW, GWL_EXSTYLE, GWLP_WNDPROC, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible,
@@ -109,6 +111,27 @@ impl Drop for ThreadInputAttachGuard {
     }
 }
 
+/// Injects a zero-distance pointer move so ClipboardX produced the latest input event, the
+/// condition under which Windows lets a process take the foreground. A pointer event never
+/// travels the keyboard path, so keys held by the text hand-off and the IME are untouched.
+fn send_foreground_unlock_pointer() -> bool {
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE,
+                time: 0,
+                dwExtraInfo: crate::ffi::kbd_hook::CLIPBOARDX_MASK_EXTRA_INFO,
+            },
+        },
+    };
+    // SAFETY: `input` is a fully initialized relative `INPUT_MOUSE` move of zero distance.
+    unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) == 1 }
+}
+
 /// Makes `hwnd` the foreground window: a direct `SetForegroundWindow` first; when the foreground
 /// lock refuses it, ClipboardX first becomes the source of the latest input event and asks again.
 /// Returns whether `hwnd` ended up in front.
@@ -123,7 +146,7 @@ pub(crate) fn force_foreground_window(hwnd: HWND) -> bool {
             return true;
         }
     }
-    let _ = crate::ffi::kbd_hook::send_foreground_unlock_key();
+    let _ = send_foreground_unlock_pointer();
     // SAFETY: As above.
     unsafe {
         let _ = BringWindowToTop(hwnd);
