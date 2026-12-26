@@ -10,7 +10,6 @@
 //!   wall time, entry count, scanned bytes, and per-shard exclusive lock hold duration, and
 //!   obeys the global acyclic lock order `L1(shard, EX) -> L2(SQLite read)`.
 
-use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,6 +25,7 @@ use cbx_config::fs_atomic::{
 use cbx_domain::StorageError;
 use rusqlite::params;
 
+use crate::cas_audit_directory::{AuditDirectory, AuditDirectoryEntry, DirectoryIdentity};
 use crate::cas_recovery::{CasRecoveryReport, CasRecoveryStatus};
 use crate::history_maintenance::GC_BLOB_REFERENCED_EXISTS_SQL;
 use crate::history_repo::HistoryStore;
@@ -153,7 +153,17 @@ pub struct SegmentedCasAuditReport {
     pub cas_report: CasRecoveryReport,
     pub slices_executed: usize,
     pub max_slice_entries: usize,
+    /// Peak reference and directory-entry bytes charged to a slice.
     pub max_slice_bytes: u64,
+    /// Logical lengths of files visited via metadata. The audit does not read file contents.
+    pub logical_file_bytes: u64,
+    /// One deferred directory path at most across all iterators.
+    pub max_deferred_path_bytes: u64,
+    pub scanned_pending_entries: usize,
+    pub scanned_root_entries: usize,
+    pub scanned_shard_entries: usize,
+    /// Peak orphan candidates being revalidated. Reclamation consumes each candidate inline.
+    pub max_orphan_candidates: usize,
     pub max_slice_duration_ms: u64,
     pub max_lock_hold_ms: u64,
     pub scanned_ref_rows: usize,
@@ -176,20 +186,35 @@ pub enum CasAuditStepOutcome {
     Failed(SegmentedCasAuditReport),
 }
 
-struct PendingOrphanCandidate {
-    hash: String,
+struct OpenAuditDirectory {
     path: PathBuf,
-    shard_path: PathBuf,
-    shard_canon: PathBuf,
-    file_bytes: u64,
+    canon: PathBuf,
+    identity: DirectoryIdentity,
+    entries: AuditDirectory,
+}
+
+impl OpenAuditDirectory {
+    fn open(path: PathBuf, canon: PathBuf) -> std::io::Result<Self> {
+        let identity = DirectoryIdentity::open(&path)?;
+        let entries = AuditDirectory::open(&path)?;
+        Ok(Self {
+            path,
+            canon,
+            identity,
+            entries,
+        })
+    }
+
+    fn is_unchanged(&self, parent_canon: &Path) -> bool {
+        verify_real_child_directory(&self.path, parent_canon).is_ok_and(|canon| canon == self.canon)
+            && self.identity.matches(&self.path)
+    }
 }
 
 enum AuditStage {
     CollectReferences,
     AuditPending,
-    DiscoverShards,
     ScanShardEntries,
-    ReclaimCandidates,
     Done,
 }
 
@@ -233,12 +258,17 @@ pub struct SegmentedCasAuditJob {
     ref_cursor: RefScanCursor,
     references_complete: bool,
     pending_safe_for_orphan_gc: bool,
-    active_pending_hashes: HashSet<String>,
-    pending_queue: VecDeque<PathBuf>,
-    pending_canon: Option<PathBuf>,
-    shard_queue: VecDeque<(String, PathBuf, PathBuf)>,
-    current_shard: Option<(String, PathBuf, PathBuf, VecDeque<PathBuf>)>,
-    orphan_candidates: VecDeque<PendingOrphanCandidate>,
+    root_identity: Result<DirectoryIdentity, std::io::Error>,
+    pending: Option<OpenAuditDirectory>,
+    pending_identity: Option<DirectoryIdentity>,
+    root_entries: Option<AuditDirectory>,
+    current_shard: Option<OpenAuditDirectory>,
+    logical_file_bytes: u64,
+    max_deferred_path_bytes: u64,
+    scanned_pending_entries: usize,
+    scanned_root_entries: usize,
+    scanned_shard_entries: usize,
+    max_orphan_candidates: usize,
     report: CasRecoveryReport,
     slices_executed: usize,
     max_slice_entries: usize,
@@ -258,6 +288,7 @@ impl SegmentedCasAuditJob {
         budget: CasAuditBudget,
         cancel: CasAuditCancelHandle,
     ) -> Self {
+        let root_identity = DirectoryIdentity::open(&blobs_dir);
         Self {
             store,
             blobs_dir,
@@ -272,12 +303,17 @@ impl SegmentedCasAuditJob {
             ref_cursor: RefScanCursor::default(),
             references_complete: false,
             pending_safe_for_orphan_gc: true,
-            active_pending_hashes: HashSet::new(),
-            pending_queue: VecDeque::new(),
-            pending_canon: None,
-            shard_queue: VecDeque::new(),
+            root_identity,
+            pending: None,
+            pending_identity: None,
+            root_entries: None,
             current_shard: None,
-            orphan_candidates: VecDeque::new(),
+            logical_file_bytes: 0,
+            max_deferred_path_bytes: 0,
+            scanned_pending_entries: 0,
+            scanned_root_entries: 0,
+            scanned_shard_entries: 0,
+            max_orphan_candidates: 0,
             report: CasRecoveryReport::default(),
             slices_executed: 0,
             max_slice_entries: 0,
@@ -297,7 +333,14 @@ impl SegmentedCasAuditJob {
 
     fn verify_root_unchanged(&self) -> bool {
         match verify_real_directory(&self.blobs_dir) {
-            Ok(cur) => cur == self.blobs_canon && cur == self.cancel.expected_blobs_canon(),
+            Ok(cur) => {
+                cur == self.blobs_canon
+                    && cur == self.cancel.expected_blobs_canon()
+                    && self
+                        .root_identity
+                        .as_ref()
+                        .is_ok_and(|identity| identity.matches(&self.blobs_dir))
+            }
             Err(_) => false,
         }
     }
@@ -322,6 +365,12 @@ impl SegmentedCasAuditJob {
             slices_executed: self.slices_executed,
             max_slice_entries: self.max_slice_entries,
             max_slice_bytes: self.max_slice_bytes,
+            logical_file_bytes: self.logical_file_bytes,
+            max_deferred_path_bytes: self.max_deferred_path_bytes,
+            scanned_pending_entries: self.scanned_pending_entries,
+            scanned_root_entries: self.scanned_root_entries,
+            scanned_shard_entries: self.scanned_shard_entries,
+            max_orphan_candidates: self.max_orphan_candidates,
             max_slice_duration_ms: self.max_slice_duration_ms,
             max_lock_hold_ms: self.max_lock_hold_ms,
             scanned_ref_rows: self.ref_cursor.scanned_rows_total,
@@ -337,14 +386,14 @@ impl SegmentedCasAuditJob {
             return CasAuditStepOutcome::Completed(self.build_report(false));
         }
         if self.cancel.is_cancelled() {
-            self.stage = AuditStage::Done;
+            self.finish_directory_scan();
             return CasAuditStepOutcome::Cancelled(self.build_report(true));
         }
         if !self.verify_root_unchanged() {
             self.root_mismatch_aborted = true;
             self.report.skipped_redirected_entries += 1;
             self.report.skipped_unprotected_orphan_scan = true;
-            self.stage = AuditStage::Done;
+            self.finish_directory_scan();
             return CasAuditStepOutcome::Failed(self.build_report(false));
         }
 
@@ -390,228 +439,24 @@ impl SegmentedCasAuditJob {
                     }
                 }
             }
-            AuditStage::AuditPending => {
-                if self.pending_canon.is_none() {
-                    let pending_dir = self.blobs_dir.join(".pending");
-                    match verify_real_child_directory(&pending_dir, &self.blobs_canon) {
-                        Err(PathOwnershipError::NotFound) => {
-                            self.stage = AuditStage::DiscoverShards;
-                        }
-                        Err(
-                            PathOwnershipError::Redirected | PathOwnershipError::NotExpectedType,
-                        ) => {
-                            self.pending_safe_for_orphan_gc = false;
-                            self.report.skipped_redirected_entries += 1;
-                            self.report.skipped_unprotected_orphan_scan = true;
-                            self.stage = AuditStage::DiscoverShards;
-                        }
-                        Err(PathOwnershipError::IoError) => {
-                            self.pending_safe_for_orphan_gc = false;
-                            self.report.io_errors += 1;
-                            self.report.skipped_unprotected_orphan_scan = true;
-                            self.stage = AuditStage::DiscoverShards;
-                        }
-                        Ok(canon) => match fs::read_dir(&pending_dir) {
-                            Err(_) => {
-                                self.pending_safe_for_orphan_gc = false;
-                                self.report.io_errors += 1;
-                                self.report.skipped_unprotected_orphan_scan = true;
-                                self.stage = AuditStage::DiscoverShards;
-                            }
-                            Ok(entries) => {
-                                for entry_res in entries {
-                                    match entry_res {
-                                        Ok(entry) => self.pending_queue.push_back(entry.path()),
-                                        Err(_) => {
-                                            self.pending_safe_for_orphan_gc = false;
-                                            self.report.io_errors += 1;
-                                            self.report.skipped_unprotected_orphan_scan = true;
-                                        }
-                                    }
-                                }
-                                self.pending_canon = Some(canon);
-                            }
-                        },
-                    }
-                }
-
-                if let Some(pending_canon) = self.pending_canon.clone() {
-                    let pending_dir = self.blobs_dir.join(".pending");
-                    while let Some(path) = self.pending_queue.pop_front() {
-                        if self.cancel.is_cancelled() {
-                            self.stage = AuditStage::Done;
-                            self.record_slice_metrics(
-                                slice_entries,
-                                slice_bytes,
-                                slice_start,
-                                slice_max_lock_ms,
-                            );
-                            return CasAuditStepOutcome::Cancelled(self.build_report(true));
-                        }
-                        slice_entries += 1;
-                        self.audit_single_pending_entry(&pending_dir, &pending_canon, &path);
-                        if budget_exhausted(slice_entries, slice_bytes, slice_start, self.budget) {
-                            break;
-                        }
-                    }
-                    if self.pending_queue.is_empty() {
-                        self.stage = AuditStage::DiscoverShards;
-                    }
-                }
-            }
-            AuditStage::DiscoverShards => match fs::read_dir(&self.blobs_dir) {
-                Err(_) => {
-                    self.report.io_errors += 1;
-                    self.stage = AuditStage::Done;
-                    self.record_slice_metrics(
-                        slice_entries,
-                        slice_bytes,
-                        slice_start,
-                        slice_max_lock_ms,
-                    );
-                    return CasAuditStepOutcome::Failed(self.build_report(false));
-                }
-                Ok(shards) => {
-                    for shard_res in shards {
-                        let Ok(shard) = shard_res else {
-                            self.report.io_errors += 1;
-                            continue;
-                        };
-                        let shard_path = shard.path();
-                        let Some(shard_name) = shard_path.file_name().and_then(|n| n.to_str())
-                        else {
-                            self.report.skipped_unknown_entries += 1;
-                            continue;
-                        };
-                        if shard_name == ".pending"
-                            || shard_name == ".gc.lock"
-                            || shard_name == ".locks"
-                        {
-                            continue;
-                        }
-                        if !is_valid_hex_shard_name(shard_name) {
-                            self.report.skipped_unknown_entries += 1;
-                            continue;
-                        }
-                        match verify_real_child_directory(&shard_path, &self.blobs_canon) {
-                            Ok(canon) => self.shard_queue.push_back((
-                                shard_name.to_owned(),
-                                shard_path,
-                                canon,
-                            )),
-                            Err(PathOwnershipError::NotFound) => {}
-                            Err(
-                                PathOwnershipError::Redirected
-                                | PathOwnershipError::NotExpectedType,
-                            ) => {
-                                self.report.skipped_redirected_entries += 1;
-                            }
-                            Err(PathOwnershipError::IoError) => {
-                                self.report.io_errors += 1;
-                            }
-                        }
-                    }
-                    self.stage = AuditStage::ScanShardEntries;
-                }
-            },
-            AuditStage::ScanShardEntries => {
+            AuditStage::AuditPending | AuditStage::ScanShardEntries => {
                 while !budget_exhausted(slice_entries, slice_bytes, slice_start, self.budget) {
-                    if self.cancel.is_cancelled() {
-                        self.stage = AuditStage::Done;
-                        self.record_slice_metrics(
-                            slice_entries,
-                            slice_bytes,
-                            slice_start,
-                            slice_max_lock_ms,
-                        );
-                        return CasAuditStepOutcome::Cancelled(self.build_report(true));
+                    if self.cancel.is_cancelled() || !self.verify_root_unchanged() {
+                        break;
                     }
-                    if self.current_shard.is_none() {
-                        let Some((shard_name, shard_path, shard_canon)) =
-                            self.shard_queue.pop_front()
-                        else {
-                            self.stage = AuditStage::ReclaimCandidates;
-                            break;
-                        };
-                        match fs::read_dir(&shard_path) {
-                            Err(_) => {
-                                self.report.io_errors += 1;
-                                continue;
-                            }
-                            Ok(entries) => {
-                                let mut q = VecDeque::new();
-                                for entry_res in entries {
-                                    match entry_res {
-                                        Ok(e) => q.push_back(e.path()),
-                                        Err(_) => self.report.io_errors += 1,
-                                    }
-                                }
-                                self.current_shard = Some((shard_name, shard_path, shard_canon, q));
-                            }
+                    let processed = match self.stage {
+                        AuditStage::AuditPending => {
+                            self.step_pending(&mut slice_bytes, &mut slice_max_lock_ms)
                         }
-                    }
-
-                    let Some((shard_name, shard_path, shard_canon, mut entry_q)) =
-                        self.current_shard.take()
-                    else {
-                        continue;
+                        AuditStage::ScanShardEntries => {
+                            self.step_shards(&mut slice_bytes, &mut slice_max_lock_ms)
+                        }
+                        _ => break,
                     };
-                    if let Some(path) = entry_q.pop_front() {
-                        slice_entries += 1;
-                        let (bytes, lock_ms) = self.scan_single_shard_entry(
-                            &shard_name,
-                            &shard_path,
-                            &shard_canon,
-                            &path,
-                        );
-                        slice_bytes = slice_bytes.saturating_add(bytes);
-                        slice_max_lock_ms = slice_max_lock_ms.max(lock_ms);
-                    }
-                    if !entry_q.is_empty() {
-                        self.current_shard = Some((shard_name, shard_path, shard_canon, entry_q));
-                    }
-                }
-            }
-            AuditStage::ReclaimCandidates => {
-                // Never delete any orphan blob if the reference set was incomplete or `.pending`
-                // could not be audited safely.
-                if !self.references_complete || !self.pending_safe_for_orphan_gc {
-                    self.orphan_candidates.clear();
-                    self.stage = AuditStage::Done;
-                } else {
-                    while let Some(cand) = self.orphan_candidates.pop_front() {
-                        if self.cancel.is_cancelled() {
-                            self.stage = AuditStage::Done;
-                            self.record_slice_metrics(
-                                slice_entries,
-                                slice_bytes,
-                                slice_start,
-                                slice_max_lock_ms,
-                            );
-                            return CasAuditStepOutcome::Cancelled(self.build_report(true));
-                        }
-                        if !self.verify_root_unchanged() {
-                            self.root_mismatch_aborted = true;
-                            self.report.skipped_redirected_entries += 1;
-                            self.stage = AuditStage::Done;
-                            self.record_slice_metrics(
-                                slice_entries,
-                                slice_bytes,
-                                slice_start,
-                                slice_max_lock_ms,
-                            );
-                            return CasAuditStepOutcome::Failed(self.build_report(false));
-                        }
-                        slice_entries += 1;
-                        slice_bytes = slice_bytes.saturating_add(cand.file_bytes);
-                        let hold_ms = self.reclaim_single_candidate(&cand);
-                        slice_max_lock_ms = slice_max_lock_ms.max(hold_ms);
-                        if budget_exhausted(slice_entries, slice_bytes, slice_start, self.budget) {
-                            break;
-                        }
-                    }
-                    if self.orphan_candidates.is_empty() {
-                        self.stage = AuditStage::Done;
+                    match processed {
+                        Some(true) => slice_entries += 1,
+                        Some(false) => {}
+                        None => break,
                     }
                 }
             }
@@ -620,7 +465,16 @@ impl SegmentedCasAuditJob {
 
         let slice_duration_ms =
             self.record_slice_metrics(slice_entries, slice_bytes, slice_start, slice_max_lock_ms);
-        if matches!(self.stage, AuditStage::Done) {
+        if self.cancel.is_cancelled() {
+            self.finish_directory_scan();
+            CasAuditStepOutcome::Cancelled(self.build_report(true))
+        } else if !self.verify_root_unchanged() {
+            self.root_mismatch_aborted = true;
+            self.report.skipped_redirected_entries += 1;
+            self.report.skipped_unprotected_orphan_scan = true;
+            self.finish_directory_scan();
+            CasAuditStepOutcome::Failed(self.build_report(false))
+        } else if matches!(self.stage, AuditStage::Done) {
             CasAuditStepOutcome::Completed(self.build_report(false))
         } else {
             CasAuditStepOutcome::Continue {
@@ -629,6 +483,170 @@ impl SegmentedCasAuditJob {
                 slice_duration_ms,
                 lock_hold_ms: slice_max_lock_ms,
             }
+        }
+    }
+
+    fn finish_directory_scan(&mut self) {
+        self.pending = None;
+        self.pending_identity = None;
+        self.root_entries = None;
+        self.current_shard = None;
+        self.stage = AuditStage::Done;
+    }
+
+    fn step_pending(&mut self, slice_bytes: &mut u64, lock_ms: &mut u64) -> Option<bool> {
+        if self.pending.is_none() {
+            let path = self.blobs_dir.join(".pending");
+            match verify_real_child_directory(&path, &self.blobs_canon) {
+                Ok(canon) => match OpenAuditDirectory::open(path, canon) {
+                    Ok(dir) => self.pending = Some(dir),
+                    Err(_) => self.invalidate_pending(false),
+                },
+                Err(PathOwnershipError::NotFound) => {}
+                Err(error) => self.invalidate_pending(error != PathOwnershipError::IoError),
+            }
+        }
+        let Some(mut dir) = self.pending.take() else {
+            self.stage = AuditStage::ScanShardEntries;
+            return None;
+        };
+        if !dir.is_unchanged(&self.blobs_canon) {
+            self.invalidate_pending(true);
+            self.stage = AuditStage::ScanShardEntries;
+            return None;
+        }
+        let limit = self.budget.max_bytes_per_slice.max(1);
+        match dir.entries.next(slice_bytes, limit) {
+            AuditDirectoryEntry::Ready(path) => {
+                let started = Instant::now();
+                self.audit_single_pending_entry(&dir, &path);
+                *lock_ms = (*lock_ms)
+                    .max(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            }
+            AuditDirectoryEntry::Unreadable => self.invalidate_pending(false),
+            AuditDirectoryEntry::Oversized => {
+                self.report.skipped_unknown_entries += 1;
+                self.pending_safe_for_orphan_gc = false;
+                self.report.skipped_unprotected_orphan_scan = true;
+            }
+            AuditDirectoryEntry::Deferred => {
+                self.max_deferred_path_bytes = self
+                    .max_deferred_path_bytes
+                    .max(dir.entries.deferred_bytes());
+                self.pending = Some(dir);
+                return None;
+            }
+            AuditDirectoryEntry::End => {
+                self.pending_identity = Some(dir.identity);
+                self.stage = AuditStage::ScanShardEntries;
+                return None;
+            }
+        }
+        self.scanned_pending_entries += 1;
+        self.pending = Some(dir);
+        Some(true)
+    }
+
+    fn invalidate_pending(&mut self, redirected: bool) {
+        self.pending_safe_for_orphan_gc = false;
+        self.report.skipped_unprotected_orphan_scan = true;
+        if redirected {
+            self.report.skipped_redirected_entries += 1;
+        } else {
+            self.report.io_errors += 1;
+        }
+    }
+
+    fn pending_unchanged(&self) -> bool {
+        let path = self.blobs_dir.join(".pending");
+        match verify_real_child_directory(&path, &self.blobs_canon) {
+            Ok(_) => self
+                .pending_identity
+                .as_ref()
+                .is_none_or(|identity| identity.matches(&path)),
+            Err(PathOwnershipError::NotFound) => self.pending_identity.is_none(),
+            Err(_) => false,
+        }
+    }
+
+    fn step_shards(&mut self, slice_bytes: &mut u64, lock_ms: &mut u64) -> Option<bool> {
+        let limit = self.budget.max_bytes_per_slice.max(1);
+        if let Some(mut shard) = self.current_shard.take() {
+            if !shard.is_unchanged(&self.blobs_canon) {
+                self.report.skipped_redirected_entries += 1;
+                return Some(false);
+            }
+            match shard.entries.next(slice_bytes, limit) {
+                AuditDirectoryEntry::Ready(path) => {
+                    let (logical, lock) = self.scan_single_shard_entry(&shard, &path);
+                    self.logical_file_bytes = self.logical_file_bytes.saturating_add(logical);
+                    *lock_ms = (*lock_ms).max(lock);
+                }
+                AuditDirectoryEntry::Unreadable => self.report.io_errors += 1,
+                AuditDirectoryEntry::Oversized => self.report.skipped_unknown_entries += 1,
+                AuditDirectoryEntry::Deferred => {
+                    self.max_deferred_path_bytes = self
+                        .max_deferred_path_bytes
+                        .max(shard.entries.deferred_bytes());
+                    self.current_shard = Some(shard);
+                    return None;
+                }
+                AuditDirectoryEntry::End => return Some(false),
+            }
+            self.scanned_shard_entries += 1;
+            self.current_shard = Some(shard);
+            return Some(true);
+        }
+
+        if self.root_entries.is_none() {
+            match AuditDirectory::open(&self.blobs_dir) {
+                Ok(entries) => self.root_entries = Some(entries),
+                Err(_) => {
+                    self.report.io_errors += 1;
+                    self.finish_directory_scan();
+                    return None;
+                }
+            }
+        }
+        let entries = self.root_entries.as_mut()?;
+        match entries.next(slice_bytes, limit) {
+            AuditDirectoryEntry::Ready(path) => self.open_shard(path),
+            AuditDirectoryEntry::Unreadable => self.report.io_errors += 1,
+            AuditDirectoryEntry::Oversized => self.report.skipped_unknown_entries += 1,
+            AuditDirectoryEntry::Deferred => {
+                self.max_deferred_path_bytes =
+                    self.max_deferred_path_bytes.max(entries.deferred_bytes());
+                return None;
+            }
+            AuditDirectoryEntry::End => {
+                self.finish_directory_scan();
+                return None;
+            }
+        }
+        self.scanned_root_entries += 1;
+        Some(true)
+    }
+
+    fn open_shard(&mut self, path: PathBuf) {
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        if matches!(name, ".pending" | ".gc.lock" | ".locks") {
+            return;
+        }
+        if !is_valid_hex_shard_name(name) {
+            self.report.skipped_unknown_entries += 1;
+            return;
+        }
+        match verify_real_child_directory(&path, &self.blobs_canon) {
+            Ok(canon) => match OpenAuditDirectory::open(path, canon) {
+                Ok(dir) => self.current_shard = Some(dir),
+                Err(_) => self.report.io_errors += 1,
+            },
+            Err(PathOwnershipError::NotFound) => {}
+            Err(PathOwnershipError::IoError) => self.report.io_errors += 1,
+            Err(_) => self.report.skipped_redirected_entries += 1,
         }
     }
 
@@ -665,11 +683,14 @@ impl SegmentedCasAuditJob {
         let max_lock = self.budget.max_lock_hold;
 
         let lock_t0 = Instant::now();
-        let conn = self.store.lock_conn()?;
+        let Some(conn) = self.store.try_lock_conn()? else {
+            return Ok(false);
+        };
 
         let scan_res = (|| -> Result<(), StorageError> {
             while !self.ref_cursor.clip_done || !self.ref_cursor.format_done {
-                if *slice_entries >= max_entries
+                if self.cancel.is_cancelled()
+                    || *slice_entries >= max_entries
                     || *slice_bytes >= max_bytes
                     || slice_start.elapsed() >= max_dur
                     || lock_t0.elapsed() >= max_lock
@@ -717,7 +738,8 @@ impl SegmentedCasAuditJob {
                             self.ref_bloom.insert(hash);
                             self.ref_cursor.non_empty_refs_seen += 1;
                         }
-                        if *slice_entries >= max_entries
+                        if self.cancel.is_cancelled()
+                            || *slice_entries >= max_entries
                             || *slice_bytes >= max_bytes
                             || slice_start.elapsed() >= max_dur
                             || lock_t0.elapsed() >= max_lock
@@ -767,7 +789,8 @@ impl SegmentedCasAuditJob {
                             self.ref_bloom.insert(hash);
                             self.ref_cursor.non_empty_refs_seen += 1;
                         }
-                        if *slice_entries >= max_entries
+                        if self.cancel.is_cancelled()
+                            || *slice_entries >= max_entries
                             || *slice_bytes >= max_bytes
                             || slice_start.elapsed() >= max_dur
                             || lock_t0.elapsed() >= max_lock
@@ -800,7 +823,9 @@ impl SegmentedCasAuditJob {
             return Ok((false, 0));
         }
         let lock_t0 = Instant::now();
-        let conn = self.store.lock_conn()?;
+        let conn = self.store.try_lock_conn()?.ok_or_else(|| {
+            StorageError::database("history connection busy during audit".to_owned())
+        })?;
         let referenced: bool = conn
             .query_row(GC_BLOB_REFERENCED_EXISTS_SQL, params![hash], |r| {
                 r.get::<_, i64>(0)
@@ -812,12 +837,7 @@ impl SegmentedCasAuditJob {
         Ok((referenced, hold_ms))
     }
 
-    fn audit_single_pending_entry(
-        &mut self,
-        pending_dir: &Path,
-        pending_canon: &Path,
-        path: &Path,
-    ) {
+    fn audit_single_pending_entry(&mut self, pending: &OpenAuditDirectory, path: &Path) {
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
             self.pending_safe_for_orphan_gc = false;
             self.report.skipped_unknown_entries += 1;
@@ -836,31 +856,29 @@ impl SegmentedCasAuditJob {
             self.report.skipped_unprotected_orphan_scan = true;
             return;
         }
-        let meta = match verify_real_child_file(path, pending_canon) {
+        let meta = match verify_real_child_file(path, &pending.canon) {
             Ok(m) => m,
             Err(PathOwnershipError::NotFound) => return,
             Err(PathOwnershipError::Redirected | PathOwnershipError::NotExpectedType) => {
                 self.pending_safe_for_orphan_gc = false;
                 self.report.skipped_redirected_entries += 1;
                 self.report.skipped_unprotected_orphan_scan = true;
-                self.active_pending_hashes.insert(hash.to_owned());
                 return;
             }
             Err(PathOwnershipError::IoError) => {
                 self.pending_safe_for_orphan_gc = false;
                 self.report.io_errors += 1;
                 self.report.skipped_unprotected_orphan_scan = true;
-                self.active_pending_hashes.insert(hash.to_owned());
                 return;
             }
         };
+        self.logical_file_bytes = self.logical_file_bytes.saturating_add(meta.len());
         let committed = match self.is_hash_referenced(hash) {
             Ok((referenced, _)) => referenced,
             Err(_) => {
                 self.pending_safe_for_orphan_gc = false;
                 self.report.io_errors += 1;
                 self.report.skipped_unprotected_orphan_scan = true;
-                self.active_pending_hashes.insert(hash.to_owned());
                 return;
             }
         };
@@ -869,35 +887,58 @@ impl SegmentedCasAuditJob {
         } else {
             match evaluate_entry_age(&meta, self.now, self.pending_grace) {
                 EntryAgeStatus::Expired => true,
-                EntryAgeStatus::Fresh => {
-                    self.active_pending_hashes.insert(hash.to_owned());
-                    false
-                }
+                EntryAgeStatus::Fresh => false,
                 EntryAgeStatus::ClockSkewOrFuture => {
                     self.report.skipped_clock_skew_entries += 1;
-                    self.active_pending_hashes.insert(hash.to_owned());
                     false
                 }
                 EntryAgeStatus::MetadataUnreadable => {
                     self.pending_safe_for_orphan_gc = false;
                     self.report.io_errors += 1;
                     self.report.skipped_unprotected_orphan_scan = true;
-                    self.active_pending_hashes.insert(hash.to_owned());
                     false
                 }
             }
         };
         if should_remove {
-            if verify_real_child_directory(pending_dir, &self.blobs_canon)
-                .is_ok_and(|c| c == pending_canon)
-                && verify_real_child_file(path, pending_canon).is_ok()
+            let _lease = match self.store.blobs().try_lock_shard_exclusive(hash) {
+                Ok(Some(lease)) => lease,
+                Ok(None) => {
+                    self.report.skipped_active_writers += 1;
+                    return;
+                }
+                Err(_) => {
+                    self.invalidate_pending(false);
+                    return;
+                }
+            };
+            let still_committed = if committed {
+                match self.is_hash_referenced(hash) {
+                    Ok((referenced, _)) => referenced,
+                    Err(_) => {
+                        self.invalidate_pending(false);
+                        return;
+                    }
+                }
+            } else {
+                false
+            };
+            if !self.cancel.is_cancelled()
+                && self.verify_root_unchanged()
+                && pending.is_unchanged(&self.blobs_canon)
+                && verify_real_child_file(path, &pending.canon).is_ok_and(|live| {
+                    still_committed
+                        || matches!(
+                            evaluate_entry_age(&live, self.now, self.pending_grace),
+                            EntryAgeStatus::Expired
+                        )
+                })
             {
                 match fs::remove_file(path) {
                     Ok(()) => self.report.removed_stale_pending_markers += 1,
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                     Err(_) => {
                         self.report.io_errors += 1;
-                        self.active_pending_hashes.insert(hash.to_owned());
                     }
                 }
             } else {
@@ -908,13 +949,13 @@ impl SegmentedCasAuditJob {
         }
     }
 
-    fn scan_single_shard_entry(
-        &mut self,
-        shard_name: &str,
-        shard_path: &Path,
-        shard_canon: &Path,
-        path: &Path,
-    ) -> (u64, u64) {
+    fn scan_single_shard_entry(&mut self, shard: &OpenAuditDirectory, path: &Path) -> (u64, u64) {
+        let shard_name = shard
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        let shard_canon = &shard.canon;
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
             self.report.skipped_unknown_entries += 1;
             return (0, 0);
@@ -962,9 +1003,15 @@ impl SegmentedCasAuditJob {
                 }
             };
             if matches!(probe_temp_file_inactive(path), TempFileActivity::Inactive)
-                && verify_real_child_directory(shard_path, &self.blobs_canon)
-                    .is_ok_and(|c| c == shard_canon)
-                && verify_real_child_file(path, shard_canon).is_ok()
+                && !self.cancel.is_cancelled()
+                && self.verify_root_unchanged()
+                && shard.is_unchanged(&self.blobs_canon)
+                && verify_real_child_file(path, shard_canon).is_ok_and(|live| {
+                    matches!(
+                        evaluate_entry_age(&live, self.now, self.min_age),
+                        EntryAgeStatus::Expired
+                    )
+                })
             {
                 match fs::remove_file(path) {
                     Ok(()) => self.report.removed_temp_files += 1,
@@ -999,15 +1046,14 @@ impl SegmentedCasAuditJob {
             }
         };
         let file_bytes = meta.len();
-        match self.is_hash_referenced(hash) {
-            Ok((true, hold_ms)) => {
-                self.store.blobs().mark_blobs_committed(&[hash.to_owned()]);
-                return (file_bytes, hold_ms);
-            }
-            Ok((false, _)) => {}
-            Err(_) => {
-                self.report.io_errors += 1;
-                return (file_bytes, 0);
+        if self.ref_bloom.might_contain(hash) {
+            match self.is_hash_referenced(hash) {
+                Ok((true, hold_ms)) => return (file_bytes, hold_ms),
+                Ok((false, _)) => {}
+                Err(_) => {
+                    self.report.io_errors += 1;
+                    return (file_bytes, 0);
+                }
             }
         }
         if !self.pending_safe_for_orphan_gc {
@@ -1026,23 +1072,18 @@ impl SegmentedCasAuditJob {
                 return (file_bytes, 0);
             }
         }
-        if self.active_pending_hashes.contains(hash) {
-            self.report.skipped_pending_blobs += 1;
-            return (file_bytes, 0);
-        }
-        self.orphan_candidates.push_back(PendingOrphanCandidate {
-            hash: hash.to_owned(),
-            path: path.to_path_buf(),
-            shard_path: shard_path.to_path_buf(),
-            shard_canon: shard_canon.to_path_buf(),
-            file_bytes,
-        });
-        (file_bytes, 0)
+        self.max_orphan_candidates = 1;
+        (file_bytes, self.reclaim_single_candidate(shard, path, hash))
     }
 
-    fn reclaim_single_candidate(&mut self, cand: &PendingOrphanCandidate) -> u64 {
+    fn reclaim_single_candidate(
+        &mut self,
+        shard: &OpenAuditDirectory,
+        path: &Path,
+        hash: &str,
+    ) -> u64 {
         let lock_t0 = Instant::now();
-        let _shard_ex_lease = match self.store.blobs().try_lock_shard_exclusive(&cand.hash) {
+        let _shard_ex_lease = match self.store.blobs().try_lock_shard_exclusive(hash) {
             Ok(Some(lease)) => lease,
             Ok(None) => {
                 self.report.skipped_read_leased_blobs += 1;
@@ -1054,43 +1095,23 @@ impl SegmentedCasAuditJob {
             }
         };
 
-        let is_live_now = match (|| -> Result<bool, StorageError> {
-            let conn = self.store.lock_conn()?;
-            let mut stmt = conn
-                .prepare_cached(GC_BLOB_REFERENCED_EXISTS_SQL)
-                .map_err(|err| StorageError::database(format!("segmented recheck: {err}")))?;
-            stmt.query_row(params![cand.hash.as_str()], |r| r.get::<_, bool>(0))
-                .map_err(|err| StorageError::database(format!("segmented recheck row: {err}")))
-        })() {
-            Ok(live) => live,
-            Err(_) => {
-                self.report.io_errors += 1;
-                return u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-            }
-        };
-        if is_live_now {
-            self.store
-                .blobs()
-                .mark_blobs_committed(std::slice::from_ref(&cand.hash));
+        if !self.pending_unchanged() {
+            self.invalidate_pending(true);
             return u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
         }
         if self
             .store
             .blobs()
-            .is_blob_pending_with_grace(&cand.hash, self.pending_grace)
+            .is_blob_pending_with_grace(hash, self.pending_grace)
         {
             self.report.skipped_pending_blobs += 1;
             return u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
         }
-        if self.store.blobs().is_blob_read_leased(&cand.hash) {
+        if self.store.blobs().is_blob_read_leased(hash) {
             self.report.skipped_read_leased_blobs += 1;
             return u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
         }
-        if !verify_real_child_directory(&cand.shard_path, &self.blobs_canon)
-            .is_ok_and(|c| c == cand.shard_canon)
-            || verify_real_child_file(&cand.path, &cand.shard_canon).is_err()
-        {
-            self.report.skipped_redirected_entries += 1;
+        if self.cancel.is_cancelled() {
             return u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
         }
         if self
@@ -1101,10 +1122,49 @@ impl SegmentedCasAuditJob {
             self.report.io_errors += 1;
             return u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
         }
-        match fs::remove_file(&cand.path) {
-            Ok(()) => self.report.removed_orphan_blobs += 1,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => self.report.io_errors += 1,
+        if self.cancel.is_cancelled()
+            || !self.verify_root_unchanged()
+            || !shard.is_unchanged(&self.blobs_canon)
+            || !self.pending_unchanged()
+            || !verify_real_child_file(path, &shard.canon).is_ok_and(|live| {
+                matches!(
+                    evaluate_entry_age(&live, self.now, self.min_age),
+                    EntryAgeStatus::Expired
+                )
+            })
+            || self
+                .store
+                .blobs()
+                .is_blob_pending_with_grace(hash, self.pending_grace)
+            || lock_t0.elapsed() >= self.budget.max_lock_hold
+        {
+            return u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+        }
+        let unlink = (|| -> Result<(), StorageError> {
+            let Some(conn) = self.store.try_lock_conn()? else {
+                self.report.skipped_active_writers += 1;
+                return Ok(());
+            };
+            let mut stmt = conn
+                .prepare_cached(GC_BLOB_REFERENCED_EXISTS_SQL)
+                .map_err(|err| StorageError::database(format!("segmented recheck: {err}")))?;
+            if stmt
+                .query_row(params![hash], |r| r.get::<_, bool>(0))
+                .map_err(|err| StorageError::database(format!("segmented recheck row: {err}")))?
+                || self.cancel.is_cancelled()
+                || lock_t0.elapsed() >= self.budget.max_lock_hold
+            {
+                return Ok(());
+            }
+            match fs::remove_file(path) {
+                Ok(()) => self.report.removed_orphan_blobs += 1,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => self.report.io_errors += 1,
+            }
+            Ok(())
+        })();
+        if unlink.is_err() {
+            self.report.io_errors += 1;
         }
         u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX)
     }

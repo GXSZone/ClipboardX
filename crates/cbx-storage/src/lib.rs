@@ -9,6 +9,7 @@
 //! - Policy-driven OS keyring / local protected key management and Ditto streaming migration
 
 pub mod aead_envelope;
+mod cas_audit_directory;
 pub mod cas_audit_segmented;
 pub mod cas_recovery;
 pub mod compress;

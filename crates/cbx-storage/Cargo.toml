@@ -12,6 +12,7 @@ workspace = true
 fault-injection = ["cbx-config/fault-injection"]
 
 [dependencies]
+same-file = "1.0.6"
 argon2.workspace = true
 cbx-domain.workspace = true
 cbx-config.workspace = true

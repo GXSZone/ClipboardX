@@ -5,7 +5,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cbx_domain::{
@@ -347,6 +347,16 @@ impl HistoryStore {
         self.conn
             .lock()
             .map_err(|_| StorageError::database("history db mutex poisoned".to_owned()))
+    }
+
+    pub(crate) fn try_lock_conn(&self) -> Result<Option<MutexGuard<'_, Connection>>, StorageError> {
+        match self.conn.try_lock() {
+            Ok(conn) => Ok(Some(conn)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Poisoned(_)) => Err(StorageError::database(
+                "history db mutex poisoned".to_owned(),
+            )),
+        }
     }
 }
 

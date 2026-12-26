@@ -15,6 +15,113 @@ use rusqlite::{Connection, params};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+#[test]
+fn directory_slices_charge_the_first_page_and_release_handles_after_cancel() -> TestResult {
+    let dir = TempDirGuard::new("directory_budget")?;
+    let blobs_dir = dir.path().join("blobs");
+    let (_, canon) = verify_startup_storage_roots(dir.path(), &blobs_dir)?;
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(blobs_dir.clone())?);
+    let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+    let pending = blobs_dir.join(".pending");
+    fs::create_dir_all(&pending)?;
+    for i in 0..17 {
+        fs::write(pending.join(format!("{i:064x}.pending")), b"1")?;
+    }
+    let cancel = CasAuditCancelHandle::new(canon.clone());
+    let mut job = SegmentedCasAuditJob::with_defaults(
+        store,
+        blobs_dir.clone(),
+        canon,
+        Duration::from_secs(600),
+        tight_budget(),
+        cancel.clone(),
+    );
+    assert!(matches!(
+        job.step_slice(),
+        CasAuditStepOutcome::Continue {
+            slice_entries: 0,
+            ..
+        }
+    ));
+    let CasAuditStepOutcome::Continue {
+        slice_entries,
+        slice_bytes,
+        ..
+    } = job.step_slice()
+    else {
+        panic!("pending directory must be split into multiple slices");
+    };
+    assert!((1..=16).contains(&slice_entries));
+    assert!((1..=128 * 1024).contains(&slice_bytes));
+    cancel.cancel();
+    let CasAuditStepOutcome::Cancelled(report) = job.step_slice() else {
+        panic!("audit must stop while the directory cursor is open");
+    };
+    assert!(report.references_complete);
+    assert_eq!(report.cas_report.removed_orphan_blobs, 0);
+    assert_eq!(report.cas_report.removed_stale_pending_markers, 0);
+    assert_eq!(fs::read_dir(&pending)?.count(), 17);
+    fs::rename(&pending, blobs_dir.join("pending-after-cancel"))?;
+    Ok(())
+}
+
+#[test]
+fn pending_shard_and_orphan_counts_stay_bounded_by_the_slice() -> TestResult {
+    let count =
+        std::env::var("CBX_CAS_AUDIT_TEST_FILES").map_or(Ok(17), |value| value.parse::<usize>())?;
+    assert!(matches!(count, 17 | 10_000 | 100_000));
+    let dir = TempDirGuard::new("directory_scale")?;
+    let blobs_dir = dir.path().join("blobs");
+    let (_, canon) = verify_startup_storage_roots(dir.path(), &blobs_dir)?;
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(blobs_dir.clone())?);
+    let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+    let pending_dir = blobs_dir.join(".pending");
+    let shard_dir = blobs_dir.join("bc");
+    fs::create_dir_all(&pending_dir)?;
+    fs::create_dir_all(&shard_dir)?;
+    for i in 0..count {
+        fs::write(pending_dir.join(format!("ba{i:062x}.pending")), b"1")?;
+        fs::write(shard_dir.join(format!("bc{i:062x}.blob")), b"1")?;
+    }
+    let budget = tight_budget();
+    let mut job = SegmentedCasAuditJob::with_defaults(
+        store,
+        blobs_dir,
+        canon.clone(),
+        Duration::ZERO,
+        budget,
+        CasAuditCancelHandle::new(canon),
+    );
+    let start = Instant::now();
+    let report = loop {
+        match job.step_slice() {
+            CasAuditStepOutcome::Continue {
+                slice_entries,
+                slice_bytes,
+                ..
+            } => {
+                assert!(slice_entries <= budget.max_entries_per_slice);
+                assert!(slice_bytes <= budget.max_bytes_per_slice);
+            }
+            CasAuditStepOutcome::Completed(report) => break report,
+            other => panic!("unexpected directory audit outcome: {other:?}"),
+        }
+    };
+    println!(
+        "[DIR-AUDIT] files_per_stage={count} wall_ms={} {report:?}",
+        start.elapsed().as_millis()
+    );
+    assert_eq!(report.scanned_pending_entries, count);
+    assert_eq!(report.scanned_shard_entries, count);
+    assert_eq!(report.cas_report.removed_orphan_blobs, count);
+    assert_eq!(report.max_orphan_candidates, 1);
+    assert_eq!(report.cas_report.removed_stale_pending_markers, 0);
+    assert_eq!(report.logical_file_bytes, (count * 2) as u64);
+    assert_eq!(fs::read_dir(&pending_dir)?.count(), count);
+    assert_eq!(fs::read_dir(&shard_dir)?.count(), 0);
+    Ok(())
+}
+
 struct TempDirGuard {
     path: PathBuf,
 }
