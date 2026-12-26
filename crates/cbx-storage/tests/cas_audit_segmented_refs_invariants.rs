@@ -4,12 +4,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use cbx_domain::BlobStorePort;
 use cbx_storage::{
     BlobStore, CasAuditBudget, CasAuditCancelHandle, CasAuditStepOutcome, CasRecoveryStatus,
-    HistoryStore, SegmentedCasAuditJob, verify_startup_storage_roots,
+    HistoryStore, SegmentedCasAuditJob, StorageFaultStage, verify_startup_storage_roots,
 };
 use rusqlite::{Connection, params};
 
@@ -83,6 +84,17 @@ fn pending_shard_and_orphan_counts_stay_bounded_by_the_slice() -> TestResult {
         fs::write(pending_dir.join(format!("ba{i:062x}.pending")), b"1")?;
         fs::write(shard_dir.join(format!("bc{i:062x}.blob")), b"1")?;
     }
+    if count == 17 {
+        let delay_once = AtomicBool::new(true);
+        store.set_fault_hook(Some(Arc::new(move |stage| {
+            if stage == StorageFaultStage::BeforeGcUnlink
+                && delay_once.swap(false, Ordering::AcqRel)
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Ok(())
+        })));
+    }
     let budget = tight_budget();
     let mut job = SegmentedCasAuditJob::with_defaults(
         store,
@@ -115,6 +127,13 @@ fn pending_shard_and_orphan_counts_stay_bounded_by_the_slice() -> TestResult {
     assert_eq!(report.scanned_shard_entries, count);
     assert_eq!(report.cas_report.removed_orphan_blobs, count);
     assert_eq!(report.max_orphan_candidates, 1);
+    assert_eq!(report.orphan_candidates_retry_exhausted, 0);
+    if count == 17 {
+        assert!(
+            report.max_deferred_path_bytes > 0,
+            "the over-budget unlink must retry in another slice"
+        );
+    }
     assert_eq!(report.cas_report.removed_stale_pending_markers, 0);
     assert_eq!(report.logical_file_bytes, (count * 2) as u64);
     assert_eq!(fs::read_dir(&pending_dir)?.count(), count);

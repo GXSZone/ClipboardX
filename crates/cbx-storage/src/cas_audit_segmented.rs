@@ -25,7 +25,9 @@ use cbx_config::fs_atomic::{
 use cbx_domain::StorageError;
 use rusqlite::params;
 
-use crate::cas_audit_directory::{AuditDirectory, AuditDirectoryEntry, DirectoryIdentity};
+use crate::cas_audit_directory::{
+    AuditDirectory, AuditDirectoryEntry, DirectoryIdentity, directory_path_bytes,
+};
 use crate::cas_recovery::{CasRecoveryReport, CasRecoveryStatus};
 use crate::history_maintenance::GC_BLOB_REFERENCED_EXISTS_SQL;
 use crate::history_repo::HistoryStore;
@@ -157,13 +159,14 @@ pub struct SegmentedCasAuditReport {
     pub max_slice_bytes: u64,
     /// Logical lengths of files visited via metadata. The audit does not read file contents.
     pub logical_file_bytes: u64,
-    /// One deferred directory path at most across all iterators.
+    /// One deferred directory path or orphan retry at most.
     pub max_deferred_path_bytes: u64,
     pub scanned_pending_entries: usize,
     pub scanned_root_entries: usize,
     pub scanned_shard_entries: usize,
-    /// Peak orphan candidates being revalidated. Reclamation consumes each candidate inline.
+    /// Peak orphan candidates retained for revalidation, including a deferred retry.
     pub max_orphan_candidates: usize,
+    pub orphan_candidates_retry_exhausted: usize,
     pub max_slice_duration_ms: u64,
     pub max_lock_hold_ms: u64,
     pub scanned_ref_rows: usize,
@@ -191,6 +194,11 @@ struct OpenAuditDirectory {
     canon: PathBuf,
     identity: DirectoryIdentity,
     entries: AuditDirectory,
+}
+
+struct OrphanRetry {
+    path: PathBuf,
+    attempts: usize,
 }
 
 impl OpenAuditDirectory {
@@ -263,12 +271,14 @@ pub struct SegmentedCasAuditJob {
     pending_identity: Option<DirectoryIdentity>,
     root_entries: Option<AuditDirectory>,
     current_shard: Option<OpenAuditDirectory>,
+    orphan_retry: Option<OrphanRetry>,
     logical_file_bytes: u64,
     max_deferred_path_bytes: u64,
     scanned_pending_entries: usize,
     scanned_root_entries: usize,
     scanned_shard_entries: usize,
     max_orphan_candidates: usize,
+    orphan_candidates_retry_exhausted: usize,
     report: CasRecoveryReport,
     slices_executed: usize,
     max_slice_entries: usize,
@@ -308,12 +318,14 @@ impl SegmentedCasAuditJob {
             pending_identity: None,
             root_entries: None,
             current_shard: None,
+            orphan_retry: None,
             logical_file_bytes: 0,
             max_deferred_path_bytes: 0,
             scanned_pending_entries: 0,
             scanned_root_entries: 0,
             scanned_shard_entries: 0,
             max_orphan_candidates: 0,
+            orphan_candidates_retry_exhausted: 0,
             report: CasRecoveryReport::default(),
             slices_executed: 0,
             max_slice_entries: 0,
@@ -351,6 +363,7 @@ impl SegmentedCasAuditJob {
             cas_report.status = CasRecoveryStatus::Failed;
         } else if cancelled
             || !self.references_complete
+            || self.orphan_candidates_retry_exhausted > 0
             || cas_report.skipped_unprotected_orphan_scan
             || cas_report.skipped_redirected_entries > 0
             || cas_report.skipped_clock_skew_entries > 0
@@ -371,6 +384,7 @@ impl SegmentedCasAuditJob {
             scanned_root_entries: self.scanned_root_entries,
             scanned_shard_entries: self.scanned_shard_entries,
             max_orphan_candidates: self.max_orphan_candidates,
+            orphan_candidates_retry_exhausted: self.orphan_candidates_retry_exhausted,
             max_slice_duration_ms: self.max_slice_duration_ms,
             max_lock_hold_ms: self.max_lock_hold_ms,
             scanned_ref_rows: self.ref_cursor.scanned_rows_total,
@@ -458,6 +472,9 @@ impl SegmentedCasAuditJob {
                         Some(false) => {}
                         None => break,
                     }
+                    if self.orphan_retry.is_some() {
+                        break;
+                    }
                 }
             }
             AuditStage::Done => {}
@@ -491,6 +508,7 @@ impl SegmentedCasAuditJob {
         self.pending_identity = None;
         self.root_entries = None;
         self.current_shard = None;
+        self.orphan_retry = None;
         self.stage = AuditStage::Done;
     }
 
@@ -574,7 +592,15 @@ impl SegmentedCasAuditJob {
         if let Some(mut shard) = self.current_shard.take() {
             if !shard.is_unchanged(&self.blobs_canon) {
                 self.report.skipped_redirected_entries += 1;
+                self.orphan_retry = None;
                 return Some(false);
+            }
+            if let Some(retry) = self.orphan_retry.take() {
+                // A retry begins a new slice and revalidates the candidate under a fresh lease.
+                *slice_bytes += directory_path_bytes(&retry.path);
+                *lock_ms = self.reclaim_with_retry(&shard, &retry.path, retry.attempts);
+                self.current_shard = Some(shard);
+                return Some(true);
             }
             match shard.entries.next(slice_bytes, limit) {
                 AuditDirectoryEntry::Ready(path) => {
@@ -1072,32 +1098,60 @@ impl SegmentedCasAuditJob {
                 return (file_bytes, 0);
             }
         }
-        self.max_orphan_candidates = 1;
-        (file_bytes, self.reclaim_single_candidate(shard, path, hash))
+        (file_bytes, self.reclaim_with_retry(shard, path, 0))
     }
 
+    fn reclaim_with_retry(
+        &mut self,
+        shard: &OpenAuditDirectory,
+        path: &Path,
+        attempts: usize,
+    ) -> u64 {
+        let Some(hash) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            return 0;
+        };
+        let lock_started = Instant::now();
+        self.max_orphan_candidates = 1;
+        let retry = self.reclaim_single_candidate(shard, path, hash, lock_started);
+        let lock_ms = u64::try_from(lock_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if retry {
+            if attempts < self.budget.max_retries {
+                self.max_deferred_path_bytes =
+                    self.max_deferred_path_bytes.max(directory_path_bytes(path));
+                self.orphan_retry = Some(OrphanRetry {
+                    path: path.to_owned(),
+                    attempts: attempts + 1,
+                });
+            } else {
+                self.orphan_candidates_retry_exhausted += 1;
+            }
+        }
+        lock_ms
+    }
+
+    /// Returns true when the candidate needs another slice due to lock contention or elapsed time.
     fn reclaim_single_candidate(
         &mut self,
         shard: &OpenAuditDirectory,
         path: &Path,
         hash: &str,
-    ) -> u64 {
-        let lock_t0 = Instant::now();
+        lock_t0: Instant,
+    ) -> bool {
         let _shard_ex_lease = match self.store.blobs().try_lock_shard_exclusive(hash) {
             Ok(Some(lease)) => lease,
             Ok(None) => {
                 self.report.skipped_read_leased_blobs += 1;
-                return u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+                return false;
             }
             Err(_) => {
                 self.report.io_errors += 1;
-                return u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+                return false;
             }
         };
 
         if !self.pending_unchanged() {
             self.invalidate_pending(true);
-            return u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return false;
         }
         if self
             .store
@@ -1105,14 +1159,14 @@ impl SegmentedCasAuditJob {
             .is_blob_pending_with_grace(hash, self.pending_grace)
         {
             self.report.skipped_pending_blobs += 1;
-            return u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return false;
         }
         if self.store.blobs().is_blob_read_leased(hash) {
             self.report.skipped_read_leased_blobs += 1;
-            return u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return false;
         }
         if self.cancel.is_cancelled() {
-            return u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return false;
         }
         if self
             .store
@@ -1120,7 +1174,7 @@ impl SegmentedCasAuditJob {
             .is_err()
         {
             self.report.io_errors += 1;
-            return u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return false;
         }
         if self.cancel.is_cancelled()
             || !self.verify_root_unchanged()
@@ -1136,14 +1190,15 @@ impl SegmentedCasAuditJob {
                 .store
                 .blobs()
                 .is_blob_pending_with_grace(hash, self.pending_grace)
-            || lock_t0.elapsed() >= self.budget.max_lock_hold
         {
-            return u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return false;
         }
-        let unlink = (|| -> Result<(), StorageError> {
+        if lock_t0.elapsed() >= self.budget.max_lock_hold {
+            return true;
+        }
+        let unlink = (|| -> Result<bool, StorageError> {
             let Some(conn) = self.store.try_lock_conn()? else {
-                self.report.skipped_active_writers += 1;
-                return Ok(());
+                return Ok(true);
             };
             let mut stmt = conn
                 .prepare_cached(GC_BLOB_REFERENCED_EXISTS_SQL)
@@ -1152,20 +1207,25 @@ impl SegmentedCasAuditJob {
                 .query_row(params![hash], |r| r.get::<_, bool>(0))
                 .map_err(|err| StorageError::database(format!("segmented recheck row: {err}")))?
                 || self.cancel.is_cancelled()
-                || lock_t0.elapsed() >= self.budget.max_lock_hold
             {
-                return Ok(());
+                return Ok(false);
+            }
+            if lock_t0.elapsed() >= self.budget.max_lock_hold {
+                return Ok(true);
             }
             match fs::remove_file(path) {
                 Ok(()) => self.report.removed_orphan_blobs += 1,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(_) => self.report.io_errors += 1,
             }
-            Ok(())
+            Ok(false)
         })();
-        if unlink.is_err() {
-            self.report.io_errors += 1;
+        match unlink {
+            Ok(retry) => retry,
+            Err(_) => {
+                self.report.io_errors += 1;
+                false
+            }
         }
-        u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 }
