@@ -86,6 +86,7 @@ pub struct SyncCommitPlan {
     pub replayed_group_clocks: bool,
     pub pushed_watermark_seq: Option<i64>,
     pub pulled_batches: Vec<PulledPeerBatch>,
+    pub candidate_peer_fingerprints: BTreeMap<String, Option<CachedNodeFingerprint>>,
     pub pushed_events: usize,
     pub pushed_blobs: usize,
     pub pulled_blobs: usize,
@@ -283,7 +284,18 @@ impl E2eeSyncCoordinator {
                 "sync stage machine finished without a commit plan".into(),
             ));
         };
-        Self::commit_remote_stage(store, plan, now_ms)
+        let committed_repo_epoch = plan.repo_epoch;
+        let candidates = plan.candidate_peer_fingerprints.clone();
+        let outcome = engine_commit::commit_remote_stage_direct_outcome(store, plan, now_ms)?;
+        cache.persisted.apply_confirmed_peer_fingerprints(
+            committed_repo_epoch,
+            &candidates,
+            &outcome.failed_peers,
+        );
+        if let Some(err) = outcome.first_error {
+            return Err(SyncError::Storage(cbx_domain::StorageError::database(err)));
+        }
+        Ok(outcome.report)
     }
 
     /// Stage 1 (fast local SQLite read, zero network I/O): snapshots pending incremental
@@ -410,7 +422,11 @@ impl E2eeSyncCoordinator {
         direction: SyncDirection,
         cache: &mut SyncRuntimeCache,
     ) -> Result<SyncNetworkPhaseResult, SyncError> {
-        if snapshot.reset_watermarks {
+        if snapshot.reset_watermarks
+            || (snapshot.stored_repo_epoch != 0
+                && cache.persisted.repo_epoch != 0
+                && cache.persisted.repo_epoch != snapshot.stored_repo_epoch)
+        {
             cache.invalidate_for_reverify();
         }
 
@@ -593,6 +609,7 @@ fn execute_network_stage_attempt(
                 replayed_group_clocks: false,
                 pushed_watermark_seq: None,
                 pulled_batches: Vec::new(),
+                candidate_peer_fingerprints: BTreeMap::new(),
                 pushed_events: 0,
                 pushed_blobs: 0,
                 pulled_blobs: 0,
@@ -621,6 +638,7 @@ fn execute_network_stage_attempt(
                 replayed_group_clocks: false,
                 pushed_watermark_seq: push_out.pushed_watermark_seq,
                 pulled_batches: Vec::new(),
+                candidate_peer_fingerprints: BTreeMap::new(),
                 pushed_events: push_out.pushed_events,
                 pushed_blobs: push_out.pushed_blobs,
                 pulled_blobs: 0,
@@ -638,7 +656,7 @@ fn execute_network_stage_attempt(
         return Ok(StageAttemptOutcome::RetryAfterInvalidate);
     };
 
-    let (pulled_batches, pulled_blobs) = execute_pull_stage(
+    let pull_out = execute_pull_stage(
         ctx,
         &master_key,
         cache,
@@ -652,10 +670,11 @@ fn execute_network_stage_attempt(
             repo_reset: repo_changed || ctx.snapshot.reset_watermarks,
             replayed_group_clocks: ctx.snapshot.replay_group_clocks,
             pushed_watermark_seq: push_out.pushed_watermark_seq,
-            pulled_batches,
+            pulled_batches: pull_out.pulled_batches,
+            candidate_peer_fingerprints: pull_out.candidate_peer_fingerprints,
             pushed_events: push_out.pushed_events,
             pushed_blobs: push_out.pushed_blobs,
-            pulled_blobs,
+            pulled_blobs: pull_out.pulled_blobs,
         }),
     ))
 }
@@ -988,17 +1007,25 @@ fn discover_remote_peer_nodes(
     }))
 }
 
+struct PullStageOutcome {
+    pulled_batches: Vec<PulledPeerBatch>,
+    candidate_peer_fingerprints: BTreeMap<String, Option<CachedNodeFingerprint>>,
+    pulled_blobs: usize,
+}
+
 /// Pulls only modified peer node manifests, decrypts incremental batches, verifies
-/// SHA-256 content hashes for missing CAS blobs, and updates cached peer fingerprints.
+/// SHA-256 content hashes for missing CAS blobs, and returns unconfirmed candidate peer
+/// fingerprints without mutating the confirmed cache before Stage-3 SQLite commit.
 fn execute_pull_stage(
     ctx: &NetworkAttemptCtx<'_>,
     master_key: &E2eeMasterKey,
-    cache: &mut SyncRuntimeCache,
+    cache: &SyncRuntimeCache,
     discovery: &PeerDiscoveryOutcome,
     force_full_pull: bool,
-) -> Result<(Vec<PulledPeerBatch>, usize), SyncError> {
+) -> Result<PullStageOutcome, SyncError> {
     let local_node_id = &ctx.snapshot.local_node_id;
     let mut pulled_batches = Vec::new();
+    let mut candidate_peer_fingerprints = BTreeMap::new();
     let mut pulled_blobs = 0usize;
 
     for peer_node_id in &discovery.known_nodes {
@@ -1040,15 +1067,12 @@ fn execute_pull_stage(
                     if let Some(rem) = remote_fp
                         && rem.has_any_signal()
                     {
-                        cache
-                            .persisted
-                            .node_fingerprints
-                            .insert(peer_node_id.clone(), rem.clone());
+                        candidate_peer_fingerprints.insert(peer_node_id.clone(), Some(rem.clone()));
                     }
                     continue;
                 }
                 ConditionalGetResult::NotFound => {
-                    cache.persisted.node_fingerprints.remove(peer_node_id);
+                    candidate_peer_fingerprints.insert(peer_node_id.clone(), None);
                     continue;
                 }
                 ConditionalGetResult::Found {
@@ -1121,14 +1145,15 @@ fn execute_pull_stage(
         }
 
         if fetched_fp.has_any_signal() {
-            cache
-                .persisted
-                .node_fingerprints
-                .insert(peer_node_id.clone(), fetched_fp);
+            candidate_peer_fingerprints.insert(peer_node_id.clone(), Some(fetched_fp));
         }
     }
 
-    Ok((pulled_batches, pulled_blobs))
+    Ok(PullStageOutcome {
+        pulled_batches,
+        candidate_peer_fingerprints,
+        pulled_blobs,
+    })
 }
 
 fn fetch_missing_peer_blobs(

@@ -519,6 +519,7 @@ fn sync_apply_batch_separates_partial_business_failure_projection_lag_and_guards
         repo_reset: false,
         replayed_group_clocks: false,
         pushed_watermark_seq: None,
+        candidate_peer_fingerprints: BTreeMap::new(),
         pulled_batches: vec![
             PulledPeerBatch {
                 peer_node_id: "peer-gap".to_owned(),

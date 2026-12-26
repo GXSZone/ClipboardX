@@ -131,6 +131,41 @@ impl PersistedSyncCache {
         let scope = std::mem::take(&mut self.scope_hash);
         *self = Self::new_for_scope(scope);
     }
+
+    /// Promotes Stage-2 candidate peer manifest fingerprints into the confirmed cache strictly
+    /// after Stage-3 local SQLite commit and watermark persistence succeeded for each peer.
+    ///
+    /// Peers present in `failed_peers` are explicitly evicted so the next synchronization cycle
+    /// re-fetches and applies their remaining unconfirmed suffix.
+    pub fn apply_confirmed_peer_fingerprints(
+        &mut self,
+        committed_repo_epoch: i64,
+        candidates: &BTreeMap<String, Option<CachedNodeFingerprint>>,
+        failed_peers: &BTreeSet<String>,
+    ) {
+        if self.repo_epoch != 0 && self.repo_epoch != committed_repo_epoch {
+            self.node_fingerprints.clear();
+        }
+        self.repo_epoch = committed_repo_epoch;
+        for (peer_node_id, candidate) in candidates {
+            if failed_peers.contains(peer_node_id) {
+                self.node_fingerprints.remove(peer_node_id);
+                continue;
+            }
+            match candidate {
+                Some(fp) if fp.has_any_signal() => {
+                    self.node_fingerprints
+                        .insert(peer_node_id.clone(), fp.clone());
+                }
+                Some(_) | None => {
+                    self.node_fingerprints.remove(peer_node_id);
+                }
+            }
+        }
+        for failed_peer in failed_peers {
+            self.node_fingerprints.remove(failed_peer);
+        }
+    }
 }
 
 /// In-memory verified E2EE master key session paired with passphrase fingerprint and repo salt.

@@ -236,12 +236,12 @@ where
     })
 }
 
-pub(super) fn commit_remote_stage_direct(
+pub(super) fn commit_remote_stage_direct_outcome(
     store: &HistoryStore,
     plan: SyncCommitPlan,
     now_ms: i64,
-) -> Result<SyncRunReport, SyncError> {
-    let outcome = commit_remote_stage_with_applier(store, plan, |batch| {
+) -> Result<SyncPlanCommitOutcome, SyncError> {
+    commit_remote_stage_with_applier(store, plan, |batch| {
         let mut items = Vec::with_capacity(batch.events.len());
         let mut halted = false;
         for (index, ev) in batch.events.iter().enumerate() {
@@ -277,7 +277,15 @@ pub(super) fn commit_remote_stage_direct(
             }
         }
         Ok(SyncApplyReceipt::from_items(items))
-    })?;
+    })
+}
+
+pub(super) fn commit_remote_stage_direct(
+    store: &HistoryStore,
+    plan: SyncCommitPlan,
+    now_ms: i64,
+) -> Result<SyncRunReport, SyncError> {
+    let outcome = commit_remote_stage_direct_outcome(store, plan, now_ms)?;
     if let Some(err) = outcome.first_error {
         return Err(SyncError::Storage(StorageError::database(err)));
     }

@@ -472,6 +472,9 @@ impl CoreEngineActor {
             None
         };
 
+        let committed_repo_epoch = plan.repo_epoch;
+        let candidate_fingerprints = plan.candidate_peer_fingerprints.clone();
+
         let needs_sqlite_commit = plan.repo_reset
             || plan.pushed_watermark_seq.is_some()
             || !plan.pulled_batches.is_empty()
@@ -521,15 +524,19 @@ impl CoreEngineActor {
             }
         };
 
-        // Invalidate cached peer ETag fingerprints for any peer whose local batch apply or
-        // watermark confirmation failed so the next sync re-fetches and completes the suffix.
-        for failed_peer in &commit_outcome.failed_peers {
-            runtime_cache
-                .persisted
-                .node_fingerprints
-                .remove(failed_peer);
+        // Promote Stage-2 candidate fingerprints into confirmed cache only for peers whose
+        // batches and watermarks committed cleanly; evict any failed peers for retry.
+        runtime_cache.persisted.apply_confirmed_peer_fingerprints(
+            committed_repo_epoch,
+            &candidate_fingerprints,
+            &commit_outcome.failed_peers,
+        );
+        if let Err(cache_err) = save_persisted_sync_cache(opts.data_dir, &runtime_cache.persisted) {
+            tracing::warn!(
+                error = %cache_err,
+                "failed to persist confirmed WebDAV sync cache"
+            );
         }
-        let _ = save_persisted_sync_cache(opts.data_dir, &runtime_cache.persisted);
         self.lock_sync_session().cache = Some(runtime_cache);
 
         if let Some(err) = commit_outcome.first_error {
