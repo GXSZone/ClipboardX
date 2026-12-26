@@ -3,10 +3,17 @@ use std::sync::Arc;
 
 use cbx_domain::{AppConfig, AppPasteRule};
 
-/// Configuration snapshot and mutations. Edits are applied, persisted and broadcast by the host.
-pub trait ConfigPort {
+/// Narrow read-and-zoom configuration surface exposed to preview consumers without permitting
+/// global preference mutations or startup-registration changes.
+pub trait PreviewConfigPort {
     /// Current configuration (lock-free).
     fn snapshot_config(&self) -> Arc<AppConfig>;
+    /// Remembers the hover-preview zoom level for images or text.
+    fn persist_hover_zoom_steps(&self, is_image: bool, steps: i32);
+}
+
+/// Configuration snapshot and mutations. Edits are applied, persisted and broadcast by the host.
+pub trait ConfigPort: PreviewConfigPort {
     /// Applies `mutator` and returns the stored result; callers use the generic
     /// `update_config` helper on `dyn ConfigPort`.
     fn update_config_with(&self, mutator: &mut dyn FnMut(&mut AppConfig)) -> AppConfig;
@@ -22,8 +29,6 @@ pub trait ConfigPort {
     fn persist_window_height(&self, height: Option<f32>);
     /// Remembers the panel origin.
     fn persist_window_origin(&self, origin: (i32, i32));
-    /// Remembers the hover-preview zoom level for images or text.
-    fn persist_hover_zoom_steps(&self, is_image: bool, steps: i32);
     /// Registers or removes the login item.
     fn set_launch_at_startup(&self, enabled: bool) -> Result<(), String>;
 }

@@ -1,7 +1,16 @@
-//! History, group, tag, vault-entry, archive and maintenance operations.
+//! Orthogonal history, command, vault-data, maintenance, and engine-lifecycle ports.
 //!
-//! [`HistoryService`] is `Send + Sync` and its calls block until the single writer has applied
-//! them, so the UI clones the handle into background jobs for anything that touches storage.
+//! Each narrow trait is `Send + Sync` so views and background jobs receive only the minimal
+//! privilege required by their role:
+//! - [`HistoryQueryPort`]: read-only snapshots, queries, cold loads, and revocation checks.
+//! - [`HistoryCommandPort`]: clip, group, tag, pin, undo, and paste-payload mutations.
+//! - [`VaultDataPort`]: decrypted vault reads and credential CRUD without plain-history deletion.
+//! - [`HistoryMaintenancePort`]: archives, Ditto import, retention, disk reclaim, passphrase
+//!   rotation, and non-secret storage/vault summary counters without vault secret access.
+//! - [`EngineLifecyclePort`]: UI visibility hints, write barrier, and shutdown without history
+//!   reads or writes.
+//!
+//! [`HistoryService`] composes all five ports for the single-writer host composition root only.
 use std::path::Path;
 use std::sync::Arc;
 
@@ -10,15 +19,45 @@ use cbx_domain::{
     CbxExportStats, CbxImportStats, ClipItem, ClipItemId, ClipboardPayload, ClipboardXError,
     CreateTextCommand, CreateVaultEntryCommand, DatasetEpoch, DeleteItemCommand, DeleteItemSummary,
     DeleteVaultEntryCommand, DeletedClipSnapshot, DiskReclaimOutcome, DittoImportRun, FilterTab,
-    FirstScreenProjection, GroupId, PinItemCommand, PinMoveDirection, PortablePreferences,
-    PrivacyEpoch, ProjectionRevision, QueryOutcome, QueryRequest, RenderSnapshot,
-    RestoreDeletedBatchCommand, UndoCaptureBudget, UpdateItemTextCommand, UpdateVaultEntryCommand,
-    VaultEntryDraft, VaultEntryId, VaultEpoch, VaultFailureKind, VaultPassphraseChangePlan,
-    VaultSecretDetail, ViewFilterState, WriteOutcome,
+    FirstScreenProjection, GroupId, PendingEvictionStats, PinItemCommand, PinMoveDirection,
+    PortablePreferences, PrivacyEpoch, ProjectionRevision, QueryOutcome, QueryRequest,
+    RenderSnapshot, RestoreDeletedBatchCommand, UndoCaptureBudget, UpdateItemTextCommand,
+    UpdateVaultEntryCommand, VaultEntryDraft, VaultEntryId, VaultEpoch, VaultFailureKind,
+    VaultPassphraseChangePlan, VaultSecretDetail, ViewFilterState, WriteOutcome,
 };
 
-/// Blocking access to the single history writer plus its lock-free render snapshot.
-pub trait HistoryService: Send + Sync {
+/// Non-secret storage and vault state summary exposed to settings surfaces without revealing
+/// clip bodies or vault secrets.
+#[derive(Debug, Clone, Default)]
+pub struct HistoryMaintenanceStatus {
+    pub dataset_epoch: DatasetEpoch,
+    pub total_clip_count: u64,
+    pub pending_eviction: PendingEvictionStats,
+    pub vault_exists: bool,
+    pub vault_has_passphrase: bool,
+    pub vault_unlocked: bool,
+    pub vault_entry_count: usize,
+}
+
+impl HistoryMaintenanceStatus {
+    /// Projects non-secret counts and vault flags from a [`RenderSnapshot`].
+    pub fn from_snapshot(snap: &RenderSnapshot) -> Self {
+        Self {
+            dataset_epoch: snap.dataset_epoch,
+            total_clip_count: snap.total_clip_count,
+            pending_eviction: snap.pending_eviction,
+            vault_exists: snap.vault_exists,
+            vault_has_passphrase: snap.vault_has_passphrase,
+            vault_unlocked: snap.vault_unlocked,
+            vault_entry_count: snap.vault_rows.len(),
+        }
+    }
+}
+
+/// Read-only history query, cold-read, and revocation-check port.
+///
+/// Excludes engine shutdown, history mutations, and all vault secret or credential operations.
+pub trait HistoryQueryPort: Send + Sync {
     /// Latest published render snapshot (never blocks).
     fn render_snapshot(&self) -> Arc<RenderSnapshot>;
     /// Bounded first-screen safe projection (`<= 40` rows, `<= 128 KiB`, never blocks).
@@ -61,23 +100,33 @@ pub trait HistoryService: Send + Sync {
     fn execute_query(&self, request: QueryRequest) -> QueryOutcome;
     /// Updates the filter that drives the published snapshot.
     fn set_filter(&self, filter: ViewFilterState) -> Result<(), ClipboardXError>;
-    /// Non-blocking, generation-coalesced visibility notification for the engine.
-    fn set_ui_visible(&self, visible: bool);
-    /// Waits until every previously queued mutation is applied.
-    fn sync_barrier(&self) -> Result<(), ClipboardXError>;
-    /// Stops the writer; used right before the process exits or relaunches.
-    fn shutdown(&self);
-
     /// Full item with its cold fields.
     fn load_cold_clip(&self, id: ClipItemId) -> Result<ClipItem, ClipboardXError>;
+    /// PNG bytes of a stored image blob.
+    fn load_blob_png(&self, blob_ref: String) -> Result<Vec<u8>, ClipboardXError>;
+    /// Position of `id` in the full timeline of `tab`, for jump-to-item.
+    fn locate_clip_timeline_index(
+        &self,
+        id: ClipItemId,
+        tab: FilterTab,
+    ) -> Result<Option<usize>, ClipboardXError>;
+    /// Ids matching `filter` that are neither pinned nor favorited.
+    fn query_unprotected_ids_for_filter(
+        &self,
+        filter: ViewFilterState,
+    ) -> Result<Vec<ClipItemId>, ClipboardXError>;
+}
+
+/// Plain-history write, grouping, tagging, undo, and paste-payload command port.
+///
+/// Excludes engine shutdown and all vault unlock, secret-read, or vault-entry operations.
+pub trait HistoryCommandPort: Send + Sync {
     /// Payload to write to the clipboard for `id`.
     fn load_paste_payload(
         &self,
         id: ClipItemId,
         plain_text_only: bool,
     ) -> Result<ClipboardPayload, ClipboardXError>;
-    /// PNG bytes of a stored image blob.
-    fn load_blob_png(&self, blob_ref: String) -> Result<Vec<u8>, ClipboardXError>;
     /// Stores a captured clipboard event; returns the new or merged item id.
     fn ingest_event(
         &self,
@@ -90,17 +139,6 @@ pub trait HistoryService: Send + Sync {
         alias: String,
         group_id: Option<GroupId>,
     ) -> Result<ClipItemId, ClipboardXError>;
-    /// Position of `id` in the full timeline of `tab`, for jump-to-item.
-    fn locate_clip_timeline_index(
-        &self,
-        id: ClipItemId,
-        tab: FilterTab,
-    ) -> Result<Option<usize>, ClipboardXError>;
-    /// Ids matching `filter` that are neither pinned nor favorited.
-    fn query_unprotected_ids_for_filter(
-        &self,
-        filter: ViewFilterState,
-    ) -> Result<Vec<ClipItemId>, ClipboardXError>;
     /// Undo snapshot for `id`, skipping blobs larger than `max_blob_bytes`.
     fn capture_undo_snapshot(
         &self,
@@ -125,24 +163,13 @@ pub trait HistoryService: Send + Sync {
         &self,
         cmd: RestoreDeletedBatchCommand,
     ) -> WriteOutcome<BatchRestoreOutcome>;
-    /// Creates a vault entry under [`WriteOutcome`] with dataset & vault epoch checks.
-    fn execute_create_vault_entry(
-        &self,
-        cmd: CreateVaultEntryCommand,
-    ) -> WriteOutcome<VaultEntryId>;
-    /// Updates a vault entry under [`WriteOutcome`] with dataset & vault epoch checks.
-    fn execute_update_vault_entry(&self, cmd: UpdateVaultEntryCommand) -> WriteOutcome<()>;
-    /// Deletes a vault entry under [`WriteOutcome`] with dataset & vault epoch checks.
-    fn execute_delete_vault_entry(&self, cmd: DeleteVaultEntryCommand) -> WriteOutcome<()>;
-    /// Rebuilds derived read projections from authoritative SQLite state without replaying writes.
-    fn rebuild_projections(&self) -> Result<ProjectionRevision, ClipboardXError>;
     /// Deletes items, capturing undo snapshots within `undo_budget`.
     fn delete_items_batch(
         &self,
         ids: Vec<ClipItemId>,
         undo_budget: Option<UndoCaptureBudget>,
     ) -> Result<BatchDeleteOutcome, ClipboardXError>;
-    /// Restores items deleted by [`HistoryService::delete_items_batch`].
+    /// Restores items deleted by [`HistoryCommandPort::delete_items_batch`].
     fn restore_deleted_items_batch(
         &self,
         snapshots: Vec<DeletedClipSnapshot>,
@@ -183,7 +210,6 @@ pub trait HistoryService: Send + Sync {
     ) -> Result<Vec<String>, ClipboardXError>;
     /// Removes one tag; returns the item's tags.
     fn remove_item_tag(&self, id: ClipItemId, tag: String) -> Result<Vec<String>, ClipboardXError>;
-
     /// Creates a group.
     fn create_group(&self, name: String) -> Result<GroupId, ClipboardXError>;
     /// Renames a group; returns the stored name.
@@ -202,7 +228,12 @@ pub trait HistoryService: Send + Sync {
         ids: Vec<ClipItemId>,
         group_id: Option<GroupId>,
     ) -> Result<usize, ClipboardXError>;
+}
 
+/// Vault-scoped credential read and mutation port.
+///
+/// Excludes plain clipboard history deletion and engine shutdown.
+pub trait VaultDataPort: Send + Sync {
     /// Decrypted vault entry for display, editing, copy or autofill.
     fn load_vault_secret(&self, id: VaultEntryId) -> Result<VaultSecretDetail, ClipboardXError>;
     /// Decrypted vault entry for a passive preview that must not extend the unlock session.
@@ -218,6 +249,15 @@ pub trait HistoryService: Send + Sync {
     ) -> Result<(), ClipboardXError>;
     /// Trusts this device for keyring unlock while the vault is unlocked.
     fn enable_vault_trusted_while_unlocked(&self) -> Result<(), ClipboardXError>;
+    /// Creates a vault entry under [`WriteOutcome`] with dataset & vault epoch checks.
+    fn execute_create_vault_entry(
+        &self,
+        cmd: CreateVaultEntryCommand,
+    ) -> WriteOutcome<VaultEntryId>;
+    /// Updates a vault entry under [`WriteOutcome`] with dataset & vault epoch checks.
+    fn execute_update_vault_entry(&self, cmd: UpdateVaultEntryCommand) -> WriteOutcome<()>;
+    /// Deletes a vault entry under [`WriteOutcome`] with dataset & vault epoch checks.
+    fn execute_delete_vault_entry(&self, cmd: DeleteVaultEntryCommand) -> WriteOutcome<()>;
     /// Creates a vault entry.
     fn create_vault_entry(&self, draft: VaultEntryDraft) -> Result<VaultEntryId, ClipboardXError>;
     /// Replaces a vault entry.
@@ -232,6 +272,19 @@ pub trait HistoryService: Send + Sync {
     fn toggle_vault_auto_submit(&self, id: VaultEntryId) -> Result<bool, ClipboardXError>;
     /// Locks the vault everywhere.
     fn lock_vault(&self) -> Result<(), ClipboardXError>;
+    /// Forgets the OS-keyring-trusted unlock for this session.
+    fn clear_vault_trusted_cache(&self) -> Result<(), ClipboardXError>;
+}
+
+/// Settings-oriented archive, Ditto migration, retention, disk-reclaim, passphrase-rotation, and
+/// non-secret status port.
+///
+/// Excludes vault secret decryption (`load_vault_secret*`) and engine shutdown.
+pub trait HistoryMaintenancePort: Send + Sync {
+    /// Non-secret storage and vault state summary for settings displays.
+    fn maintenance_status(&self) -> HistoryMaintenanceStatus;
+    /// Rebuilds derived read projections from authoritative SQLite state without replaying writes.
+    fn rebuild_projections(&self) -> Result<ProjectionRevision, ClipboardXError>;
     /// Rotates, attaches or initializes the vault passphrase according to `plan`.
     fn apply_vault_passphrase_change(
         &self,
@@ -239,9 +292,6 @@ pub trait HistoryService: Send + Sync {
         current: &[u8],
         next: &[u8],
     ) -> Result<(), VaultFailureKind>;
-    /// Forgets the OS-keyring-trusted unlock for this session.
-    fn clear_vault_trusted_cache(&self) -> Result<(), ClipboardXError>;
-
     /// Writes an encrypted `.cbx` archive.
     fn export_cbx(
         &self,
@@ -256,7 +306,6 @@ pub trait HistoryService: Send + Sync {
     ) -> Result<(CbxImportStats, Option<PortablePreferences>), ClipboardXError>;
     /// Opens a Ditto database for an incremental import driven step by step by the caller.
     fn begin_ditto_import(&self, path: &Path) -> Result<Box<dyn DittoImportRun>, ClipboardXError>;
-
     /// Applies the retention policy; returns how many items it removed.
     fn prune_retention(&self) -> Result<usize, ClipboardXError>;
     /// Checkpoints the WAL and returns freed space.
@@ -267,4 +316,31 @@ pub trait HistoryService: Send + Sync {
     fn restore_all_pending_eviction(&self) -> Result<usize, ClipboardXError>;
     /// Permanently deletes the eviction pool now; returns how many.
     fn purge_pending_eviction_now(&self) -> Result<usize, ClipboardXError>;
+}
+
+/// Engine lifecycle control port for shell visibility hints, write barriers, and shutdown.
+///
+/// Excludes all history reads, mutations, and vault access.
+pub trait EngineLifecyclePort: Send + Sync {
+    /// Non-blocking, generation-coalesced visibility notification for the engine.
+    fn set_ui_visible(&self, visible: bool);
+    /// Waits until every previously queued mutation is applied.
+    fn sync_barrier(&self) -> Result<(), ClipboardXError>;
+    /// Stops the writer; used right before the process exits or relaunches.
+    fn shutdown(&self);
+}
+
+/// Composite host-side history service combining all five orthogonal ports for composition roots.
+pub trait HistoryService:
+    HistoryQueryPort + HistoryCommandPort + VaultDataPort + HistoryMaintenancePort + EngineLifecyclePort
+{
+}
+
+impl<T> HistoryService for T where
+    T: HistoryQueryPort
+        + HistoryCommandPort
+        + VaultDataPort
+        + HistoryMaintenancePort
+        + EngineLifecyclePort
+{
 }

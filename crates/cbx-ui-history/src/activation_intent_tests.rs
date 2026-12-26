@@ -59,6 +59,18 @@ mod tests {
         usage_commits: Arc<Mutex<Vec<ClipItemId>>>,
     }
 
+    impl cbx_ipc::host::PreviewCopyPort for SpyPaste {
+        fn execute_raw_text_copy_only(&self, _plain: String) -> Result<(), PlatformError> {
+            Ok(())
+        }
+        fn write_clipboard_with_copy_cue(
+            &self,
+            _payload: &ClipboardPayload,
+        ) -> Result<(), PlatformError> {
+            Ok(())
+        }
+    }
+
     impl PastePort for SpyPaste {
         fn execute_checked_activation(
             &self,
@@ -95,15 +107,6 @@ mod tests {
             Ok(())
         }
         fn execute_raw_text_paste(&self, _plain: String) -> Result<(), PlatformError> {
-            Ok(())
-        }
-        fn execute_raw_text_copy_only(&self, _plain: String) -> Result<(), PlatformError> {
-            Ok(())
-        }
-        fn write_clipboard_with_copy_cue(
-            &self,
-            _payload: &ClipboardPayload,
-        ) -> Result<(), PlatformError> {
             Ok(())
         }
         fn write_vault_secret_to_clipboard(&self, _secret: &str) -> Result<(), PlatformError> {

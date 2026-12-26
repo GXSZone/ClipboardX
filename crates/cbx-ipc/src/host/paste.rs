@@ -5,8 +5,20 @@ use cbx_domain::{
 };
 use cbx_shell_fsm::{PasteQueueSnapshot, QueueAdvanceOutcome};
 
+/// Narrow clipboard copy surface for preview consumers without secret-clipboard or autofill
+/// authority.
+pub trait PreviewCopyPort {
+    /// Copies text that is not a history item.
+    fn execute_raw_text_copy_only(&self, plain: String) -> Result<(), PlatformError>;
+    /// Writes `payload` to the clipboard and plays the copy cue.
+    fn write_clipboard_with_copy_cue(
+        &self,
+        payload: &ClipboardPayload,
+    ) -> Result<(), PlatformError>;
+}
+
 /// Writes to the clipboard, pastes into the remembered target and drives the paste queue.
-pub trait PastePort {
+pub trait PastePort: PreviewCopyPort {
     /// Verifies authorization epochs, persisted item version, and foreground target immediately
     /// before executing any clipboard write, usage commit, or Stage-2 synthetic keystroke.
     fn execute_checked_activation(
@@ -30,13 +42,6 @@ pub trait PastePort {
     ) -> Result<(), ClipboardXError>;
     /// Pastes text that is not a history item.
     fn execute_raw_text_paste(&self, plain: String) -> Result<(), PlatformError>;
-    /// Copies text that is not a history item.
-    fn execute_raw_text_copy_only(&self, plain: String) -> Result<(), PlatformError>;
-    /// Writes `payload` to the clipboard and plays the copy cue.
-    fn write_clipboard_with_copy_cue(
-        &self,
-        payload: &ClipboardPayload,
-    ) -> Result<(), PlatformError>;
     /// Writes a secret through the confidential clipboard channel.
     fn write_vault_secret_to_clipboard(&self, secret: &str) -> Result<(), PlatformError>;
     /// Autofills the vault entry `id` into the remembered target.

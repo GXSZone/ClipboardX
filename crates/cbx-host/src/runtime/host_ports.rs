@@ -25,11 +25,13 @@ use zeroize::Zeroizing;
 
 use super::SyncCredentialsStore;
 use cbx_ipc::host::{
-    CapturePort, ConfigPort, DataPort, DesktopPort, HistoryService, HostPorts, HotkeyPort,
-    HotkeySlot, LanDropSession, LoadedSyncCredentials, ModalDialogGuard, OcrDownloadStatus,
-    OcrPluginInstaller, OcrPort, PastePort, ShellPort, StorageBreakdown, SyncPort, SyncRunFailure,
-    SyncService, UiEvent as HostUiEvent, UpdatePort, UpdateStatus, VaultAsyncAuthOutcome,
-    VaultAuthService, VaultSessionPort, WebDavSyncRequest, WebDavSyncUiSnapshot,
+    CapturePort, ConfigPort, DataPort, DesktopPort, EngineLifecyclePort, HistoryCommandPort,
+    HistoryMaintenancePort, HistoryMaintenanceStatus, HistoryQueryPort, HistoryService, HostPorts,
+    HotkeyPort, HotkeySlot, LanDropSession, LoadedSyncCredentials, ModalDialogGuard,
+    OcrDownloadStatus, OcrPluginInstaller, OcrPort, PastePort, PreviewConfigPort, PreviewCopyPort,
+    ShellPort, StorageBreakdown, SyncPort, SyncRunFailure, SyncService, ToastPort,
+    UiEvent as HostUiEvent, UpdatePort, UpdateStatus, VaultAsyncAuthOutcome, VaultAuthService,
+    VaultDataPort, VaultSessionPort, WebDavSyncRequest, WebDavSyncUiSnapshot,
 };
 use cbx_ocr::OcrPluginManager;
 use cbx_platform::PlatformBundle;
@@ -208,7 +210,7 @@ struct EngineHistory {
     snapshot: SnapshotReadHandle,
 }
 
-impl HistoryService for EngineHistory {
+impl HistoryQueryPort for EngineHistory {
     fn render_snapshot(&self) -> Arc<RenderSnapshot> {
         self.snapshot.load_full()
     }
@@ -251,6 +253,28 @@ impl HistoryService for EngineHistory {
     fn set_filter(&self, filter: ViewFilterState) -> Result<(), ClipboardXError> {
         self.engine.set_filter(filter)
     }
+    fn load_cold_clip(&self, id: ClipItemId) -> Result<ClipItem, ClipboardXError> {
+        self.engine.load_cold_clip(id)
+    }
+    fn load_blob_png(&self, blob_ref: String) -> Result<Vec<u8>, ClipboardXError> {
+        self.engine.load_blob_png(blob_ref)
+    }
+    fn locate_clip_timeline_index(
+        &self,
+        id: ClipItemId,
+        tab: FilterTab,
+    ) -> Result<Option<usize>, ClipboardXError> {
+        self.engine.locate_clip_timeline_index(id, tab)
+    }
+    fn query_unprotected_ids_for_filter(
+        &self,
+        filter: ViewFilterState,
+    ) -> Result<Vec<ClipItemId>, ClipboardXError> {
+        self.engine.query_unprotected_ids_for_filter(filter)
+    }
+}
+
+impl EngineLifecyclePort for EngineHistory {
     fn set_ui_visible(&self, visible: bool) {
         self.engine.set_ui_visible(visible);
     }
@@ -260,18 +284,15 @@ impl HistoryService for EngineHistory {
     fn shutdown(&self) {
         self.engine.shutdown();
     }
-    fn load_cold_clip(&self, id: ClipItemId) -> Result<ClipItem, ClipboardXError> {
-        self.engine.load_cold_clip(id)
-    }
+}
+
+impl HistoryCommandPort for EngineHistory {
     fn load_paste_payload(
         &self,
         id: ClipItemId,
         plain_text_only: bool,
     ) -> Result<ClipboardPayload, ClipboardXError> {
         self.engine.load_paste_payload(id, plain_text_only)
-    }
-    fn load_blob_png(&self, blob_ref: String) -> Result<Vec<u8>, ClipboardXError> {
-        self.engine.load_blob_png(blob_ref)
     }
     fn ingest_event(
         &self,
@@ -286,19 +307,6 @@ impl HistoryService for EngineHistory {
         group_id: Option<GroupId>,
     ) -> Result<ClipItemId, ClipboardXError> {
         self.engine.create_text_item(text, alias, group_id)
-    }
-    fn locate_clip_timeline_index(
-        &self,
-        id: ClipItemId,
-        tab: FilterTab,
-    ) -> Result<Option<usize>, ClipboardXError> {
-        self.engine.locate_clip_timeline_index(id, tab)
-    }
-    fn query_unprotected_ids_for_filter(
-        &self,
-        filter: ViewFilterState,
-    ) -> Result<Vec<ClipItemId>, ClipboardXError> {
-        self.engine.query_unprotected_ids_for_filter(filter)
     }
     fn capture_undo_snapshot(
         &self,
@@ -342,27 +350,6 @@ impl HistoryService for EngineHistory {
         cmd: cbx_domain::RestoreDeletedBatchCommand,
     ) -> cbx_domain::WriteOutcome<BatchRestoreOutcome> {
         self.engine.execute_restore_deleted_batch(cmd)
-    }
-    fn execute_create_vault_entry(
-        &self,
-        cmd: cbx_domain::CreateVaultEntryCommand,
-    ) -> cbx_domain::WriteOutcome<VaultEntryId> {
-        self.engine.execute_create_vault_entry(cmd)
-    }
-    fn execute_update_vault_entry(
-        &self,
-        cmd: cbx_domain::UpdateVaultEntryCommand,
-    ) -> cbx_domain::WriteOutcome<()> {
-        self.engine.execute_update_vault_entry(cmd)
-    }
-    fn execute_delete_vault_entry(
-        &self,
-        cmd: cbx_domain::DeleteVaultEntryCommand,
-    ) -> cbx_domain::WriteOutcome<()> {
-        self.engine.execute_delete_vault_entry(cmd)
-    }
-    fn rebuild_projections(&self) -> Result<cbx_domain::ProjectionRevision, ClipboardXError> {
-        self.engine.rebuild_projections()
     }
     fn delete_items_batch(
         &self,
@@ -446,6 +433,9 @@ impl HistoryService for EngineHistory {
     ) -> Result<usize, ClipboardXError> {
         self.engine.assign_group_batch(ids, group_id)
     }
+}
+
+impl VaultDataPort for EngineHistory {
     fn load_vault_secret(&self, id: VaultEntryId) -> Result<VaultSecretDetail, ClipboardXError> {
         self.engine.load_vault_secret(id)
     }
@@ -466,6 +456,24 @@ impl HistoryService for EngineHistory {
     fn enable_vault_trusted_while_unlocked(&self) -> Result<(), ClipboardXError> {
         self.engine.enable_vault_trusted_while_unlocked()
     }
+    fn execute_create_vault_entry(
+        &self,
+        cmd: cbx_domain::CreateVaultEntryCommand,
+    ) -> cbx_domain::WriteOutcome<VaultEntryId> {
+        self.engine.execute_create_vault_entry(cmd)
+    }
+    fn execute_update_vault_entry(
+        &self,
+        cmd: cbx_domain::UpdateVaultEntryCommand,
+    ) -> cbx_domain::WriteOutcome<()> {
+        self.engine.execute_update_vault_entry(cmd)
+    }
+    fn execute_delete_vault_entry(
+        &self,
+        cmd: cbx_domain::DeleteVaultEntryCommand,
+    ) -> cbx_domain::WriteOutcome<()> {
+        self.engine.execute_delete_vault_entry(cmd)
+    }
     fn create_vault_entry(&self, draft: VaultEntryDraft) -> Result<VaultEntryId, ClipboardXError> {
         self.engine.create_vault_entry(draft)
     }
@@ -485,6 +493,18 @@ impl HistoryService for EngineHistory {
     fn lock_vault(&self) -> Result<(), ClipboardXError> {
         self.engine.lock_vault()
     }
+    fn clear_vault_trusted_cache(&self) -> Result<(), ClipboardXError> {
+        self.engine.clear_vault_trusted_cache()
+    }
+}
+
+impl HistoryMaintenancePort for EngineHistory {
+    fn maintenance_status(&self) -> HistoryMaintenanceStatus {
+        HistoryMaintenanceStatus::from_snapshot(&self.snapshot.load_full())
+    }
+    fn rebuild_projections(&self) -> Result<cbx_domain::ProjectionRevision, ClipboardXError> {
+        self.engine.rebuild_projections()
+    }
     fn apply_vault_passphrase_change(
         &self,
         plan: VaultPassphraseChangePlan,
@@ -492,9 +512,6 @@ impl HistoryService for EngineHistory {
         next: &[u8],
     ) -> Result<(), VaultFailureKind> {
         super::services::execute_vault_passphrase_change(&self.engine, plan, current, next)
-    }
-    fn clear_vault_trusted_cache(&self) -> Result<(), ClipboardXError> {
-        self.engine.clear_vault_trusted_cache()
     }
     fn export_cbx(
         &self,
@@ -530,10 +547,16 @@ impl HistoryService for EngineHistory {
     }
 }
 
-impl ConfigPort for AppRuntime {
+impl PreviewConfigPort for AppRuntime {
     fn snapshot_config(&self) -> Arc<AppConfig> {
         AppRuntime::snapshot_config(self)
     }
+    fn persist_hover_zoom_steps(&self, is_image: bool, steps: i32) {
+        AppRuntime::persist_hover_zoom_steps(self, is_image, steps);
+    }
+}
+
+impl ConfigPort for AppRuntime {
     fn update_config_with(&self, mutator: &mut dyn FnMut(&mut AppConfig)) -> AppConfig {
         AppRuntime::update_config(self, |cfg| mutator(cfg))
     }
@@ -554,9 +577,6 @@ impl ConfigPort for AppRuntime {
     }
     fn persist_window_origin(&self, origin: (i32, i32)) {
         AppRuntime::persist_window_origin(self, origin);
-    }
-    fn persist_hover_zoom_steps(&self, is_image: bool, steps: i32) {
-        AppRuntime::persist_hover_zoom_steps(self, is_image, steps);
     }
     fn set_launch_at_startup(&self, enabled: bool) -> Result<(), String> {
         AppRuntime::set_launch_at_startup(self, enabled)
@@ -587,6 +607,18 @@ impl CapturePort for AppRuntime {
     }
 }
 
+impl PreviewCopyPort for AppRuntime {
+    fn execute_raw_text_copy_only(&self, plain: String) -> Result<(), PlatformError> {
+        AppRuntime::execute_raw_text_copy_only(self, plain)
+    }
+    fn write_clipboard_with_copy_cue(
+        &self,
+        payload: &ClipboardPayload,
+    ) -> Result<(), PlatformError> {
+        AppRuntime::write_clipboard_with_copy_cue(self, payload)
+    }
+}
+
 impl PastePort for AppRuntime {
     fn execute_checked_activation(
         &self,
@@ -613,15 +645,6 @@ impl PastePort for AppRuntime {
     }
     fn execute_raw_text_paste(&self, plain: String) -> Result<(), PlatformError> {
         AppRuntime::execute_raw_text_paste(self, plain)
-    }
-    fn execute_raw_text_copy_only(&self, plain: String) -> Result<(), PlatformError> {
-        AppRuntime::execute_raw_text_copy_only(self, plain)
-    }
-    fn write_clipboard_with_copy_cue(
-        &self,
-        payload: &ClipboardPayload,
-    ) -> Result<(), PlatformError> {
-        AppRuntime::write_clipboard_with_copy_cue(self, payload)
     }
     fn write_vault_secret_to_clipboard(&self, secret: &str) -> Result<(), PlatformError> {
         AppRuntime::write_vault_secret_to_clipboard(self, secret)
@@ -1040,12 +1063,15 @@ impl VaultSessionPort for AppRuntime {
     }
 }
 
+impl ToastPort for AppRuntime {
+    fn push_toast(&self, message: String) {
+        AppRuntime::push_toast(self, message);
+    }
+}
+
 impl ShellPort for AppRuntime {
     fn notify_ui(&self, event: HostUiEvent) {
         AppRuntime::notify_ui(self, event);
-    }
-    fn push_toast(&self, message: String) {
-        AppRuntime::push_toast(self, message);
     }
     fn take_pending_toast(&self) -> Option<String> {
         AppRuntime::take_pending_toast(self)

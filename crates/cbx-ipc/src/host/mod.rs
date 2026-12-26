@@ -13,21 +13,25 @@ pub mod hotkey;
 pub mod modal;
 pub mod ocr;
 pub mod paste;
+pub mod projection;
 pub mod shell;
 pub mod sync;
 pub mod update;
 pub mod vault;
 pub use capture::CapturePort;
-pub use config::ConfigPort;
+pub use config::{ConfigPort, PreviewConfigPort};
 pub use data::{DataPort, StorageBreakdown};
 pub use desktop::DesktopPort;
 pub use events::UiEvent;
-pub use history::HistoryService;
+pub use history::{
+    EngineLifecyclePort, HistoryCommandPort, HistoryMaintenancePort, HistoryMaintenanceStatus,
+    HistoryQueryPort, HistoryService, VaultDataPort,
+};
 pub use hotkey::{HotkeyPort, HotkeySlot};
 pub use modal::ModalDialogGuard;
 pub use ocr::{OcrDownloadStatus, OcrPluginInstaller, OcrPort};
-pub use paste::PastePort;
-pub use shell::ShellPort;
+pub use paste::{PastePort, PreviewCopyPort};
+pub use shell::{ShellPort, ToastPort};
 pub use sync::{
     LanDropSession, LoadedSyncCredentials, SyncPort, SyncRunFailure, SyncService,
     WebDavSyncRequest, WebDavSyncUiSnapshot,

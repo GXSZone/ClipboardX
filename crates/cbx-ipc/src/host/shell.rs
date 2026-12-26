@@ -3,12 +3,16 @@ use cbx_domain::{ClipItemId, PlatformCapabilities};
 
 use super::{ModalDialogGuard, UiEvent};
 
-/// Services the UI shell and views need from the host outside any single feature.
-pub trait ShellPort {
-    /// Posts `event` to the UI loop.
-    fn notify_ui(&self, event: UiEvent);
+/// Minimal feedback surface for non-lifecycle views that only need to emit status toasts.
+pub trait ToastPort {
     /// Queues a toast for the panel.
     fn push_toast(&self, message: String);
+}
+
+/// Services the UI shell and views need from the host outside any single feature.
+pub trait ShellPort: ToastPort {
+    /// Posts `event` to the UI loop.
+    fn notify_ui(&self, event: UiEvent);
     /// Takes the queued toast, if any.
     fn take_pending_toast(&self) -> Option<String>;
     /// Whether a native modal dialog is open.

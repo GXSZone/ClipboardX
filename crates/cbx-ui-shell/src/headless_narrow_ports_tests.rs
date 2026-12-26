@@ -323,3 +323,70 @@ fn fake_pin_sticker_and_context_menu_ports_render_without_runtime(cx: &mut TestA
         let _ = window.draw(cx);
     });
 }
+
+#[test]
+fn production_host_projects_all_six_narrow_capabilities_accurately() {
+    let dir = cbx_host::test_support::IsolatedTestDir::new("narrow-cap-prod");
+    let Some(runtime) = cbx_host::test_support::build_test_runtime(&dir) else {
+        panic!("expected isolated test runtime");
+    };
+    let host = cbx_client::Host::new(Rc::clone(&runtime) as Rc<dyn cbx_ipc::host::HostPorts>);
+
+    let query = host.query_capability();
+    let command = host.command_capability();
+    let preview = host.preview_capability();
+    let vault = host.vault_capability();
+    let settings = host.settings_capability();
+    let lifecycle = host.lifecycle_capability();
+
+    // 1. Command writes a clip item; Query reads it back without mutation or shutdown access.
+    let item_id = command
+        .history()
+        .create_text_item("capability-prod-check".to_owned(), String::new(), None)
+        .expect("command capability should create a text clip");
+    lifecycle
+        .engine()
+        .sync_barrier()
+        .expect("lifecycle barrier should succeed");
+    let cold = query
+        .history()
+        .load_cold_clip(item_id)
+        .expect("query capability should load the created clip");
+    assert_eq!(cold.full_text, "capability-prod-check");
+
+    // 2. Preview reads config, persists hover zoom steps, and pushes a toast.
+    let before_zoom = preview
+        .config()
+        .snapshot_config()
+        .window
+        .hover_text_zoom_steps;
+    let target_zoom = if before_zoom == 2 { 3 } else { 2 };
+    preview
+        .config()
+        .persist_hover_zoom_steps(false, target_zoom);
+    assert_eq!(
+        preview
+            .config()
+            .snapshot_config()
+            .window
+            .hover_text_zoom_steps,
+        target_zoom
+    );
+    preview.push_toast("preview-toast-ok".to_owned());
+    assert_eq!(
+        lifecycle.shell().take_pending_toast().as_deref(),
+        Some("preview-toast-ok")
+    );
+
+    // 3. Settings observes non-secret maintenance counts without vault secret decryption access.
+    let status = settings.maintenance().maintenance_status();
+    assert!(status.total_clip_count >= 1);
+    assert!(!status.vault_unlocked);
+
+    // 4. Vault locks cleanly via its narrow session port.
+    assert!(vault.session().lock_vault_session().is_ok());
+
+    // 5. Lifecycle controls visibility and clean engine shutdown.
+    lifecycle.engine().set_ui_visible(false);
+    lifecycle.engine().shutdown();
+}

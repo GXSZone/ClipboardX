@@ -149,7 +149,7 @@ mod tests {
         faults: Arc<ColdReadFaultState>,
     }
 
-    impl HistoryService for InstrumentedHistoryService {
+    impl cbx_ipc::host::HistoryQueryPort for InstrumentedHistoryService {
         fn render_snapshot(&self) -> Arc<RenderSnapshot> {
             self.inner.render_snapshot()
         }
@@ -185,15 +185,6 @@ mod tests {
         }
         fn set_filter(&self, filter: ViewFilterState) -> Result<(), ClipboardXError> {
             self.inner.set_filter(filter)
-        }
-        fn set_ui_visible(&self, visible: bool) {
-            self.inner.set_ui_visible(visible)
-        }
-        fn sync_barrier(&self) -> Result<(), ClipboardXError> {
-            self.inner.sync_barrier()
-        }
-        fn shutdown(&self) {
-            self.inner.shutdown()
         }
         fn load_cold_clip(&self, id: ClipItemId) -> Result<ClipItem, ClipboardXError> {
             if self.faults.in_ui_sync_call.load(Ordering::Acquire) {
@@ -242,18 +233,6 @@ mod tests {
             self.faults.record_inflight_exit();
             result
         }
-        fn load_paste_payload(
-            &self,
-            id: ClipItemId,
-            plain_text_only: bool,
-        ) -> Result<ClipboardPayload, ClipboardXError> {
-            if self.faults.in_ui_sync_call.load(Ordering::Acquire) {
-                self.faults
-                    .sync_ui_paste_payload_calls
-                    .fetch_add(1, Ordering::AcqRel);
-            }
-            self.inner.load_paste_payload(id, plain_text_only)
-        }
         fn load_blob_png(&self, blob_ref: String) -> Result<Vec<u8>, ClipboardXError> {
             if self.faults.in_ui_sync_call.load(Ordering::Acquire) {
                 self.faults
@@ -265,6 +244,46 @@ mod tests {
                     .fetch_add(1, Ordering::AcqRel);
             }
             self.inner.load_blob_png(blob_ref)
+        }
+        fn locate_clip_timeline_index(
+            &self,
+            id: ClipItemId,
+            tab: FilterTab,
+        ) -> Result<Option<usize>, ClipboardXError> {
+            self.inner.locate_clip_timeline_index(id, tab)
+        }
+        fn query_unprotected_ids_for_filter(
+            &self,
+            filter: ViewFilterState,
+        ) -> Result<Vec<ClipItemId>, ClipboardXError> {
+            self.inner.query_unprotected_ids_for_filter(filter)
+        }
+    }
+
+    impl cbx_ipc::host::EngineLifecyclePort for InstrumentedHistoryService {
+        fn set_ui_visible(&self, visible: bool) {
+            self.inner.set_ui_visible(visible)
+        }
+        fn sync_barrier(&self) -> Result<(), ClipboardXError> {
+            self.inner.sync_barrier()
+        }
+        fn shutdown(&self) {
+            self.inner.shutdown()
+        }
+    }
+
+    impl cbx_ipc::host::HistoryCommandPort for InstrumentedHistoryService {
+        fn load_paste_payload(
+            &self,
+            id: ClipItemId,
+            plain_text_only: bool,
+        ) -> Result<ClipboardPayload, ClipboardXError> {
+            if self.faults.in_ui_sync_call.load(Ordering::Acquire) {
+                self.faults
+                    .sync_ui_paste_payload_calls
+                    .fetch_add(1, Ordering::AcqRel);
+            }
+            self.inner.load_paste_payload(id, plain_text_only)
         }
         fn ingest_event(
             &self,
@@ -279,19 +298,6 @@ mod tests {
             group_id: Option<GroupId>,
         ) -> Result<ClipItemId, ClipboardXError> {
             self.inner.create_text_item(text, alias, group_id)
-        }
-        fn locate_clip_timeline_index(
-            &self,
-            id: ClipItemId,
-            tab: FilterTab,
-        ) -> Result<Option<usize>, ClipboardXError> {
-            self.inner.locate_clip_timeline_index(id, tab)
-        }
-        fn query_unprotected_ids_for_filter(
-            &self,
-            filter: ViewFilterState,
-        ) -> Result<Vec<ClipItemId>, ClipboardXError> {
-            self.inner.query_unprotected_ids_for_filter(filter)
         }
         fn capture_undo_snapshot(
             &self,
@@ -323,21 +329,6 @@ mod tests {
             cmd: RestoreDeletedBatchCommand,
         ) -> WriteOutcome<BatchRestoreOutcome> {
             self.inner.execute_restore_deleted_batch(cmd)
-        }
-        fn execute_create_vault_entry(
-            &self,
-            cmd: CreateVaultEntryCommand,
-        ) -> WriteOutcome<VaultEntryId> {
-            self.inner.execute_create_vault_entry(cmd)
-        }
-        fn execute_update_vault_entry(&self, cmd: UpdateVaultEntryCommand) -> WriteOutcome<()> {
-            self.inner.execute_update_vault_entry(cmd)
-        }
-        fn execute_delete_vault_entry(&self, cmd: DeleteVaultEntryCommand) -> WriteOutcome<()> {
-            self.inner.execute_delete_vault_entry(cmd)
-        }
-        fn rebuild_projections(&self) -> Result<ProjectionRevision, ClipboardXError> {
-            self.inner.rebuild_projections()
         }
         fn delete_items_batch(
             &self,
@@ -429,6 +420,9 @@ mod tests {
         ) -> Result<usize, ClipboardXError> {
             self.inner.assign_group_batch(ids, group_id)
         }
+    }
+
+    impl cbx_ipc::host::VaultDataPort for InstrumentedHistoryService {
         fn load_vault_secret(
             &self,
             id: VaultEntryId,
@@ -452,6 +446,18 @@ mod tests {
         fn enable_vault_trusted_while_unlocked(&self) -> Result<(), ClipboardXError> {
             self.inner.enable_vault_trusted_while_unlocked()
         }
+        fn execute_create_vault_entry(
+            &self,
+            cmd: CreateVaultEntryCommand,
+        ) -> WriteOutcome<VaultEntryId> {
+            self.inner.execute_create_vault_entry(cmd)
+        }
+        fn execute_update_vault_entry(&self, cmd: UpdateVaultEntryCommand) -> WriteOutcome<()> {
+            self.inner.execute_update_vault_entry(cmd)
+        }
+        fn execute_delete_vault_entry(&self, cmd: DeleteVaultEntryCommand) -> WriteOutcome<()> {
+            self.inner.execute_delete_vault_entry(cmd)
+        }
         fn create_vault_entry(
             &self,
             draft: VaultEntryDraft,
@@ -474,6 +480,18 @@ mod tests {
         fn lock_vault(&self) -> Result<(), ClipboardXError> {
             self.inner.lock_vault()
         }
+        fn clear_vault_trusted_cache(&self) -> Result<(), ClipboardXError> {
+            self.inner.clear_vault_trusted_cache()
+        }
+    }
+
+    impl cbx_ipc::host::HistoryMaintenancePort for InstrumentedHistoryService {
+        fn maintenance_status(&self) -> cbx_ipc::host::HistoryMaintenanceStatus {
+            self.inner.maintenance_status()
+        }
+        fn rebuild_projections(&self) -> Result<ProjectionRevision, ClipboardXError> {
+            self.inner.rebuild_projections()
+        }
         fn apply_vault_passphrase_change(
             &self,
             plan: VaultPassphraseChangePlan,
@@ -482,9 +500,6 @@ mod tests {
         ) -> Result<(), VaultFailureKind> {
             self.inner
                 .apply_vault_passphrase_change(plan, current, next)
-        }
-        fn clear_vault_trusted_cache(&self) -> Result<(), ClipboardXError> {
-            self.inner.clear_vault_trusted_cache()
         }
         fn export_cbx(
             &self,

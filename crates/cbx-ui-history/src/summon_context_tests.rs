@@ -53,7 +53,7 @@ mod tests {
         query_count: Arc<AtomicUsize>,
     }
 
-    impl HistoryService for CountingHistoryService {
+    impl cbx_ipc::host::HistoryQueryPort for CountingHistoryService {
         fn render_snapshot(&self) -> Arc<cbx_domain::RenderSnapshot> {
             self.inner.render_snapshot()
         }
@@ -100,6 +100,31 @@ mod tests {
         fn set_filter(&self, filter: ViewFilterState) -> Result<(), cbx_domain::ClipboardXError> {
             self.inner.set_filter(filter)
         }
+        fn load_cold_clip(
+            &self,
+            id: ClipItemId,
+        ) -> Result<cbx_domain::ClipItem, cbx_domain::ClipboardXError> {
+            self.inner.load_cold_clip(id)
+        }
+        fn load_blob_png(&self, blob_ref: String) -> Result<Vec<u8>, cbx_domain::ClipboardXError> {
+            self.inner.load_blob_png(blob_ref)
+        }
+        fn locate_clip_timeline_index(
+            &self,
+            id: ClipItemId,
+            tab: FilterTab,
+        ) -> Result<Option<usize>, cbx_domain::ClipboardXError> {
+            self.inner.locate_clip_timeline_index(id, tab)
+        }
+        fn query_unprotected_ids_for_filter(
+            &self,
+            filter: ViewFilterState,
+        ) -> Result<Vec<ClipItemId>, cbx_domain::ClipboardXError> {
+            self.inner.query_unprotected_ids_for_filter(filter)
+        }
+    }
+
+    impl cbx_ipc::host::EngineLifecyclePort for CountingHistoryService {
         fn set_ui_visible(&self, visible: bool) {
             self.inner.set_ui_visible(visible)
         }
@@ -109,21 +134,15 @@ mod tests {
         fn shutdown(&self) {
             self.inner.shutdown()
         }
-        fn load_cold_clip(
-            &self,
-            id: ClipItemId,
-        ) -> Result<cbx_domain::ClipItem, cbx_domain::ClipboardXError> {
-            self.inner.load_cold_clip(id)
-        }
+    }
+
+    impl cbx_ipc::host::HistoryCommandPort for CountingHistoryService {
         fn load_paste_payload(
             &self,
             id: ClipItemId,
             plain_text_only: bool,
         ) -> Result<cbx_domain::ClipboardPayload, cbx_domain::ClipboardXError> {
             self.inner.load_paste_payload(id, plain_text_only)
-        }
-        fn load_blob_png(&self, blob_ref: String) -> Result<Vec<u8>, cbx_domain::ClipboardXError> {
-            self.inner.load_blob_png(blob_ref)
         }
         fn ingest_event(
             &self,
@@ -138,19 +157,6 @@ mod tests {
             group_id: Option<cbx_domain::GroupId>,
         ) -> Result<ClipItemId, cbx_domain::ClipboardXError> {
             self.inner.create_text_item(text, alias, group_id)
-        }
-        fn locate_clip_timeline_index(
-            &self,
-            id: ClipItemId,
-            tab: FilterTab,
-        ) -> Result<Option<usize>, cbx_domain::ClipboardXError> {
-            self.inner.locate_clip_timeline_index(id, tab)
-        }
-        fn query_unprotected_ids_for_filter(
-            &self,
-            filter: ViewFilterState,
-        ) -> Result<Vec<ClipItemId>, cbx_domain::ClipboardXError> {
-            self.inner.query_unprotected_ids_for_filter(filter)
         }
         fn capture_undo_snapshot(
             &self,
@@ -194,29 +200,6 @@ mod tests {
             cmd: cbx_domain::RestoreDeletedBatchCommand,
         ) -> cbx_domain::WriteOutcome<cbx_domain::BatchRestoreOutcome> {
             self.inner.execute_restore_deleted_batch(cmd)
-        }
-        fn execute_create_vault_entry(
-            &self,
-            cmd: cbx_domain::CreateVaultEntryCommand,
-        ) -> cbx_domain::WriteOutcome<cbx_domain::VaultEntryId> {
-            self.inner.execute_create_vault_entry(cmd)
-        }
-        fn execute_update_vault_entry(
-            &self,
-            cmd: cbx_domain::UpdateVaultEntryCommand,
-        ) -> cbx_domain::WriteOutcome<()> {
-            self.inner.execute_update_vault_entry(cmd)
-        }
-        fn execute_delete_vault_entry(
-            &self,
-            cmd: cbx_domain::DeleteVaultEntryCommand,
-        ) -> cbx_domain::WriteOutcome<()> {
-            self.inner.execute_delete_vault_entry(cmd)
-        }
-        fn rebuild_projections(
-            &self,
-        ) -> Result<cbx_domain::ProjectionRevision, cbx_domain::ClipboardXError> {
-            self.inner.rebuild_projections()
         }
         fn delete_items_batch(
             &self,
@@ -319,6 +302,9 @@ mod tests {
         ) -> Result<usize, cbx_domain::ClipboardXError> {
             self.inner.assign_group_batch(ids, group_id)
         }
+    }
+
+    impl cbx_ipc::host::VaultDataPort for CountingHistoryService {
         fn load_vault_secret(
             &self,
             id: cbx_domain::VaultEntryId,
@@ -341,6 +327,24 @@ mod tests {
         }
         fn enable_vault_trusted_while_unlocked(&self) -> Result<(), cbx_domain::ClipboardXError> {
             self.inner.enable_vault_trusted_while_unlocked()
+        }
+        fn execute_create_vault_entry(
+            &self,
+            cmd: cbx_domain::CreateVaultEntryCommand,
+        ) -> cbx_domain::WriteOutcome<cbx_domain::VaultEntryId> {
+            self.inner.execute_create_vault_entry(cmd)
+        }
+        fn execute_update_vault_entry(
+            &self,
+            cmd: cbx_domain::UpdateVaultEntryCommand,
+        ) -> cbx_domain::WriteOutcome<()> {
+            self.inner.execute_update_vault_entry(cmd)
+        }
+        fn execute_delete_vault_entry(
+            &self,
+            cmd: cbx_domain::DeleteVaultEntryCommand,
+        ) -> cbx_domain::WriteOutcome<()> {
+            self.inner.execute_delete_vault_entry(cmd)
         }
         fn create_vault_entry(
             &self,
@@ -370,6 +374,20 @@ mod tests {
         fn lock_vault(&self) -> Result<(), cbx_domain::ClipboardXError> {
             self.inner.lock_vault()
         }
+        fn clear_vault_trusted_cache(&self) -> Result<(), cbx_domain::ClipboardXError> {
+            self.inner.clear_vault_trusted_cache()
+        }
+    }
+
+    impl cbx_ipc::host::HistoryMaintenancePort for CountingHistoryService {
+        fn maintenance_status(&self) -> cbx_ipc::host::HistoryMaintenanceStatus {
+            self.inner.maintenance_status()
+        }
+        fn rebuild_projections(
+            &self,
+        ) -> Result<cbx_domain::ProjectionRevision, cbx_domain::ClipboardXError> {
+            self.inner.rebuild_projections()
+        }
         fn apply_vault_passphrase_change(
             &self,
             plan: cbx_domain::VaultPassphraseChangePlan,
@@ -378,9 +396,6 @@ mod tests {
         ) -> Result<(), cbx_domain::VaultFailureKind> {
             self.inner
                 .apply_vault_passphrase_change(plan, current, next)
-        }
-        fn clear_vault_trusted_cache(&self) -> Result<(), cbx_domain::ClipboardXError> {
-            self.inner.clear_vault_trusted_cache()
         }
         fn export_cbx(
             &self,
