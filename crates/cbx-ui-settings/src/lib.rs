@@ -332,6 +332,9 @@ impl SettingsView {
                 pass_changing: false,
                 pass_submitting: false,
                 pass_status: None,
+                policy_op_gen: 0,
+                policy_op_in_flight: false,
+                policy_op_task: None,
             },
             sync: SyncPageState {
                 endpoint_input: sync_inputs.endpoint,

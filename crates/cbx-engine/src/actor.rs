@@ -1119,7 +1119,7 @@ fn drain_pending_lock_vault(engine: &mut CoreEngine, control_state: &PendingCont
         let was_unlocked =
             engine.is_vault_unlocked() || engine.snapshot_handle().load_full().vault_unlocked;
         if was_unlocked {
-            match engine.lock_vault() {
+            match engine.apply_actor_lock_vault() {
                 Ok(()) => control_state.set_lock_error(None),
                 Err(err) => {
                     tracing::warn!(error = %err, "CoreEngineActor priority lock_vault failed");

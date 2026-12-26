@@ -143,7 +143,7 @@ impl HistoryPanel {
             && supports_trusted_vault_keyring()
             && !pre_snap.vault_unlocked
         {
-            let _ = self.host.vault().try_unlock_vault_trusted_session();
+            self.schedule_auto_trusted_vault_unlock(cx);
         }
         self.schedule_single_flight_query(cx, reset_scroll, anchor, center_on_anchor);
     }
@@ -196,6 +196,8 @@ impl HistoryPanel {
         self.close_all_modals_and_popovers();
         if tab == FilterTab::Accounts {
             self.batch_manage_mode = false;
+        } else {
+            self.cancel_in_flight_vault_auth();
         }
         self.active_index = None;
         self.pointer_hovered_index = None;

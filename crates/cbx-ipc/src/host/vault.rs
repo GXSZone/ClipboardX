@@ -1,17 +1,53 @@
-//! Vault unlock session.
-use cbx_domain::{ClipboardXError, VaultFailureKind, VaultPassphraseChangePlan};
+//! Vault unlock session and background-safe authentication service.
+use std::sync::Arc;
 
-/// Unlocking, locking and resetting the vault session.
-pub trait VaultSessionPort {
-    /// Unlocks with the OS-keyring-trusted key when available; returns whether it unlocked.
-    fn try_unlock_vault_trusted_session(&self) -> Result<bool, VaultFailureKind>;
-    /// Locks the vault and forgets the session key without blocking on a busy engine queue.
-    fn lock_vault_session(&self) -> Result<(), ClipboardXError>;
-    /// Unlocks, or initializes a new vault, with `passphrase`.
+use cbx_domain::{
+    ClipboardXError, DatasetEpoch, VaultEpoch, VaultFailureKind, VaultPassphraseChangePlan,
+};
+use zeroize::Zeroizing;
+
+/// Terminal outcome of an off-UI-thread vault unlock or initialization request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultAsyncAuthOutcome {
+    /// Vault session unlocked (or initialized and unlocked) under the returned live epochs.
+    Unlocked {
+        dataset_epoch: DatasetEpoch,
+        vault_epoch: VaultEpoch,
+    },
+    /// Trusted unlock is disabled, vault is not initialized, or no trusted DEK is available.
+    NotUnlocked,
+    /// A newer lock, reset, dataset switch, or shutdown superseded this authentication attempt.
+    ///
+    /// When `persisted_init` is `true`, vault initialization had already written the encrypted
+    /// database before the superseding lock arrived, and the in-memory DEK was immediately zeroed.
+    SupersededByLock { persisted_init: bool },
+}
+
+/// Background-safe (`Send + Sync`) vault authentication service executed off the UI thread so
+/// OS keyring I/O, Argon2id derivation, and single-writer backpressure never block rendering.
+pub trait VaultAuthService: Send + Sync {
+    /// Attempts silent unlock via the OS keyring when policy permits it.
+    fn try_unlock_vault_trusted(&self) -> Result<VaultAsyncAuthOutcome, VaultFailureKind>;
+    /// Unlocks, attaches a passphrase to, or initializes the vault using `passphrase`.
     fn unlock_or_init_vault_with_passphrase(
         &self,
-        passphrase: &[u8],
-    ) -> Result<(), VaultFailureKind>;
+        passphrase: Zeroizing<Vec<u8>>,
+    ) -> Result<VaultAsyncAuthOutcome, VaultFailureKind>;
+    /// Caches the live DEK in the OS keyring while the vault is already unlocked.
+    fn enable_vault_trusted_while_unlocked(&self) -> Result<(), ClipboardXError>;
+    /// Clears any cached OS-keyring-trusted DEK.
+    fn clear_vault_trusted_cache(&self) -> Result<(), ClipboardXError>;
+}
+
+/// UI-thread vault session control handle.
+///
+/// Blocking authentication and keyring operations are exposed exclusively through
+/// [`Self::auth_service`] so UI callers dispatch them onto background executors.
+pub trait VaultSessionPort {
+    /// Background-safe vault authentication service for off-UI-thread unlock and policy work.
+    fn auth_service(&self) -> Arc<dyn VaultAuthService>;
+    /// Locks the vault and forgets the session key without blocking on a busy engine queue.
+    fn lock_vault_session(&self) -> Result<(), ClipboardXError>;
     /// Deletes the vault and its key material.
     fn reset_vault_session(&self) -> Result<(), ClipboardXError>;
     /// Which passphrase operation applies to the current vault state.

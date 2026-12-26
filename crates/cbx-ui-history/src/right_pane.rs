@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_domain::{
     AppConfig, ClipItemId, ClipboardPayload, FilterTab, TotpSnapshot, VaultEntryId,
-    VaultUnlockPolicy, evaluate_totp_at,
+    evaluate_totp_at,
 };
 use cbx_ui_primitives::{ThemePalette, selected_textarea_snippet, was_blind_drag_consumed};
 use gpui_kit::{AnyElement, Context, Window};
@@ -121,6 +121,7 @@ impl HistoryPanel {
     }
 
     pub(super) fn lock_vault_now(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.cancel_in_flight_vault_auth();
         if let Err(err) = self.host.vault().lock_vault_session() {
             tracing::warn!(error = %err, "lock_vault_now failed");
             self.show_toast(err.to_string(), cx);
@@ -249,52 +250,6 @@ impl HistoryPanel {
                     cx,
                 );
                 false
-            }
-        }
-    }
-
-    pub(super) fn submit_vault_unlock_passphrase(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let pass = Zeroizing::new(self.vault_ui.passphrase_input.read(cx).value().to_string());
-        match self
-            .host
-            .vault()
-            .unlock_or_init_vault_with_passphrase(pass.as_bytes())
-        {
-            Ok(()) => {
-                self.vault_ui.unlock_error = None;
-                self.vault_ui.unlock_key_mismatch = false;
-                self.vault_ui
-                    .passphrase_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.focus_for_trigger(
-                    cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
-                    window,
-                    cx,
-                );
-                self.refresh_items(cx);
-            }
-            Err(kind) => {
-                let (is_mismatch, message) = match kind {
-                    cbx_domain::VaultFailureKind::PassphraseTooShort => (
-                        false,
-                        cbx_config::t!("vault.passphrase_too_short").to_string(),
-                    ),
-                    cbx_domain::VaultFailureKind::KeyMismatch => {
-                        (true, cbx_config::t!("vault.key_mismatch").to_string())
-                    }
-                    cbx_domain::VaultFailureKind::WrongPassphrase
-                    | cbx_domain::VaultFailureKind::Locked
-                    | cbx_domain::VaultFailureKind::Other(_) => {
-                        (false, cbx_config::t!("vault.wrong_passphrase").to_string())
-                    }
-                };
-                self.vault_ui.unlock_key_mismatch = is_mismatch;
-                self.vault_ui.unlock_error = Some(message);
-                cx.notify();
             }
         }
     }
@@ -947,50 +902,10 @@ impl HistoryPanel {
         match action {
             VaultAction::UnlockPassphrase => self.submit_vault_unlock_passphrase(window, cx),
             VaultAction::UnlockTrusted => {
-                if !supports_trusted_vault_keyring() {
-                    return;
-                }
-                self.host.config().update_config(|c| {
-                    c.local.vault_unlock_policy = VaultUnlockPolicy::TrustedDeviceNoPrompt
-                });
-                match self.host.vault().try_unlock_vault_trusted_session() {
-                    Ok(true) => {
-                        self.vault_ui.unlock_error = None;
-                        self.vault_ui.unlock_key_mismatch = false;
-                        self.focus_for_trigger(
-                            cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
-                            window,
-                            cx,
-                        );
-                        self.refresh_items(cx);
-                    }
-                    Ok(false) => {
-                        let snap = self.host.history().render_snapshot();
-                        self.vault_has_passphrase = snap.vault_has_passphrase;
-                        if !snap.vault_exists {
-                            self.vault_ui.unlock_key_mismatch = false;
-                            self.vault_ui.unlock_error =
-                                Some(cbx_config::t!("vault.init_hint").to_string());
-                        } else {
-                            self.vault_ui.unlock_key_mismatch = !self.vault_has_passphrase;
-                            self.vault_ui.unlock_error =
-                                Some(if self.vault_ui.unlock_key_mismatch {
-                                    cbx_config::t!("vault.key_mismatch").to_string()
-                                } else {
-                                    cbx_config::t!("vault.unlock_hint").to_string()
-                                });
-                        }
-                        cx.notify();
-                    }
-                    Err(_) => {
-                        self.vault_ui.unlock_key_mismatch = true;
-                        self.vault_ui.unlock_error =
-                            Some(cbx_config::t!("vault.key_mismatch").to_string());
-                        cx.notify();
-                    }
-                }
+                self.schedule_explicit_trusted_vault_unlock(window, cx);
             }
             VaultAction::ResetVault => {
+                self.cancel_in_flight_vault_auth();
                 if let Err(err) = self.host.vault().reset_vault_session() {
                     tracing::warn!(error = %err, "vault reset failed");
                     self.vault_ui.unlock_error = Some(err.to_string());

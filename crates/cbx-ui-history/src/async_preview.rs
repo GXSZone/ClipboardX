@@ -120,6 +120,7 @@ impl HistoryPanel {
         self.drag_prepare_task = None;
         self.preview_load_error = None;
         self.image_load_attempted = None;
+        self.cancel_in_flight_vault_auth();
     }
 
     /// Cancels only the active preview/image resolution task (leaving viewport warm-up intact).

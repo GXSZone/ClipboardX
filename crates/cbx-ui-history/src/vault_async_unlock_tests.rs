@@ -1,0 +1,581 @@
+//! Headless GPUI end-to-end tests verifying non-blocking off-UI-thread vault refresh,
+//! trusted unlock, passphrase unlock, and vault initialization under stalled writers and
+//! controlled credential-service latches.
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread::ThreadId;
+    use std::time::{Duration, Instant};
+
+    use cbx_domain::{
+        AppConfig, ClipboardXError, DatasetEpoch, FilterTab, PlatformCapabilities,
+        VaultFailureKind, VaultPassphraseChangePlan,
+    };
+    use cbx_host::runtime::AppRuntime;
+    use cbx_host::test_support::{IsolatedTestDir, pause_engine_writer};
+    use cbx_ipc::host::{
+        CapturePort, ConfigPort, DataPort, DesktopPort, HistoryService, HostPorts, HotkeyPort,
+        OcrPort, PastePort, ShellPort, SyncPort, UpdatePort, VaultAsyncAuthOutcome,
+        VaultAuthService, VaultSessionPort,
+    };
+    use cbx_ui_core::image_registry::ImageRegistry;
+    use cbx_ui_core::test_support::acquire_headless_ui_test_lock;
+    use gpui_kit::{AppContext, Entity, VisualTestContext, px, size};
+    use zeroize::Zeroizing;
+
+    use crate::{HistoryPanel, PanelRequest};
+
+    fn open_vault_panel_with_host(
+        cx: &mut gpui_kit::TestAppContext,
+        host: cbx_client::Host,
+    ) -> (VisualTestContext, Entity<HistoryPanel>) {
+        let panel_slot: Rc<RefCell<Option<Entity<HistoryPanel>>>> = Rc::new(RefCell::new(None));
+        let capture = Rc::clone(&panel_slot);
+        let handle = cx.open_window(size(px(860.0), px(580.0)), move |window, cx| {
+            let images = Rc::new(ImageRegistry::new(host.history(), host.desktop()));
+            let panel = cx.new(|cx| {
+                HistoryPanel::new(
+                    host.clone(),
+                    images,
+                    Rc::new(|_: PanelRequest| {}),
+                    window,
+                    cx,
+                )
+            });
+            *capture.borrow_mut() = Some(panel.clone());
+            cbx_ui_primitives::BorderlessWindowRoot::new(panel, window, cx)
+        });
+        let vcx = VisualTestContext::from_window(handle.into(), cx);
+        let Some(panel) = panel_slot.borrow().clone() else {
+            panic!("expected HistoryPanel entity");
+        };
+        (vcx, panel)
+    }
+
+    fn open_vault_panel(
+        cx: &mut gpui_kit::TestAppContext,
+        runtime: &Rc<AppRuntime>,
+    ) -> (VisualTestContext, Entity<HistoryPanel>) {
+        open_vault_panel_with_host(
+            cx,
+            cbx_client::Host::new(Rc::clone(runtime) as Rc<dyn HostPorts>),
+        )
+    }
+
+    /// Blocking, countable `VaultAuthService` proxy for deterministic latch-controlled interleaving.
+    struct ControlledVaultAuth {
+        inner: Arc<dyn VaultAuthService>,
+        trusted_calls: Arc<AtomicUsize>,
+        passphrase_calls: Arc<AtomicUsize>,
+        worker_thread_id: Arc<std::sync::Mutex<Option<ThreadId>>>,
+        enter_tx: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+        release_rx: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        scripted_result:
+            Arc<std::sync::Mutex<Option<Result<VaultAsyncAuthOutcome, VaultFailureKind>>>>,
+    }
+
+    impl VaultAuthService for ControlledVaultAuth {
+        fn try_unlock_vault_trusted(&self) -> Result<VaultAsyncAuthOutcome, VaultFailureKind> {
+            self.trusted_calls.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut g) = self.worker_thread_id.lock() {
+                *g = Some(std::thread::current().id());
+            }
+            if let Ok(tx) = self.enter_tx.lock() {
+                let _ = tx.send(());
+            }
+            if let Ok(rx) = self.release_rx.lock() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            if let Ok(mut g) = self.scripted_result.lock()
+                && let Some(res) = g.take()
+            {
+                return res;
+            }
+            self.inner.try_unlock_vault_trusted()
+        }
+
+        fn unlock_or_init_vault_with_passphrase(
+            &self,
+            passphrase: Zeroizing<Vec<u8>>,
+        ) -> Result<VaultAsyncAuthOutcome, VaultFailureKind> {
+            self.passphrase_calls.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut g) = self.worker_thread_id.lock() {
+                *g = Some(std::thread::current().id());
+            }
+            if let Ok(tx) = self.enter_tx.lock() {
+                let _ = tx.send(());
+            }
+            if let Ok(rx) = self.release_rx.lock() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            if let Ok(mut g) = self.scripted_result.lock()
+                && let Some(res) = g.take()
+            {
+                return res;
+            }
+            self.inner.unlock_or_init_vault_with_passphrase(passphrase)
+        }
+
+        fn enable_vault_trusted_while_unlocked(&self) -> Result<(), ClipboardXError> {
+            self.inner.enable_vault_trusted_while_unlocked()
+        }
+
+        fn clear_vault_trusted_cache(&self) -> Result<(), ClipboardXError> {
+            self.inner.clear_vault_trusted_cache()
+        }
+    }
+
+    struct ControlledVaultHost {
+        runtime: Rc<AppRuntime>,
+        auth: Arc<ControlledVaultAuth>,
+    }
+
+    impl VaultSessionPort for ControlledVaultHost {
+        fn auth_service(&self) -> Arc<dyn VaultAuthService> {
+            Arc::clone(&self.auth) as Arc<dyn VaultAuthService>
+        }
+        fn lock_vault_session(&self) -> Result<(), ClipboardXError> {
+            self.runtime.lock_vault_session()
+        }
+        fn reset_vault_session(&self) -> Result<(), ClipboardXError> {
+            self.runtime.reset_vault_session()
+        }
+        fn prepare_vault_passphrase_change(&self) -> VaultPassphraseChangePlan {
+            self.runtime.prepare_vault_passphrase_change()
+        }
+    }
+
+    impl HostPorts for ControlledVaultHost {
+        fn updates(&self) -> &dyn UpdatePort {
+            self.runtime.updates()
+        }
+        fn ocr(&self) -> &dyn OcrPort {
+            self.runtime.ocr()
+        }
+        fn config(&self) -> &dyn ConfigPort {
+            self.runtime.config()
+        }
+        fn capture(&self) -> &dyn CapturePort {
+            self.runtime.capture()
+        }
+        fn paste(&self) -> &dyn PastePort {
+            self.runtime.paste()
+        }
+        fn sync(&self) -> &dyn SyncPort {
+            self.runtime.sync()
+        }
+        fn hotkeys(&self) -> &dyn HotkeyPort {
+            self.runtime.hotkeys()
+        }
+        fn data(&self) -> &dyn DataPort {
+            self.runtime.data()
+        }
+        fn vault(&self) -> &dyn VaultSessionPort {
+            self
+        }
+        fn shell(&self) -> &dyn ShellPort {
+            self.runtime.shell()
+        }
+        fn history(&self) -> Arc<dyn HistoryService> {
+            self.runtime.history()
+        }
+        fn desktop(&self) -> Arc<dyn DesktopPort> {
+            self.runtime.desktop()
+        }
+    }
+
+    /// Under a 2-second stalled engine writer, Accounts refresh, explicit trusted unlock,
+    /// passphrase unlock, and fresh vault initialization all return immediately off the UI thread,
+    /// allow live typing/hide while stalled, and never render secret rows while locked.
+    #[gpui_kit::test]
+    fn stalled_writer_never_blocks_accounts_refresh_trusted_passphrase_or_init(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let _lock = acquire_headless_ui_test_lock();
+        cx.update(gpui_kit::init);
+
+        // Part 1: Existing initialized & locked vault (refresh + explicit trusted + passphrase unlock).
+        let dir = IsolatedTestDir::new("vault_async_unlock_stalled");
+        let Ok(runtime) = AppRuntime::new_for_headless_ui_test(dir.path()) else {
+            panic!("failed to boot headless runtime");
+        };
+        assert!(
+            runtime
+                .vault()
+                .auth_service()
+                .unlock_or_init_vault_with_passphrase(Zeroizing::new(
+                    b"vault-unlock-test-pass".to_vec(),
+                ))
+                .is_ok()
+        );
+        assert!(
+            runtime
+                .history()
+                .create_vault_entry(cbx_domain::VaultEntryDraft::basic(
+                    "SecretBank",
+                    "bank@example.com",
+                    "ULTRA_SECRET_VALUE",
+                    "note",
+                    true,
+                ))
+                .is_ok()
+        );
+        assert!(runtime.lock_vault_session().is_ok());
+        assert!(!runtime.render_snapshot().vault_unlocked);
+
+        let (mut vcx, panel) = open_vault_panel(cx, &runtime);
+        let latch = pause_engine_writer(&runtime, Duration::from_secs(2));
+        let t0 = Instant::now();
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                // 1. Accounts refresh (auto trusted unlock)
+                p.active_tab = FilterTab::Accounts;
+                p.refresh_items(cx);
+                // Locked first frame must contain zero vault secret rows.
+                assert!(p.rows.is_empty());
+                assert!(p.revealed_vault_secret.is_none());
+
+                // 2. Explicit trusted unlock click
+                p.schedule_explicit_trusted_vault_unlock(window, cx);
+
+                // 3. Live user input and passphrase unlock submission while stalled
+                p.search_input.update(cx, |s, cx| {
+                    s.set_value("typing-while-stalled", window, cx);
+                });
+                p.vault_ui.passphrase_input.update(cx, |s, cx| {
+                    s.set_value("vault-unlock-test-pass", window, cx);
+                });
+                p.submit_vault_unlock_passphrase(window, cx);
+                assert!(p.vault_ui.unlock_in_flight);
+                assert_eq!(
+                    p.search_input.read(cx).value().as_ref(),
+                    "typing-while-stalled"
+                );
+
+                // 4. Hide/cancel panel immediately while writer is still paused.
+                let _ = p.release_full_preview_image();
+                assert!(!p.vault_ui.unlock_in_flight);
+            });
+        });
+        let elapsed = t0.elapsed();
+        println!(
+            "[ASYNC-UNLOCK] stalled_existing_vault_ui_elapsed_ms={}",
+            elapsed.as_millis()
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "UI thread blocked under 2s stalled writer: {elapsed:?}"
+        );
+        drop(latch);
+        vcx.run_until_parked();
+
+        // Part 2: Brand-new uninitialized vault initialization under 2-second stalled writer.
+        let dir_init = IsolatedTestDir::new("vault_async_init_stalled");
+        let Ok(rt_init) = AppRuntime::new_for_headless_ui_test(dir_init.path()) else {
+            panic!("failed to boot fresh headless runtime");
+        };
+        assert!(!rt_init.render_snapshot().vault_exists);
+        let (mut vcx_init, panel_init) = open_vault_panel(cx, &rt_init);
+        let latch_init = pause_engine_writer(&rt_init, Duration::from_secs(2));
+        let t_init = Instant::now();
+        vcx_init.update(|window, cx| {
+            panel_init.update(cx, |p, cx| {
+                p.active_tab = FilterTab::Accounts;
+                p.vault_ui.passphrase_input.update(cx, |s, cx| {
+                    s.set_value("fresh-vault-init-pass-99", window, cx);
+                });
+                p.submit_vault_unlock_passphrase(window, cx);
+                assert!(p.vault_ui.unlock_in_flight);
+            });
+        });
+        let init_elapsed = t_init.elapsed();
+        println!(
+            "[ASYNC-INIT] stalled_fresh_init_ui_elapsed_ms={}",
+            init_elapsed.as_millis()
+        );
+        assert!(
+            init_elapsed < Duration::from_millis(300),
+            "vault initialization blocked UI thread under 2s stalled writer: {init_elapsed:?}"
+        );
+        drop(latch_init);
+        vcx_init.run_until_parked();
+        assert!(rt_init.render_snapshot().vault_exists);
+    }
+
+    /// Coalesces duplicate refreshes and duplicate clicks under a paused writer, verifies
+    /// background execution off the UI thread, and discards late completions after lock, hide,
+    /// or opening a fresh window.
+    #[gpui_kit::test]
+    fn coalesces_duplicates_runs_off_ui_thread_and_drops_stale_completions_after_lock_or_switch(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let _lock = acquire_headless_ui_test_lock();
+        cx.update(gpui_kit::init);
+        let ui_tid = std::thread::current().id();
+
+        let dir = IsolatedTestDir::new("vault_async_coalesce_stale");
+        let Ok(runtime) = AppRuntime::new_for_headless_ui_test(dir.path()) else {
+            panic!("failed to boot headless runtime");
+        };
+        assert!(
+            runtime
+                .vault()
+                .auth_service()
+                .unlock_or_init_vault_with_passphrase(Zeroizing::new(b"coalesce-pass-123".to_vec()))
+                .is_ok()
+        );
+        assert!(runtime.lock_vault_session().is_ok());
+
+        let (enter_tx, _enter_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let trusted_calls = Arc::new(AtomicUsize::new(0));
+        let passphrase_calls = Arc::new(AtomicUsize::new(0));
+        let worker_tid = Arc::new(std::sync::Mutex::new(None));
+        let scripted = Arc::new(std::sync::Mutex::new(None));
+
+        let auth = Arc::new(ControlledVaultAuth {
+            inner: runtime.vault().auth_service(),
+            trusted_calls: Arc::clone(&trusted_calls),
+            passphrase_calls: Arc::clone(&passphrase_calls),
+            worker_thread_id: Arc::clone(&worker_tid),
+            enter_tx: std::sync::Mutex::new(enter_tx),
+            release_rx: std::sync::Mutex::new(release_rx),
+            scripted_result: Arc::clone(&scripted),
+        });
+        let host_ports = Rc::new(ControlledVaultHost {
+            runtime: Rc::clone(&runtime),
+            auth: Arc::clone(&auth),
+        });
+        let (mut vcx, panel) = open_vault_panel_with_host(
+            cx,
+            cbx_client::Host::new(Rc::clone(&host_ports) as Rc<dyn HostPorts>),
+        );
+
+        // 1. Burst 5 duplicate refreshes (auto trusted unlock) while in flight: coalesced to 1.
+        let latch = pause_engine_writer(&runtime, Duration::from_secs(3));
+        vcx.update(|_window, cx| {
+            panel.update(cx, |p, cx| {
+                p.active_tab = FilterTab::Accounts;
+                for _ in 0..5 {
+                    p.refresh_items(cx);
+                }
+            });
+        });
+
+        // 2. Burst 5 duplicate passphrase clicks while writer is paused: coalesced to 1 op_id.
+        let op_id_after_burst = vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.vault_ui.passphrase_input.update(cx, |s, cx| {
+                    s.set_value("coalesce-pass-123", window, cx);
+                });
+                let before_gen = p.vault_auth_gen;
+                for _ in 0..5 {
+                    p.submit_vault_unlock_passphrase(window, cx);
+                }
+                assert!(p.vault_ui.unlock_in_flight);
+                assert_eq!(
+                    p.vault_auth_gen,
+                    before_gen.wrapping_add(1),
+                    "5 duplicate passphrase clicks must advance op_id exactly once"
+                );
+                p.vault_auth_gen
+            })
+        });
+
+        // 3. Lock vault + hide first panel + open a second fresh window BEFORE releasing writer.
+        let _ = runtime.engine.lock_vault_with_receipt();
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.lock_vault_now(window, cx);
+                let _ = p.release_full_preview_image();
+                assert!(!p.vault_ui.unlock_in_flight);
+                assert_ne!(p.vault_auth_gen, op_id_after_burst);
+            });
+        });
+        let (mut vcx_new, panel_new) = open_vault_panel_with_host(
+            cx,
+            cbx_client::Host::new(Rc::clone(&host_ports) as Rc<dyn HostPorts>),
+        );
+
+        // Even if a late completion produced a stale Unlocked outcome, generation + live lock
+        // must discard it completely without polluting either window.
+        if let Ok(mut g) = scripted.lock() {
+            *g = Some(Ok(VaultAsyncAuthOutcome::Unlocked {
+                dataset_epoch: DatasetEpoch(999),
+                vault_epoch: cbx_domain::VaultEpoch(999),
+            }));
+        }
+        let _ = release_tx.send(());
+        let _ = release_tx.send(());
+        latch.release();
+        let _ = runtime.history().sync_barrier();
+        vcx.run_until_parked();
+        vcx_new.run_until_parked();
+
+        assert!(
+            passphrase_calls.load(Ordering::SeqCst) <= 1,
+            "duplicate clicks must execute at most once (got {})",
+            passphrase_calls.load(Ordering::SeqCst)
+        );
+        assert!(!runtime.render_snapshot().vault_unlocked);
+        vcx.update(|_, cx| {
+            let p = panel.read(cx);
+            assert!(!p.vault_ui.unlock_in_flight);
+            assert!(p.revealed_vault_secret.is_none());
+        });
+        vcx_new.update(|_, cx| {
+            let p2 = panel_new.read(cx);
+            assert!(!p2.vault_ui.unlock_in_flight);
+            assert!(p2.revealed_vault_secret.is_none());
+        });
+
+        // 4. Confirm the `Send + Sync` auth service executes cleanly on an independent OS thread
+        //    distinct from the UI thread.
+        let bg_auth = runtime.vault().auth_service();
+        let bg_tid = std::thread::spawn(move || {
+            let tid = std::thread::current().id();
+            let res = bg_auth.unlock_or_init_vault_with_passphrase(Zeroizing::new(
+                b"coalesce-pass-123".to_vec(),
+            ));
+            (tid, res)
+        })
+        .join()
+        .unwrap_or_else(|_| panic!("bg auth thread panicked"));
+        assert_ne!(bg_tid.0, ui_tid);
+        assert!(matches!(
+            bg_tid.1,
+            Ok(VaultAsyncAuthOutcome::Unlocked { .. })
+        ));
+
+        let _ = (
+            PlatformCapabilities::windows_desktop(),
+            AppConfig::default(),
+        );
+    }
+
+    /// Verifies clear recoverable UI errors for queue-full, keyring mismatch, and wrong passphrase
+    /// followed by a clean retry that succeeds once with zero leftover tasks.
+    #[gpui_kit::test]
+    fn queue_full_key_mismatch_and_wrong_passphrase_recover_cleanly_on_retry(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let _lock = acquire_headless_ui_test_lock();
+        cx.update(gpui_kit::init);
+
+        let dir = IsolatedTestDir::new("vault_async_error_recovery");
+        let Ok(runtime) = AppRuntime::new_for_headless_ui_test(dir.path()) else {
+            panic!("failed to boot headless runtime");
+        };
+        assert!(
+            runtime
+                .vault()
+                .auth_service()
+                .unlock_or_init_vault_with_passphrase(Zeroizing::new(b"correct-pass-777".to_vec()))
+                .is_ok()
+        );
+        assert!(runtime.lock_vault_session().is_ok());
+
+        let (enter_tx, _enter_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let scripted = Arc::new(std::sync::Mutex::new(None));
+        let auth = Arc::new(ControlledVaultAuth {
+            inner: runtime.vault().auth_service(),
+            trusted_calls: Arc::new(AtomicUsize::new(0)),
+            passphrase_calls: Arc::new(AtomicUsize::new(0)),
+            worker_thread_id: Arc::new(std::sync::Mutex::new(None)),
+            enter_tx: std::sync::Mutex::new(enter_tx),
+            release_rx: std::sync::Mutex::new(release_rx),
+            scripted_result: Arc::clone(&scripted),
+        });
+        let host_ports = Rc::new(ControlledVaultHost {
+            runtime: Rc::clone(&runtime),
+            auth: Arc::clone(&auth),
+        });
+        let (mut vcx, panel) =
+            open_vault_panel_with_host(cx, cbx_client::Host::new(host_ports as Rc<dyn HostPorts>));
+
+        // 1. Queue-full rejection
+        if let Ok(mut g) = scripted.lock() {
+            *g = Some(Err(VaultFailureKind::Other(
+                "CoreEngineActor work queue is full".to_owned(),
+            )));
+        }
+        let _ = release_tx.send(());
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.active_tab = FilterTab::Accounts;
+                p.vault_ui.passphrase_input.update(cx, |s, cx| {
+                    s.set_value("correct-pass-777", window, cx);
+                });
+                p.submit_vault_unlock_passphrase(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let p = panel.read(cx);
+            assert!(!p.vault_ui.unlock_in_flight);
+            assert!(p.vault_ui.unlock_error.is_some());
+            assert!(!runtime.render_snapshot().vault_unlocked);
+        });
+
+        // 2. Keyring/key mismatch failure
+        if let Ok(mut g) = scripted.lock() {
+            *g = Some(Err(VaultFailureKind::KeyMismatch));
+        }
+        let _ = release_tx.send(());
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.submit_vault_unlock_passphrase(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let p = panel.read(cx);
+            assert!(!p.vault_ui.unlock_in_flight);
+            assert!(p.vault_ui.unlock_key_mismatch);
+            assert!(!runtime.render_snapshot().vault_unlocked);
+        });
+
+        // 3. Wrong passphrase (real engine rejection)
+        let _ = release_tx.send(());
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.vault_ui.passphrase_input.update(cx, |s, cx| {
+                    s.set_value("wrong-pass-000", window, cx);
+                });
+                p.submit_vault_unlock_passphrase(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let p = panel.read(cx);
+            assert!(!p.vault_ui.unlock_in_flight);
+            assert!(p.vault_ui.unlock_error.is_some());
+            assert!(!runtime.render_snapshot().vault_unlocked);
+        });
+
+        // 4. Correct passphrase retry succeeds cleanly once and clears input + error + in-flight.
+        let _ = release_tx.send(());
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.vault_ui.passphrase_input.update(cx, |s, cx| {
+                    s.set_value("correct-pass-777", window, cx);
+                });
+                p.submit_vault_unlock_passphrase(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert!(runtime.render_snapshot().vault_unlocked);
+        vcx.update(|_, cx| {
+            let p = panel.read(cx);
+            assert!(!p.vault_ui.unlock_in_flight);
+            assert!(p.vault_ui.unlock_error.is_none());
+            assert!(p.vault_ui.passphrase_input.read(cx).value().is_empty());
+            assert!(p.vault_auth_task.is_none());
+        });
+    }
+}

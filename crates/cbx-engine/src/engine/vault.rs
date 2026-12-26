@@ -54,8 +54,24 @@ impl CoreEngine {
         }
     }
 
+    /// Completes an actor-dispatched vault lock whose `VaultEpoch` was already bumped by
+    /// `CoreEngineActor::lock_vault_with_receipt`, zeroing the DEK and publishing the locked
+    /// snapshot without issuing a second redundant epoch bump that would invalidate a subsequent
+    /// explicit unlock queued after the lock returned.
+    pub(crate) fn apply_actor_lock_vault(&mut self) -> Result<(), ClipboardXError> {
+        let needs_lock = self.vault.is_unlocked() || self.snapshot_cell.load().vault_unlocked;
+        if !needs_lock {
+            return Ok(());
+        }
+        self.vault.lock();
+        self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)
+    }
+
     pub fn try_unlock_vault_trusted(&mut self) -> Result<bool, ClipboardXError> {
         let unlocked = self.try_unlock_vault_trusted_raw()?;
+        if unlocked {
+            self.revocation_gate.bump_vault_epoch();
+        }
         self.publish_vault_state_snapshot()?;
         Ok(unlocked)
     }
@@ -66,6 +82,7 @@ impl CoreEngine {
         cache_trusted: bool,
     ) -> Result<(), ClipboardXError> {
         self.init_vault_with_passphrase_raw(passphrase, cache_trusted)?;
+        self.revocation_gate.bump_vault_epoch();
         self.publish_vault_state_snapshot()
     }
 
@@ -75,6 +92,7 @@ impl CoreEngine {
         cache_trusted: bool,
     ) -> Result<(), ClipboardXError> {
         self.unlock_vault_with_passphrase_raw(passphrase, cache_trusted)?;
+        self.revocation_gate.bump_vault_epoch();
         self.publish_vault_state_snapshot()
     }
 

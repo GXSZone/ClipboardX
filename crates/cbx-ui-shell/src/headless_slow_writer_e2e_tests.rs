@@ -565,7 +565,10 @@ mod tests {
         // Initialize and unlock vault so real UI lock transitions are observable.
         runtime
             .vault()
-            .unlock_or_init_vault_with_passphrase(b"rev08-test-passphrase-!@#")
+            .auth_service()
+            .unlock_or_init_vault_with_passphrase(zeroize::Zeroizing::new(
+                b"rev08-test-passphrase-!@#".to_vec(),
+            ))
             .unwrap_or_else(|err| panic!("init_vault failed: {err:?}"));
         let _ = runtime.history().sync_barrier();
         assert!(runtime.render_snapshot().vault_unlocked);
@@ -663,7 +666,10 @@ mod tests {
         // --- Round 2: unlock + re-summon + dual-full -> UI lock + hide + cancel + ordered shutdown ---
         runtime
             .vault()
-            .unlock_or_init_vault_with_passphrase(b"rev08-test-passphrase-!@#")
+            .auth_service()
+            .unlock_or_init_vault_with_passphrase(zeroize::Zeroizing::new(
+                b"rev08-test-passphrase-!@#".to_vec(),
+            ))
             .unwrap_or_else(|err| panic!("re-unlock failed: {err:?}"));
         let _ = runtime.history().sync_barrier();
         assert!(runtime.render_snapshot().vault_unlocked);

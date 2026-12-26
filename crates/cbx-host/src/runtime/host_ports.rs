@@ -17,9 +17,9 @@ use cbx_domain::{
     ScreenPixelGrid, ScreenPoint, ScreenRect, SelfUpdateStrategy, SoundCue, StorageError,
     SyncDirection, SyncRunReport, UndoCaptureBudget, UpdateReleaseInfo, VaultEntryDraft,
     VaultEntryId, VaultFailureKind as VaultFailure, VaultFailureKind, VaultPassphraseChangePlan,
-    VaultSecretDetail, ViewFilterState, WebDavSyncStatusRecord,
+    VaultSecretDetail, VaultUnlockPolicy, ViewFilterState, WebDavSyncStatusRecord,
 };
-use cbx_engine::{CoreEngineActor, SnapshotReadHandle, WebDavSyncOptions};
+use cbx_engine::{CoreEngineActor, SnapshotReadHandle, VaultAuthOutcome, WebDavSyncOptions};
 use cbx_sync::{LanDropServer, LanReceivedItem};
 use zeroize::Zeroizing;
 
@@ -28,8 +28,8 @@ use cbx_ipc::host::{
     CapturePort, ConfigPort, DataPort, DesktopPort, HistoryService, HostPorts, HotkeyPort,
     HotkeySlot, LanDropSession, LoadedSyncCredentials, ModalDialogGuard, OcrDownloadStatus,
     OcrPluginInstaller, OcrPort, PastePort, ShellPort, StorageBreakdown, SyncPort, SyncRunFailure,
-    SyncService, UiEvent as HostUiEvent, UpdatePort, UpdateStatus, VaultSessionPort,
-    WebDavSyncRequest, WebDavSyncUiSnapshot,
+    SyncService, UiEvent as HostUiEvent, UpdatePort, UpdateStatus, VaultAsyncAuthOutcome,
+    VaultAuthService, VaultSessionPort, WebDavSyncRequest, WebDavSyncUiSnapshot,
 };
 use cbx_ocr::OcrPluginManager;
 use cbx_platform::PlatformBundle;
@@ -927,15 +927,110 @@ impl DataPort for AppRuntime {
     }
 }
 
+struct RuntimeVaultAuthService {
+    engine: CoreEngineActor,
+    config: Arc<arc_swap::ArcSwap<AppConfig>>,
+    capabilities: PlatformCapabilities,
+}
+
+impl RuntimeVaultAuthService {
+    fn map_engine_outcome(outcome: VaultAuthOutcome) -> VaultAsyncAuthOutcome {
+        match outcome {
+            VaultAuthOutcome::Unlocked {
+                dataset_epoch,
+                vault_epoch,
+            } => VaultAsyncAuthOutcome::Unlocked {
+                dataset_epoch,
+                vault_epoch,
+            },
+            VaultAuthOutcome::NotUnlocked => VaultAsyncAuthOutcome::NotUnlocked,
+            VaultAuthOutcome::SupersededByLock { persisted_init } => {
+                VaultAsyncAuthOutcome::SupersededByLock { persisted_init }
+            }
+        }
+    }
+
+    fn should_cache_trusted(&self) -> bool {
+        self.capabilities.secret_store_state().is_supported()
+            && self.config.load().local.vault_unlock_policy
+                == VaultUnlockPolicy::TrustedDeviceNoPrompt
+    }
+}
+
+impl VaultAuthService for RuntimeVaultAuthService {
+    fn try_unlock_vault_trusted(&self) -> Result<VaultAsyncAuthOutcome, VaultFailure> {
+        if !self.capabilities.secret_store_state().is_supported() {
+            return Ok(VaultAsyncAuthOutcome::NotUnlocked);
+        }
+        self.engine
+            .try_unlock_vault_trusted_checked()
+            .map(Self::map_engine_outcome)
+            .map_err(|err| {
+                tracing::warn!(error = %err, "background trusted vault unlock failed");
+                VaultFailureKind::classify(&err)
+            })
+    }
+
+    fn unlock_or_init_vault_with_passphrase(
+        &self,
+        passphrase: Zeroizing<Vec<u8>>,
+    ) -> Result<VaultAsyncAuthOutcome, VaultFailure> {
+        if passphrase.len() < 4 {
+            return Err(VaultFailureKind::PassphraseTooShort);
+        }
+        let snap = self.engine.snapshot_handle().load();
+        let cache_trusted = self.should_cache_trusted();
+        let res = if !snap.vault_exists || !snap.vault_has_passphrase {
+            if snap.vault_unlocked {
+                self.engine
+                    .attach_vault_passphrase_while_unlocked(&passphrase)
+                    .map(|()| {
+                        let live = self.engine.snapshot_handle().load();
+                        if live.vault_unlocked {
+                            VaultAuthOutcome::Unlocked {
+                                dataset_epoch: live.dataset_epoch,
+                                vault_epoch: live.vault_epoch,
+                            }
+                        } else {
+                            VaultAuthOutcome::SupersededByLock {
+                                persisted_init: true,
+                            }
+                        }
+                    })
+            } else {
+                self.engine
+                    .init_vault_with_passphrase_checked(&passphrase, cache_trusted)
+            }
+        } else {
+            self.engine
+                .unlock_vault_with_passphrase_checked(&passphrase, cache_trusted)
+        };
+        drop(passphrase);
+        res.map(Self::map_engine_outcome).map_err(|err| {
+            tracing::warn!(error = %err, "background passphrase vault unlock failed");
+            VaultFailureKind::classify(&err)
+        })
+    }
+
+    fn enable_vault_trusted_while_unlocked(&self) -> Result<(), ClipboardXError> {
+        self.engine.enable_vault_trusted_while_unlocked()
+    }
+
+    fn clear_vault_trusted_cache(&self) -> Result<(), ClipboardXError> {
+        self.engine.clear_vault_trusted_cache()
+    }
+}
+
 impl VaultSessionPort for AppRuntime {
-    fn try_unlock_vault_trusted_session(&self) -> Result<bool, VaultFailure> {
-        AppRuntime::try_unlock_vault_trusted_session(self)
+    fn auth_service(&self) -> Arc<dyn VaultAuthService> {
+        Arc::new(RuntimeVaultAuthService {
+            engine: self.engine.clone(),
+            config: Arc::clone(&self.config),
+            capabilities: self.capabilities(),
+        })
     }
     fn lock_vault_session(&self) -> Result<(), ClipboardXError> {
         AppRuntime::lock_vault_session(self)
-    }
-    fn unlock_or_init_vault_with_passphrase(&self, passphrase: &[u8]) -> Result<(), VaultFailure> {
-        AppRuntime::unlock_or_init_vault_with_passphrase(self, passphrase)
     }
     fn reset_vault_session(&self) -> Result<(), ClipboardXError> {
         AppRuntime::reset_vault_session(self)

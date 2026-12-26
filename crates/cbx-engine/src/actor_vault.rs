@@ -171,24 +171,29 @@ fn execute_guarded_vault_auth(
         return Ok(VaultAuthOutcome::NotUnlocked);
     }
 
-    // 4. Publish unlocked snapshot, then perform a SeqCst linearization re-check so any concurrent
-    //    lock that raced with publication immediately rolls back the session and snapshot.
+    // 4. Advance VaultEpoch for this newly opened session, publish the unlocked snapshot, then
+    //    perform SeqCst linearization re-checks so any concurrent lock immediately rolls back.
+    let unlocked_vault_epoch = gate.bump_vault_epoch();
+    let published_ticket = VaultAuthTicket {
+        accepted_vault_epoch: unlocked_vault_epoch,
+        ..ticket
+    };
     engine.publish_vault_state_snapshot()?;
 
-    if !is_ticket_valid(ticket, control_state, gate) {
+    if !is_ticket_valid(published_ticket, control_state, gate) {
         engine.force_lock_vault_session();
         return Ok(VaultAuthOutcome::SupersededByLock { persisted_init });
     }
 
     fire_hook(VaultAuthStage::AfterPublishBeforeReply);
 
-    if !is_ticket_valid(ticket, control_state, gate) {
+    if !is_ticket_valid(published_ticket, control_state, gate) {
         engine.force_lock_vault_session();
         return Ok(VaultAuthOutcome::SupersededByLock { persisted_init });
     }
 
     Ok(VaultAuthOutcome::Unlocked {
-        vault_epoch: ticket.accepted_vault_epoch,
+        vault_epoch: unlocked_vault_epoch,
         dataset_epoch: ticket.accepted_dataset_epoch,
     })
 }

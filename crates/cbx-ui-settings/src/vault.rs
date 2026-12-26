@@ -342,132 +342,135 @@ impl SettingsView {
             Locale::ZhCn => format!("超时 {} 分", cfg.local.vault_timeout_minutes),
             Locale::EnUs => format!("{}m Timeout", cfg.local.vault_timeout_minutes),
         };
-        let rt_pol = self.host.clone();
         let items: Vec<(String, bool, SegmentClickHandler)> = vec![
             (
                 cbx_config::t!("settings.vault_privacy.policy_trusted_short").into_owned(),
                 supports_trusted
                     && cfg.local.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt,
-                Rc::new(cx.listener({
-                    let rt = rt_pol.clone();
-                    move |this, _, _, cx| {
-                        if !supports_trusted {
-                            return;
-                        }
-                        let cur_snap = rt.history().render_snapshot();
-                        let res = apply_trusted_policy_transition(
-                            VaultUnlockPolicy::TrustedDeviceNoPrompt,
-                            cur_snap.vault_unlocked,
-                            cur_snap.vault_exists,
-                            || {
-                                rt.history()
-                                    .enable_vault_trusted_while_unlocked()
-                                    .map_err(|e| e.to_string())
-                            },
-                            || {
-                                rt.vault().try_unlock_vault_trusted_session()
-                                    .map(|_| ())
-                                    .map_err(|kind| format!("{kind:?}"))
-                            },
-                            || rt.history().clear_vault_trusted_cache().map_err(|e| e.to_string()),
-                            |policy| {
-                                rt.config().update_config(|c| {
-                                    c.local.vault_unlock_policy = policy;
-                                });
-                            },
-                        );
-                        if let Err(err) = res {
-                            tracing::warn!(error = %err, "failed to enable trusted vault unlock policy");
-                            this.show_feedback_toast(
-                                cbx_config::t!(
-                                    "settings.vault_privacy.trusted_enable_failed_toast",
-                                    error = err
-                                )
-                                .into_owned(),
-                                true,
-                                cx,
-                            );
-                        }
-                        cx.notify();
+                Rc::new(cx.listener(move |this, _, _, cx| {
+                    if !supports_trusted {
+                        return;
                     }
+                    this.schedule_vault_policy_transition(
+                        VaultUnlockPolicy::TrustedDeviceNoPrompt,
+                        cx,
+                    );
                 })),
             ),
             (
                 timeout_seg_label,
                 cfg.local.vault_unlock_policy == VaultUnlockPolicy::PromptWithTimeout,
-                Rc::new(cx.listener({
-                    let rt = rt_pol.clone();
-                    move |this, _, _, cx| {
-                        let cur_snap = rt.history().render_snapshot();
-                        let res = apply_trusted_policy_transition(
-                            VaultUnlockPolicy::PromptWithTimeout,
-                            cur_snap.vault_unlocked,
-                            cur_snap.vault_exists,
-                            || Ok(()),
-                            || Ok(()),
-                            || rt.history().clear_vault_trusted_cache().map_err(|e| e.to_string()),
-                            |policy| {
-                                rt.config().update_config(|c| {
-                                    c.local.vault_unlock_policy = policy;
-                                });
-                            },
-                        );
-                        if let Err(err) = res {
-                            tracing::warn!(error = %err, "failed to clear trusted vault cache when switching to timeout policy");
-                            this.show_feedback_toast(
-                                cbx_config::t!(
-                                    "settings.vault_privacy.trusted_clear_failed_toast",
-                                    error = err
-                                )
-                                .into_owned(),
-                                true,
-                                cx,
-                            );
-                        }
-                        cx.notify();
-                    }
+                Rc::new(cx.listener(move |this, _, _, cx| {
+                    this.schedule_vault_policy_transition(VaultUnlockPolicy::PromptWithTimeout, cx);
                 })),
             ),
             (
                 cbx_config::t!("settings.vault_privacy.policy_session_short").into_owned(),
                 cfg.local.vault_unlock_policy == VaultUnlockPolicy::OncePerSession,
                 Rc::new(cx.listener(move |this, _, _, cx| {
-                    let cur_snap = rt_pol.history().render_snapshot();
-                    let res = apply_trusted_policy_transition(
-                        VaultUnlockPolicy::OncePerSession,
-                        cur_snap.vault_unlocked,
-                        cur_snap.vault_exists,
-                        || Ok(()),
-                        || Ok(()),
-                        || {
-                            rt_pol
-                                .history()
-                                .clear_vault_trusted_cache()
-                                .map_err(|e| e.to_string())
-                        },
-                        |policy| {
-                            rt_pol.config().update_config(|c| {
-                                c.local.vault_unlock_policy = policy;
-                            });
-                        },
-                    );
-                    if let Err(err) = res {
-                        tracing::warn!(error = %err, "failed to clear trusted vault cache when switching to session policy");
-                        this.show_feedback_toast(
-                            cbx_config::t!(
-                                "settings.vault_privacy.trusted_clear_failed_toast",
-                                error = err
-                            )
-                            .into_owned(),
-                            true,
-                            cx,
-                        );
-                    }
-                    cx.notify();
+                    this.schedule_vault_policy_transition(VaultUnlockPolicy::OncePerSession, cx);
                 })),
             ),
         ];
         VaultPolicySegments { policy_sub, items }
+    }
+
+    /// Runs vault unlock policy keyring updates on a background thread with single-flight
+    /// generation guarding so switching unlock strategies never blocks the GPUI thread.
+    pub(crate) fn schedule_vault_policy_transition(
+        &mut self,
+        target: VaultUnlockPolicy,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.vault.policy_op_in_flight {
+            return;
+        }
+        let cur_snap = self.host.history().render_snapshot();
+        let captured_ds = cur_snap.dataset_epoch;
+        let vault_unlocked = cur_snap.vault_unlocked;
+        let vault_exists = cur_snap.vault_exists;
+
+        self.vault.policy_op_gen = self.vault.policy_op_gen.wrapping_add(1);
+        let op_id = self.vault.policy_op_gen;
+        self.vault.policy_op_in_flight = true;
+
+        let auth = self.host.vault().auth_service();
+        self.vault.policy_op_task = Some(cx.spawn(async move |weak, cx| {
+            let outcome: Result<Option<VaultUnlockPolicy>, String> = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut saved_policy = None;
+                    apply_trusted_policy_transition(
+                        target,
+                        vault_unlocked,
+                        vault_exists,
+                        || {
+                            auth.enable_vault_trusted_while_unlocked()
+                                .map_err(|e| e.to_string())
+                        },
+                        || {
+                            auth.try_unlock_vault_trusted()
+                                .map(|_| ())
+                                .map_err(|kind| format!("{kind:?}"))
+                        },
+                        || {
+                            auth.clear_vault_trusted_cache()
+                                .map_err(|e| e.to_string())
+                        },
+                        |policy| {
+                            saved_policy = Some(policy);
+                        },
+                    )?;
+                    Ok(saved_policy)
+                })
+                .await;
+
+            let _ = weak.update(cx, |this, cx| {
+                if this.vault.policy_op_gen != op_id {
+                    return;
+                }
+                this.vault.policy_op_in_flight = false;
+                this.vault.policy_op_task = None;
+
+                let live_snap = this.host.history().render_snapshot();
+                if live_snap.dataset_epoch != captured_ds {
+                    return;
+                }
+
+                match outcome {
+                    Ok(Some(policy)) => {
+                        this.host.config().update_config(|c| {
+                            c.local.vault_unlock_policy = policy;
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let key = if target == VaultUnlockPolicy::TrustedDeviceNoPrompt {
+                            tracing::warn!(error = %err, "failed to enable trusted vault unlock policy");
+                            "settings.vault_privacy.trusted_enable_failed_toast"
+                        } else {
+                            tracing::warn!(error = %err, "failed to clear trusted vault cache");
+                            "settings.vault_privacy.trusted_clear_failed_toast"
+                        };
+                        let msg = if key == "settings.vault_privacy.trusted_enable_failed_toast" {
+                            cbx_config::t!(
+                                "settings.vault_privacy.trusted_enable_failed_toast",
+                                error = err
+                            )
+                            .into_owned()
+                        } else {
+                            cbx_config::t!(
+                                "settings.vault_privacy.trusted_clear_failed_toast",
+                                error = err
+                            )
+                            .into_owned()
+                        };
+                        this.show_feedback_toast(msg, true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        }));
     }
 
     /// Renders the idle-timeout minute selector subcard under the unlock policy card.

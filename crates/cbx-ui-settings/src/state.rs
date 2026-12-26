@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 use cbx_domain::HotkeyCaptureSubscription;
 use cbx_domain::WebDavSyncStatusRecord;
 use gpui_kit::component::input::InputState;
-use gpui_kit::{App, Entity, Window};
+use gpui_kit::{App, Entity, Task, Window};
 
 use cbx_ipc::host::ModalDialogGuard;
 use cbx_ipc::host::{HotkeySlot, StorageBreakdown};
@@ -83,12 +83,18 @@ pub(super) struct VaultPageState {
     pub(super) pass_changing: bool,
     pub(super) pass_submitting: bool,
     pub(super) pass_status: Option<(String, bool)>,
+    pub(super) policy_op_gen: u64,
+    pub(super) policy_op_in_flight: bool,
+    pub(super) policy_op_task: Option<Task<()>>,
 }
 
 impl VaultPageState {
     pub(super) fn clear_transient(&mut self) {
         self.pass_changing = false;
         self.pass_status = None;
+        self.policy_op_gen = self.policy_op_gen.wrapping_add(1);
+        self.policy_op_in_flight = false;
+        self.policy_op_task = None;
     }
 
     pub(super) fn clear_secrets(&self, window: &mut Window, cx: &mut App) {

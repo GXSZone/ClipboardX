@@ -37,7 +37,10 @@ mod toolbox_popover;
 mod topbar_tooltips;
 mod undo;
 #[cfg(test)]
+mod vault_async_unlock_tests;
+#[cfg(test)]
 mod vault_async_write_tests;
+mod vault_auth;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -358,6 +361,9 @@ pub struct HistoryPanel {
     pub(crate) revealed_vault_secret: Option<(VaultEntryId, Zeroizing<String>)>,
     pub(crate) vault_initialized: bool,
     pub(crate) vault_has_passphrase: bool,
+    pub(crate) vault_auth_gen: u64,
+    pub(crate) vault_auth_in_flight: Option<vault_auth::VaultAuthRequestKind>,
+    pub(crate) vault_auth_task: Option<Task<()>>,
     pub(crate) cached_image: Option<(ClipItemId, CachedGpuImage)>,
     pub(crate) cached_image_full_res: bool,
     pub(crate) image_load_attempted: Option<(
@@ -592,6 +598,9 @@ impl HistoryPanel {
             revealed_vault_secret: None,
             vault_initialized: false,
             vault_has_passphrase: false,
+            vault_auth_gen: 0,
+            vault_auth_in_flight: None,
+            vault_auth_task: None,
             cached_image: None,
             cached_image_full_res: false,
             image_load_attempted: None,

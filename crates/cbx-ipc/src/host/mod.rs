@@ -33,7 +33,7 @@ pub use sync::{
     WebDavSyncRequest, WebDavSyncUiSnapshot,
 };
 pub use update::{UpdatePort, UpdateStatus};
-pub use vault::VaultSessionPort;
+pub use vault::{VaultAsyncAuthOutcome, VaultAuthService, VaultSessionPort};
 
 use std::sync::Arc;
 
