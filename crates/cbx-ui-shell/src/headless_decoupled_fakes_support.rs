@@ -30,16 +30,16 @@ use cbx_domain::{
     ClipSummary, ClipboardPayload, ClipboardXError, CommandId, CompanionBridgeInstallReport,
     CreateTextCommand, CreateVaultEntryCommand, DataRevision, DeleteItemCommand, DeleteItemSummary,
     DeleteVaultEntryCommand, DeletedClipSnapshot, DiskReclaimOutcome, DittoImportRun, FilterTab,
-    FirstScreenProjection, ForegroundWindowToken, GroupId, HotkeyCaptureSubscription,
-    HotkeyEventKind, HotkeyTriggerMode, InstalledOcrPlugin, LanDropConfig, NativeDragBadgeVisual,
-    NativeDragData, NativeDragOutcome, OsKind, PinItemCommand, PinMoveDirection,
-    PlatformCapabilities, PlatformError, PortablePreferences, ProjectionRevision, QueryOutcome,
-    QueryRequest, QuickPasteHotkeyPrefix, QuickPasteTargetOverride, RenderSnapshot,
-    RestoreDeletedBatchCommand, ScreenPixelGrid, ScreenPoint, ScreenRect, SelfUpdateStrategy,
-    SmartSubtype, SoundCue, StorageError, SyncRunReport, TrayAction, UndoCaptureBudget,
-    UpdateItemTextCommand, UpdateReleaseInfo, UpdateVaultEntryCommand, VaultEntryDraft,
-    VaultEntryId, VaultFailureKind, VaultPassphraseChangePlan, VaultSecretDetail, ViewFilterState,
-    WebDavSyncStatusRecord, WriteOutcome,
+    FirstScreenProjection, ForegroundWindowToken, GroupId, HistoryProjection,
+    HistoryQueryOutcome as QueryOutcome, HotkeyCaptureSubscription, HotkeyEventKind,
+    HotkeyTriggerMode, InstalledOcrPlugin, LanDropConfig, NativeDragBadgeVisual, NativeDragData,
+    NativeDragOutcome, OsKind, PinItemCommand, PinMoveDirection, PlatformCapabilities,
+    PlatformError, PortablePreferences, ProjectionRevision, QueryRequest, QuickPasteHotkeyPrefix,
+    QuickPasteTargetOverride, RestoreDeletedBatchCommand, ScreenPixelGrid, ScreenPoint, ScreenRect,
+    SelfUpdateStrategy, SmartSubtype, SoundCue, StorageError, SyncRunReport, TrayAction,
+    UndoCaptureBudget, UpdateItemTextCommand, UpdateReleaseInfo, UpdateVaultEntryCommand,
+    VaultEntryDraft, VaultEntryId, VaultFailureKind, VaultPassphraseChangePlan, VaultSecretDetail,
+    ViewFilterState, WebDavSyncStatusRecord, WriteOutcome,
 };
 use cbx_ipc::host::{
     CapturePort, ConfigPort, DataPort, DesktopPort, EngineLifecyclePort, HistoryCommandPort,
@@ -87,8 +87,8 @@ pub(crate) fn sample_clip_summary(id: i64, text: &str) -> ClipSummary {
     }
 }
 
-fn sample_snapshot(items: Vec<ClipSummary>) -> Arc<RenderSnapshot> {
-    Arc::new(RenderSnapshot {
+fn sample_snapshot(items: Vec<ClipSummary>) -> Arc<HistoryProjection> {
+    Arc::new(HistoryProjection {
         total_clip_count: items.len() as u64,
         confirmed: true,
         clips: Arc::from(items),
@@ -763,7 +763,7 @@ impl DesktopPort for FakeDesktopPort {
 }
 
 pub(crate) struct FakeBackgroundHistory {
-    snapshot: Arc<Mutex<Arc<RenderSnapshot>>>,
+    snapshot: Arc<Mutex<Arc<HistoryProjection>>>,
     pub(crate) query_requests: Arc<Mutex<Vec<String>>>,
     favorite_toggles: Arc<Mutex<Vec<ClipItemId>>>,
     pub(crate) ui_visible: Arc<Mutex<Vec<bool>>>,
@@ -771,11 +771,11 @@ pub(crate) struct FakeBackgroundHistory {
 }
 
 impl HistoryQueryPort for FakeBackgroundHistory {
-    fn render_snapshot(&self) -> Arc<RenderSnapshot> {
+    fn render_snapshot(&self) -> Arc<HistoryProjection> {
         self.snapshot
             .lock()
             .map(|g| Arc::clone(&g))
-            .unwrap_or_else(|_| Arc::new(RenderSnapshot::default()))
+            .unwrap_or_else(|_| Arc::new(HistoryProjection::default()))
     }
     fn first_screen_projection(&self) -> Arc<FirstScreenProjection> {
         let snap = self.render_snapshot();
@@ -1085,7 +1085,7 @@ impl VaultDataPort for FakeBackgroundHistory {
 
 impl HistoryMaintenancePort for FakeBackgroundHistory {
     fn maintenance_status(&self) -> HistoryMaintenanceStatus {
-        HistoryMaintenanceStatus::from_snapshot(&self.render_snapshot())
+        HistoryMaintenanceStatus::from_snapshot(&self.render_snapshot(), 0)
     }
     fn rebuild_projections(&self) -> Result<ProjectionRevision, ClipboardXError> {
         Ok(ProjectionRevision(1))

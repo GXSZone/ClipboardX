@@ -100,9 +100,9 @@ impl QueryRejectReason {
 /// Distinct variants prevent coalescing enqueue rejections, compute/storage failures, stale
 /// out-of-order deliveries, and revoked epochs via `Result::or`.
 #[derive(Debug, Clone, PartialEq)]
-pub enum QueryOutcome {
+pub enum QueryOutcome<S = RenderSnapshot> {
     /// Query executed cleanly and produced a revocation-checked snapshot matching the request.
-    Applied(Arc<RenderSnapshot>),
+    Applied(Arc<S>),
     /// Query was rejected before entering the engine queue (for example backpressure or shutdown).
     RejectedNotEnqueued { reason: QueryRejectReason },
     /// Query was enqueued and attempted execution, but storage or evaluation failed.
@@ -115,6 +115,30 @@ pub enum QueryOutcome {
         vault_epoch: VaultEpoch,
         privacy_epoch: PrivacyEpoch,
     },
+}
+
+/// Query result exposed to ordinary history consumers.
+pub type HistoryQueryOutcome = QueryOutcome<HistoryProjection>;
+
+impl QueryOutcome<RenderSnapshot> {
+    /// Projects a completed query without transferring any vault row metadata.
+    pub fn into_history_projection(self) -> HistoryQueryOutcome {
+        match self {
+            Self::Applied(snapshot) => QueryOutcome::Applied(snapshot.history_projection()),
+            Self::RejectedNotEnqueued { reason } => QueryOutcome::RejectedNotEnqueued { reason },
+            Self::ComputeFailed { message } => QueryOutcome::ComputeFailed { message },
+            Self::Stale { superseded_by } => QueryOutcome::Stale { superseded_by },
+            Self::Revoked {
+                dataset_epoch,
+                vault_epoch,
+                privacy_epoch,
+            } => QueryOutcome::Revoked {
+                dataset_epoch,
+                vault_epoch,
+                privacy_epoch,
+            },
+        }
+    }
 }
 
 /// Truncates `raw` to at most `max_bytes` bytes on a valid UTF-8 character boundary.
@@ -352,9 +376,9 @@ impl FirstScreenProjection {
     }
 }
 
-/// Immutable UI render state atomically published by the single-writer engine after each update.
+/// Immutable history projection containing clip rows, taxonomy and non-secret vault status.
 #[derive(Debug, Clone, PartialEq)]
-pub struct RenderSnapshot {
+pub struct HistoryProjection {
     pub revision: u64,
     pub dataset_epoch: DatasetEpoch,
     pub vault_epoch: VaultEpoch,
@@ -372,7 +396,6 @@ pub struct RenderSnapshot {
     pub groups: Arc<[Group]>,
     pub all_tags: Arc<[TagSummary]>,
     pub pending_eviction: PendingEvictionStats,
-    pub vault_rows: Arc<[VaultRowMeta]>,
     pub vault_exists: bool,
     pub vault_has_passphrase: bool,
     pub vault_unlocked: bool,
@@ -387,14 +410,14 @@ pub struct RenderSnapshot {
     pub query_error: Option<Arc<str>>,
 }
 
-impl Default for RenderSnapshot {
+impl Default for HistoryProjection {
     fn default() -> Self {
         Self::empty()
     }
 }
 
-impl RenderSnapshot {
-    /// Returns an empty unconfirmed initial snapshot with revision `0` and zero secret rows.
+impl HistoryProjection {
+    /// Returns an unconfirmed initial projection with revision zero.
     pub fn empty() -> Self {
         Self {
             revision: 0,
@@ -414,7 +437,6 @@ impl RenderSnapshot {
             groups: Arc::from([]),
             all_tags: Arc::from([]),
             pending_eviction: PendingEvictionStats::default(),
-            vault_rows: Arc::from([]),
             vault_exists: false,
             vault_has_passphrase: false,
             vault_unlocked: false,
@@ -444,9 +466,60 @@ impl RenderSnapshot {
         self.dataset_epoch.0 == dataset.0 && self.privacy_epoch.0 == privacy.0
     }
 
-    /// Returns `true` when the snapshot's vault rows remain valid under `vault_epoch`.
+    /// Checks the epoch of the vault status carried by this projection.
     pub const fn matches_vault_epoch(&self, vault: VaultEpoch) -> bool {
         self.vault_epoch.0 == vault.0
+    }
+}
+
+/// Single authoritative engine publication. Only vault-capable host paths receive its row metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderSnapshot {
+    history: Arc<HistoryProjection>,
+    pub vault_rows: Arc<[VaultRowMeta]>,
+}
+
+impl Default for RenderSnapshot {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl RenderSnapshot {
+    pub fn new(history: HistoryProjection, vault_rows: Arc<[VaultRowMeta]>) -> Self {
+        Self::from_projection(Arc::new(history), vault_rows)
+    }
+
+    pub fn from_projection(
+        history: Arc<HistoryProjection>,
+        vault_rows: Arc<[VaultRowMeta]>,
+    ) -> Self {
+        Self {
+            history,
+            vault_rows,
+        }
+    }
+
+    pub fn empty() -> Self {
+        Self::new(HistoryProjection::empty(), Arc::from([]))
+    }
+
+    pub fn history_projection(&self) -> Arc<HistoryProjection> {
+        Arc::clone(&self.history)
+    }
+}
+
+impl std::ops::Deref for RenderSnapshot {
+    type Target = HistoryProjection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.history
+    }
+}
+
+impl std::ops::DerefMut for RenderSnapshot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.history)
     }
 }
 

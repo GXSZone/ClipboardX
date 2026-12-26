@@ -342,12 +342,12 @@ mod tests {
         ClipboardPayload, ClipboardXError, CommandId, CreateTextCommand, CreateVaultEntryCommand,
         DataRevision, DatasetEpoch, DeleteItemCommand, DeleteItemSummary, DeleteVaultEntryCommand,
         DeletedClipSnapshot, DiskReclaimOutcome, DittoImportRun, DittoImportStats, DittoImportStep,
-        FilterTab, FirstScreenProjection, GroupId, PinItemCommand, PinMoveDirection,
-        PortablePreferences, PrivacyEpoch, ProjectionPendingKind, ProjectionRevision, QueryOutcome,
-        QueryRequest, RenderSnapshot, RestoreDeletedBatchCommand, UndoCaptureBudget,
-        UpdateItemTextCommand, UpdateVaultEntryCommand, VaultEntryDraft, VaultEntryId, VaultEpoch,
-        VaultFailureKind, VaultPassphraseChangePlan, VaultSecretDetail, ViewFilterState,
-        WriteOutcome,
+        FilterTab, FirstScreenProjection, GroupId, HistoryProjection,
+        HistoryQueryOutcome as QueryOutcome, PinItemCommand, PinMoveDirection, PortablePreferences,
+        PrivacyEpoch, ProjectionPendingKind, ProjectionRevision, QueryRequest,
+        RestoreDeletedBatchCommand, UndoCaptureBudget, UpdateItemTextCommand,
+        UpdateVaultEntryCommand, VaultEntryDraft, VaultEntryId, VaultEpoch, VaultFailureKind,
+        VaultPassphraseChangePlan, VaultSecretDetail, ViewFilterState, WriteOutcome,
     };
     use cbx_host::runtime::AppRuntime;
     use cbx_host::test_support::IsolatedTestDir;
@@ -425,13 +425,16 @@ mod tests {
     }
 
     impl cbx_ipc::host::HistoryQueryPort for CountingHistoryPort {
-        fn render_snapshot(&self) -> Arc<RenderSnapshot> {
+        fn render_snapshot(&self) -> Arc<HistoryProjection> {
             self.inner.render_snapshot()
         }
         fn first_screen_projection(&self) -> Arc<FirstScreenProjection> {
             self.inner.first_screen_projection()
         }
-        fn sanitize_stale_snapshot(&self, stale: &Arc<RenderSnapshot>) -> Arc<RenderSnapshot> {
+        fn sanitize_stale_snapshot(
+            &self,
+            stale: &Arc<HistoryProjection>,
+        ) -> Arc<HistoryProjection> {
             self.inner.sanitize_stale_snapshot(stale)
         }
         fn live_epochs(&self) -> (DatasetEpoch, VaultEpoch, PrivacyEpoch) {

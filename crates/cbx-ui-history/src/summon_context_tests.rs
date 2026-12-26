@@ -9,7 +9,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use cbx_domain::{
-        ClipItemId, FilterTab, ForegroundWindowToken, QueryOutcome, QueryRequest, ViewFilterState,
+        ClipItemId, FilterTab, ForegroundWindowToken, HistoryQueryOutcome as QueryOutcome,
+        QueryRequest, ViewFilterState,
     };
     use cbx_host::runtime::AppRuntime;
     use cbx_host::test_support::{IsolatedTestDir, ingest_text};
@@ -54,7 +55,7 @@ mod tests {
     }
 
     impl cbx_ipc::host::HistoryQueryPort for CountingHistoryService {
-        fn render_snapshot(&self) -> Arc<cbx_domain::RenderSnapshot> {
+        fn render_snapshot(&self) -> Arc<cbx_domain::HistoryProjection> {
             self.inner.render_snapshot()
         }
         fn first_screen_projection(&self) -> Arc<cbx_domain::FirstScreenProjection> {
@@ -62,8 +63,8 @@ mod tests {
         }
         fn sanitize_stale_snapshot(
             &self,
-            stale: &Arc<cbx_domain::RenderSnapshot>,
-        ) -> Arc<cbx_domain::RenderSnapshot> {
+            stale: &Arc<cbx_domain::HistoryProjection>,
+        ) -> Arc<cbx_domain::HistoryProjection> {
             self.inner.sanitize_stale_snapshot(stale)
         }
         fn live_epochs(

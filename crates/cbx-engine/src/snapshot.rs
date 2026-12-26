@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use arc_swap::{ArcSwap, Guard};
 use cbx_domain::{
-    ClipItemId, DatasetEpoch, FirstScreenProjection, PrivacyEpoch, RenderSnapshot, VaultEntryId,
-    VaultEpoch, estimate_clip_summary_bytes,
+    ClipItemId, DatasetEpoch, FirstScreenProjection, HistoryProjection, PrivacyEpoch,
+    RenderSnapshot, VaultEntryId, VaultEpoch, estimate_clip_summary_bytes,
 };
 
 /// Snapshot of the current dataset, vault, and privacy epochs enforced by [`SnapshotRevocationGate`].
@@ -192,63 +192,76 @@ impl SnapshotRevocationGate {
     /// - Suppressed clip or vault IDs: strips matching rows cleanly.
     /// - Already valid with no suppressed hits: returns `Arc::clone(snap)` with zero allocation.
     pub fn sanitize_render_snapshot(&self, snap: &Arc<RenderSnapshot>) -> Arc<RenderSnapshot> {
+        let history = self.sanitize_history_projection(&snap.history_projection());
+        let can_read_vault = history.vault_unlocked && history.confirmed;
+        let guard = self.suppressed_vault_entries.read();
+        let unchanged = Arc::ptr_eq(&history, &snap.history_projection());
+        let rows = if !can_read_vault {
+            if unchanged && snap.vault_rows.is_empty() {
+                return Arc::clone(snap);
+            }
+            Arc::from([])
+        } else if let Ok(guard) = guard {
+            if guard.is_empty() || !snap.vault_rows.iter().any(|row| guard.contains(&row.id)) {
+                if unchanged {
+                    return Arc::clone(snap);
+                }
+                Arc::clone(&snap.vault_rows)
+            } else {
+                snap.vault_rows
+                    .iter()
+                    .filter(|row| !guard.contains(&row.id))
+                    .cloned()
+                    .collect()
+            }
+        } else {
+            Arc::from([])
+        };
+        Arc::new(RenderSnapshot::from_projection(history, rows))
+    }
+
+    /// Rechecks a history-only projection without consulting vault row data.
+    pub fn sanitize_history_projection(
+        &self,
+        projection: &Arc<HistoryProjection>,
+    ) -> Arc<HistoryProjection> {
         let epochs = self.current_epochs();
-        if !snap.matches_dataset_and_privacy(epochs.dataset, epochs.privacy) {
-            let mut safe = RenderSnapshot::empty();
-            safe.revision = snap.revision;
+        if !projection.matches_dataset_and_privacy(epochs.dataset, epochs.privacy) {
+            let mut safe = HistoryProjection::empty();
+            safe.revision = projection.revision;
             safe.dataset_epoch = epochs.dataset;
             safe.vault_epoch = epochs.vault;
             safe.privacy_epoch = epochs.privacy;
-            safe.active_tab = snap.active_tab;
-            safe.active_group_id = snap.active_group_id;
-            safe.search_query = Arc::clone(&snap.search_query);
-            safe.active_app = snap.active_app.clone();
-            safe.query_limit = snap.query_limit;
+            safe.active_tab = projection.active_tab;
+            safe.active_group_id = projection.active_group_id;
+            safe.search_query = Arc::clone(&projection.search_query);
+            safe.active_app = projection.active_app.clone();
+            safe.query_limit = projection.query_limit;
             return Arc::new(safe);
         }
-
-        let vault_revoked = !snap.matches_vault_epoch(epochs.vault);
-        let has_suppressed_clip = self
-            .suppressed_clips
-            .read()
-            .is_ok_and(|g| !g.is_empty() && snap.clips.iter().any(|c| g.contains(&c.id)));
-        let has_suppressed_vault = !vault_revoked
-            && self
-                .suppressed_vault_entries
-                .read()
-                .is_ok_and(|g| !g.is_empty() && snap.vault_rows.iter().any(|v| g.contains(&v.id)));
-
-        if !vault_revoked && !has_suppressed_clip && !has_suppressed_vault {
-            return Arc::clone(snap);
+        let clips = self.suppressed_clips.read();
+        let has_suppressed_clip = clips.as_ref().is_ok_and(|guard| {
+            !guard.is_empty() && projection.clips.iter().any(|clip| guard.contains(&clip.id))
+        });
+        let vault_revoked = !projection.matches_vault_epoch(epochs.vault);
+        if !has_suppressed_clip && !vault_revoked {
+            return Arc::clone(projection);
         }
-
-        let mut cleaned = (**snap).clone();
-        if has_suppressed_clip && let Ok(guard) = self.suppressed_clips.read() {
-            let filtered: Vec<_> = cleaned
+        let mut safe = (**projection).clone();
+        if has_suppressed_clip && let Ok(guard) = clips {
+            let filtered: Vec<_> = safe
                 .clips
                 .iter()
-                .filter(|c| !guard.contains(&c.id))
+                .filter(|clip| !guard.contains(&clip.id))
                 .cloned()
                 .collect();
-            cleaned.projected_bytes = filtered.iter().map(estimate_clip_summary_bytes).sum();
-            cleaned.clips = Arc::from(filtered);
+            safe.projected_bytes = filtered.iter().map(estimate_clip_summary_bytes).sum();
+            safe.clips = Arc::from(filtered);
         }
         if vault_revoked {
-            // Preserve the snapshot's original stale `vault_epoch` instead of re-stamping it to
-            // `epochs.vault`, so downstream UI boundaries can distinguish a revoked vault payload
-            // from one freshly authorized under the current session.
-            cleaned.vault_rows = Arc::from([]);
-            cleaned.vault_unlocked = false;
-        } else if has_suppressed_vault && let Ok(guard) = self.suppressed_vault_entries.read() {
-            let filtered: Vec<_> = cleaned
-                .vault_rows
-                .iter()
-                .filter(|v| !guard.contains(&v.id))
-                .cloned()
-                .collect();
-            cleaned.vault_rows = Arc::from(filtered);
+            safe.vault_unlocked = false;
         }
-        Arc::new(cleaned)
+        Arc::new(safe)
     }
 
     /// Sanitizes a [`FirstScreenProjection`] against the live epochs and suppression sets.
@@ -346,6 +359,19 @@ impl SnapshotReadHandle {
     pub fn load_full(&self) -> Arc<RenderSnapshot> {
         let raw = self.snapshot.load_full();
         self.gate.sanitize_render_snapshot(&raw)
+    }
+
+    /// Reads the history side of the current publication without loading any vault projection.
+    pub fn load_history_projection(&self) -> Arc<HistoryProjection> {
+        let current = self.snapshot.load();
+        self.sanitize_history_projection(&current.history_projection())
+    }
+
+    pub fn sanitize_history_projection(
+        &self,
+        stale: &Arc<HistoryProjection>,
+    ) -> Arc<HistoryProjection> {
+        self.gate.sanitize_history_projection(stale)
     }
 
     /// Loads the bounded first-screen safe projection filtered through [`SnapshotRevocationGate`].

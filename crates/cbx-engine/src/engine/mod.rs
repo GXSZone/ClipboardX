@@ -9,8 +9,8 @@ mod write_commands;
 use cbx_content::{detect_sensitive_credential, parse_query, redact_preview_text};
 use cbx_domain::{
     DataRevision, DeletedClipSnapshot, FIRST_SCREEN_MAX_ITEMS, FirstScreenProjection,
-    ProjectionHealth, ProjectionPendingKind, ProjectionRevision, QueryOutcome, QueryRequest,
-    RenderSnapshot, ViewFilterState, detect_otp_code, estimate_clip_summary_bytes,
+    HistoryProjection, ProjectionHealth, ProjectionPendingKind, ProjectionRevision, QueryOutcome,
+    QueryRequest, RenderSnapshot, ViewFilterState, detect_otp_code, estimate_clip_summary_bytes,
     project_summary_for_first_screen,
 };
 use std::ops::BitOr;
@@ -927,33 +927,35 @@ impl CoreEngine {
         self.revision = self.revision.saturating_add(1);
         let next_revision = self.revision;
         let epochs = self.revocation_gate.current_epochs();
-        let snap = RenderSnapshot {
-            revision: next_revision,
-            dataset_epoch: epochs.dataset,
-            vault_epoch: epochs.vault,
-            privacy_epoch: epochs.privacy,
-            data_revision: DataRevision(self.data_revision),
-            projection_revision: ProjectionRevision(self.data_revision),
-            projected_bytes: 0,
-            confirmed: false,
-            active_tab: self.view_filter.active_tab,
-            active_group_id: self.view_filter.active_group_id,
-            search_query: Arc::from(self.view_filter.search_query.as_str()),
-            active_app: self.view_filter.active_app.as_deref().map(Arc::from),
-            query_limit: self.view_filter.limit,
-            clips: Arc::from([]),
-            groups: Arc::clone(&self.groups_cache),
-            all_tags: Arc::clone(&self.tags_cache),
-            pending_eviction: self.pending_eviction_cache,
-            vault_rows: Arc::from([]),
-            vault_exists: self.vault.exists(),
-            vault_has_passphrase: self.vault.has_passphrase_envelope(),
-            vault_unlocked: self.vault.is_unlocked(),
-            total_clip_count: self.hot_index.total_db_count(),
-            hot_resident_count: self.hot_index.len(),
-            invalid_regex: None,
-            query_error: Some(Arc::from(err.to_string())),
-        };
+        let snap = RenderSnapshot::new(
+            HistoryProjection {
+                revision: next_revision,
+                dataset_epoch: epochs.dataset,
+                vault_epoch: epochs.vault,
+                privacy_epoch: epochs.privacy,
+                data_revision: DataRevision(self.data_revision),
+                projection_revision: ProjectionRevision(self.data_revision),
+                projected_bytes: 0,
+                confirmed: false,
+                active_tab: self.view_filter.active_tab,
+                active_group_id: self.view_filter.active_group_id,
+                search_query: Arc::from(self.view_filter.search_query.as_str()),
+                active_app: self.view_filter.active_app.as_deref().map(Arc::from),
+                query_limit: self.view_filter.limit,
+                clips: Arc::from([]),
+                groups: Arc::clone(&self.groups_cache),
+                all_tags: Arc::clone(&self.tags_cache),
+                pending_eviction: self.pending_eviction_cache,
+                vault_exists: self.vault.exists(),
+                vault_has_passphrase: self.vault.has_passphrase_envelope(),
+                vault_unlocked: self.vault.is_unlocked(),
+                total_clip_count: self.hot_index.total_db_count(),
+                hot_resident_count: self.hot_index.len(),
+                invalid_regex: None,
+                query_error: Some(Arc::from(err.to_string())),
+            },
+            Arc::from([]),
+        );
         self.snapshot_cell.store(Arc::new(snap));
         if let Some(cb) = &self.wakeup {
             cb(next_revision);
@@ -1037,33 +1039,35 @@ impl CoreEngine {
         let next_revision = self.revision.saturating_add(1);
         let epochs = self.revocation_gate.current_epochs();
         let projected_bytes = clips.iter().map(estimate_clip_summary_bytes).sum();
-        let snap = RenderSnapshot {
-            revision: next_revision,
-            dataset_epoch: epochs.dataset,
-            vault_epoch: pre_vault_epoch,
-            privacy_epoch: epochs.privacy,
-            data_revision: DataRevision(self.data_revision),
-            projection_revision: ProjectionRevision(self.data_revision),
-            projected_bytes,
-            confirmed: true,
-            active_tab: self.view_filter.active_tab,
-            active_group_id: self.view_filter.active_group_id,
-            search_query: Arc::from(self.view_filter.search_query.as_str()),
-            active_app: self.view_filter.active_app.as_deref().map(Arc::from),
-            query_limit: self.view_filter.limit,
-            clips: Arc::from(clips),
-            groups: Arc::clone(&self.groups_cache),
-            all_tags: Arc::clone(&self.tags_cache),
-            pending_eviction: self.pending_eviction_cache,
+        let snap = RenderSnapshot::new(
+            HistoryProjection {
+                revision: next_revision,
+                dataset_epoch: epochs.dataset,
+                vault_epoch: pre_vault_epoch,
+                privacy_epoch: epochs.privacy,
+                data_revision: DataRevision(self.data_revision),
+                projection_revision: ProjectionRevision(self.data_revision),
+                projected_bytes,
+                confirmed: true,
+                active_tab: self.view_filter.active_tab,
+                active_group_id: self.view_filter.active_group_id,
+                search_query: Arc::from(self.view_filter.search_query.as_str()),
+                active_app: self.view_filter.active_app.as_deref().map(Arc::from),
+                query_limit: self.view_filter.limit,
+                clips: Arc::from(clips),
+                groups: Arc::clone(&self.groups_cache),
+                all_tags: Arc::clone(&self.tags_cache),
+                pending_eviction: self.pending_eviction_cache,
+                vault_exists,
+                vault_has_passphrase,
+                vault_unlocked,
+                total_clip_count: self.hot_index.total_db_count(),
+                hot_resident_count: self.hot_index.len(),
+                invalid_regex,
+                query_error: None,
+            },
             vault_rows,
-            vault_exists,
-            vault_has_passphrase,
-            vault_unlocked,
-            total_clip_count: self.hot_index.total_db_count(),
-            hot_resident_count: self.hot_index.len(),
-            invalid_regex,
-            query_error: None,
-        };
+        );
         Ok((snap, pre_vault_epoch))
     }
 

@@ -140,7 +140,10 @@ mod tests {
             let _ = runtime.history().sync_barrier();
             vcx.run_until_parked();
 
-            let entries = runtime.history().render_snapshot().vault_rows.clone();
+            let entries = runtime
+                .history()
+                .vault_rows_for(&runtime.history().render_snapshot())
+                .clone();
             let created_count = entries.iter().filter(|e| e.title == "AsyncCreated").count();
             assert_eq!(
                 created_count, 1,
@@ -168,8 +171,7 @@ mod tests {
         {
             let row_meta = runtime
                 .history()
-                .render_snapshot()
-                .vault_rows
+                .vault_rows_for(&runtime.history().render_snapshot())
                 .iter()
                 .find(|r| r.id == seeded_id)
                 .cloned();
@@ -214,8 +216,7 @@ mod tests {
             );
             let live_title = runtime
                 .history()
-                .render_snapshot()
-                .vault_rows
+                .vault_rows_for(&runtime.history().render_snapshot())
                 .iter()
                 .find(|r| r.id == seeded_id)
                 .map(|r| r.title.clone());
@@ -255,8 +256,7 @@ mod tests {
             assert!(
                 !runtime
                     .history()
-                    .render_snapshot()
-                    .vault_rows
+                    .vault_rows_for(&runtime.history().render_snapshot())
                     .iter()
                     .any(|r| r.id == seeded_id),
                 "seeded vault entry should be deleted after writer resumes"

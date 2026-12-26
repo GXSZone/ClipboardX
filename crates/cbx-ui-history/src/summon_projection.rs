@@ -1,6 +1,6 @@
 //! Non-blocking summon and first-paint projection loader for [`HistoryPanel`].
 //!
-//! Reads the lock-free, revocation-checked [`FirstScreenProjection`] and [`RenderSnapshot`]
+//! Reads the lock-free, revocation-checked [`FirstScreenProjection`] and [`HistoryProjection`]
 //! without ever calling `sync_barrier()` or blocking on the single-writer engine thread, so
 //! summoning, typing, and dismissing stay responsive even while the writer is busy for seconds.
 
@@ -9,10 +9,7 @@ use std::rc::Rc;
 use cbx_domain::{FilterTab, ProjectionRevision};
 use gpui_kit::{Context, px};
 
-use crate::preview_cache::{
-    filter_vault_rows_for_accounts_tab, filter_vault_rows_for_all_tab,
-    resolve_anchored_active_index,
-};
+use crate::preview_cache::{filter_vault_rows_for_accounts_tab, resolve_anchored_active_index};
 use crate::{HistoryPanel, PanelRequest, RowEntry};
 
 impl HistoryPanel {
@@ -69,7 +66,7 @@ impl HistoryPanel {
             first.dataset_epoch == live_epochs.0 && first.privacy_epoch == live_epochs.2;
 
         // Require exact full-context match (`tab`, `group`, `search_query`, `active_app`, `limit`)
-        // before treating a retained RenderSnapshot as confirmed for this summon.
+        // before treating a retained HistoryProjection as confirmed for this summon.
         let snap_matches_full = snap.confirmed
             && snap_epochs_ok
             && (tab != FilterTab::Accounts || snap_vault_ok)
@@ -106,7 +103,7 @@ impl HistoryPanel {
             } else if tab == FilterTab::Accounts {
                 if vault_unlocked {
                     let filtered = filter_vault_rows_for_accounts_tab(
-                        &snap.vault_rows,
+                        &self.ports.vault_data().vault_rows_for(&snap),
                         self.vault_ui.active_category_tab,
                         &query,
                         200,
@@ -121,15 +118,6 @@ impl HistoryPanel {
                     self.total_count = 0;
                 }
             } else {
-                if tab == FilterTab::All && vault_unlocked && !query.trim().is_empty() {
-                    for entry in filter_vault_rows_for_all_tab(&snap.vault_rows, &query, 5) {
-                        if history.authorize_vault_access(entry.id, live_epochs.0, live_epochs.1) {
-                            combined.push(RowEntry::Vault(entry));
-                        }
-                    }
-                } else if tab == FilterTab::All && !snap_vault_ok && !query.trim().is_empty() {
-                    need_async_filter = true;
-                }
                 for clip in snap.clips.iter().take(self.fetch_limit) {
                     if history.authorize_clip_access(clip.id, live_epochs.0, live_epochs.2) {
                         combined.push(RowEntry::Clip(Box::new(clip.clone())));

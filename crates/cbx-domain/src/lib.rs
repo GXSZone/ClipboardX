@@ -107,10 +107,10 @@ pub use render_snapshot::{
     DataRevision, DatasetEpoch, FIRST_SCREEN_ALIAS_MAX_BYTES, FIRST_SCREEN_MAX_BYTES,
     FIRST_SCREEN_MAX_ITEMS, FIRST_SCREEN_MAX_TAGS, FIRST_SCREEN_META_JSON_MAX_BYTES,
     FIRST_SCREEN_OCR_TEXT_MAX_BYTES, FIRST_SCREEN_PREVIEW_TEXT_MAX_BYTES,
-    FIRST_SCREEN_TAG_MAX_BYTES, FirstScreenProjection, PrivacyEpoch, ProjectionRevision,
-    QueryGeneration, QueryOutcome, QueryRejectReason, QueryRequest, RenderSnapshot, VaultEpoch,
-    ViewInstanceId, estimate_clip_summary_bytes, project_summary_for_first_screen,
-    truncate_utf8_bytes,
+    FIRST_SCREEN_TAG_MAX_BYTES, FirstScreenProjection, HistoryProjection, HistoryQueryOutcome,
+    PrivacyEpoch, ProjectionRevision, QueryGeneration, QueryOutcome, QueryRejectReason,
+    QueryRequest, RenderSnapshot, VaultEpoch, ViewInstanceId, estimate_clip_summary_bytes,
+    project_summary_for_first_screen, truncate_utf8_bytes,
 };
 pub use settings::{
     AppConfig, CapsuleExpandTrigger, HotkeyTriggerMode, ListItemStyle, LocalMachineConfig, Locale,

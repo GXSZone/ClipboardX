@@ -79,6 +79,53 @@
 //! }
 //! ```
 //!
+//! A history-only snapshot cannot expose vault metadata, even when unlocked.
+//!
+//! ```compile_fail,E0609
+//! use cbx_client::QueryCapability;
+//!
+//! fn read_vault_rows(query: &QueryCapability) {
+//!     let snapshot = query.history().render_snapshot();
+//!     let _ = query.history().sanitize_stale_snapshot(&snapshot).vault_rows;
+//! }
+//! ```
+//!
+//! ```compile_fail,E0609
+//! use cbx_client::QueryCapability;
+//! use cbx_domain::{HistoryQueryOutcome, QueryRequest};
+//!
+//! fn read_vault_rows_from_query(query: &QueryCapability, request: QueryRequest) {
+//!     if let HistoryQueryOutcome::Applied(snapshot) = query.history().execute_query(request) {
+//!         let _ = snapshot.vault_rows.first().map(|row| (&row.username, &row.note, &row.login_url, row.has_totp));
+//!     }
+//! }
+//! ```
+//!
+//! ```compile_fail,E0609
+//! use cbx_client::QueryCapability;
+//!
+//! fn read_vault_rows_from_first_screen(query: &QueryCapability) {
+//!     let _ = query.history().first_screen_projection().vault_rows;
+//! }
+//! ```
+//!
+//! ```compile_fail,E0599
+//! use cbx_client::QueryCapability;
+//!
+//! fn obtain_vault_port(query: &QueryCapability) {
+//!     let _ = query.history().vault_rows_for(&query.history().render_snapshot());
+//! }
+//! ```
+//!
+//! ```no_run
+//! use cbx_client::{QueryCapability, VaultCapability};
+//!
+//! fn render_accounts(query: &QueryCapability, vault: &VaultCapability) {
+//!     let projection = query.history().render_snapshot();
+//!     let _ = vault.data().vault_rows_for(&projection);
+//! }
+//! ```
+//!
 //! ## 2. CommandCapability (plain history mutations and paste execution)
 //!
 //! Positive example — legal command and paste actions compile cleanly:
@@ -703,8 +750,8 @@ mod tests {
 
     use cbx_domain::{
         AppConfig, ClipItem, ClipItemId, ClipKind, ClipSummary, ClipboardPayload, ClipboardXError,
-        FilterTab, PlatformError, QueryGeneration, QueryOutcome, QueryRequest, RenderSnapshot,
-        SmartSubtype, ViewFilterState, ViewInstanceId,
+        FilterTab, HistoryProjection, HistoryQueryOutcome as QueryOutcome, PlatformError,
+        QueryGeneration, QueryRequest, SmartSubtype, ViewFilterState, ViewInstanceId,
     };
     use cbx_ipc::host::{HistoryQueryPort, PreviewConfigPort, PreviewCopyPort, ToastPort};
 
@@ -762,7 +809,7 @@ mod tests {
     }
 
     struct MinimalQueryFake {
-        snapshot: Arc<RenderSnapshot>,
+        snapshot: Arc<HistoryProjection>,
         filters: Mutex<Vec<ViewFilterState>>,
         queries: Mutex<Vec<u64>>,
     }
@@ -770,7 +817,7 @@ mod tests {
     impl MinimalQueryFake {
         fn new() -> Self {
             Self {
-                snapshot: Arc::new(RenderSnapshot::default()),
+                snapshot: Arc::new(HistoryProjection::default()),
                 filters: Mutex::new(Vec::new()),
                 queries: Mutex::new(Vec::new()),
             }
@@ -778,7 +825,7 @@ mod tests {
     }
 
     impl HistoryQueryPort for MinimalQueryFake {
-        fn render_snapshot(&self) -> Arc<RenderSnapshot> {
+        fn render_snapshot(&self) -> Arc<HistoryProjection> {
             Arc::clone(&self.snapshot)
         }
 

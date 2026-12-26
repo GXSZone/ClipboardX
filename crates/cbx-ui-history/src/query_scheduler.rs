@@ -10,16 +10,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cbx_domain::{
-    ClipItemId, DatasetEpoch, FilterTab, PrivacyEpoch, ProjectionRevision, QueryGeneration,
-    QueryOutcome, QueryRejectReason, QueryRequest, RenderSnapshot, VaultEpoch, ViewFilterState,
-    ViewInstanceId,
+    ClipItemId, DatasetEpoch, FilterTab, HistoryProjection, HistoryQueryOutcome as QueryOutcome,
+    PrivacyEpoch, ProjectionRevision, QueryGeneration, QueryRejectReason, QueryRequest, VaultEpoch,
+    ViewFilterState, ViewInstanceId,
 };
 use gpui_kit::{Context, px};
 
-use crate::preview_cache::{
-    filter_vault_rows_for_accounts_tab, filter_vault_rows_for_all_tab,
-    resolve_anchored_active_index,
-};
+use crate::preview_cache::{filter_vault_rows_for_accounts_tab, resolve_anchored_active_index};
 use crate::{HistoryPanel, PanelRequest, RowEntry};
 
 static NEXT_VIEW_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -42,11 +39,11 @@ pub(crate) struct PendingQueryDispatch {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum QueryApplyDecision {
     /// Snapshot matches the latest generation, full filter, all epochs, and monotonic revision.
-    AcceptSnapshot(Arc<RenderSnapshot>),
+    AcceptSnapshot(Arc<HistoryProjection>),
     /// Only `VaultEpoch` advanced: non-vault rows remain valid after stripping vault data, and
     /// `refresh_vault` indicates whether a fresh authorized query should be dispatched.
     AcceptSanitizedNonVault {
-        snap: Arc<RenderSnapshot>,
+        snap: Arc<HistoryProjection>,
         refresh_vault: bool,
     },
     /// Vault tab response carried a revoked `VaultEpoch`; clear vault UI and trigger a fresh
@@ -132,7 +129,11 @@ impl SingleFlightQueryCoordinator {
     }
 
     /// Records epochs/revision when a wait-free already-matching snapshot is applied directly.
-    pub(crate) fn note_direct_snapshot(&mut self, snap: &RenderSnapshot, filter: ViewFilterState) {
+    pub(crate) fn note_direct_snapshot(
+        &mut self,
+        snap: &HistoryProjection,
+        filter: ViewFilterState,
+    ) {
         self.latest_gen = self.latest_gen.saturating_add(1);
         self.in_flight = None;
         self.latest_pending = None;
@@ -297,7 +298,6 @@ impl SingleFlightQueryCoordinator {
                         self.provisional = false;
                         self.applied_projection_revision = snap.projection_revision;
                         let mut stripped = (*snap).clone();
-                        stripped.vault_rows = Arc::from([]);
                         stripped.vault_unlocked = false;
                         let refresh_vault = dispatch.request.filter.active_tab == FilterTab::All
                             && !dispatch.request.filter.search_query.trim().is_empty();
@@ -585,11 +585,11 @@ impl HistoryPanel {
         }
     }
 
-    /// Applies an accepted, revocation-checked [`RenderSnapshot`] into visible panel rows while
+    /// Applies an accepted, revocation-checked [`HistoryProjection`] into visible panel rows while
     /// preserving the anchored [`ClipItemId`] and scroll offset when appropriate.
     pub(crate) fn apply_snapshot_rows(
         &mut self,
-        raw_snap: &Arc<RenderSnapshot>,
+        raw_snap: &Arc<HistoryProjection>,
         reset_scroll: bool,
         anchor: Option<ClipItemId>,
         center_on_anchor: bool,
@@ -659,7 +659,7 @@ impl HistoryPanel {
         } else if tab == FilterTab::Accounts {
             if vault_unlocked {
                 let filtered = filter_vault_rows_for_accounts_tab(
-                    &snap.vault_rows,
+                    &self.ports.vault_data().vault_rows_for(&snap),
                     self.vault_ui.active_category_tab,
                     &query,
                     200,
@@ -674,13 +674,6 @@ impl HistoryPanel {
                 self.total_count = 0;
             }
         } else {
-            if tab == FilterTab::All && vault_unlocked && !query.trim().is_empty() {
-                for entry in filter_vault_rows_for_all_tab(&snap.vault_rows, &query, 5) {
-                    if history.authorize_vault_access(entry.id, live_epochs.0, live_epochs.1) {
-                        combined.push(RowEntry::Vault(entry));
-                    }
-                }
-            }
             for clip in snap.clips.iter().take(self.fetch_limit) {
                 if history.authorize_clip_access(clip.id, live_epochs.0, live_epochs.2) {
                     combined.push(RowEntry::Clip(Box::new(clip.clone())));
@@ -813,8 +806,8 @@ mod tests {
         privacy: u64,
         proj_rev: u64,
         label: &str,
-    ) -> Arc<RenderSnapshot> {
-        let mut snap = RenderSnapshot::empty();
+    ) -> Arc<HistoryProjection> {
+        let mut snap = HistoryProjection::empty();
         snap.confirmed = true;
         snap.dataset_epoch = DatasetEpoch(dataset);
         snap.vault_epoch = VaultEpoch(vault);
@@ -1091,19 +1084,6 @@ mod tests {
         let locked_epochs = (DatasetEpoch(1), VaultEpoch(2), PrivacyEpoch(1));
         let reunlocked_epochs = (DatasetEpoch(1), VaultEpoch(3), PrivacyEpoch(1));
 
-        let mut vault_row = cbx_domain::VaultRowMeta {
-            id: cbx_domain::VaultEntryId(42),
-            title: "Canary Bank".to_owned(),
-            username: "canary@example.com".to_owned(),
-            login_url: "https://canary.example".to_owned(),
-            note: String::new(),
-            pinyin_index: String::new(),
-            category: cbx_domain::VaultCategory::Server,
-            auto_submit: false,
-            has_totp: false,
-            updated_at_ms: 1_700_000_000_000,
-        };
-
         // 1. Accounts tab: stale unlocked snapshot arriving after lock OR after lock+re-unlock
         //    must clear vault rows and request refresh, never re-stamping applied_vault_epoch.
         for live in [locked_epochs, reunlocked_epochs] {
@@ -1115,7 +1095,6 @@ mod tests {
             };
             let mut stale = (*make_snapshot(&acc_filter, 1, 1, 1, 10, "unused")).clone();
             stale.vault_unlocked = true;
-            stale.vault_rows = Arc::from([vault_row.clone()]);
             let (decision, _) = coord.complete(
                 disp.request.query_gen,
                 QueryOutcome::Applied(Arc::new(stale)),
@@ -1132,7 +1111,6 @@ mod tests {
 
         // 2. All tab with search query: stale unlocked snapshot strips old vault rows and keeps
         //    valid non-vault clip rows while requesting vault refresh, never re-stamping epoch.
-        vault_row.title = "Canary All Tab".to_owned();
         for live in [locked_epochs, reunlocked_epochs] {
             let mut coord = SingleFlightQueryCoordinator::new(ViewInstanceId(32));
             let all_filter = make_filter(FilterTab::All, None, "Canary", None, 120);
@@ -1142,7 +1120,6 @@ mod tests {
             };
             let mut stale = (*make_snapshot(&all_filter, 1, 1, 1, 11, "public-clip")).clone();
             stale.vault_unlocked = true;
-            stale.vault_rows = Arc::from([vault_row.clone()]);
             let (decision, _) = coord.complete(
                 disp.request.query_gen,
                 QueryOutcome::Applied(Arc::new(stale)),
@@ -1156,7 +1133,6 @@ mod tests {
                 } => {
                     assert!(refresh_vault);
                     assert!(!snap.vault_unlocked);
-                    assert!(snap.vault_rows.is_empty());
                     assert_eq!(snap.clips.len(), 1);
                     assert_eq!(snap.clips[0].preview_text, "public-clip");
                 }

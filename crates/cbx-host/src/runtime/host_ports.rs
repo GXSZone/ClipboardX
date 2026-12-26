@@ -10,14 +10,14 @@ use cbx_domain::{
     AppConfig, AppPasteRule, AutofillAction, BatchDeleteOutcome, BatchRestoreOutcome,
     CapturedClipboardEvent, CbxExportStats, CbxImportStats, ClipItem, ClipItemId, ClipboardPayload,
     ClipboardXError, CompanionBridgeInstallReport, DeletedClipSnapshot, DiskReclaimOutcome,
-    DittoImportRun, FilterTab, ForegroundWindowToken, GroupId, HotkeyCaptureSubscription,
-    InstalledOcrPlugin, LanDropConfig, LanSharedClip, NativeDragBadgeVisual, NativeDragData,
-    NativeDragOutcome, OsKind, PinMoveDirection, PlatformCapabilities, PlatformError,
-    PortablePreferences, QuickPasteHotkeyPrefix, QuickPasteTargetOverride, RenderSnapshot,
-    ScreenPixelGrid, ScreenPoint, ScreenRect, SelfUpdateStrategy, SoundCue, StorageError,
-    SyncDirection, SyncRunReport, UndoCaptureBudget, UpdateReleaseInfo, VaultEntryDraft,
-    VaultEntryId, VaultFailureKind, VaultPassphraseChangePlan, VaultSecretDetail, ViewFilterState,
-    WebDavSyncStatusRecord,
+    DittoImportRun, FilterTab, ForegroundWindowToken, GroupId, HistoryProjection,
+    HotkeyCaptureSubscription, InstalledOcrPlugin, LanDropConfig, LanSharedClip,
+    NativeDragBadgeVisual, NativeDragData, NativeDragOutcome, OsKind, PinMoveDirection,
+    PlatformCapabilities, PlatformError, PortablePreferences, QuickPasteHotkeyPrefix,
+    QuickPasteTargetOverride, ScreenPixelGrid, ScreenPoint, ScreenRect, SelfUpdateStrategy,
+    SoundCue, StorageError, SyncDirection, SyncRunReport, UndoCaptureBudget, UpdateReleaseInfo,
+    VaultEntryDraft, VaultEntryId, VaultFailureKind, VaultPassphraseChangePlan, VaultSecretDetail,
+    ViewFilterState, WebDavSyncStatusRecord,
 };
 use cbx_engine::{CoreEngineActor, SnapshotReadHandle, WebDavSyncOptions};
 use cbx_sync::{LanDropServer, LanReceivedItem};
@@ -211,14 +211,14 @@ struct EngineHistory {
 }
 
 impl HistoryQueryPort for EngineHistory {
-    fn render_snapshot(&self) -> Arc<RenderSnapshot> {
-        self.snapshot.load_full()
+    fn render_snapshot(&self) -> Arc<HistoryProjection> {
+        self.snapshot.load_history_projection()
     }
     fn first_screen_projection(&self) -> Arc<cbx_domain::FirstScreenProjection> {
         self.snapshot.load_first_screen()
     }
-    fn sanitize_stale_snapshot(&self, stale: &Arc<RenderSnapshot>) -> Arc<RenderSnapshot> {
-        self.snapshot.sanitize_stale_snapshot(stale)
+    fn sanitize_stale_snapshot(&self, stale: &Arc<HistoryProjection>) -> Arc<HistoryProjection> {
+        self.snapshot.sanitize_history_projection(stale)
     }
     fn live_epochs(
         &self,
@@ -247,8 +247,8 @@ impl HistoryQueryPort for EngineHistory {
         self.snapshot
             .authorize_vault_access(id, snap_dataset, snap_vault)
     }
-    fn execute_query(&self, request: cbx_domain::QueryRequest) -> cbx_domain::QueryOutcome {
-        self.engine.execute_query(request)
+    fn execute_query(&self, request: cbx_domain::QueryRequest) -> cbx_domain::HistoryQueryOutcome {
+        self.engine.execute_query(request).into_history_projection()
     }
     fn set_filter(&self, filter: ViewFilterState) -> Result<(), ClipboardXError> {
         self.engine.set_filter(filter)
@@ -436,6 +436,21 @@ impl HistoryCommandPort for EngineHistory {
 }
 
 impl VaultDataPort for EngineHistory {
+    fn vault_rows_for(&self, history: &HistoryProjection) -> Arc<[cbx_domain::VaultRowMeta]> {
+        let current = self.snapshot.load_full();
+        if !history.confirmed
+            || !history.vault_unlocked
+            || !current.vault_unlocked
+            || history.revision != current.revision
+            || history.dataset_epoch != current.dataset_epoch
+            || history.privacy_epoch != current.privacy_epoch
+            || history.vault_epoch != current.vault_epoch
+        {
+            return Arc::from([]);
+        }
+        Arc::clone(&current.vault_rows)
+    }
+
     fn load_vault_secret(&self, id: VaultEntryId) -> Result<VaultSecretDetail, ClipboardXError> {
         self.engine.load_vault_secret(id)
     }
@@ -500,7 +515,8 @@ impl VaultDataPort for EngineHistory {
 
 impl HistoryMaintenancePort for EngineHistory {
     fn maintenance_status(&self) -> HistoryMaintenanceStatus {
-        HistoryMaintenanceStatus::from_snapshot(&self.snapshot.load_full())
+        let snapshot = self.snapshot.load_full();
+        HistoryMaintenanceStatus::from_snapshot(&snapshot, snapshot.vault_rows.len())
     }
     fn rebuild_projections(&self) -> Result<cbx_domain::ProjectionRevision, ClipboardXError> {
         self.engine.rebuild_projections()
@@ -1134,5 +1150,100 @@ impl HostPorts for AppRuntime {
     }
     fn desktop(&self) -> Arc<dyn DesktopPort> {
         AppRuntime::desktop(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cbx_domain::{HistoryQueryOutcome, QueryGeneration, QueryRequest, ViewInstanceId};
+
+    #[test]
+    fn ordinary_host_projections_exclude_vault_canaries_and_old_publications_revoke()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = crate::test_support::IsolatedTestDir::new("history_projection_permissions");
+        let runtime = AppRuntime::new_for_headless_ui_test(dir.path())?;
+        let history = runtime.history();
+        let passphrase = b"synthetic projection passphrase";
+        let canaries = [
+            "marker-user",
+            "marker-note",
+            "marker-url.invalid",
+            "marker-title",
+        ];
+        history.init_vault_with_passphrase(passphrase, false)?;
+        let mut draft = VaultEntryDraft::basic(
+            canaries[3],
+            canaries[0],
+            "synthetic test password",
+            canaries[1],
+            false,
+        );
+        draft.login_url = format!("https://{}", canaries[2]);
+        draft.totp_secret = ["JBSW", "Y3DP", "EHPK", "3PXP"].concat();
+        let id = history.create_vault_entry(draft)?;
+        history.create_text_item("visible history entry".to_owned(), String::new(), None)?;
+        history.set_ui_visible(true);
+        runtime.engine.sync_barrier()?;
+
+        let current = history.render_snapshot();
+        let first_screen = history.first_screen_projection();
+        let maintenance = history.maintenance_status();
+        assert!(current.vault_unlocked);
+        assert_eq!(maintenance.vault_entry_count, 1);
+        assert_eq!(current.dataset_epoch, first_screen.dataset_epoch);
+        assert_eq!(current.data_revision, first_screen.data_revision);
+        assert_eq!(current.dataset_epoch, maintenance.dataset_epoch);
+        assert!(
+            current
+                .clips
+                .iter()
+                .any(|row| row.preview_text == "visible history entry")
+        );
+        let rows = history.vault_rows_for(&current);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id);
+        assert!(rows[0].has_totp);
+        for canary in canaries {
+            assert!(format!("{rows:?}").contains(canary));
+            assert!(!format!("{current:?} {first_screen:?} {maintenance:?}").contains(canary));
+        }
+
+        let result = history.execute_query(QueryRequest {
+            view_id: ViewInstanceId(1),
+            query_gen: QueryGeneration(1),
+            filter: ViewFilterState {
+                search_query: canaries[0].to_owned(),
+                ..ViewFilterState::default()
+            },
+            expected_dataset_epoch: Some(current.dataset_epoch),
+            expected_privacy_epoch: Some(current.privacy_epoch),
+        });
+        let HistoryQueryOutcome::Applied(searched) = result else {
+            panic!("ordinary search must complete: {result:?}");
+        };
+        assert!(searched.clips.is_empty());
+        assert!(
+            canaries[1..]
+                .iter()
+                .all(|marker| !format!("{searched:?}").contains(marker))
+        );
+
+        history.lock_vault()?;
+        assert!(history.vault_rows_for(&searched).is_empty());
+        assert!(!history.sanitize_stale_snapshot(&searched).vault_unlocked);
+        runtime
+            .engine
+            .unlock_vault_with_passphrase(passphrase, false)?;
+        runtime.engine.sync_barrier()?;
+        assert!(history.vault_rows_for(&searched).is_empty());
+        let fresh = history.render_snapshot();
+        assert_eq!(history.vault_rows_for(&fresh)[0].id, id);
+
+        runtime.engine.revocation_gate().bump_dataset_epoch();
+        assert!(history.vault_rows_for(&fresh).is_empty());
+        let stale = history.sanitize_stale_snapshot(&fresh);
+        assert!(!stale.confirmed && stale.clips.is_empty());
+        Ok(())
     }
 }

@@ -401,7 +401,7 @@ mod regression_tests {
                 {
                     p.finish_query_dispatch(
                         disp.request.query_gen,
-                        cbx_domain::QueryOutcome::Applied(Arc::clone(&frozen_unlocked)),
+                        cbx_domain::HistoryQueryOutcome::Applied(Arc::clone(&frozen_unlocked)),
                         true,
                         None,
                         false,

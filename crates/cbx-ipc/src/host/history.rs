@@ -19,11 +19,11 @@ use cbx_domain::{
     CbxExportStats, CbxImportStats, ClipItem, ClipItemId, ClipboardPayload, ClipboardXError,
     CreateTextCommand, CreateVaultEntryCommand, DatasetEpoch, DeleteItemCommand, DeleteItemSummary,
     DeleteVaultEntryCommand, DeletedClipSnapshot, DiskReclaimOutcome, DittoImportRun, FilterTab,
-    FirstScreenProjection, GroupId, PendingEvictionStats, PinItemCommand, PinMoveDirection,
-    PortablePreferences, PrivacyEpoch, ProjectionRevision, QueryOutcome, QueryRequest,
-    RenderSnapshot, RestoreDeletedBatchCommand, UndoCaptureBudget, UpdateItemTextCommand,
+    FirstScreenProjection, GroupId, HistoryProjection, HistoryQueryOutcome, PendingEvictionStats,
+    PinItemCommand, PinMoveDirection, PortablePreferences, PrivacyEpoch, ProjectionRevision,
+    QueryRequest, RestoreDeletedBatchCommand, UndoCaptureBudget, UpdateItemTextCommand,
     UpdateVaultEntryCommand, VaultEntryDraft, VaultEntryId, VaultEpoch, VaultFailureKind,
-    VaultPassphraseChangePlan, VaultSecretDetail, ViewFilterState, WriteOutcome,
+    VaultPassphraseChangePlan, VaultRowMeta, VaultSecretDetail, ViewFilterState, WriteOutcome,
 };
 
 /// Non-secret storage and vault state summary exposed to settings surfaces without revealing
@@ -40,8 +40,8 @@ pub struct HistoryMaintenanceStatus {
 }
 
 impl HistoryMaintenanceStatus {
-    /// Projects non-secret counts and vault flags from a [`RenderSnapshot`].
-    pub fn from_snapshot(snap: &RenderSnapshot) -> Self {
+    /// Projects non-secret counts and vault flags from a [`HistoryProjection`].
+    pub fn from_snapshot(snap: &HistoryProjection, vault_entry_count: usize) -> Self {
         Self {
             dataset_epoch: snap.dataset_epoch,
             total_clip_count: snap.total_clip_count,
@@ -49,7 +49,7 @@ impl HistoryMaintenanceStatus {
             vault_exists: snap.vault_exists,
             vault_has_passphrase: snap.vault_has_passphrase,
             vault_unlocked: snap.vault_unlocked,
-            vault_entry_count: snap.vault_rows.len(),
+            vault_entry_count,
         }
     }
 }
@@ -59,14 +59,14 @@ impl HistoryMaintenanceStatus {
 /// Excludes engine shutdown, history mutations, and all vault secret or credential operations.
 pub trait HistoryQueryPort: Send + Sync {
     /// Latest published render snapshot (never blocks).
-    fn render_snapshot(&self) -> Arc<RenderSnapshot>;
+    fn render_snapshot(&self) -> Arc<HistoryProjection>;
     /// Bounded first-screen safe projection (`<= 40` rows, `<= 128 KiB`, never blocks).
     fn first_screen_projection(&self) -> Arc<FirstScreenProjection> {
         Arc::new(FirstScreenProjection::default())
     }
     /// Re-checks a retained snapshot reference against live dataset/vault/privacy epochs and
     /// suppression sets without blocking.
-    fn sanitize_stale_snapshot(&self, stale: &Arc<RenderSnapshot>) -> Arc<RenderSnapshot> {
+    fn sanitize_stale_snapshot(&self, stale: &Arc<HistoryProjection>) -> Arc<HistoryProjection> {
         Arc::clone(stale)
     }
     /// Returns live `(dataset_epoch, vault_epoch, privacy_epoch)` without blocking.
@@ -96,8 +96,8 @@ pub trait HistoryQueryPort: Send + Sync {
         let (dataset, vault, _) = self.live_epochs();
         snap_dataset == dataset && snap_vault == vault
     }
-    /// Executes an explicit query request and returns a terminal [`QueryOutcome`].
-    fn execute_query(&self, request: QueryRequest) -> QueryOutcome;
+    /// Executes an explicit query request and returns a terminal [`HistoryQueryOutcome`].
+    fn execute_query(&self, request: QueryRequest) -> HistoryQueryOutcome;
     /// Updates the filter that drives the published snapshot.
     fn set_filter(&self, filter: ViewFilterState) -> Result<(), ClipboardXError>;
     /// Full item with its cold fields.
@@ -234,6 +234,11 @@ pub trait HistoryCommandPort: Send + Sync {
 ///
 /// Excludes plain clipboard history deletion and engine shutdown.
 pub trait VaultDataPort: Send + Sync {
+    /// Returns rows only for the exact still-authorized history publication.
+    fn vault_rows_for(&self, _history: &HistoryProjection) -> Arc<[VaultRowMeta]> {
+        Arc::from([])
+    }
+
     /// Decrypted vault entry for display, editing, copy or autofill.
     fn load_vault_secret(&self, id: VaultEntryId) -> Result<VaultSecretDetail, ClipboardXError>;
     /// Decrypted vault entry for a passive preview that must not extend the unlock session.
