@@ -476,12 +476,12 @@ impl PendingControlState {
 
     pub(crate) fn request_lock_vault(&self) -> u64 {
         self.lock_vault_desired_gen
-            .fetch_add(1, Ordering::AcqRel)
+            .fetch_add(1, Ordering::SeqCst)
             .saturating_add(1)
     }
 
     pub(crate) fn desired_lock_gen(&self) -> u64 {
-        self.lock_vault_desired_gen.load(Ordering::Acquire)
+        self.lock_vault_desired_gen.load(Ordering::SeqCst)
     }
 
     pub(crate) fn applied_lock_gen(&self) -> u64 {
@@ -513,11 +513,11 @@ impl PendingControlState {
     }
 
     pub(crate) fn request_shutdown(&self) {
-        self.shutdown_requested.store(true, Ordering::Release);
+        self.shutdown_requested.store(true, Ordering::SeqCst);
     }
 
     pub(crate) fn is_shutdown_requested(&self) -> bool {
-        self.shutdown_requested.load(Ordering::Acquire)
+        self.shutdown_requested.load(Ordering::SeqCst)
     }
 
     pub(crate) fn mark_closed(&self) {

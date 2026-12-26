@@ -46,12 +46,13 @@ pub enum EngineCommand {
 #[derive(Clone)]
 pub struct CoreEngineActor {
     control_tx: Sender<ControlCommand>,
-    work_tx: Sender<WorkEnvelope>,
-    accounting: Arc<EngineQueueAccounting>,
-    control_state: Arc<PendingControlState>,
-    snapshot: SnapshotReadHandle,
+    pub(crate) work_tx: Sender<WorkEnvelope>,
+    pub(crate) accounting: Arc<EngineQueueAccounting>,
+    pub(crate) control_state: Arc<PendingControlState>,
+    pub(crate) snapshot: SnapshotReadHandle,
     visibility: Arc<VisibilityCoalescer>,
     worker: Arc<Mutex<Option<JoinHandle<()>>>>,
+    pub(crate) vault_auth_hook: Arc<Mutex<Option<crate::actor_vault::VaultAuthStageHook>>>,
     #[cfg(feature = "sync")]
     sync_mutex: Arc<Mutex<()>>,
     #[cfg(feature = "sync")]
@@ -104,6 +105,7 @@ impl CoreEngineActor {
             snapshot,
             visibility,
             worker: Arc::new(Mutex::new(Some(handle))),
+            vault_auth_hook: Arc::new(Mutex::new(None)),
             #[cfg(feature = "sync")]
             sync_mutex: Arc::new(Mutex::new(())),
             #[cfg(feature = "sync")]
@@ -756,34 +758,13 @@ impl CoreEngineActor {
         self.exec(CoreEngine::reload_from_storage)
     }
 
-    pub fn try_unlock_vault_trusted(&self) -> Result<bool, ClipboardXError> {
-        self.exec(CoreEngine::try_unlock_vault_trusted)
-    }
-
-    pub fn init_vault_with_passphrase(
-        &self,
-        passphrase: &[u8],
-        cache_trusted: bool,
-    ) -> Result<(), ClipboardXError> {
-        let secret = Zeroizing::new(passphrase.to_vec());
-        self.exec(move |e| e.init_vault_with_passphrase(&secret, cache_trusted))
-    }
-
-    pub fn unlock_vault_with_passphrase(
-        &self,
-        passphrase: &[u8],
-        cache_trusted: bool,
-    ) -> Result<(), ClipboardXError> {
-        let secret = Zeroizing::new(passphrase.to_vec());
-        self.exec(move |e| e.unlock_vault_with_passphrase(&secret, cache_trusted))
-    }
-
     /// Immediately revokes vault read authorization via `VaultEpoch` bump and records a
     /// coalesced lock-vault request without ever blocking on a saturated control channel.
     pub fn lock_vault_with_receipt(&self) -> VaultLockReceipt {
         // Always revoke read authorization first so stale readers are blocked even if the actor
         // is busy or already shutting down; revoked epochs never roll back.
         self.snapshot.gate().bump_vault_epoch();
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         if self.control_state.is_closed() {
             return VaultLockReceipt::Closed {
                 reason: actor_closed_error().to_string(),
@@ -1089,13 +1070,13 @@ impl CoreEngineActor {
     }
 }
 
-fn actor_closed_error() -> ClipboardXError {
+pub(crate) fn actor_closed_error() -> ClipboardXError {
     ClipboardXError::Storage(StorageError::database(
         "CoreEngineActor command channel is closed".to_owned(),
     ))
 }
 
-fn enqueue_reject_to_error(reject: EnqueueReject) -> ClipboardXError {
+pub(crate) fn enqueue_reject_to_error(reject: EnqueueReject) -> ClipboardXError {
     match reject {
         EnqueueReject::QueueFull => ClipboardXError::Storage(StorageError::database(
             "CoreEngineActor work queue is full".to_owned(),

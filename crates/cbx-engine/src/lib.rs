@@ -11,6 +11,7 @@
 
 pub mod actor;
 pub mod actor_queue;
+pub mod actor_vault;
 pub mod archive;
 pub mod clip_ops;
 pub mod coalescer;
@@ -37,6 +38,7 @@ pub use actor_queue::{
     estimate_create_text_bytes, estimate_restore_batch_bytes, estimate_sync_batch_events_bytes,
     estimate_update_item_text_bytes, estimate_vault_draft_bytes,
 };
+pub use actor_vault::{VaultAuthOutcome, VaultAuthStage, VaultAuthStageHook, VaultAuthTicket};
 pub use archive::{CbxArchive, merge_imported_preferences_for_os};
 pub use cbx_storage::detect_default_ditto_db_path;
 #[cfg(feature = "sync")]

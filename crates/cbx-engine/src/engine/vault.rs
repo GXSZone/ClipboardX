@@ -17,11 +17,46 @@ impl CoreEngine {
         Ok(false)
     }
 
+    pub(crate) fn try_unlock_vault_trusted_raw(&mut self) -> Result<bool, ClipboardXError> {
+        self.vault
+            .try_unlock_trusted(self.config.local.vault_unlock_policy)
+    }
+
+    pub(crate) fn init_vault_with_passphrase_raw(
+        &mut self,
+        passphrase: &[u8],
+        cache_trusted: bool,
+    ) -> Result<(), ClipboardXError> {
+        self.vault.init_with_passphrase(passphrase, cache_trusted)
+    }
+
+    pub(crate) fn unlock_vault_with_passphrase_raw(
+        &mut self,
+        passphrase: &[u8],
+        cache_trusted: bool,
+    ) -> Result<(), ClipboardXError> {
+        self.vault.unlock_with_passphrase(passphrase, cache_trusted)
+    }
+
+    pub(crate) fn publish_vault_state_snapshot(&mut self) -> Result<(), ClipboardXError> {
+        self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)
+    }
+
+    /// Immediately zeroizes any in-memory vault DEK and publishes a locked snapshot without
+    /// rolling back already-persisted vault initialization files on disk.
+    pub(crate) fn force_lock_vault_session(&mut self) {
+        self.vault.lock();
+        if let Err(err) = self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT) {
+            tracing::warn!(
+                error = %err,
+                "failed to refresh locked vault snapshot after superseded auth rollback"
+            );
+        }
+    }
+
     pub fn try_unlock_vault_trusted(&mut self) -> Result<bool, ClipboardXError> {
-        let unlocked = self
-            .vault
-            .try_unlock_trusted(self.config.local.vault_unlock_policy)?;
-        self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)?;
+        let unlocked = self.try_unlock_vault_trusted_raw()?;
+        self.publish_vault_state_snapshot()?;
         Ok(unlocked)
     }
 
@@ -30,8 +65,8 @@ impl CoreEngine {
         passphrase: &[u8],
         cache_trusted: bool,
     ) -> Result<(), ClipboardXError> {
-        self.vault.init_with_passphrase(passphrase, cache_trusted)?;
-        self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)
+        self.init_vault_with_passphrase_raw(passphrase, cache_trusted)?;
+        self.publish_vault_state_snapshot()
     }
 
     pub fn unlock_vault_with_passphrase(
@@ -39,9 +74,8 @@ impl CoreEngine {
         passphrase: &[u8],
         cache_trusted: bool,
     ) -> Result<(), ClipboardXError> {
-        self.vault
-            .unlock_with_passphrase(passphrase, cache_trusted)?;
-        self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)
+        self.unlock_vault_with_passphrase_raw(passphrase, cache_trusted)?;
+        self.publish_vault_state_snapshot()
     }
 
     pub fn lock_vault(&mut self) -> Result<(), ClipboardXError> {
