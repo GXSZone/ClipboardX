@@ -23,6 +23,7 @@ import ctypes.wintypes as W
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -55,6 +56,138 @@ from probe_common import (  # noqa: E402
 u32 = C.WinDLL("user32", use_last_error=True)
 g32 = C.WinDLL("gdi32")
 dwm = C.WinDLL("dwmapi")
+try:
+    imm32 = C.WinDLL("imm32", use_last_error=True)
+    imm32.ImmAssociateContext.argtypes = [W.HWND, W.HANDLE]
+    imm32.ImmAssociateContext.restype = W.HANDLE
+except (AttributeError, OSError):
+    imm32 = None
+try:
+    shcore = C.WinDLL("shcore", use_last_error=True)
+except OSError:
+    shcore = None
+
+
+def enable_per_monitor_dpi_awareness() -> str:
+    """Enables Per-Monitor V2 DPI awareness before any Win32/Tk window or GDI call so
+    `GetWindowRect`, `GetSystemMetrics`, and `BitBlt` operate in matching physical pixels.
+    """
+    try:
+        fn = u32.SetProcessDpiAwarenessContext
+        fn.argtypes = [C.c_void_p]
+        fn.restype = W.BOOL
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == (HANDLE)-4
+        if fn(C.c_void_p(-4 & ((1 << (C.sizeof(C.c_void_p) * 8)) - 1))):
+            return "per_monitor_v2"
+    except (AttributeError, OSError):
+        pass
+    if shcore is not None:
+        try:
+            # PROCESS_PER_MONITOR_DPI_AWARE == 2
+            hr = shcore.SetProcessDpiAwareness(2)
+            if hr in (0, -2147024891):  # S_OK or E_ACCESSDENIED (already set)
+                return "per_monitor_v1"
+        except (AttributeError, OSError):
+            pass
+    try:
+        if u32.SetProcessDPIAware():
+            return "system_dpi_aware"
+    except (AttributeError, OSError):
+        pass
+    return "unaware"
+
+
+DPI_AWARENESS_MODE = enable_per_monitor_dpi_awareness()
+
+
+class MONITORINFOEXW(C.Structure):
+    _fields_ = [
+        ("cbSize", W.DWORD),
+        ("rcMonitor", W.RECT),
+        ("rcWork", W.RECT),
+        ("dwFlags", W.DWORD),
+        ("szDevice", W.WCHAR * 32),
+    ]
+
+
+def describe_monitors() -> list[dict]:
+    """Enumerates active monitors with their physical bounds and effective DPI scale."""
+    monitors: list[dict] = []
+    MonitorEnumProc = C.WINFUNCTYPE(W.BOOL, W.HMONITOR, W.HDC, C.POINTER(W.RECT), W.LPARAM)
+
+    def cb(hmon, _hdc, _lprc, _lparam):
+        info = MONITORINFOEXW()
+        info.cbSize = C.sizeof(MONITORINFOEXW)
+        if u32.GetMonitorInfoW(hmon, C.byref(info)):
+            dpi_x, dpi_y = W.UINT(96), W.UINT(96)
+            if shcore is not None:
+                try:
+                    # MDT_EFFECTIVE_DPI == 0
+                    shcore.GetDpiForMonitor(hmon, 0, C.byref(dpi_x), C.byref(dpi_y))
+                except (AttributeError, OSError):
+                    pass
+            r = info.rcMonitor
+            monitors.append(
+                {
+                    "device": info.szDevice,
+                    "primary": bool(info.dwFlags & 1),
+                    "rect": [r.left, r.top, r.right, r.bottom],
+                    "width": r.right - r.left,
+                    "height": r.bottom - r.top,
+                    "dpi_x": dpi_x.value,
+                    "dpi_y": dpi_y.value,
+                    "scale": round(dpi_x.value / 96.0, 4),
+                }
+            )
+        return True
+
+    u32.EnumDisplayMonitors(None, None, MonitorEnumProc(cb), 0)
+    return monitors
+
+
+def dpi_scale_for_rect(rect: tuple[int, int, int, int]) -> float:
+    """Returns the effective DPI scale factor for the monitor containing `rect`."""
+    cx = (rect[0] + rect[2]) // 2
+    cy = (rect[1] + rect[3]) // 2
+    for m in describe_monitors():
+        l, t, r, b = m["rect"]
+        if l <= cx < r and t <= cy < b:
+            return float(m["scale"])
+    if shcore is not None:
+        try:
+            dpi = u32.GetDpiForSystem()
+            if dpi > 0:
+                return float(dpi) / 96.0
+        except (AttributeError, OSError):
+            pass
+    return 1.0
+
+
+def save_bgra_bmp(path: str, bgra: bytes, width: int, height: int) -> None:
+    """Writes a top-down 32-bit BGRA buffer to an uncompressed BMP file for pixel inspection."""
+    expected_len = width * height * 4
+    if width <= 0 or height <= 0 or len(bgra) != expected_len:
+        return
+    file_header = struct.pack("<2sIHHI", b"BM", 54 + expected_len, 0, 0, 54)
+    dib_header = struct.pack(
+        "<IiiHHIIiiII",
+        40,
+        width,
+        -height,  # negative height encodes top-down pixel order matching GetDIBits
+        1,
+        32,
+        0,
+        expected_len,
+        2835,
+        2835,
+        0,
+        0,
+    )
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(file_header)
+        fh.write(dib_header)
+        fh.write(bgra)
 
 TEST_HOTKEYS = {
     "toggle_hotkey": "Ctrl+Alt+Shift+F9",
@@ -101,12 +234,28 @@ class KEYBDINPUT(C.Structure):
     ]
 
 
+class MOUSEINPUT(C.Structure):
+    _fields_ = [
+        ("dx", W.LONG),
+        ("dy", W.LONG),
+        ("mouseData", W.DWORD),
+        ("dwFlags", W.DWORD),
+        ("time", W.DWORD),
+        ("dwExtraInfo", C.c_size_t),
+    ]
+
+
 class INPUT(C.Structure):
     class _U(C.Union):
-        _fields_ = [("ki", KEYBDINPUT), ("pad", C.c_byte * 32)]
+        _fields_ = [("ki", KEYBDINPUT), ("mi", MOUSEINPUT), ("pad", C.c_byte * 32)]
 
     _anonymous_ = ("u",)
     _fields_ = [("type", W.DWORD), ("u", _U)]
+
+
+def send_zero_mouse_move() -> None:
+    inp = INPUT(type=0, mi=MOUSEINPUT(dx=0, dy=0, dwFlags=0x0001))
+    u32.SendInput(1, C.byref(inp), C.sizeof(INPUT))
 
 
 def vk_of(token: str) -> int:
@@ -216,8 +365,9 @@ class Target:
         self.ready = threading.Event()
 
         def on_key(ev):
+            token = (ev.char or ev.keysym or "").lower()
             with self._lock:
-                self.arrivals.append((now_us(), ev.char.lower()))
+                self.arrivals.append((now_us(), token))
 
         def run():
             self.root = tk.Tk()
@@ -229,6 +379,11 @@ class Target:
             self.root.bind("<Key>", on_key)
             self.root.update()
             self.hwnd = int(self.root.wm_frame(), 16)
+            if imm32 is not None:
+                # Detach IME only from this synthetic probe window so active CJK IMEs do not
+                # rewrite the synthetic ASCII handback probe key into VK_PROCESSKEY (229).
+                imm32.ImmAssociateContext(self.hwnd, None)
+                imm32.ImmAssociateContext(self.root.winfo_id(), None)
             self.ready.set()
             self.root.mainloop()
 
@@ -236,7 +391,7 @@ class Target:
         self.ready.wait(10)
 
     def focus(self) -> bool:
-        send_chord("alt")
+        send_zero_mouse_move()
         u32.SetForegroundWindow(self.hwnd)
         time.sleep(0.15)
         return u32.GetForegroundWindow() == self.hwnd
@@ -363,8 +518,13 @@ class Probe:
 
     def calibrate(self, target: Target) -> Grabber | None:
         """Single non-retried calibration summon capturing the upper half of the panel
-        (where row 0 and its deterministic color swatch render).
+        (where row 0 and its deterministic color swatch render) in physical pixels.
         """
+        self.log(
+            "dpi",
+            f"awareness={DPI_AWARENESS_MODE}",
+            f"monitors={json.dumps(describe_monitors(), separators=(',', ':'))}",
+        )
         target.focus()
         time.sleep(0.2)
         send_chord(TEST_HOTKEYS["toggle_hotkey"])
@@ -377,8 +537,9 @@ class Probe:
         if rect is None:
             return None
         time.sleep(0.6)
+        scale = dpi_scale_for_rect(rect)
         w = rect[2] - rect[0]
-        h = min(rect[3] - rect[1], 320)
+        h = min(rect[3] - rect[1], max(320, int(round(360 * scale))))
         grab = Grabber(rect[0], rect[1], w, h)
         shown = grab.grab()
         send_chord(TEST_HOTKEYS["toggle_hotkey"])
@@ -387,6 +548,8 @@ class Probe:
             time.sleep(0.01)
         time.sleep(0.8)
         bg = grab.grab()
+        save_bgra_bmp(os.path.join(self.out, "calibration_shown.bmp"), shown, w, h)
+        save_bgra_bmp(os.path.join(self.out, "calibration_bg.bmp"), bg, w, h)
         check = evaluate_frame_bgra(
             bg,
             shown,
@@ -398,6 +561,8 @@ class Probe:
             "calibrate",
             "rect",
             rect,
+            f"scale={scale:.2f}",
+            f"capture_size={w}x{h}",
             f"verdict={check.verdict}",
             f"bg_diff={check.bg_diff:.1f}",
             f"observed={check.observed_marker}",
@@ -425,6 +590,7 @@ class Probe:
                 t_map = now_us()
             if t_valid is None:
                 frame = grab.grab()
+                t_frame = now_us()
                 check = evaluate_frame_bgra(
                     before,
                     frame,
@@ -434,7 +600,7 @@ class Probe:
                 )
                 last_check = check
                 if check.verdict == "valid":
-                    t_valid = now_us()
+                    t_valid = t_frame
 
         time.sleep(0.2)
         reads = self.page_reads.stop()
@@ -494,13 +660,16 @@ class Probe:
         while now_us() - t_send < timeout_us and (
             t_fg is None or t_unmap is None or t_pix is None or t_key is None
         ):
-            if t_fg is None and target.is_foreground():
-                t_fg = now_us()
             if t_unmap is None and not self.is_shown():
                 t_unmap = now_us()
-            if t_pix is None and frame_mean_diff_bgra(background, grab.grab()) < 3.0:
-                t_pix = now_us()
-            if t_fg is not None and not probe_key_sent:
+            if t_unmap is not None and t_fg is None and target.is_foreground():
+                t_fg = now_us()
+            if t_pix is None:
+                frame = grab.grab()
+                t_frame = now_us()
+                if frame_mean_diff_bgra(background, frame) < 3.0:
+                    t_pix = t_frame
+            if t_unmap is not None and t_fg is not None and not probe_key_sent:
                 send_key("x")
                 probe_key_sent = True
             if probe_key_sent and t_key is None:
@@ -550,9 +719,151 @@ class Probe:
         self.log_fh.close()
 
 
+def run_live_desktop_four_state_calibration(
+    out_dir: str,
+    marker_hex: str = DEFAULT_MARKER_HEX,
+    forbidden_hex: str = DEFAULT_FORBIDDEN_HEX,
+) -> int:
+    """Runs live physical-pixel calibration on the real Windows desktop across four states:
+    lost toggle (not shown), blank white frame, wrong/stale marker frame, and valid first frame.
+    Saves raw BMP captures and DPI/coordinate metadata to `out_dir`.
+    """
+    import tkinter as tk
+
+    os.makedirs(out_dir, exist_ok=True)
+    monitors = describe_monitors()
+    expected_rgb = parse_hex_rgb(marker_hex)
+    forbidden_rgb = parse_hex_rgb(forbidden_hex) if forbidden_hex else None
+    primary = next((m for m in monitors if m["primary"]), monitors[0] if monitors else None)
+    if primary is None:
+        print("ABORT: no monitors enumerated")
+        return 1
+
+    pl, pt, pr, pb = primary["rect"]
+    scale = float(primary["scale"])
+    win_w = int(round(360 * scale))
+    win_h = int(round(240 * scale))
+    win_x = pl + max(40, (pr - pl - win_w) // 2)
+    win_y = pt + max(40, (pb - pt - win_h) // 2)
+
+    bg_root = tk.Tk()
+    bg_root.title("cbx-calibration-backdrop")
+    bg_root.overrideredirect(True)
+    bg_root.geometry(f"{win_w + 80}x{win_h + 80}+{win_x - 40}+{win_y - 40}")
+    bg_root.configure(bg="#7f7f7f")
+    bg_root.attributes("-topmost", True)
+    bg_root.update()
+    time.sleep(0.25)
+
+    grab = Grabber(win_x, win_y, win_w, win_h)
+    bg_buf = grab.grab()
+    save_bgra_bmp(os.path.join(out_dir, "state0_background.bmp"), bg_buf, win_w, win_h)
+
+    results: list[dict] = []
+
+    # State 1: Lost toggle (no panel shown; first failure must remain FAIL).
+    t_send = now_us()
+    lost_buf = grab.grab()
+    lost_check = evaluate_frame_bgra(
+        bg_buf, lost_buf, expected_rgb=expected_rgb, forbidden_rgb=forbidden_rgb, sample_step_pixels=2
+    )
+    lost_rec = evaluate_summon_attempt(
+        "live_ce1_lost_toggle", t_send, None, None, lost_check, marker_hex
+    )
+    results.append(
+        {
+            "case": "live_ce1_lost_toggle",
+            "expected_status": "FAIL",
+            "status": lost_rec.status,
+            "reason": lost_rec.reason,
+            "observed": lost_rec.observed_marker,
+            "lost_toggle": lost_rec.lost_toggle,
+        }
+    )
+
+    def render_and_measure(case_name: str, expected_status: str, mode: str) -> dict:
+        panel = tk.Toplevel(bg_root)
+        panel.overrideredirect(True)
+        panel.geometry(f"{win_w}x{win_h}+{win_x}+{win_y}")
+        panel.attributes("-topmost", True)
+        canvas = tk.Canvas(panel, width=win_w, height=win_h, highlightthickness=0, bd=0)
+        canvas.pack(fill="both", expand=True)
+        if mode == "blank_white":
+            canvas.configure(bg="#ffffff")
+        else:
+            canvas.configure(bg="#181b22")
+            band_h = max(12, win_h // 6)
+            for idx, col in enumerate(["#202532", "#2a3142", "#343d52", "#262d3c", "#1d222e"]):
+                canvas.create_rectangle(
+                    12, 10 + idx * band_h, win_w - 12, 10 + (idx + 1) * band_h - 4, fill=col, outline=""
+                )
+            swatch = {
+                "wrong_marker": "#00CC44",
+                "stale_forbidden": forbidden_hex or DEFAULT_FORBIDDEN_HEX,
+                "valid_first_frame": marker_hex,
+            }[mode]
+            sw = max(24, int(round(28 * scale)))
+            canvas.create_rectangle(28, 28, 28 + sw, 28 + sw, fill=swatch, outline="")
+        panel.update_idletasks()
+        panel.update()
+        time.sleep(0.25)
+
+        t0 = now_us()
+        frame = grab.grab()
+        save_bgra_bmp(os.path.join(out_dir, f"{case_name}.bmp"), frame, win_w, win_h)
+        check = evaluate_frame_bgra(
+            bg_buf, frame, expected_rgb=expected_rgb, forbidden_rgb=forbidden_rgb, sample_step_pixels=2
+        )
+        t_valid = now_us() if check.verdict == "valid" else None
+        rec = evaluate_summon_attempt(case_name, t0, t0 + 1000, t_valid, check, marker_hex)
+        panel.destroy()
+        bg_root.update()
+        time.sleep(0.15)
+        return {
+            "case": case_name,
+            "expected_status": expected_status,
+            "status": rec.status,
+            "reason": rec.reason,
+            "verdict": check.verdict,
+            "bg_diff": round(check.bg_diff, 2),
+            "expected_hits": check.expected_hits,
+            "forbidden_hits": check.forbidden_hits,
+            "observed": rec.observed_marker,
+        }
+
+    results.append(render_and_measure("live_ce2_blank_white", "FAIL", "blank_white"))
+    results.append(render_and_measure("live_ce3_wrong_marker", "FAIL", "wrong_marker"))
+    results.append(render_and_measure("live_ce4_stale_forbidden", "FAIL", "stale_forbidden"))
+    results.append(render_and_measure("live_pos_valid_first_frame", "PASS", "valid_first_frame"))
+
+    grab.close()
+    bg_root.destroy()
+
+    all_ok = all(r["status"] == r["expected_status"] for r in results)
+    summary = {
+        "dpi_awareness": DPI_AWARENESS_MODE,
+        "monitors": monitors,
+        "capture_rect_physical": [win_x, win_y, win_x + win_w, win_y + win_h],
+        "capture_scale": scale,
+        "marker_hex": marker_hex,
+        "forbidden_hex": forbidden_hex,
+        "all_expectations_met": all_ok,
+        "cases": results,
+    }
+    report_path = os.path.join(out_dir, "four_state_calibration.json")
+    with open(report_path, "w", encoding="utf-8") as fh:
+        json.dump(summary, fh, indent=2)
+    print(f"DPI_AWARENESS={DPI_AWARENESS_MODE} SCALE={scale} RECT={[win_x, win_y, win_x + win_w, win_y + win_h]}")
+    for r in results:
+        print(f"{r['case']}\texpected={r['expected_status']}\tgot={r['status']}\treason={r['reason']}\tobserved={r['observed']}")
+    print(f"FOUR_STATE_CALIBRATION_VERDICT={'PASS' if all_ok else 'FAIL'}")
+    return 0 if all_ok else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--self-test-counterexamples", action="store_true")
+    ap.add_argument("--calibrate-four-states", metavar="DIR")
     ap.add_argument("--exe")
     ap.add_argument("--out")
     ap.add_argument("--mode", choices=["capsule", "autohide"], default="capsule")
@@ -566,8 +877,14 @@ def main() -> int:
 
     if args.self_test_counterexamples:
         return run_counterexample_self_test()
+    if args.calibrate_four_states:
+        return run_live_desktop_four_state_calibration(
+            args.calibrate_four_states,
+            marker_hex=args.marker_hex,
+            forbidden_hex=args.forbidden_hex,
+        )
     if not args.exe or not args.out:
-        ap.error("--exe and --out are required unless --self-test-counterexamples is set")
+        ap.error("--exe and --out are required unless --self-test-counterexamples or --calibrate-four-states is set")
 
     os.makedirs(args.out, exist_ok=True)
     others = [

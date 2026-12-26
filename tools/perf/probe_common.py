@@ -16,6 +16,11 @@ import uuid
 from dataclasses import dataclass
 from typing import Iterable, Optional, Sequence, Tuple
 
+try:
+    import numpy as _np  # type: ignore[import-not-found]
+except ImportError:
+    _np = None
+
 RGB = Tuple[int, int, int]
 
 DEFAULT_MARKER_HEX = "#FF00AA"
@@ -133,6 +138,14 @@ def seed_isolated_history_db(
 def frame_mean_diff_bgra(a: bytes, b: bytes, stride_bytes: int = 16) -> float:
     if not a or not b or len(a) != len(b):
         return 255.0
+    if _np is not None and stride_bytes >= 4 and stride_bytes % 4 == 0:
+        n_pix = len(a) // 4
+        step_pix = stride_bytes // 4
+        arr_a = _np.frombuffer(a, dtype=_np.uint8, count=n_pix * 4).reshape(n_pix, 4)[::step_pix, :3]
+        arr_b = _np.frombuffer(b, dtype=_np.uint8, count=n_pix * 4).reshape(n_pix, 4)[::step_pix, :3]
+        if arr_a.size == 0:
+            return 0.0
+        return float(_np.abs(arr_a.astype(_np.int16) - arr_b.astype(_np.int16)).mean())
     total = 0
     samples = 0
     for i in range(0, len(a), stride_bytes):
@@ -174,47 +187,72 @@ def evaluate_frame_bgra(
     if bg_diff <= bg_diff_threshold:
         return FrameCheckResult("no_change", bg_diff, 0, 0, 0, "background")
 
-    step = max(sample_step_pixels, 1) * 4
-    buckets = set()
+    step_pix = max(sample_step_pixels, 1)
     expected_hits = 0
     forbidden_hits = 0
-    # Scan pixels once to measure visual richness and locate deterministic color markers.
-    for i in range(0, len(frame_buf) - 3, step):
-        b = frame_buf[i]
-        g = frame_buf[i + 1]
-        r = frame_buf[i + 2]
-        if len(buckets) < min_distinct_buckets + 4:
-            buckets.add((r >> 4, g >> 4, b >> 4))
-        if expected_rgb is not None and _pixel_matches_rgb(b, g, r, expected_rgb, rgb_tolerance):
-            expected_hits += 1
-        if forbidden_rgb is not None and _pixel_matches_rgb(b, g, r, forbidden_rgb, rgb_tolerance):
-            forbidden_hits += 1
+    if _np is not None:
+        n_pix = len(frame_buf) // 4
+        pix = _np.frombuffer(frame_buf, dtype=_np.uint8, count=n_pix * 4).reshape(n_pix, 4)[::step_pix]
+        b_ch = pix[:, 0].astype(_np.int16)
+        g_ch = pix[:, 1].astype(_np.int16)
+        r_ch = pix[:, 2].astype(_np.int16)
+        bucket_keys = ((r_ch >> 4) << 8) | ((g_ch >> 4) << 4) | (b_ch >> 4)
+        distinct_buckets = int(_np.unique(bucket_keys).size)
+        if expected_rgb is not None:
+            m = (
+                (_np.abs(r_ch - expected_rgb[0]) <= rgb_tolerance)
+                & (_np.abs(g_ch - expected_rgb[1]) <= rgb_tolerance)
+                & (_np.abs(b_ch - expected_rgb[2]) <= rgb_tolerance)
+            )
+            expected_hits = int(_np.count_nonzero(m))
+        if forbidden_rgb is not None:
+            m = (
+                (_np.abs(r_ch - forbidden_rgb[0]) <= rgb_tolerance)
+                & (_np.abs(g_ch - forbidden_rgb[1]) <= rgb_tolerance)
+                & (_np.abs(b_ch - forbidden_rgb[2]) <= rgb_tolerance)
+            )
+            forbidden_hits = int(_np.count_nonzero(m))
+    else:
+        step = step_pix * 4
+        buckets = set()
+        # Scan pixels once to measure visual richness and locate deterministic color markers.
+        for i in range(0, len(frame_buf) - 3, step):
+            b = frame_buf[i]
+            g = frame_buf[i + 1]
+            r = frame_buf[i + 2]
+            if len(buckets) < min_distinct_buckets + 4:
+                buckets.add((r >> 4, g >> 4, b >> 4))
+            if expected_rgb is not None and _pixel_matches_rgb(b, g, r, expected_rgb, rgb_tolerance):
+                expected_hits += 1
+            if forbidden_rgb is not None and _pixel_matches_rgb(b, g, r, forbidden_rgb, rgb_tolerance):
+                forbidden_hits += 1
+        distinct_buckets = len(buckets)
 
     if forbidden_rgb is not None and forbidden_hits >= min_marker_pixels:
         return FrameCheckResult(
             "stale_or_wrong_frame",
             bg_diff,
-            len(buckets),
+            distinct_buckets,
             expected_hits,
             forbidden_hits,
             f"forbidden:{rgb_to_hex(forbidden_rgb)}({forbidden_hits}px)",
         )
 
-    if len(buckets) < min_distinct_buckets:
+    if distinct_buckets < min_distinct_buckets:
         return FrameCheckResult(
             "blank_or_skeleton_frame",
             bg_diff,
-            len(buckets),
+            distinct_buckets,
             expected_hits,
             forbidden_hits,
-            f"low_variance_buckets={len(buckets)}",
+            f"low_variance_buckets={distinct_buckets}",
         )
 
     if expected_rgb is not None and expected_hits < min_marker_pixels:
         return FrameCheckResult(
             "wrong_first_frame",
             bg_diff,
-            len(buckets),
+            distinct_buckets,
             expected_hits,
             forbidden_hits,
             f"missing_expected:{rgb_to_hex(expected_rgb)}({expected_hits}px)",
@@ -223,12 +261,12 @@ def evaluate_frame_bgra(
     marker_desc = (
         f"matched:{rgb_to_hex(expected_rgb)}({expected_hits}px)"
         if expected_rgb is not None
-        else f"rich_buckets={len(buckets)}"
+        else f"rich_buckets={distinct_buckets}"
     )
     return FrameCheckResult(
         "valid",
         bg_diff,
-        len(buckets),
+        distinct_buckets,
         expected_hits,
         forbidden_hits,
         marker_desc,

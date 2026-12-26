@@ -324,6 +324,7 @@ class Probe:
                 t_map = now_us()
             if t_valid is None:
                 frame = self.x.grab(*region)
+                t_frame = now_us()
                 check = evaluate_frame_bgra(
                     background,
                     frame,
@@ -333,7 +334,7 @@ class Probe:
                 )
                 last_check = check
                 if check.verdict == "valid":
-                    t_valid = now_us()
+                    t_valid = t_frame
 
         _, maj1 = proc_faults(self.proc.pid)
         rec = evaluate_summon_attempt(

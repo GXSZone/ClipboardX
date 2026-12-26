@@ -34,7 +34,8 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 rm -rf "$RUN"; mkdir -p "$APP/Contents/MacOS" "$DATA"
-swiftc -O "$HERE/probe.swift" -o "$PROBE" 2>/dev/null || { echo "swiftc failed"; exit 1; }
+swiftc -O -framework ScreenCaptureKit -framework CoreGraphics -framework ApplicationServices \
+  "$HERE/probe.swift" -o "$PROBE" || { echo "swiftc failed"; exit 1; }
 cp "$BIN" "$EXE"
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
