@@ -69,7 +69,8 @@ pub use history_repo::{
 };
 pub use history_sync::{
     GROUP_SYNC_OP_UUID_PREFIX, SYNC_INLINE_FORMAT_MAX_BYTES, SyncBatchEvent, SyncClipEnvelope,
-    SyncFormatPayload, SyncGroupOp, collect_sync_batch_blob_hashes, sanitize_meta_json_for_sync,
+    SyncEpochTransition, SyncFormatPayload, SyncGroupOp, collect_sync_batch_blob_hashes,
+    sanitize_meta_json_for_sync,
 };
 pub use keyring::{CachedDerivedSyncKey, OsSecretStore, StoredSyncCredentialsWithCache};
 pub use migrations::{migrate_history_db, migrate_vault_db};

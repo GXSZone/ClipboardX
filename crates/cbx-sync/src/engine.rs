@@ -285,8 +285,15 @@ impl E2eeSyncCoordinator {
             ));
         };
         let committed_repo_epoch = plan.repo_epoch;
+        let was_repo_reset = plan.repo_reset;
         let candidates = plan.candidate_peer_fingerprints.clone();
         let outcome = engine_commit::commit_remote_stage_direct_outcome(store, plan, now_ms)?;
+        if was_repo_reset {
+            cbx_config::fault_point::notify_and_park_if_armed(
+                "sync_reset_after_commit_before_cache_save",
+                &format!("epoch={committed_repo_epoch}"),
+            );
+        }
         cache.persisted.apply_confirmed_peer_fingerprints(
             committed_repo_epoch,
             &candidates,
@@ -422,11 +429,12 @@ impl E2eeSyncCoordinator {
         direction: SyncDirection,
         cache: &mut SyncRuntimeCache,
     ) -> Result<SyncNetworkPhaseResult, SyncError> {
-        if snapshot.reset_watermarks
-            || (snapshot.stored_repo_epoch != 0
-                && cache.persisted.repo_epoch != 0
-                && cache.persisted.repo_epoch != snapshot.stored_repo_epoch)
-        {
+        let cache_epoch_mismatch = if snapshot.stored_repo_epoch != 0 {
+            cache.persisted.repo_epoch != snapshot.stored_repo_epoch
+        } else {
+            cache.persisted.repo_epoch != 0 || !cache.persisted.node_fingerprints.is_empty()
+        };
+        if snapshot.reset_watermarks || cache_epoch_mismatch {
             cache.invalidate_for_reverify();
         }
 

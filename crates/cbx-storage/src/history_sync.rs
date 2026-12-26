@@ -21,6 +21,18 @@ pub const GROUP_SYNC_OP_UUID_PREFIX: &str = "group-op:";
 
 const SYNC_NODE_ID_META_KEY: &str = "sync_node_id";
 
+/// Specification for atomically transitioning the repository epoch and synchronization
+/// watermarks inside a single SQLite `IMMEDIATE` transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncEpochTransition {
+    pub repo_epoch_key: String,
+    pub repo_epoch: i64,
+    pub reset_remote_prefix: Option<String>,
+    pub local_pushed_key: String,
+    pub local_pushed_seq: Option<i64>,
+    pub force_local_pushed_reset: bool,
+}
+
 /// Cross-device custom group lifecycle operation carried inside [`SyncBatchEvent::group_op`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -278,6 +290,143 @@ impl SyncOplogRepo<'_> {
             params![trimmed, seq.to_string()],
         )
         .map_err(|err| StorageError::database(format!("write sync watermark {trimmed}: {err}")))?;
+        Ok(())
+    }
+
+    /// Atomically updates the repository epoch, optional remote peer watermark reset, and local
+    /// pushed sequence watermark inside a single SQLite `IMMEDIATE` transaction on one connection.
+    ///
+    /// Either the entire group commits together or SQLite rolls back every key on error or crash.
+    pub fn commit_repo_epoch_transition(
+        &self,
+        spec: &SyncEpochTransition,
+    ) -> Result<(), StorageError> {
+        let epoch_key = spec.repo_epoch_key.trim();
+        let pushed_key = spec.local_pushed_key.trim();
+        if epoch_key.is_empty() || pushed_key.is_empty() {
+            return Err(StorageError::database(
+                "sync epoch transition keys cannot be empty".to_owned(),
+            ));
+        }
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| StorageError::database(format!("sync epoch transition tx: {err}")))?;
+
+        tx.execute(
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
+            params![epoch_key, spec.repo_epoch.to_string()],
+        )
+        .map_err(|err| {
+            StorageError::database(format!("write sync repo epoch {epoch_key}: {err}"))
+        })?;
+
+        let is_reset = spec.reset_remote_prefix.is_some();
+        if is_reset {
+            cbx_config::fault_point::notify_and_park_if_armed(
+                "sync_reset_after_epoch_write",
+                &format!("epoch={}", spec.repo_epoch),
+            );
+        }
+
+        if let Some(prefix) = spec.reset_remote_prefix.as_deref() {
+            let like_pattern = format!("{prefix}%");
+            let peer_keys: Vec<String> = {
+                let mut stmt = tx
+                    .prepare("SELECT key FROM schema_meta WHERE key LIKE ?1 ORDER BY key ASC")
+                    .map_err(|err| {
+                        StorageError::database(format!("prepare list peer watermarks: {err}"))
+                    })?;
+                let rows = stmt
+                    .query_map(params![like_pattern], |r| r.get::<_, String>(0))
+                    .map_err(|err| {
+                        StorageError::database(format!("query list peer watermarks: {err}"))
+                    })?;
+                let mut keys = Vec::new();
+                for row in rows {
+                    let key = row.map_err(|err| StorageError::database(err.to_string()))?;
+                    if key.starts_with(prefix) {
+                        keys.push(key);
+                    }
+                }
+                keys
+            };
+
+            for (idx, peer_key) in peer_keys.iter().enumerate() {
+                tx.execute(
+                    "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
+                    params![peer_key, "0"],
+                )
+                .map_err(|err| {
+                    StorageError::database(format!("reset peer watermark {peer_key}: {err}"))
+                })?;
+                if idx == 0 {
+                    cbx_config::fault_point::notify_and_park_if_armed(
+                        "sync_reset_after_first_peer_zero",
+                        &format!("peer_key={peer_key}"),
+                    );
+                }
+            }
+        }
+
+        if spec.force_local_pushed_reset {
+            let target_seq = spec.local_pushed_seq.unwrap_or(0);
+            tx.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
+                params![pushed_key, target_seq.to_string()],
+            )
+            .map_err(|err| {
+                StorageError::database(format!("reset local pushed watermark {pushed_key}: {err}"))
+            })?;
+            cbx_config::fault_point::notify_and_park_if_armed(
+                "sync_reset_after_local_pushed_write",
+                &format!("seq={target_seq}"),
+            );
+        } else if let Some(pushed_seq) = spec.local_pushed_seq {
+            let raw_current: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM schema_meta WHERE key = ?1",
+                    params![pushed_key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|err| {
+                    StorageError::database(format!(
+                        "read local pushed watermark {pushed_key}: {err}"
+                    ))
+                })?;
+            let current_pushed = match raw_current {
+                None => 0,
+                Some(val) => val.trim().parse::<i64>().map_err(|err| {
+                    StorageError::database(format!(
+                        "invalid sync watermark {pushed_key}={val:?}: {err}"
+                    ))
+                })?,
+            };
+            if pushed_seq > current_pushed {
+                tx.execute(
+                    "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, ?2)",
+                    params![pushed_key, pushed_seq.to_string()],
+                )
+                .map_err(|err| {
+                    StorageError::database(format!(
+                        "advance local pushed watermark {pushed_key}: {err}"
+                    ))
+                })?;
+            }
+        }
+
+        if is_reset {
+            cbx_config::fault_point::notify_and_park_if_armed(
+                "sync_reset_before_tx_commit",
+                &format!("epoch={}", spec.repo_epoch),
+            );
+        }
+
+        tx.commit().map_err(|err| {
+            StorageError::database(format!("commit sync epoch transition: {err}"))
+        })?;
         Ok(())
     }
 }

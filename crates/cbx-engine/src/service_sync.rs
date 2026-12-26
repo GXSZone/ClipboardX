@@ -473,6 +473,7 @@ impl CoreEngineActor {
         };
 
         let committed_repo_epoch = plan.repo_epoch;
+        let was_repo_reset = plan.repo_reset;
         let candidate_fingerprints = plan.candidate_peer_fingerprints.clone();
 
         let needs_sqlite_commit = plan.repo_reset
@@ -523,6 +524,13 @@ impl CoreEngineActor {
                 first_error: None,
             }
         };
+
+        if was_repo_reset {
+            cbx_config::fault_point::notify_and_park_if_armed(
+                "sync_reset_after_commit_before_cache_save",
+                &format!("epoch={committed_repo_epoch}"),
+            );
+        }
 
         // Promote Stage-2 candidate fingerprints into confirmed cache only for peers whose
         // batches and watermarks committed cleanly; evict any failed peers for retry.

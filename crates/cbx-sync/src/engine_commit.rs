@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use cbx_domain::{
     StorageError, SyncApplyReceipt, SyncEventApplyOutcome, SyncEventApplyStatus, SyncRunReport,
 };
-use cbx_storage::HistoryStore;
+use cbx_storage::{HistoryStore, SyncEpochTransition};
 
 use crate::error::SyncError;
 
@@ -53,32 +53,19 @@ where
     F: FnMut(&PulledPeerBatch) -> Result<SyncApplyReceipt, SyncError>,
 {
     let repo_epoch_key = format!("{LOCAL_REPO_SALT_WATERMARK_PREFIX}current");
+    let transition = SyncEpochTransition {
+        repo_epoch_key,
+        repo_epoch: plan.repo_epoch,
+        reset_remote_prefix: plan
+            .repo_reset
+            .then(|| REMOTE_PEER_WATERMARK_PREFIX.to_owned()),
+        local_pushed_key: LOCAL_PUSHED_WATERMARK_KEY.to_owned(),
+        local_pushed_seq: plan.pushed_watermark_seq,
+        force_local_pushed_reset: plan.repo_reset,
+    };
     store
         .sync_oplog()
-        .set_sync_watermark(&repo_epoch_key, plan.repo_epoch)?;
-
-    if plan.repo_reset {
-        let existing_peers = store
-            .sync_oplog()
-            .list_sync_watermarks_with_prefix(REMOTE_PEER_WATERMARK_PREFIX)?;
-        for peer_id in existing_peers.keys() {
-            let wm_key = format!("{REMOTE_PEER_WATERMARK_PREFIX}{peer_id}");
-            store.sync_oplog().set_sync_watermark(&wm_key, 0)?;
-        }
-        store.sync_oplog().set_sync_watermark(
-            LOCAL_PUSHED_WATERMARK_KEY,
-            plan.pushed_watermark_seq.unwrap_or(0),
-        )?;
-    } else if let Some(pushed_seq) = plan.pushed_watermark_seq {
-        let current_pushed = store
-            .sync_oplog()
-            .get_sync_watermark(LOCAL_PUSHED_WATERMARK_KEY)?;
-        if pushed_seq > current_pushed {
-            store
-                .sync_oplog()
-                .set_sync_watermark(LOCAL_PUSHED_WATERMARK_KEY, pushed_seq)?;
-        }
-    }
+        .commit_repo_epoch_transition(&transition)?;
 
     let mut pulled_events = 0usize;
     let mut batch_summaries = Vec::with_capacity(plan.pulled_batches.len());
