@@ -309,12 +309,20 @@ impl AppRuntime {
         })
     }
 
-    /// Locks the account vault non-blockingly, revoking read authorization immediately and
-    /// surfacing engine-closed errors instead of discarding terminal status.
+    /// Locks the account vault non-blockingly under `ManualUserLock`, revoking read authorization
+    /// immediately and suppressing silent auto-unlock on subsequent refreshes.
     pub fn lock_vault_session(&self) -> Result<(), ClipboardXError> {
-        let res = self.engine.lock_vault();
+        self.lock_vault_session_with_reason(cbx_domain::VaultLockReason::ManualUserLock)
+    }
+
+    /// Locks the account vault non-blockingly with an explicit [`cbx_domain::VaultLockReason`].
+    pub fn lock_vault_session_with_reason(
+        &self,
+        reason: cbx_domain::VaultLockReason,
+    ) -> Result<(), ClipboardXError> {
+        let res = self.engine.lock_vault_with_reason(reason);
         if let Err(ref err) = res {
-            tracing::warn!(error = %err, "lock_vault_session failed to dispatch lock request");
+            tracing::warn!(error = %err, ?reason, "lock_vault_session failed to dispatch lock request");
         }
         self.notify_ui(UiEvent::HistoryUpdated);
         res

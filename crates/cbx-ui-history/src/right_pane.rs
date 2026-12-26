@@ -98,15 +98,19 @@ struct PreviewEditCallbacks {
 }
 
 impl HistoryPanel {
-    /// Clears sensitive vault editor buffers and any revealed secret immediately when the vault
-    /// is locked externally (for example via Settings -> Account Vault -> Lock Now).
+    /// Clears sensitive vault editor buffers, in-flight auth tasks, and any revealed secret
+    /// immediately when the vault is locked externally (for example via Settings -> Account Vault
+    /// -> Lock Now).
     pub fn clear_vault_editor_if_locked(
         &mut self,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        self.cancel_in_flight_vault_auth();
         self.selected_vault = None;
         self.revealed_vault_secret = None;
+        self.vault_ui.unlock_error = None;
+        self.vault_ui.unlock_key_mismatch = false;
         self.vault_ui.clear_sensitive_editor(window, cx);
         if self.active_tab == FilterTab::Accounts {
             self.rows = Rc::from([]);
@@ -128,6 +132,8 @@ impl HistoryPanel {
         }
         self.selected_vault = None;
         self.revealed_vault_secret = None;
+        self.vault_ui.unlock_error = None;
+        self.vault_ui.unlock_key_mismatch = false;
         self.vault_ui.clear_sensitive_editor(window, cx);
         self.refresh_items(cx);
     }

@@ -123,6 +123,64 @@ pub enum VaultUnlockPolicy {
     OncePerSession,
 }
 
+/// Authoritative reason explaining why the account vault is currently locked.
+///
+/// Governs whether passive UI refreshes or notifications may trigger a silent trusted-device
+/// unlock attempt without explicit user authorization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum VaultLockReason {
+    /// Fresh session startup prior to any explicit lock action.
+    #[default]
+    InitialEntry = 0,
+    /// User explicitly locked the vault from account detail, settings, or a shortcut.
+    ManualUserLock = 1,
+    /// Idle timeout expired under `PromptWithTimeout`.
+    IdleTimeout = 2,
+    /// System sleep or OS screen lock triggered a protective vault lock.
+    SystemSleep = 3,
+    /// Active storage dataset was switched or reloaded.
+    DatasetSwitched = 4,
+    /// Vault database was reset.
+    VaultReset = 5,
+}
+
+impl VaultLockReason {
+    /// Encodes the lock reason as a compact discriminant for atomic storage.
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes a stored atomic discriminant, failing closed to [`Self::ManualUserLock`] on
+    /// unknown values.
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::InitialEntry,
+            1 => Self::ManualUserLock,
+            2 => Self::IdleTimeout,
+            3 => Self::SystemSleep,
+            4 => Self::DatasetSwitched,
+            5 => Self::VaultReset,
+            _ => Self::ManualUserLock,
+        }
+    }
+
+    /// Returns `true` only when passive background/UI refreshes may attempt silent trusted-device
+    /// unlock without an explicit user gesture.
+    pub const fn allows_auto_trusted_unlock(self) -> bool {
+        matches!(self, Self::InitialEntry | Self::DatasetSwitched)
+    }
+}
+
+/// Distinguishes silent refresh-driven trusted unlock probes from explicit user authorization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VaultTrustedUnlockOrigin {
+    /// Triggered passively by UI refresh, tab switch, or background history updates.
+    AutoRefresh,
+    /// Triggered explicitly by a direct user gesture (unlock button or policy transition).
+    ExplicitUser,
+}
+
 /// Release channel for background auto-update checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]

@@ -26,8 +26,8 @@ use zeroize::Zeroizing;
 
 use crate::actor_queue::{
     ControlCommand, EngineQueueAccounting, EngineQueueLimits, EngineQueueMetricsSnapshot,
-    EngineTaskClass, EnqueueReject, PendingControlState, VaultLockControlState, VaultLockReceipt,
-    VisibilityCoalescer, VisibilityControlState, VisibilityUpdateReceipt, WorkEnvelope,
+    EngineTaskClass, EnqueueReject, PendingControlState, VisibilityCoalescer,
+    VisibilityControlState, VisibilityUpdateReceipt, WorkEnvelope,
 };
 use crate::clip_ops::load_merged_plain_text;
 pub use crate::engine::{CoreEngine, EngineWakeup};
@@ -45,7 +45,7 @@ pub enum EngineCommand {
 /// from SQLite locks while offering lock-free [`SnapshotReadHandle`] reads and typed RPC helpers.
 #[derive(Clone)]
 pub struct CoreEngineActor {
-    control_tx: Sender<ControlCommand>,
+    pub(crate) control_tx: Sender<ControlCommand>,
     pub(crate) work_tx: Sender<WorkEnvelope>,
     pub(crate) accounting: Arc<EngineQueueAccounting>,
     pub(crate) control_state: Arc<PendingControlState>,
@@ -760,103 +760,14 @@ impl CoreEngineActor {
     }
 
     pub fn reload_from_storage(&self) -> Result<(), ClipboardXError> {
-        self.exec(CoreEngine::reload_from_storage)
-    }
-
-    /// Immediately revokes vault read authorization via `VaultEpoch` bump and records a
-    /// coalesced lock-vault request without ever blocking on a saturated control channel.
-    pub fn lock_vault_with_receipt(&self) -> VaultLockReceipt {
-        // Always revoke read authorization first so stale readers are blocked even if the actor
-        // is busy or already shutting down; revoked epochs never roll back.
-        self.snapshot.gate().bump_vault_epoch();
-        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        if self.control_state.is_closed() {
-            return VaultLockReceipt::Closed {
-                reason: actor_closed_error().to_string(),
-            };
-        }
-        let request_gen = self.control_state.request_lock_vault();
-        match self.control_tx.try_send(ControlCommand::LockVault) {
-            Ok(()) => {
-                if self.control_state.is_closed()
-                    && self.control_state.applied_lock_gen() < request_gen
-                {
-                    VaultLockReceipt::Closed {
-                        reason: actor_closed_error().to_string(),
-                    }
-                } else {
-                    VaultLockReceipt::Accepted {
-                        request_gen,
-                        control_wakeup_queued: true,
-                    }
-                }
+        let control_state = Arc::clone(&self.control_state);
+        self.exec(move |engine| {
+            let res = engine.reload_from_storage();
+            if res.is_ok() {
+                control_state.set_lock_reason(cbx_domain::VaultLockReason::DatasetSwitched);
             }
-            Err(crossbeam_channel::TrySendError::Full(_)) => {
-                // Control channel already contains queued control signals that will wake the
-                // actor loop, which unconditionally drains `PendingControlState` on every cycle.
-                if self.control_state.is_closed()
-                    && self.control_state.applied_lock_gen() < request_gen
-                {
-                    VaultLockReceipt::Closed {
-                        reason: actor_closed_error().to_string(),
-                    }
-                } else {
-                    VaultLockReceipt::Accepted {
-                        request_gen,
-                        control_wakeup_queued: false,
-                    }
-                }
-            }
-            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                self.control_state.mark_closed();
-                VaultLockReceipt::Closed {
-                    reason: actor_closed_error().to_string(),
-                }
-            }
-        }
-    }
-
-    /// Returns a lock-free snapshot of desired vs applied vault-lock generations, execution
-    /// count, last error, and actor-closed status without sending any new control message.
-    pub fn lock_vault_state(&self) -> VaultLockControlState {
-        self.control_state.snapshot()
-    }
-
-    pub fn lock_vault(&self) -> Result<(), ClipboardXError> {
-        match self.lock_vault_with_receipt() {
-            VaultLockReceipt::Accepted { .. } => Ok(()),
-            VaultLockReceipt::Closed { .. } => Err(actor_closed_error()),
-        }
-    }
-
-    pub fn reset_vault(&self) -> Result<(), ClipboardXError> {
-        self.exec(CoreEngine::reset_vault)
-    }
-
-    pub fn change_vault_passphrase(
-        &self,
-        current: &[u8],
-        next: &[u8],
-    ) -> Result<(), ClipboardXError> {
-        let cur = Zeroizing::new(current.to_vec());
-        let nxt = Zeroizing::new(next.to_vec());
-        self.exec(move |e| e.change_vault_passphrase(&cur, &nxt))
-    }
-
-    pub fn attach_vault_passphrase_while_unlocked(
-        &self,
-        next: &[u8],
-    ) -> Result<(), ClipboardXError> {
-        let nxt = Zeroizing::new(next.to_vec());
-        self.exec(move |e| e.attach_vault_passphrase_while_unlocked(&nxt))
-    }
-
-    pub fn enable_vault_trusted_while_unlocked(&self) -> Result<(), ClipboardXError> {
-        self.exec(CoreEngine::enable_vault_trusted_while_unlocked)
-    }
-
-    pub fn clear_vault_trusted_cache(&self) -> Result<(), ClipboardXError> {
-        self.exec(CoreEngine::clear_vault_trusted_cache)
+            res
+        })
     }
 
     pub fn create_vault_entry(
@@ -972,10 +883,6 @@ impl CoreEngineActor {
         id: VaultEntryId,
     ) -> Result<VaultSecretDetail, ClipboardXError> {
         self.exec(move |e| e.load_vault_secret_passive(id))
-    }
-
-    pub fn expire_vault_if_timed_out(&self) -> Result<bool, ClipboardXError> {
-        self.exec(CoreEngine::expire_vault_if_timed_out)
     }
 
     pub fn load_blob_png(&self, blob_ref: impl Into<String>) -> Result<Vec<u8>, ClipboardXError> {

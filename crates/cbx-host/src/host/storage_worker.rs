@@ -320,6 +320,63 @@ pub fn spawn_engine_actor_with_audit(
     ),
     ClipboardXError,
 > {
+    spawn_engine_actor_with_audit_inner(
+        paths,
+        config,
+        caps,
+        wakeup,
+        tuning,
+        None,
+        before_opening_data,
+    )
+}
+
+/// Test-only entrypoint allowing an injected in-memory [`cbx_domain::SecretStore`] for vault
+/// operations without ever touching the host OS keyring.
+#[cfg(any(test, feature = "test-support"))]
+pub fn spawn_engine_actor_with_audit_and_vault_secret(
+    paths: &AppPaths,
+    config: AppConfig,
+    caps: &PlatformCapabilities,
+    wakeup: Option<EngineWakeup>,
+    tuning: EngineAuditBootstrapTuning,
+    vault_secret_override: Option<Arc<dyn cbx_domain::SecretStore>>,
+    before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
+) -> Result<
+    (
+        CoreEngineActor,
+        SyncCredentialsStore,
+        StartupAuditWorkerHandle,
+    ),
+    ClipboardXError,
+> {
+    spawn_engine_actor_with_audit_inner(
+        paths,
+        config,
+        caps,
+        wakeup,
+        tuning,
+        vault_secret_override,
+        before_opening_data,
+    )
+}
+
+fn spawn_engine_actor_with_audit_inner(
+    paths: &AppPaths,
+    config: AppConfig,
+    caps: &PlatformCapabilities,
+    wakeup: Option<EngineWakeup>,
+    tuning: EngineAuditBootstrapTuning,
+    vault_secret_override: Option<Arc<dyn cbx_domain::SecretStore>>,
+    before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
+) -> Result<
+    (
+        CoreEngineActor,
+        SyncCredentialsStore,
+        StartupAuditWorkerHandle,
+    ),
+    ClipboardXError,
+> {
     let isolated_local_secret = tuning.isolated_local_secret;
     let queue_limits = tuning.queue_limits;
     let audit_budget = tuning.audit_budget;
@@ -374,7 +431,9 @@ pub fn spawn_engine_actor_with_audit(
 
     let sync_credentials = SyncCredentialsStore(Arc::clone(&secret_store));
     let vault_store = VaultStore::new(paths.vault_db_path.clone());
-    let vault = VaultService::new(vault_store, secret_store);
+    let vault_secret: Arc<dyn cbx_domain::SecretStore> =
+        vault_secret_override.unwrap_or(secret_store as Arc<dyn cbx_domain::SecretStore>);
+    let vault = VaultService::new(vault_store, vault_secret);
 
     if !isolated_local_secret
         && caps.secret_store_state().is_supported()

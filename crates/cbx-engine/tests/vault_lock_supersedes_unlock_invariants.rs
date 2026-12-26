@@ -93,7 +93,9 @@ fn queued_passphrase_and_trusted_unlocks_fail_closed_under_normal_and_dual_full_
         // 2. Submit unlock while paused and verify it is accepted in the work queue.
         let depth_before = actor.queue_metrics().work_current_depth;
         let rx = if trusted_mode {
-            actor.submit_try_unlock_vault_trusted()?
+            actor.submit_try_unlock_vault_trusted(
+                cbx_domain::VaultTrustedUnlockOrigin::ExplicitUser,
+            )?
         } else {
             actor.submit_unlock_vault_with_passphrase(b"secret-pass", false)?
         };

@@ -404,7 +404,8 @@ impl CoreEngine {
             || !current_snap.confirmed
             || current_snap.query_error.is_some()
             || !current_snap.matches_full_filter(&request.filter)
-            || !current_snap.matches_dataset_and_privacy(pre_epochs.dataset, pre_epochs.privacy);
+            || !current_snap.matches_dataset_and_privacy(pre_epochs.dataset, pre_epochs.privacy)
+            || !current_snap.matches_vault_epoch(pre_epochs.vault);
 
         self.ui_visible = true;
         self.view_filter = request.filter.clone();
@@ -499,13 +500,6 @@ impl CoreEngine {
             self.config.local.vault_unlock_policy,
             self.config.local.vault_timeout_minutes,
         );
-        if self.config.local.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt
-            && prev.local.vault_unlock_policy != VaultUnlockPolicy::TrustedDeviceNoPrompt
-        {
-            let _ = self
-                .vault
-                .try_unlock_trusted(self.config.local.vault_unlock_policy);
-        }
         if should_prune_retention_on_config_change(&prev, &self.config) {
             let _ = self.prune_retention();
         }
@@ -523,6 +517,8 @@ impl CoreEngine {
 
     pub fn reload_from_storage(&mut self) -> Result<(), ClipboardXError> {
         self.revocation_gate.bump_dataset_epoch();
+        self.revocation_gate.bump_vault_epoch();
+        self.vault.lock();
         self.command_receipts.clear();
         self.data_revision = 0;
         self.last_observed_data_version = self.store.data_version().unwrap_or(0);

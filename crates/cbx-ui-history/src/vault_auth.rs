@@ -5,7 +5,7 @@
 //! initialization onto GPUI background executors with single-flight coalescing, operation
 //! generation guards, dataset/vault epoch reconciliation, and immediate passphrase zeroization.
 
-use cbx_domain::{FilterTab, VaultFailureKind, VaultUnlockPolicy};
+use cbx_domain::{FilterTab, VaultFailureKind, VaultTrustedUnlockOrigin, VaultUnlockPolicy};
 use cbx_ipc::host::VaultAsyncAuthOutcome;
 use cbx_ui_core::platform_bridge::supports_trusted_vault_keyring;
 use gpui_kit::{Context, Window};
@@ -65,9 +65,13 @@ impl HistoryPanel {
     }
 
     /// Dispatches a silent trusted-device unlock attempt on a background thread when the Accounts
-    /// tab is active and locked, coalescing duplicate refresh requests while one is in flight.
+    /// tab is active, locked, and the authoritative lock reason permits automatic unlock,
+    /// coalescing duplicate refresh requests while one is in flight.
     pub(crate) fn schedule_auto_trusted_vault_unlock(&mut self, cx: &mut Context<'_, Self>) {
-        if !supports_trusted_vault_keyring() || self.vault_auth_in_flight.is_some() {
+        if !supports_trusted_vault_keyring()
+            || self.vault_auth_in_flight.is_some()
+            || !self.ports.vault().allows_auto_trusted_unlock()
+        {
             return;
         }
         let pre_snap = self.ports.query().render_snapshot();
@@ -84,7 +88,9 @@ impl HistoryPanel {
         self.vault_auth_task = Some(cx.spawn(async move |weak, cx| {
             let outcome = cx
                 .background_executor()
-                .spawn(async move { auth.try_unlock_vault_trusted() })
+                .spawn(async move {
+                    auth.try_unlock_vault_trusted(VaultTrustedUnlockOrigin::AutoRefresh)
+                })
                 .await;
 
             let _ = weak.update(cx, |panel, cx| {
@@ -152,7 +158,9 @@ impl HistoryPanel {
         self.vault_auth_task = Some(cx.spawn_in(window, async move |weak, cx| {
             let outcome = cx
                 .background_executor()
-                .spawn(async move { auth.try_unlock_vault_trusted() })
+                .spawn(async move {
+                    auth.try_unlock_vault_trusted(VaultTrustedUnlockOrigin::ExplicitUser)
+                })
                 .await;
 
             let _ = weak.update_in(cx, |panel, window, cx| {

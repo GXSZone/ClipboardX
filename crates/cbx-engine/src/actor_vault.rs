@@ -9,12 +9,18 @@
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
 
-use cbx_domain::{ClipboardXError, DatasetEpoch, StorageError, VaultEpoch};
+use cbx_domain::{
+    ClipboardXError, DatasetEpoch, StorageError, VaultEpoch, VaultLockReason,
+    VaultTrustedUnlockOrigin,
+};
 use crossbeam_channel::{Receiver, bounded};
 use zeroize::Zeroizing;
 
-use crate::actor::{CoreEngine, CoreEngineActor};
-use crate::actor_queue::{EngineTaskClass, PendingControlState, WorkEnvelope};
+use crate::actor::{CoreEngine, CoreEngineActor, actor_closed_error};
+use crate::actor_queue::{
+    ControlCommand, EngineTaskClass, PendingControlState, VaultLockControlState, VaultLockReceipt,
+    WorkEnvelope,
+};
 use crate::snapshot::SnapshotRevocationGate;
 
 /// Structured outcome of a generation-guarded vault unlock or initialization request.
@@ -67,7 +73,7 @@ pub struct VaultAuthTicket {
 
 #[derive(Clone, Copy)]
 enum VaultAuthOpKind {
-    TrustedUnlock,
+    TrustedUnlock(VaultTrustedUnlockOrigin),
     PassphraseUnlock,
     PassphraseInit,
 }
@@ -117,7 +123,16 @@ fn execute_guarded_vault_auth(
         }
     };
 
-    // 1. Pre-execution check: drop superseded requests before touching keyring, KDF, or disk.
+    // 1. Pre-execution check: suppress passive auto-unlock under restricted lock reasons and drop
+    //    superseded requests before touching keyring, KDF, or disk.
+    if matches!(
+        op_kind,
+        VaultAuthOpKind::TrustedUnlock(VaultTrustedUnlockOrigin::AutoRefresh)
+    ) && !control_state.allows_auto_trusted_unlock()
+    {
+        return Ok(VaultAuthOutcome::NotUnlocked);
+    }
+
     if !is_ticket_valid(ticket, control_state, gate) {
         drop(passphrase);
         engine.force_lock_vault_session();
@@ -127,6 +142,14 @@ fn execute_guarded_vault_auth(
     }
 
     fire_hook(VaultAuthStage::BeforeAuthWork);
+
+    if matches!(
+        op_kind,
+        VaultAuthOpKind::TrustedUnlock(VaultTrustedUnlockOrigin::AutoRefresh)
+    ) && !control_state.allows_auto_trusted_unlock()
+    {
+        return Ok(VaultAuthOutcome::NotUnlocked);
+    }
 
     if !is_ticket_valid(ticket, control_state, gate) {
         drop(passphrase);
@@ -139,7 +162,7 @@ fn execute_guarded_vault_auth(
     // 2. Execute the underlying vault operation without publishing the unlocked snapshot yet.
     let mut persisted_init = false;
     let unlocked = match op_kind {
-        VaultAuthOpKind::TrustedUnlock => engine.try_unlock_vault_trusted_raw()?,
+        VaultAuthOpKind::TrustedUnlock(_) => engine.try_unlock_vault_trusted_raw()?,
         VaultAuthOpKind::PassphraseUnlock => {
             let secret = passphrase.unwrap_or_else(|| Zeroizing::new(Vec::new()));
             let res = engine.unlock_vault_with_passphrase_raw(&secret, cache_trusted);
@@ -191,6 +214,10 @@ fn execute_guarded_vault_auth(
         engine.force_lock_vault_session();
         return Ok(VaultAuthOutcome::SupersededByLock { persisted_init });
     }
+
+    // Only clear a prior manual/timeout/sleep lock suppression after this unlock has been
+    // durably published and linearized against all concurrent lock requests.
+    control_state.set_lock_reason(VaultLockReason::InitialEntry);
 
     Ok(VaultAuthOutcome::Unlocked {
         vault_epoch: unlocked_vault_epoch,
@@ -263,11 +290,153 @@ impl CoreEngineActor {
         Ok(reply_rx)
     }
 
-    /// Non-blocking submission of a generation-guarded trusted-device unlock attempt.
+    /// Immediately revokes vault read authorization via `VaultEpoch` bump and records a
+    /// coalesced manual lock-vault request without ever blocking on a saturated control channel.
+    pub fn lock_vault_with_receipt(&self) -> VaultLockReceipt {
+        self.lock_vault_with_reason_receipt(VaultLockReason::ManualUserLock)
+    }
+
+    /// Immediately revokes vault read authorization via `VaultEpoch` bump, stamps the authoritative
+    /// [`VaultLockReason`], and records a coalesced lock-vault request without ever blocking on a
+    /// saturated control channel.
+    pub fn lock_vault_with_reason_receipt(&self, reason: VaultLockReason) -> VaultLockReceipt {
+        // Always stamp lock reason and revoke read authorization first so stale readers and
+        // passive refreshes are blocked immediately even while the actor is busy or shutting down.
+        self.control_state.set_lock_reason(reason);
+        self.snapshot.gate().bump_vault_epoch();
+        fence(Ordering::SeqCst);
+        if self.control_state.is_closed() {
+            return VaultLockReceipt::Closed {
+                reason: actor_closed_error().to_string(),
+            };
+        }
+        let request_gen = self.control_state.request_lock_vault_with_reason(reason);
+        match self.control_tx.try_send(ControlCommand::LockVault) {
+            Ok(()) => {
+                if self.control_state.is_closed()
+                    && self.control_state.applied_lock_gen() < request_gen
+                {
+                    VaultLockReceipt::Closed {
+                        reason: actor_closed_error().to_string(),
+                    }
+                } else {
+                    VaultLockReceipt::Accepted {
+                        request_gen,
+                        control_wakeup_queued: true,
+                    }
+                }
+            }
+            Err(crossbeam_channel::TrySendError::Full(_)) => {
+                if self.control_state.is_closed()
+                    && self.control_state.applied_lock_gen() < request_gen
+                {
+                    VaultLockReceipt::Closed {
+                        reason: actor_closed_error().to_string(),
+                    }
+                } else {
+                    VaultLockReceipt::Accepted {
+                        request_gen,
+                        control_wakeup_queued: false,
+                    }
+                }
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                self.control_state.mark_closed();
+                VaultLockReceipt::Closed {
+                    reason: actor_closed_error().to_string(),
+                }
+            }
+        }
+    }
+
+    /// Returns a lock-free snapshot of desired vs applied vault-lock generations, execution
+    /// count, last error, and actor-closed status without sending any new control message.
+    pub fn lock_vault_state(&self) -> VaultLockControlState {
+        self.control_state.snapshot()
+    }
+
+    pub fn lock_vault(&self) -> Result<(), ClipboardXError> {
+        self.lock_vault_with_reason(VaultLockReason::ManualUserLock)
+    }
+
+    pub fn lock_vault_with_reason(&self, reason: VaultLockReason) -> Result<(), ClipboardXError> {
+        match self.lock_vault_with_reason_receipt(reason) {
+            VaultLockReceipt::Accepted { .. } => Ok(()),
+            VaultLockReceipt::Closed { .. } => Err(actor_closed_error()),
+        }
+    }
+
+    /// Returns the authoritative current lock reason recorded on this actor.
+    pub fn vault_lock_reason(&self) -> VaultLockReason {
+        self.control_state.lock_reason()
+    }
+
+    /// Returns `true` only when passive UI refreshes may attempt silent trusted-device unlock.
+    pub fn allows_auto_trusted_unlock(&self) -> bool {
+        self.control_state.allows_auto_trusted_unlock()
+    }
+
+    pub fn reset_vault(&self) -> Result<(), ClipboardXError> {
+        let _gen = self
+            .control_state
+            .request_lock_vault_with_reason(VaultLockReason::VaultReset);
+        self.exec(CoreEngine::reset_vault)
+    }
+
+    pub fn change_vault_passphrase(
+        &self,
+        current: &[u8],
+        next: &[u8],
+    ) -> Result<(), ClipboardXError> {
+        let cur = Zeroizing::new(current.to_vec());
+        let nxt = Zeroizing::new(next.to_vec());
+        self.exec(move |e| e.change_vault_passphrase(&cur, &nxt))
+    }
+
+    pub fn attach_vault_passphrase_while_unlocked(
+        &self,
+        next: &[u8],
+    ) -> Result<(), ClipboardXError> {
+        let nxt = Zeroizing::new(next.to_vec());
+        self.exec(move |e| e.attach_vault_passphrase_while_unlocked(&nxt))
+    }
+
+    pub fn enable_vault_trusted_while_unlocked(&self) -> Result<(), ClipboardXError> {
+        self.exec(CoreEngine::enable_vault_trusted_while_unlocked)
+    }
+
+    pub fn clear_vault_trusted_cache(&self) -> Result<(), ClipboardXError> {
+        self.exec(CoreEngine::clear_vault_trusted_cache)
+    }
+
+    pub fn expire_vault_if_timed_out(&self) -> Result<bool, ClipboardXError> {
+        let control_state = Arc::clone(&self.control_state);
+        self.exec(move |engine| {
+            let expired = engine.expire_vault_if_timed_out()?;
+            if expired {
+                let _gen =
+                    control_state.request_lock_vault_with_reason(VaultLockReason::IdleTimeout);
+            }
+            Ok(expired)
+        })
+    }
+
+    /// Non-blocking submission of a generation-guarded trusted-device unlock attempt tagged with
+    /// its trigger `origin`.
     pub fn submit_try_unlock_vault_trusted(
         &self,
+        origin: VaultTrustedUnlockOrigin,
     ) -> Result<Receiver<Result<VaultAuthOutcome, ClipboardXError>>, ClipboardXError> {
-        self.enqueue_guarded_vault_auth(VaultAuthOpKind::TrustedUnlock, None, false)
+        if origin == VaultTrustedUnlockOrigin::AutoRefresh
+            && !self.control_state.allows_auto_trusted_unlock()
+        {
+            let (tx, rx) = bounded(1);
+            if tx.send(Ok(VaultAuthOutcome::NotUnlocked)).is_err() {
+                tracing::debug!("suppressed trusted unlock receiver dropped immediately");
+            }
+            return Ok(rx);
+        }
+        self.enqueue_guarded_vault_auth(VaultAuthOpKind::TrustedUnlock(origin), None, false)
     }
 
     /// Non-blocking submission of a generation-guarded passphrase unlock request.
@@ -299,8 +468,11 @@ impl CoreEngineActor {
     }
 
     /// Executes a generation-guarded trusted-device unlock and returns its explicit outcome.
-    pub fn try_unlock_vault_trusted_checked(&self) -> Result<VaultAuthOutcome, ClipboardXError> {
-        let rx = self.submit_try_unlock_vault_trusted()?;
+    pub fn try_unlock_vault_trusted_checked(
+        &self,
+        origin: VaultTrustedUnlockOrigin,
+    ) -> Result<VaultAuthOutcome, ClipboardXError> {
+        let rx = self.submit_try_unlock_vault_trusted(origin)?;
         rx.recv()
             .unwrap_or_else(|_| Err(crate::actor::actor_closed_error()))
     }
@@ -328,9 +500,9 @@ impl CoreEngineActor {
             .unwrap_or_else(|_| Err(crate::actor::actor_closed_error()))
     }
 
-    /// Generation-guarded silent trusted unlock; returns `Ok(false)` if superseded by a newer lock.
+    /// Generation-guarded silent trusted unlock; returns `Ok(false)` if suppressed or superseded.
     pub fn try_unlock_vault_trusted(&self) -> Result<bool, ClipboardXError> {
-        match self.try_unlock_vault_trusted_checked()? {
+        match self.try_unlock_vault_trusted_checked(VaultTrustedUnlockOrigin::AutoRefresh)? {
             VaultAuthOutcome::Unlocked { .. } => Ok(true),
             VaultAuthOutcome::NotUnlocked | VaultAuthOutcome::SupersededByLock { .. } => Ok(false),
         }

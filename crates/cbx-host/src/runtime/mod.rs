@@ -198,6 +198,8 @@ struct RuntimeBootstrapOptions {
     start_background_workers: bool,
     sync_os_autostart: bool,
     queue_limits: cbx_engine::EngineQueueLimits,
+    #[cfg(any(test, feature = "test-support"))]
+    vault_secret_store_override: Option<Arc<dyn cbx_domain::SecretStore>>,
 }
 
 impl AppRuntime {
@@ -224,6 +226,8 @@ impl AppRuntime {
                 start_background_workers: true,
                 sync_os_autostart: true,
                 queue_limits: cbx_engine::EngineQueueLimits::default(),
+                #[cfg(any(test, feature = "test-support"))]
+                vault_secret_store_override: None,
             },
             before_opening_data,
         )
@@ -242,6 +246,8 @@ impl AppRuntime {
                 start_background_workers: false,
                 sync_os_autostart: false,
                 queue_limits: cbx_engine::EngineQueueLimits::default(),
+                #[cfg(any(test, feature = "test-support"))]
+                vault_secret_store_override: None,
             },
             || Ok(()),
         )
@@ -251,6 +257,30 @@ impl AppRuntime {
     #[cfg(any(test, feature = "test-support"))]
     pub fn new_for_headless_ui_test(root: std::path::PathBuf) -> Result<Rc<Self>, ClipboardXError> {
         Self::new_for_headless_ui_test_with_paths(AppPaths::from_root(root))
+    }
+
+    /// Initializes a deterministic headless UI test runtime with an injected in-memory
+    /// [`cbx_domain::SecretStore`] so trusted-keyring vault flows can be exercised end-to-end
+    /// without touching the host OS credential store.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_for_headless_ui_test_with_vault_secret(
+        root: std::path::PathBuf,
+        secret_store: Arc<dyn cbx_domain::SecretStore>,
+    ) -> Result<Rc<Self>, ClipboardXError> {
+        let platform = crate::platform_bundle::resolve_headless_test_platform_bundle();
+        let defaults = cbx_engine::EngineQueueLimits::default();
+        Self::bootstrap_with_platform(
+            AppPaths::from_root(root),
+            platform,
+            RuntimeBootstrapOptions {
+                isolated_local_secret: true,
+                start_background_workers: false,
+                sync_os_autostart: false,
+                queue_limits: defaults,
+                vault_secret_store_override: Some(secret_store),
+            },
+            || Ok(()),
+        )
     }
 
     /// Initializes a deterministic headless UI test runtime with custom [`AppPaths`] provenance.
@@ -301,6 +331,7 @@ impl AppRuntime {
                     work_capacity,
                     work_max_bytes,
                 },
+                vault_secret_store_override: None,
             },
             || Ok(()),
         )
@@ -317,6 +348,8 @@ impl AppRuntime {
             start_background_workers,
             sync_os_autostart,
             queue_limits,
+            #[cfg(any(test, feature = "test-support"))]
+            vault_secret_store_override,
         } = opts;
         ensure_runtime_dirs(&paths)?;
 
@@ -345,6 +378,22 @@ impl AppRuntime {
         let engine_wakeup =
             build_engine_wakeup(&ui_tx, &ui_wakeup, &auto_sync_worker, &maintenance_worker);
 
+        #[cfg(any(test, feature = "test-support"))]
+        let (engine, sync_credentials, startup_audit) =
+            crate::host::storage_worker::spawn_engine_actor_with_audit_and_vault_secret(
+                &paths,
+                config.clone(),
+                &caps,
+                Some(engine_wakeup),
+                EngineAuditBootstrapTuning {
+                    isolated_local_secret,
+                    queue_limits,
+                    audit_budget: cbx_storage::CasAuditBudget::default(),
+                },
+                vault_secret_store_override,
+                before_opening_data,
+            )?;
+        #[cfg(not(any(test, feature = "test-support")))]
         let (engine, sync_credentials, startup_audit) = spawn_engine_actor_with_audit(
             &paths,
             config.clone(),

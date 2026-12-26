@@ -981,12 +981,15 @@ impl RuntimeVaultAuthService {
 }
 
 impl VaultAuthService for RuntimeVaultAuthService {
-    fn try_unlock_vault_trusted(&self) -> Result<VaultAsyncAuthOutcome, VaultFailure> {
+    fn try_unlock_vault_trusted(
+        &self,
+        origin: cbx_domain::VaultTrustedUnlockOrigin,
+    ) -> Result<VaultAsyncAuthOutcome, VaultFailure> {
         if !self.capabilities.secret_store_state().is_supported() {
             return Ok(VaultAsyncAuthOutcome::NotUnlocked);
         }
         self.engine
-            .try_unlock_vault_trusted_checked()
+            .try_unlock_vault_trusted_checked(origin)
             .map(Self::map_engine_outcome)
             .map_err(|err| {
                 tracing::warn!(error = %err, "background trusted vault unlock failed");
@@ -1052,8 +1055,14 @@ impl VaultSessionPort for AppRuntime {
             capabilities: self.capabilities(),
         })
     }
-    fn lock_vault_session(&self) -> Result<(), ClipboardXError> {
-        AppRuntime::lock_vault_session(self)
+    fn lock_vault_session_with_reason(
+        &self,
+        reason: cbx_domain::VaultLockReason,
+    ) -> Result<(), ClipboardXError> {
+        AppRuntime::lock_vault_session_with_reason(self, reason)
+    }
+    fn vault_lock_reason(&self) -> cbx_domain::VaultLockReason {
+        self.engine.vault_lock_reason()
     }
     fn reset_vault_session(&self) -> Result<(), ClipboardXError> {
         AppRuntime::reset_vault_session(self)

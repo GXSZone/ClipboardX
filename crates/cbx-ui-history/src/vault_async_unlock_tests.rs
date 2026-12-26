@@ -13,7 +13,7 @@ mod tests {
 
     use cbx_domain::{
         AppConfig, ClipboardXError, DatasetEpoch, FilterTab, PlatformCapabilities,
-        VaultFailureKind, VaultPassphraseChangePlan,
+        VaultFailureKind, VaultLockReason, VaultPassphraseChangePlan, VaultTrustedUnlockOrigin,
     };
     use cbx_host::runtime::AppRuntime;
     use cbx_host::test_support::{IsolatedTestDir, pause_engine_writer};
@@ -82,7 +82,10 @@ mod tests {
     }
 
     impl VaultAuthService for ControlledVaultAuth {
-        fn try_unlock_vault_trusted(&self) -> Result<VaultAsyncAuthOutcome, VaultFailureKind> {
+        fn try_unlock_vault_trusted(
+            &self,
+            origin: VaultTrustedUnlockOrigin,
+        ) -> Result<VaultAsyncAuthOutcome, VaultFailureKind> {
             self.trusted_calls.fetch_add(1, Ordering::SeqCst);
             if let Ok(mut g) = self.worker_thread_id.lock() {
                 *g = Some(std::thread::current().id());
@@ -98,7 +101,7 @@ mod tests {
             {
                 return res;
             }
-            self.inner.try_unlock_vault_trusted()
+            self.inner.try_unlock_vault_trusted(origin)
         }
 
         fn unlock_or_init_vault_with_passphrase(
@@ -141,8 +144,14 @@ mod tests {
         fn auth_service(&self) -> Arc<dyn VaultAuthService> {
             Arc::clone(&self.auth) as Arc<dyn VaultAuthService>
         }
-        fn lock_vault_session(&self) -> Result<(), ClipboardXError> {
-            self.runtime.lock_vault_session()
+        fn lock_vault_session_with_reason(
+            &self,
+            reason: VaultLockReason,
+        ) -> Result<(), ClipboardXError> {
+            self.runtime.lock_vault_session_with_reason(reason)
+        }
+        fn vault_lock_reason(&self) -> VaultLockReason {
+            self.runtime.vault().vault_lock_reason()
         }
         fn reset_vault_session(&self) -> Result<(), ClipboardXError> {
             self.runtime.reset_vault_session()
@@ -580,5 +589,599 @@ mod tests {
             assert!(p.vault_ui.passphrase_input.read(cx).value().is_empty());
             assert!(p.vault_auth_task.is_none());
         });
+    }
+
+    struct CountingTrustedSecretStore {
+        master_key: [u8; 32],
+        trusted_dek: std::sync::Mutex<Option<Vec<u8>>>,
+        load_calls: AtomicUsize,
+    }
+
+    impl CountingTrustedSecretStore {
+        fn new() -> Self {
+            Self {
+                master_key: [0x3Au8; 32],
+                trusted_dek: std::sync::Mutex::new(None),
+                load_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn load_count(&self) -> usize {
+            self.load_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl cbx_domain::SecretStore for CountingTrustedSecretStore {
+        fn get_or_create_master_key(&self) -> Result<Zeroizing<Vec<u8>>, cbx_domain::StorageError> {
+            Ok(Zeroizing::new(self.master_key.to_vec()))
+        }
+
+        fn save_vault_trusted_dek(&self, dek: &[u8]) -> Result<(), cbx_domain::StorageError> {
+            *self
+                .trusted_dek
+                .lock()
+                .map_err(|_| cbx_domain::StorageError::keyring("poisoned".to_owned()))? =
+                Some(dek.to_vec());
+            Ok(())
+        }
+
+        fn load_vault_trusted_dek(
+            &self,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>, cbx_domain::StorageError> {
+            self.load_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self
+                .trusted_dek
+                .lock()
+                .map_err(|_| cbx_domain::StorageError::keyring("poisoned".to_owned()))?
+                .clone()
+                .map(Zeroizing::new))
+        }
+
+        fn clear_vault_trusted_dek(&self) -> Result<(), cbx_domain::StorageError> {
+            *self
+                .trusted_dek
+                .lock()
+                .map_err(|_| cbx_domain::StorageError::keyring("poisoned".to_owned()))? = None;
+            Ok(())
+        }
+    }
+
+    /// Proves that after trusted auto-unlock succeeds on initial entry, an explicit manual lock
+    /// suppresses automatic silent re-unlock across refreshes, searches, tab switches, and second
+    /// windows until the user triggers an explicit unlock action.
+    #[gpui_kit::test]
+    fn manual_lock_suppresses_automatic_trusted_unlock_on_refresh(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let _lock = acquire_headless_ui_test_lock();
+        cx.update(gpui_kit::init);
+
+        let dir = IsolatedTestDir::new("vault_manual_lock_no_auto_reunlock");
+        let secrets = Arc::new(CountingTrustedSecretStore::new());
+        let Ok(runtime) = AppRuntime::new_for_headless_ui_test_with_vault_secret(
+            dir.path(),
+            Arc::clone(&secrets) as Arc<dyn cbx_domain::SecretStore>,
+        ) else {
+            panic!("failed to boot headless runtime with isolated secret store");
+        };
+        runtime.config().update_config(|c| {
+            c.local.vault_unlock_policy = cbx_domain::VaultUnlockPolicy::TrustedDeviceNoPrompt;
+        });
+        let _ = runtime.engine.sync_barrier();
+        assert!(
+            runtime
+                .vault()
+                .auth_service()
+                .unlock_or_init_vault_with_passphrase(Zeroizing::new(b"trusted-pass-888".to_vec()))
+                .is_ok(),
+            "vault initialization with trusted keyring cache must succeed"
+        );
+        let entry_id = runtime
+            .engine
+            .create_vault_entry(cbx_domain::VaultEntryDraft {
+                title: "Synthetic Bank".to_owned(),
+                username: "synthetic-user".to_owned(),
+                password: "synthetic-secret-value".to_owned(),
+                login_url: "https://example.invalid/login".to_owned(),
+                totp_secret: String::new(),
+                note: "synthetic-note".to_owned(),
+                category: cbx_domain::VaultCategory::default(),
+                auto_submit: false,
+            })
+            .unwrap_or_else(|e| panic!("failed to seed synthetic vault entry: {e}"));
+        drop(runtime);
+
+        // Reboot against the same isolated data dir and same in-memory trusted credential store.
+        let Ok(runtime) = AppRuntime::new_for_headless_ui_test_with_vault_secret(
+            dir.path(),
+            Arc::clone(&secrets) as Arc<dyn cbx_domain::SecretStore>,
+        ) else {
+            panic!("failed to reboot headless runtime");
+        };
+        runtime.config().update_config(|c| {
+            c.local.vault_unlock_policy = cbx_domain::VaultUnlockPolicy::TrustedDeviceNoPrompt;
+        });
+        let _ = runtime.engine.sync_barrier();
+
+        let (mut vcx, panel) = open_vault_panel(cx, &runtime);
+
+        // 1. Positive baseline: initial entry under TrustedDeviceNoPrompt auto-unlocks.
+        vcx.update(|_window, cx| {
+            panel.update(cx, |p, cx| {
+                p.active_tab = FilterTab::Accounts;
+                p.refresh_items(cx);
+            });
+        });
+        for _ in 0..8 {
+            vcx.run_until_parked();
+            let _ = runtime.engine.sync_barrier();
+            if runtime.render_snapshot().vault_unlocked {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            runtime.render_snapshot().vault_unlocked,
+            "baseline initial entry with valid trusted credential must auto-unlock"
+        );
+        assert!(runtime.engine.load_vault_secret(entry_id).is_ok());
+        let loads_after_initial_unlock = secrets.load_count();
+        assert!(
+            loads_after_initial_unlock >= 1,
+            "baseline auto-unlock must have consulted the trusted credential store"
+        );
+
+        // 2. Manual lock from account panel followed by 5 refreshes must keep the vault locked.
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.lock_vault_now(window, cx);
+            });
+        });
+        for _ in 0..5 {
+            vcx.update(|_window, cx| {
+                panel.update(cx, |p, cx| {
+                    p.refresh_items(cx);
+                });
+            });
+            vcx.run_until_parked();
+            let _ = runtime.engine.sync_barrier();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        vcx.run_until_parked();
+        let _ = runtime.engine.sync_barrier();
+
+        let snap_after_lock = runtime.render_snapshot();
+        assert!(
+            !snap_after_lock.vault_unlocked,
+            "manual lock must NOT be undone by subsequent refreshes (trusted loads: {} -> {})",
+            loads_after_initial_unlock,
+            secrets.load_count()
+        );
+        assert!(
+            snap_after_lock.vault_rows.is_empty(),
+            "locked snapshot must expose zero vault rows"
+        );
+        assert!(
+            runtime.engine.load_vault_secret(entry_id).is_err(),
+            "secret read must be rejected after manual lock"
+        );
+        assert_eq!(
+            secrets.load_count(),
+            loads_after_initial_unlock,
+            "refreshes after manual lock must not even touch the trusted credential store"
+        );
+        vcx.update(|_, cx| {
+            let p = panel.read(cx);
+            assert!(p.rows.is_empty());
+            assert!(p.selected_vault.is_none());
+            assert!(p.revealed_vault_secret.is_none());
+            assert!(!p.vault_ui.unlock_in_flight);
+            assert!(p.vault_auth_task.is_none());
+        });
+
+        // 3. Explicit trusted unlock succeeds once, then locking via Settings session entry
+        //    followed by HistoryUpdated + 5 refreshes must equally keep the vault locked.
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.schedule_explicit_trusted_vault_unlock(window, cx);
+            });
+        });
+        for _ in 0..10 {
+            vcx.run_until_parked();
+            let _ = runtime.engine.sync_barrier();
+            if runtime.render_snapshot().vault_unlocked {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            runtime.render_snapshot().vault_unlocked,
+            "explicit trusted unlock must still succeed after manual lock"
+        );
+        let loads_after_explicit_unlock = secrets.load_count();
+        assert_eq!(loads_after_explicit_unlock, loads_after_initial_unlock + 1);
+
+        assert!(runtime.vault().lock_vault_session().is_ok());
+        assert_eq!(
+            runtime.vault().vault_lock_reason(),
+            VaultLockReason::ManualUserLock
+        );
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.clear_vault_editor_if_locked(window, cx);
+            });
+        });
+        for _ in 0..5 {
+            runtime
+                .shell()
+                .notify_ui(cbx_ipc::host::UiEvent::HistoryUpdated);
+            vcx.update(|_window, cx| {
+                panel.update(cx, |p, cx| {
+                    p.refresh_items(cx);
+                });
+            });
+            vcx.run_until_parked();
+            let _ = runtime.engine.sync_barrier();
+        }
+        assert!(!runtime.render_snapshot().vault_unlocked);
+        assert!(runtime.render_snapshot().vault_rows.is_empty());
+        assert!(runtime.engine.load_vault_secret(entry_id).is_err());
+        assert_eq!(
+            secrets.load_count(),
+            loads_after_explicit_unlock,
+            "settings manual lock + HistoryUpdated refreshes must not invoke trusted credential reads"
+        );
+    }
+
+    /// Verifies that after manual lock, search typing, tab switches, a second independent window,
+    /// hide/resummon cycles, repeated locks, and stale notifications never trigger silent
+    /// re-unlock or retry loops while keeping all windows interactive.
+    #[gpui_kit::test]
+    fn manual_lock_holds_across_search_tabs_second_window_hide_resummon_and_stale_events(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let _lock = acquire_headless_ui_test_lock();
+        cx.update(gpui_kit::init);
+
+        let dir = IsolatedTestDir::new("vault_manual_lock_multi_window");
+        let secrets = Arc::new(CountingTrustedSecretStore::new());
+        let Ok(runtime) = AppRuntime::new_for_headless_ui_test_with_vault_secret(
+            dir.path(),
+            Arc::clone(&secrets) as Arc<dyn cbx_domain::SecretStore>,
+        ) else {
+            panic!("failed to boot headless runtime");
+        };
+        runtime.config().update_config(|c| {
+            c.local.vault_unlock_policy = cbx_domain::VaultUnlockPolicy::TrustedDeviceNoPrompt;
+        });
+        let _ = runtime.engine.sync_barrier();
+        assert!(
+            runtime
+                .vault()
+                .auth_service()
+                .unlock_or_init_vault_with_passphrase(Zeroizing::new(
+                    b"multi-win-pass-123".to_vec()
+                ))
+                .is_ok()
+        );
+        let entry_id = runtime
+            .engine
+            .create_vault_entry(cbx_domain::VaultEntryDraft::basic(
+                "Synthetic Mail",
+                "mail-user",
+                "synthetic-mail-secret",
+                "note",
+                false,
+            ))
+            .unwrap_or_else(|e| panic!("failed to seed vault entry: {e}"));
+        assert!(runtime.lock_vault_session().is_ok());
+
+        let (mut vcx1, panel1) = open_vault_panel(cx, &runtime);
+        let (mut vcx2, panel2) = open_vault_panel(cx, &runtime);
+        let loads_before = secrets.load_count();
+
+        // Search typing, tab switching, hide/resummon, duplicate locks, and stale notifications
+        // across both windows.
+        vcx1.update(|window, cx| {
+            panel1.update(cx, |p, cx| {
+                p.switch_filter_tab(FilterTab::Accounts, cx);
+                p.search_input.update(cx, |s, cx| {
+                    s.set_value("Synthetic", window, cx);
+                });
+                p.refresh_items(cx);
+                p.switch_filter_tab(FilterTab::All, cx);
+                p.switch_filter_tab(FilterTab::Accounts, cx);
+                let _ = p.release_full_preview_image();
+                p.apply_nonblocking_summon_projection(cx, true);
+                p.refresh_items(cx);
+                p.lock_vault_now(window, cx);
+                assert_eq!(p.search_input.read(cx).value().as_ref(), "Synthetic");
+            });
+        });
+        vcx2.update(|window, cx| {
+            panel2.update(cx, |p, cx| {
+                p.switch_filter_tab(FilterTab::Accounts, cx);
+                p.search_input.update(cx, |s, cx| {
+                    s.set_value("still-interactive", window, cx);
+                });
+                for _ in 0..3 {
+                    p.refresh_items(cx);
+                }
+                assert_eq!(
+                    p.search_input.read(cx).value().as_ref(),
+                    "still-interactive"
+                );
+            });
+        });
+        for _ in 0..3 {
+            runtime
+                .shell()
+                .notify_ui(cbx_ipc::host::UiEvent::HistoryUpdated);
+        }
+        vcx1.run_until_parked();
+        vcx2.run_until_parked();
+        let _ = runtime.engine.sync_barrier();
+
+        assert_eq!(
+            secrets.load_count(),
+            loads_before,
+            "multi-window refreshes, tab switches, and resummon must produce zero trusted reads"
+        );
+        assert!(!runtime.render_snapshot().vault_unlocked);
+        assert!(runtime.render_snapshot().vault_rows.is_empty());
+        assert!(runtime.engine.load_vault_secret(entry_id).is_err());
+        vcx1.update(|_, cx| {
+            let p = panel1.read(cx);
+            assert!(p.rows.is_empty());
+            assert!(p.vault_auth_task.is_none());
+            assert!(!p.vault_ui.unlock_in_flight);
+        });
+        vcx2.update(|_, cx| {
+            let p = panel2.read(cx);
+            assert!(p.rows.is_empty());
+            assert!(p.vault_auth_task.is_none());
+            assert!(!p.vault_ui.unlock_in_flight);
+        });
+    }
+
+    /// Verifies the full VaultLockReason policy matrix (InitialEntry, ManualUserLock, IdleTimeout,
+    /// SystemSleep, VaultReset, DatasetSwitched), confirms wrong explicit credentials do not lift
+    /// suppression, and confirms valid explicit unlock restores normal operation without breaking
+    /// trusted auto-unlock after dataset switches or fresh starts.
+    #[gpui_kit::test]
+    fn lock_reason_policy_matrix_wrong_explicit_auth_and_dataset_switch_recovery(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let _lock = acquire_headless_ui_test_lock();
+        cx.update(gpui_kit::init);
+
+        // Policy table check.
+        assert!(VaultLockReason::InitialEntry.allows_auto_trusted_unlock());
+        assert!(VaultLockReason::DatasetSwitched.allows_auto_trusted_unlock());
+        assert!(!VaultLockReason::ManualUserLock.allows_auto_trusted_unlock());
+        assert!(!VaultLockReason::IdleTimeout.allows_auto_trusted_unlock());
+        assert!(!VaultLockReason::SystemSleep.allows_auto_trusted_unlock());
+        assert!(!VaultLockReason::VaultReset.allows_auto_trusted_unlock());
+
+        let dir_a = IsolatedTestDir::new("vault_reason_matrix_a");
+        let dir_b = IsolatedTestDir::new("vault_reason_matrix_b");
+        let secrets = Arc::new(CountingTrustedSecretStore::new());
+
+        // Seed dataset B with the same trusted secret store so DatasetSwitched auto-unlock works.
+        {
+            let Ok(rt_b) = AppRuntime::new_for_headless_ui_test_with_vault_secret(
+                dir_b.path(),
+                Arc::clone(&secrets) as Arc<dyn cbx_domain::SecretStore>,
+            ) else {
+                panic!("failed to boot dataset B");
+            };
+            rt_b.config().update_config(|c| {
+                c.local.vault_unlock_policy = cbx_domain::VaultUnlockPolicy::TrustedDeviceNoPrompt;
+            });
+            let _ = rt_b.engine.sync_barrier();
+            assert!(
+                rt_b.vault()
+                    .auth_service()
+                    .unlock_or_init_vault_with_passphrase(Zeroizing::new(
+                        b"dataset-b-pass-999".to_vec(),
+                    ))
+                    .is_ok()
+            );
+        }
+
+        // Seed dataset A with its own vault using the same trusted secret store, then reboot.
+        {
+            let Ok(rt_a) = AppRuntime::new_for_headless_ui_test_with_vault_secret(
+                dir_a.path(),
+                Arc::clone(&secrets) as Arc<dyn cbx_domain::SecretStore>,
+            ) else {
+                panic!("failed to boot dataset A");
+            };
+            rt_a.config().update_config(|c| {
+                c.local.vault_unlock_policy = cbx_domain::VaultUnlockPolicy::TrustedDeviceNoPrompt;
+            });
+            let _ = rt_a.engine.sync_barrier();
+            assert!(
+                rt_a.vault()
+                    .auth_service()
+                    .unlock_or_init_vault_with_passphrase(Zeroizing::new(
+                        b"dataset-a-pass-111".to_vec(),
+                    ))
+                    .is_ok()
+            );
+        }
+
+        let Ok(runtime) = AppRuntime::new_for_headless_ui_test_with_vault_secret(
+            dir_a.path(),
+            Arc::clone(&secrets) as Arc<dyn cbx_domain::SecretStore>,
+        ) else {
+            panic!("failed to reboot dataset A");
+        };
+        runtime.config().update_config(|c| {
+            c.local.vault_unlock_policy = cbx_domain::VaultUnlockPolicy::TrustedDeviceNoPrompt;
+        });
+        let _ = runtime.engine.sync_barrier();
+        let (mut vcx, panel) = open_vault_panel(cx, &runtime);
+
+        // InitialEntry allows automatic trusted unlock.
+        assert_eq!(
+            runtime.vault().vault_lock_reason(),
+            VaultLockReason::InitialEntry
+        );
+        vcx.update(|_window, cx| {
+            panel.update(cx, |p, cx| {
+                p.active_tab = FilterTab::Accounts;
+                p.refresh_items(cx);
+            });
+        });
+        for _ in 0..10 {
+            vcx.run_until_parked();
+            let _ = runtime.engine.sync_barrier();
+            if runtime.render_snapshot().vault_unlocked {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(runtime.render_snapshot().vault_unlocked);
+
+        // IdleTimeout and SystemSleep must both suppress automatic trusted re-unlock.
+        for reason in [VaultLockReason::IdleTimeout, VaultLockReason::SystemSleep] {
+            assert!(runtime.lock_vault_session_with_reason(reason).is_ok());
+            assert_eq!(runtime.vault().vault_lock_reason(), reason);
+            let before_loads = secrets.load_count();
+            vcx.update(|_window, cx| {
+                panel.update(cx, |p, cx| {
+                    p.refresh_items(cx);
+                });
+            });
+            vcx.run_until_parked();
+            let _ = runtime.engine.sync_barrier();
+            assert!(
+                !runtime.render_snapshot().vault_unlocked,
+                "{reason:?} must suppress automatic trusted unlock"
+            );
+            assert_eq!(secrets.load_count(), before_loads);
+        }
+
+        // Wrong explicit passphrase must fail AND must NOT lift lock suppression.
+        let loads_before_wrong = secrets.load_count();
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.vault_ui.passphrase_input.update(cx, |s, cx| {
+                    s.set_value("wrong-passphrase-000", window, cx);
+                });
+                p.submit_vault_unlock_passphrase(window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        let _ = runtime.engine.sync_barrier();
+        assert!(!runtime.render_snapshot().vault_unlocked);
+        assert!(
+            !runtime.vault().allows_auto_trusted_unlock(),
+            "failed explicit passphrase must not clear lock suppression"
+        );
+        vcx.update(|_window, cx| {
+            panel.update(cx, |p, cx| {
+                p.refresh_items(cx);
+            });
+        });
+        vcx.run_until_parked();
+        let _ = runtime.engine.sync_barrier();
+        assert!(!runtime.render_snapshot().vault_unlocked);
+        assert_eq!(secrets.load_count(), loads_before_wrong);
+
+        // Valid explicit passphrase succeeds once and clears lock suppression.
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.vault_ui.passphrase_input.update(cx, |s, cx| {
+                    s.set_value("dataset-a-pass-111", window, cx);
+                });
+                p.submit_vault_unlock_passphrase(window, cx);
+            });
+        });
+        for _ in 0..10 {
+            vcx.run_until_parked();
+            let _ = runtime.engine.sync_barrier();
+            if runtime.render_snapshot().vault_unlocked {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(runtime.render_snapshot().vault_unlocked);
+        assert_eq!(
+            runtime.vault().vault_lock_reason(),
+            VaultLockReason::InitialEntry
+        );
+
+        // Manual lock followed by DatasetSwitched resets lock reason to DatasetSwitched, keeps
+        // the old session locked, and allows automatic trusted unlock once for the reloaded dataset.
+        assert!(
+            runtime
+                .lock_vault_session_with_reason(VaultLockReason::ManualUserLock)
+                .is_ok()
+        );
+        assert!(!runtime.vault().allows_auto_trusted_unlock());
+        let old_dataset_epoch = runtime.render_snapshot().dataset_epoch;
+        assert!(runtime.engine.reload_from_storage().is_ok());
+        assert_ne!(
+            runtime.render_snapshot().dataset_epoch,
+            old_dataset_epoch,
+            "reload_from_storage must advance dataset_epoch"
+        );
+        assert_eq!(
+            runtime.vault().vault_lock_reason(),
+            VaultLockReason::DatasetSwitched
+        );
+        assert!(runtime.vault().allows_auto_trusted_unlock());
+        assert!(!runtime.render_snapshot().vault_unlocked);
+
+        let loads_before_switch_refresh = secrets.load_count();
+        vcx.update(|_window, cx| {
+            panel.update(cx, |p, cx| {
+                p.active_tab = FilterTab::Accounts;
+                p.refresh_items(cx);
+            });
+        });
+        for _ in 0..10 {
+            vcx.run_until_parked();
+            let _ = runtime.engine.sync_barrier();
+            if runtime.render_snapshot().vault_unlocked {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            runtime.render_snapshot().vault_unlocked,
+            "DatasetSwitched must permit normal trusted auto-unlock for the reloaded dataset"
+        );
+        assert_eq!(secrets.load_count(), loads_before_switch_refresh + 1);
+
+        // Fresh dataset without cached trusted credential cannot auto-unlock using an unrelated
+        // empty secret store.
+        let secrets_b = Arc::new(CountingTrustedSecretStore::new());
+        let Ok(rt_b) = AppRuntime::new_for_headless_ui_test_with_vault_secret(
+            dir_b.path(),
+            Arc::clone(&secrets_b) as Arc<dyn cbx_domain::SecretStore>,
+        ) else {
+            panic!("failed to open dataset B with separate secret store");
+        };
+        rt_b.config().update_config(|c| {
+            c.local.vault_unlock_policy = cbx_domain::VaultUnlockPolicy::TrustedDeviceNoPrompt;
+        });
+        let _ = rt_b.engine.sync_barrier();
+        assert!(!rt_b.render_snapshot().vault_unlocked);
+        let (mut vcx_b, panel_b) = open_vault_panel(cx, &rt_b);
+        vcx_b.update(|_window, cx| {
+            panel_b.update(cx, |p, cx| {
+                p.active_tab = FilterTab::Accounts;
+                p.refresh_items(cx);
+            });
+        });
+        vcx_b.run_until_parked();
+        let _ = rt_b.engine.sync_barrier();
+        assert!(
+            !rt_b.render_snapshot().vault_unlocked,
+            "missing credential for dataset B must stay locked"
+        );
     }
 }

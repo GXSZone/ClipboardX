@@ -413,9 +413,11 @@ impl SettingsView {
                                 .map_err(|e| e.to_string())
                         },
                         || {
-                            auth.try_unlock_vault_trusted()
-                                .map(|_| ())
-                                .map_err(|kind| format!("{kind:?}"))
+                            auth.try_unlock_vault_trusted(
+                                cbx_domain::VaultTrustedUnlockOrigin::ExplicitUser,
+                            )
+                            .map(|_| ())
+                            .map_err(|kind| format!("{kind:?}"))
                         },
                         || {
                             auth.clear_vault_trusted_cache()

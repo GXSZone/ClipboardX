@@ -509,7 +509,10 @@ impl DataPort for FakePortsImpl {
 
 struct FakeVaultAuth;
 impl VaultAuthService for FakeVaultAuth {
-    fn try_unlock_vault_trusted(&self) -> Result<VaultAsyncAuthOutcome, VaultFailureKind> {
+    fn try_unlock_vault_trusted(
+        &self,
+        _origin: cbx_domain::VaultTrustedUnlockOrigin,
+    ) -> Result<VaultAsyncAuthOutcome, VaultFailureKind> {
         Ok(VaultAsyncAuthOutcome::NotUnlocked)
     }
     fn unlock_or_init_vault_with_passphrase(
@@ -530,8 +533,14 @@ impl VaultSessionPort for FakePortsImpl {
     fn auth_service(&self) -> Arc<dyn VaultAuthService> {
         Arc::new(FakeVaultAuth)
     }
-    fn lock_vault_session(&self) -> Result<(), ClipboardXError> {
+    fn lock_vault_session_with_reason(
+        &self,
+        _reason: cbx_domain::VaultLockReason,
+    ) -> Result<(), ClipboardXError> {
         Ok(())
+    }
+    fn vault_lock_reason(&self) -> cbx_domain::VaultLockReason {
+        cbx_domain::VaultLockReason::InitialEntry
     }
     fn reset_vault_session(&self) -> Result<(), ClipboardXError> {
         Ok(())

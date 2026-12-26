@@ -142,6 +142,7 @@ impl HistoryPanel {
         if self.active_tab == FilterTab::Accounts
             && supports_trusted_vault_keyring()
             && !pre_snap.vault_unlocked
+            && self.ports.vault().allows_auto_trusted_unlock()
         {
             self.schedule_auto_trusted_vault_unlock(cx);
         }

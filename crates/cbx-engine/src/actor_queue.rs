@@ -1,11 +1,11 @@
 //! Bounded dual-channel queue limits, byte-budget accounting, cancellation generations, and
 //! observability metrics for [`crate::actor::CoreEngineActor`].
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use cbx_domain::{
     BatchDeleteCommand, CreateTextCommand, RestoreDeletedBatchCommand, UpdateItemTextCommand,
-    VaultEntryDraft,
+    VaultEntryDraft, VaultLockReason,
 };
 use cbx_storage::SyncBatchEvent;
 use crossbeam_channel::{Sender, TrySendError};
@@ -479,6 +479,7 @@ pub struct VaultLockControlState {
 pub(crate) struct PendingControlState {
     lock_vault_desired_gen: AtomicU64,
     lock_vault_applied_gen: AtomicU64,
+    lock_reason: AtomicU8,
     real_lock_executions: AtomicU64,
     lock_vault_last_error: std::sync::Mutex<Option<String>>,
     shutdown_requested: AtomicBool,
@@ -490,7 +491,20 @@ impl PendingControlState {
         Self::default()
     }
 
-    pub(crate) fn request_lock_vault(&self) -> u64 {
+    pub(crate) fn set_lock_reason(&self, reason: VaultLockReason) {
+        self.lock_reason.store(reason.to_u8(), Ordering::SeqCst);
+    }
+
+    pub(crate) fn lock_reason(&self) -> VaultLockReason {
+        VaultLockReason::from_u8(self.lock_reason.load(Ordering::SeqCst))
+    }
+
+    pub(crate) fn allows_auto_trusted_unlock(&self) -> bool {
+        self.lock_reason().allows_auto_trusted_unlock()
+    }
+
+    pub(crate) fn request_lock_vault_with_reason(&self, reason: VaultLockReason) -> u64 {
+        self.lock_reason.store(reason.to_u8(), Ordering::SeqCst);
         self.lock_vault_desired_gen
             .fetch_add(1, Ordering::SeqCst)
             .saturating_add(1)

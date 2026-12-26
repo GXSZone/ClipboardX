@@ -246,8 +246,15 @@ impl VaultSessionPort for HostProjection {
         self.0.vault().auth_service()
     }
 
-    fn lock_vault_session(&self) -> Result<(), ClipboardXError> {
-        self.0.vault().lock_vault_session()
+    fn lock_vault_session_with_reason(
+        &self,
+        reason: cbx_domain::VaultLockReason,
+    ) -> Result<(), ClipboardXError> {
+        self.0.vault().lock_vault_session_with_reason(reason)
+    }
+
+    fn vault_lock_reason(&self) -> cbx_domain::VaultLockReason {
+        self.0.vault().vault_lock_reason()
     }
 
     fn reset_vault_session(&self) -> Result<(), ClipboardXError> {

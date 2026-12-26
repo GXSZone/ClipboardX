@@ -2,7 +2,8 @@
 use std::sync::Arc;
 
 use cbx_domain::{
-    ClipboardXError, DatasetEpoch, VaultEpoch, VaultFailureKind, VaultPassphraseChangePlan,
+    ClipboardXError, DatasetEpoch, VaultEpoch, VaultFailureKind, VaultLockReason,
+    VaultPassphraseChangePlan, VaultTrustedUnlockOrigin,
 };
 use zeroize::Zeroizing;
 
@@ -14,7 +15,8 @@ pub enum VaultAsyncAuthOutcome {
         dataset_epoch: DatasetEpoch,
         vault_epoch: VaultEpoch,
     },
-    /// Trusted unlock is disabled, vault is not initialized, or no trusted DEK is available.
+    /// Trusted unlock is disabled, suppressed by the active lock reason, vault is not initialized,
+    /// or no trusted DEK is available.
     NotUnlocked,
     /// A newer lock, reset, dataset switch, or shutdown superseded this authentication attempt.
     ///
@@ -26,8 +28,11 @@ pub enum VaultAsyncAuthOutcome {
 /// Background-safe (`Send + Sync`) vault authentication service executed off the UI thread so
 /// OS keyring I/O, Argon2id derivation, and single-writer backpressure never block rendering.
 pub trait VaultAuthService: Send + Sync {
-    /// Attempts silent unlock via the OS keyring when policy permits it.
-    fn try_unlock_vault_trusted(&self) -> Result<VaultAsyncAuthOutcome, VaultFailureKind>;
+    /// Attempts trusted-device unlock via the OS keyring under the specified trigger `origin`.
+    fn try_unlock_vault_trusted(
+        &self,
+        origin: VaultTrustedUnlockOrigin,
+    ) -> Result<VaultAsyncAuthOutcome, VaultFailureKind>;
     /// Unlocks, attaches a passphrase to, or initializes the vault using `passphrase`.
     fn unlock_or_init_vault_with_passphrase(
         &self,
@@ -46,8 +51,21 @@ pub trait VaultAuthService: Send + Sync {
 pub trait VaultSessionPort {
     /// Background-safe vault authentication service for off-UI-thread unlock and policy work.
     fn auth_service(&self) -> Arc<dyn VaultAuthService>;
-    /// Locks the vault and forgets the session key without blocking on a busy engine queue.
-    fn lock_vault_session(&self) -> Result<(), ClipboardXError>;
+    /// Locks the vault due to an explicit user action (`ManualUserLock`) without blocking.
+    fn lock_vault_session(&self) -> Result<(), ClipboardXError> {
+        self.lock_vault_session_with_reason(VaultLockReason::ManualUserLock)
+    }
+    /// Locks the vault with an explicit authoritative [`VaultLockReason`].
+    fn lock_vault_session_with_reason(
+        &self,
+        reason: VaultLockReason,
+    ) -> Result<(), ClipboardXError>;
+    /// Returns the authoritative current lock reason recorded by the host/engine.
+    fn vault_lock_reason(&self) -> VaultLockReason;
+    /// Returns `true` only when passive refreshes may attempt silent trusted-device unlock.
+    fn allows_auto_trusted_unlock(&self) -> bool {
+        self.vault_lock_reason().allows_auto_trusted_unlock()
+    }
     /// Deletes the vault and its key material.
     fn reset_vault_session(&self) -> Result<(), ClipboardXError>;
     /// Which passphrase operation applies to the current vault state.
