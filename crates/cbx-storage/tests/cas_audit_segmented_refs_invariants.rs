@@ -1,0 +1,559 @@
+//! Segmented cursor-paginated CAS reference scanning invariants under tight per-slice budgets,
+//! concurrent foreground mutations, read leases, pending markers, cancellation, and root switches.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use cbx_domain::BlobStorePort;
+use cbx_storage::{
+    BlobStore, CasAuditBudget, CasAuditCancelHandle, CasAuditStepOutcome, CasRecoveryStatus,
+    HistoryStore, SegmentedCasAuditJob, verify_startup_storage_roots,
+};
+use rusqlite::{Connection, params};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(label: &str) -> std::io::Result<Self> {
+        let path = std::env::temp_dir().join(format!(
+            "cbx_cas_ref_seg_{label}_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn tight_budget() -> CasAuditBudget {
+    CasAuditBudget {
+        max_slice_duration: Duration::from_millis(50),
+        max_entries_per_slice: 16,
+        max_bytes_per_slice: 128 * 1024,
+        max_lock_hold: Duration::from_millis(20),
+        max_retries: 3,
+        inter_slice_yield: Duration::ZERO,
+    }
+}
+
+fn seed_direct_references(
+    db_path: &Path,
+    clip_rows: usize,
+    format_rows: usize,
+    duplicate_rows: usize,
+    null_rows: usize,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let conn = Connection::open(db_path)?;
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let mut next_idx = 0usize;
+    {
+        let mut insert_clip = conn.prepare(
+            "INSERT INTO clip_items (content_hash, kind, preview_text, search_text, thumb_ref, created_at, updated_at) \
+             VALUES (?1, 'image', ?2, ?2, ?3, 1700000000000, 1700000000000)",
+        )?;
+        for i in 0..clip_rows {
+            next_idx += 1;
+            let hash = format!("{next_idx:064x}");
+            insert_clip.execute(params![
+                format!("ch_clip_{next_idx}"),
+                format!("p{i}"),
+                hash
+            ])?;
+        }
+        let dup_hash = format!("{:064x}", 0xdead_beef_u64);
+        for i in 0..duplicate_rows {
+            next_idx += 1;
+            insert_clip.execute(params![
+                format!("ch_dup_{next_idx}"),
+                format!("d{i}"),
+                dup_hash
+            ])?;
+        }
+        for i in 0..null_rows {
+            next_idx += 1;
+            insert_clip.execute(params![
+                format!("ch_null_{next_idx}"),
+                format!("n{i}"),
+                Option::<String>::None
+            ])?;
+        }
+    }
+    let anchor_item_id: i64 = conn.query_row(
+        "SELECT id FROM clip_items ORDER BY id ASC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    {
+        let mut insert_fmt = conn.prepare(
+            "INSERT INTO item_formats (item_id, tier, format_name, blob_hash, byte_size) \
+             VALUES (?1, 'canonical', ?2, ?3, 1024)",
+        )?;
+        for i in 0..format_rows {
+            next_idx += 1;
+            let hash = format!("{next_idx:064x}");
+            insert_fmt.execute(params![anchor_item_id, format!("image/png#{i}"), hash])?;
+        }
+        let dup_fmt_hash = format!("{:064x}", 0xcafe_babe_u64);
+        for i in 0..duplicate_rows {
+            insert_fmt.execute(params![
+                anchor_item_id,
+                format!("image/dup#{i}"),
+                dup_fmt_hash
+            ])?;
+        }
+        for i in 0..null_rows {
+            insert_fmt.execute(params![
+                anchor_item_id,
+                format!("text/null#{i}"),
+                Option::<String>::None
+            ])?;
+        }
+    }
+    conn.execute_batch("COMMIT;")?;
+    let total_rows =
+        clip_rows + duplicate_rows + null_rows + format_rows + duplicate_rows + null_rows;
+    Ok(total_rows)
+}
+
+fn write_aged_orphan_blob(
+    blobs_dir: &Path,
+    shard_hex: &str,
+    seed: u64,
+    age_secs: u64,
+) -> Result<(String, PathBuf), Box<dyn std::error::Error>> {
+    let hash = format!("{shard_hex}{seed:062x}");
+    let shard = blobs_dir.join(&hash[..2]);
+    fs::create_dir_all(&shard)?;
+    let path = shard.join(format!("{hash}.blob"));
+    fs::write(&path, format!("orphan-payload-{seed}").as_bytes())?;
+    let target = SystemTime::now()
+        .checked_sub(Duration::from_secs(age_secs))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)?
+        .set_modified(target)?;
+    Ok((hash, path))
+}
+
+/// Verifies tight 16-entry / 128 KiB / 50 ms / 20 ms lock budgets from the very first slice
+/// across 17, 10,000, and 100,000 reference tiers including duplicate and NULL rows, confirming
+/// scanned row counts are never reduced by deduplication.
+#[test]
+fn segmented_reference_scan_enforces_four_budgets_across_17_10k_and_100k_rows() -> TestResult {
+    let tiers = [
+        ("tier_17", 17usize, 17usize, 10usize, 10usize),
+        ("tier_10k", 5_000usize, 5_000usize, 500usize, 500usize),
+        (
+            "tier_100k",
+            50_000usize,
+            50_000usize,
+            2_000usize,
+            2_000usize,
+        ),
+    ];
+
+    let budget = tight_budget();
+    for (label, clips, fmts, dups, nulls) in tiers {
+        let dir = TempDirGuard::new(label)?;
+        let db_path = dir.path().join("history.db");
+        let blobs_dir = dir.path().join("blobs");
+        let (_, blobs_canon) = verify_startup_storage_roots(dir.path(), &blobs_dir)?;
+        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(blobs_dir.clone())?);
+        let store = HistoryStore::open(&db_path, blobs)?;
+        let expected_rows = seed_direct_references(&db_path, clips, fmts, dups, nulls)?;
+
+        let mut job = SegmentedCasAuditJob::with_defaults(
+            store,
+            blobs_dir,
+            blobs_canon.clone(),
+            Duration::from_secs(600),
+            budget,
+            CasAuditCancelHandle::new(blobs_canon),
+        );
+
+        let t0 = Instant::now();
+        let mut observed_slices = 0usize;
+        let report = loop {
+            match job.step_slice() {
+                CasAuditStepOutcome::Continue {
+                    slice_entries,
+                    slice_bytes,
+                    slice_duration_ms,
+                    lock_hold_ms,
+                } => {
+                    observed_slices += 1;
+                    assert!(
+                        slice_entries <= budget.max_entries_per_slice,
+                        "{label} slice {observed_slices}: entries {slice_entries} > {}",
+                        budget.max_entries_per_slice
+                    );
+                    assert!(
+                        slice_bytes <= budget.max_bytes_per_slice,
+                        "{label} slice {observed_slices}: bytes {slice_bytes} > {}",
+                        budget.max_bytes_per_slice
+                    );
+                    assert!(
+                        slice_duration_ms <= budget.max_slice_duration.as_millis() as u64,
+                        "{label} slice {observed_slices}: duration {slice_duration_ms}ms > 50ms"
+                    );
+                    assert!(
+                        lock_hold_ms <= budget.max_lock_hold.as_millis() as u64,
+                        "{label} slice {observed_slices}: lock_hold {lock_hold_ms}ms > 20ms"
+                    );
+                }
+                CasAuditStepOutcome::Completed(rep) => break rep,
+                other => panic!("{label}: unexpected terminal outcome {other:?}"),
+            }
+        };
+
+        assert!(report.references_complete);
+        assert_eq!(report.cas_report.status, CasRecoveryStatus::Complete);
+        assert_eq!(
+            report.scanned_ref_rows, expected_rows,
+            "{label}: scanned rows must equal full raw row count including duplicates and NULLs"
+        );
+        assert!(
+            report.slices_executed >= expected_rows / budget.max_entries_per_slice,
+            "{label}: slices_executed={} too small for {expected_rows} rows under 16/slice",
+            report.slices_executed
+        );
+        assert!(report.max_slice_entries <= budget.max_entries_per_slice);
+        assert!(report.max_slice_bytes <= budget.max_bytes_per_slice);
+        println!(
+            "[SEG-REF-SCAN] tier={} expected_rows={} scanned_rows={} slices={} max_entries={} max_bytes={} max_dur_ms={} max_lock_ms={} wall_ms={}",
+            label,
+            expected_rows,
+            report.scanned_ref_rows,
+            report.slices_executed,
+            report.max_slice_entries,
+            report.max_slice_bytes,
+            report.max_slice_duration_ms,
+            report.max_lock_hold_ms,
+            t0.elapsed().as_millis()
+        );
+    }
+    Ok(())
+}
+
+/// Verifies interleaved foreground writes, newly added references to an orphan candidate, active
+/// read leases, and `.pending` markers survive mid-scan, while confirmed orphans are reclaimed
+/// once protections are lifted.
+#[test]
+fn interleaved_writes_new_reference_read_lease_and_pending_marker_protect_live_blobs() -> TestResult
+{
+    let dir = TempDirGuard::new("interleaved_protect")?;
+    let db_path = dir.path().join("history.db");
+    let blobs_dir = dir.path().join("blobs");
+    let (_, blobs_canon) = verify_startup_storage_roots(dir.path(), &blobs_dir)?;
+    let blobs_concrete = Arc::new(BlobStore::new(blobs_dir.clone())?);
+    let blobs: Arc<dyn BlobStorePort> = Arc::clone(&blobs_concrete) as Arc<dyn BlobStorePort>;
+    let store = HistoryStore::open(&db_path, blobs)?;
+    seed_direct_references(&db_path, 40, 40, 5, 5)?;
+
+    let (adopted_hash, adopted_path) = write_aged_orphan_blob(&blobs_dir, "a1", 0xaa01, 3600)?;
+    let (leased_hash, leased_path) = write_aged_orphan_blob(&blobs_dir, "a2", 0xaa02, 3600)?;
+    let (pending_hash, pending_path) = write_aged_orphan_blob(&blobs_dir, "a3", 0xaa03, 3600)?;
+    let (true_orphan_hash, true_orphan_path) =
+        write_aged_orphan_blob(&blobs_dir, "a4", 0xaa04, 3600)?;
+
+    // Place a fresh `.pending` marker for pending_hash and acquire an active read lease on leased_hash.
+    let pending_dir = blobs_dir.join(".pending");
+    fs::create_dir_all(&pending_dir)?;
+    let pending_marker = pending_dir.join(format!("{pending_hash}.pending"));
+    fs::write(&pending_marker, b"1")?;
+    let read_lease = blobs_concrete.acquire_read_lease(&leased_hash);
+
+    let budget = tight_budget();
+    let mut job = SegmentedCasAuditJob::with_defaults(
+        store.clone(),
+        blobs_dir.clone(),
+        blobs_canon.clone(),
+        Duration::from_secs(600),
+        budget,
+        CasAuditCancelHandle::new(blobs_canon.clone()),
+    );
+
+    // Step 2 reference slices (still mid-scan), then interleave a foreground DB write that adopts
+    // `adopted_hash` as a live `thumb_ref`.
+    for _ in 0..2 {
+        assert!(matches!(
+            job.step_slice(),
+            CasAuditStepOutcome::Continue { .. }
+        ));
+    }
+    {
+        let conn = Connection::open(&db_path)?;
+        conn.execute(
+            "INSERT INTO clip_items (content_hash, kind, preview_text, search_text, thumb_ref, created_at, updated_at) \
+             VALUES ('ch_adopted_live', 'image', 'adopted', 'adopted', ?1, 1700000000100, 1700000000100)",
+            params![adopted_hash],
+        )?;
+    }
+
+    let report1 = loop {
+        match job.step_slice() {
+            CasAuditStepOutcome::Continue { .. } => {}
+            CasAuditStepOutcome::Completed(r) => break r,
+            other => panic!("unexpected pass 1 outcome: {other:?}"),
+        }
+    };
+    assert!(report1.references_complete);
+    assert!(
+        adopted_path.exists(),
+        "newly referenced blob must be retained"
+    );
+    assert!(leased_path.exists(), "read-leased blob must be retained");
+    assert!(
+        pending_path.exists(),
+        "pending-protected blob must be retained"
+    );
+    assert!(
+        !true_orphan_path.exists(),
+        "unprotected expired orphan {true_orphan_hash} must be reclaimed"
+    );
+    assert_eq!(report1.cas_report.removed_orphan_blobs, 1);
+
+    // Release read lease and remove pending marker, then run pass 2: now leased + pending orphans
+    // are reclaimed while adopted live reference stays intact.
+    drop(read_lease);
+    fs::remove_file(&pending_marker)?;
+    let mut job2 = SegmentedCasAuditJob::with_defaults(
+        store,
+        blobs_dir,
+        blobs_canon.clone(),
+        Duration::from_secs(600),
+        budget,
+        CasAuditCancelHandle::new(blobs_canon),
+    );
+    let report2 = loop {
+        match job2.step_slice() {
+            CasAuditStepOutcome::Continue { .. } => {}
+            CasAuditStepOutcome::Completed(r) => break r,
+            other => panic!("unexpected pass 2 outcome: {other:?}"),
+        }
+    };
+    assert!(
+        adopted_path.exists(),
+        "live referenced blob must still exist"
+    );
+    assert!(
+        !leased_path.exists(),
+        "unleased orphan must now be reclaimed"
+    );
+    assert!(
+        !pending_path.exists(),
+        "unprotected pending orphan must now be reclaimed"
+    );
+    assert_eq!(report2.cas_report.removed_orphan_blobs, 2);
+    Ok(())
+}
+
+/// Verifies zero deletion on first-slice cancel, mid-scan cancel, SQL query failure, root switch,
+/// and unknown `.pending` markers, followed by complete 120-orphan reclamation and idempotent rerun.
+#[test]
+fn incomplete_cancel_sql_fault_root_switch_never_delete_and_120_orphans_reclaim_idempotently()
+-> TestResult {
+    let dir = TempDirGuard::new("incomplete_and_120_orphans")?;
+    let db_path = dir.path().join("history.db");
+    let blobs_dir = dir.path().join("blobs");
+    let (_, blobs_canon) = verify_startup_storage_roots(dir.path(), &blobs_dir)?;
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(blobs_dir.clone())?);
+    let store = HistoryStore::open(&db_path, blobs)?;
+    seed_direct_references(&db_path, 64, 64, 8, 8)?;
+
+    let mut orphan_paths = Vec::new();
+    for i in 0..120u64 {
+        let (_, path) = write_aged_orphan_blob(&blobs_dir, "bb", 0xbb0000 + i, 3600)?;
+        orphan_paths.push(path);
+    }
+
+    let budget = tight_budget();
+
+    // 1. First-slice cancel before scanning completes -> zero deletions.
+    {
+        let cancel = CasAuditCancelHandle::new(blobs_canon.clone());
+        cancel.cancel();
+        let mut job = SegmentedCasAuditJob::with_defaults(
+            store.clone(),
+            blobs_dir.clone(),
+            blobs_canon.clone(),
+            Duration::from_secs(600),
+            budget,
+            cancel,
+        );
+        let rep = match job.step_slice() {
+            CasAuditStepOutcome::Cancelled(r) => r,
+            other => panic!("expected immediate cancel on first slice, got {other:?}"),
+        };
+        assert!(!rep.references_complete);
+        assert_eq!(rep.cas_report.removed_orphan_blobs, 0);
+        assert!(orphan_paths.iter().all(|p| p.exists()));
+    }
+
+    // 2. Mid-scan cancel after 3 reference slices -> zero deletions.
+    {
+        let cancel = CasAuditCancelHandle::new(blobs_canon.clone());
+        let mut job = SegmentedCasAuditJob::with_defaults(
+            store.clone(),
+            blobs_dir.clone(),
+            blobs_canon.clone(),
+            Duration::from_secs(600),
+            budget,
+            cancel.clone(),
+        );
+        for _ in 0..3 {
+            assert!(matches!(
+                job.step_slice(),
+                CasAuditStepOutcome::Continue { .. }
+            ));
+        }
+        let cancel_t0 = Instant::now();
+        cancel.cancel();
+        let rep = match job.step_slice() {
+            CasAuditStepOutcome::Cancelled(r) => r,
+            other => panic!("expected mid-scan cancel, got {other:?}"),
+        };
+        assert!(cancel_t0.elapsed() < Duration::from_millis(50));
+        assert!(!rep.references_complete);
+        assert_eq!(rep.cas_report.removed_orphan_blobs, 0);
+        assert!(orphan_paths.iter().all(|p| p.exists()));
+    }
+
+    // 3. Root switch mismatch -> aborts immediately without touching new root or deleting orphans.
+    {
+        let other_root = TempDirGuard::new("switched_new_root")?;
+        let (_, other_canon) =
+            verify_startup_storage_roots(other_root.path(), &other_root.path().join("blobs"))?;
+        let cancel_new_root = CasAuditCancelHandle::new(other_canon);
+        let mut job = SegmentedCasAuditJob::with_defaults(
+            store.clone(),
+            blobs_dir.clone(),
+            blobs_canon.clone(),
+            Duration::from_secs(600),
+            budget,
+            cancel_new_root,
+        );
+        let rep = match job.step_slice() {
+            CasAuditStepOutcome::Failed(r) => r,
+            other => panic!("expected root mismatch failure, got {other:?}"),
+        };
+        assert!(rep.root_mismatch_aborted);
+        assert!(!rep.references_complete);
+        assert_eq!(rep.cas_report.removed_orphan_blobs, 0);
+        assert!(orphan_paths.iter().all(|p| p.exists()));
+    }
+
+    // 4. SQL query failure during reference scan (separate DB with corrupted/dropped item_formats).
+    {
+        let dir_sql = TempDirGuard::new("sql_fail_refs")?;
+        let db_sql = dir_sql.path().join("history.db");
+        let blobs_sql = dir_sql.path().join("blobs");
+        let (_, blobs_sql_canon) = verify_startup_storage_roots(dir_sql.path(), &blobs_sql)?;
+        let blobs_arc: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(blobs_sql.clone())?);
+        let store_sql = HistoryStore::open(&db_sql, blobs_arc)?;
+        let (_, sql_orphan_path) = write_aged_orphan_blob(&blobs_sql, "cc", 0xcc01, 3600)?;
+        {
+            let conn = Connection::open(&db_sql)?;
+            conn.execute_batch("DROP TABLE item_formats;")?;
+        }
+        let mut job = SegmentedCasAuditJob::with_defaults(
+            store_sql,
+            blobs_sql,
+            blobs_sql_canon.clone(),
+            Duration::from_secs(600),
+            budget,
+            CasAuditCancelHandle::new(blobs_sql_canon),
+        );
+        let rep = loop {
+            match job.step_slice() {
+                CasAuditStepOutcome::Continue { .. } => {}
+                CasAuditStepOutcome::Failed(r) => break r,
+                other => panic!("expected SQL fault failure, got {other:?}"),
+            }
+        };
+        assert!(!rep.references_complete);
+        assert_eq!(rep.cas_report.removed_orphan_blobs, 0);
+        assert!(sql_orphan_path.exists());
+    }
+
+    // 5. Unknown `.pending` marker blocks all 120 orphan deletions; removing marker lets full
+    //    audit reclaim all 120 orphans, and a second rerun is idempotent (0 removed).
+    let pending_dir = blobs_dir.join(".pending");
+    fs::create_dir_all(&pending_dir)?;
+    let unknown_marker = pending_dir.join("unknown_foreign.dat");
+    fs::write(&unknown_marker, b"x")?;
+
+    let mut job_blocked = SegmentedCasAuditJob::with_defaults(
+        store.clone(),
+        blobs_dir.clone(),
+        blobs_canon.clone(),
+        Duration::from_secs(600),
+        budget,
+        CasAuditCancelHandle::new(blobs_canon.clone()),
+    );
+    let rep_blocked = loop {
+        match job_blocked.step_slice() {
+            CasAuditStepOutcome::Continue { .. } => {}
+            CasAuditStepOutcome::Completed(r) => break r,
+            other => panic!("unexpected blocked outcome: {other:?}"),
+        }
+    };
+    assert_eq!(rep_blocked.cas_report.removed_orphan_blobs, 0);
+    assert!(orphan_paths.iter().all(|p| p.exists()));
+
+    fs::remove_file(&unknown_marker)?;
+    let mut job_full = SegmentedCasAuditJob::with_defaults(
+        store.clone(),
+        blobs_dir.clone(),
+        blobs_canon.clone(),
+        Duration::from_secs(600),
+        budget,
+        CasAuditCancelHandle::new(blobs_canon.clone()),
+    );
+    let rep_full = loop {
+        match job_full.step_slice() {
+            CasAuditStepOutcome::Continue { .. } => {}
+            CasAuditStepOutcome::Completed(r) => break r,
+            other => panic!("unexpected full outcome: {other:?}"),
+        }
+    };
+    assert!(rep_full.references_complete);
+    assert_eq!(rep_full.cas_report.removed_orphan_blobs, 120);
+    assert!(orphan_paths.iter().all(|p| !p.exists()));
+
+    let mut job_idem = SegmentedCasAuditJob::with_defaults(
+        store,
+        blobs_dir,
+        blobs_canon.clone(),
+        Duration::from_secs(600),
+        budget,
+        CasAuditCancelHandle::new(blobs_canon),
+    );
+    let rep_idem = loop {
+        match job_idem.step_slice() {
+            CasAuditStepOutcome::Continue { .. } => {}
+            CasAuditStepOutcome::Completed(r) => break r,
+            other => panic!("unexpected idempotent outcome: {other:?}"),
+        }
+    };
+    assert_eq!(rep_idem.cas_report.removed_orphan_blobs, 0);
+    assert_eq!(rep_idem.cas_report.status, CasRecoveryStatus::Complete);
+    Ok(())
+}

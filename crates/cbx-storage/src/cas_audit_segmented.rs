@@ -32,6 +32,68 @@ use crate::history_repo::HistoryStore;
 use crate::pending_blob_gc::StorageFaultStage;
 
 const DEFAULT_AUDIT_PENDING_GRACE: Duration = Duration::from_secs(600);
+const REF_BLOOM_WORDS: usize = 8_192; // Fixed 64 KiB bitset (524,288 bits) independent of DB row count.
+const REF_BLOOM_BITS: usize = REF_BLOOM_WORDS * 64;
+const REF_ROW_BASE_BYTES: u64 = 16;
+
+/// Fixed-size O(1) memory Bloom filter accelerating live-reference checks without retaining an
+/// unbounded in-memory `HashSet<String>` across 100k+ reference rows.
+///
+/// False negatives are impossible for hashes inserted during the completed cursor scan; rare false
+/// positives are resolved deterministically against the indexed `GC_BLOB_REFERENCED_EXISTS_SQL`.
+struct FixedRefBloomFilter {
+    words: Box<[u64; REF_BLOOM_WORDS]>,
+}
+
+impl FixedRefBloomFilter {
+    fn new() -> Self {
+        Self {
+            words: Box::new([0u64; REF_BLOOM_WORDS]),
+        }
+    }
+
+    fn hashes(key: &str) -> [usize; 3] {
+        let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+        for &b in key.as_bytes() {
+            let lb = b.to_ascii_lowercase() as u64;
+            h1 ^= lb;
+            h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+            h2 = h2
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .wrapping_add(lb ^ 0x55);
+        }
+        let h3 = h1.wrapping_add(h2.rotate_left(17));
+        [
+            (h1 as usize) % REF_BLOOM_BITS,
+            (h2 as usize) % REF_BLOOM_BITS,
+            (h3 as usize) % REF_BLOOM_BITS,
+        ]
+    }
+
+    fn insert(&mut self, key: &str) {
+        for bit in Self::hashes(key) {
+            self.words[bit >> 6] |= 1u64 << (bit & 63);
+        }
+    }
+
+    fn might_contain(&self, key: &str) -> bool {
+        Self::hashes(key)
+            .into_iter()
+            .all(|bit| (self.words[bit >> 6] & (1u64 << (bit & 63))) != 0)
+    }
+}
+
+/// Stable primary-key cursor state across paginated `clip_items` and `item_formats` reference scans.
+#[derive(Debug, Default, Clone, Copy)]
+struct RefScanCursor {
+    clip_cursor_id: i64,
+    format_cursor_id: i64,
+    clip_done: bool,
+    format_done: bool,
+    scanned_rows_total: usize,
+    non_empty_refs_seen: usize,
+}
 
 /// Pre-registered resource budgets governing each background CAS audit slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +156,7 @@ pub struct SegmentedCasAuditReport {
     pub max_slice_bytes: u64,
     pub max_slice_duration_ms: u64,
     pub max_lock_hold_ms: u64,
+    pub scanned_ref_rows: usize,
     pub cancelled: bool,
     pub references_complete: bool,
     pub root_mismatch_aborted: bool,
@@ -166,7 +229,8 @@ pub struct SegmentedCasAuditJob {
     budget: CasAuditBudget,
     cancel: CasAuditCancelHandle,
     stage: AuditStage,
-    live_refs: HashSet<String>,
+    ref_bloom: FixedRefBloomFilter,
+    ref_cursor: RefScanCursor,
     references_complete: bool,
     pending_safe_for_orphan_gc: bool,
     active_pending_hashes: HashSet<String>,
@@ -204,7 +268,8 @@ impl SegmentedCasAuditJob {
             budget,
             cancel,
             stage: AuditStage::CollectReferences,
-            live_refs: HashSet::new(),
+            ref_bloom: FixedRefBloomFilter::new(),
+            ref_cursor: RefScanCursor::default(),
             references_complete: false,
             pending_safe_for_orphan_gc: true,
             active_pending_hashes: HashSet::new(),
@@ -259,6 +324,7 @@ impl SegmentedCasAuditJob {
             max_slice_bytes: self.max_slice_bytes,
             max_slice_duration_ms: self.max_slice_duration_ms,
             max_lock_hold_ms: self.max_lock_hold_ms,
+            scanned_ref_rows: self.ref_cursor.scanned_rows_total,
             cancelled,
             references_complete: self.references_complete,
             root_mismatch_aborted: self.root_mismatch_aborted,
@@ -295,17 +361,18 @@ impl SegmentedCasAuditJob {
 
         match self.stage {
             AuditStage::CollectReferences => {
-                let lock_t0 = Instant::now();
-                let res = self.collect_references_complete();
-                let hold_ms = u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-                slice_max_lock_ms = slice_max_lock_ms.max(hold_ms);
-                match res {
-                    Ok(count) => {
+                match self.step_collect_references_slice(
+                    slice_start,
+                    &mut slice_entries,
+                    &mut slice_bytes,
+                    &mut slice_max_lock_ms,
+                ) {
+                    Ok(true) => {
                         self.references_complete = true;
-                        self.report.referenced_blobs = count;
-                        slice_entries = slice_entries.saturating_add(count.max(1));
+                        self.report.referenced_blobs = self.ref_cursor.non_empty_refs_seen;
                         self.stage = AuditStage::AuditPending;
                     }
+                    Ok(false) => {}
                     Err(_) => {
                         // Incomplete reference set: MUST NEVER delete any orphan blob.
                         self.references_complete = false;
@@ -581,29 +648,168 @@ impl SegmentedCasAuditJob {
         dur_ms
     }
 
-    fn collect_references_complete(&mut self) -> Result<usize, StorageError> {
+    /// Advances cursor-paginated reference scanning across `clip_items` and `item_formats` within
+    /// one bounded slice, counting every scanned row (including duplicates and NULLs), releasing
+    /// the SQLite connection lock at the end of every slice, and returning `Ok(true)` only once
+    /// both tables have reached EOF cleanly.
+    fn step_collect_references_slice(
+        &mut self,
+        slice_start: Instant,
+        slice_entries: &mut usize,
+        slice_bytes: &mut u64,
+        slice_max_lock_ms: &mut u64,
+    ) -> Result<bool, StorageError> {
+        let max_entries = self.budget.max_entries_per_slice.max(1);
+        let max_bytes = self.budget.max_bytes_per_slice.max(1);
+        let max_dur = self.budget.max_slice_duration;
+        let max_lock = self.budget.max_lock_hold;
+
+        let lock_t0 = Instant::now();
         let conn = self.store.lock_conn()?;
-        let mut refs = HashSet::new();
-        for sql in [
-            "SELECT thumb_ref FROM clip_items WHERE thumb_ref IS NOT NULL",
-            "SELECT blob_hash FROM item_formats WHERE blob_hash IS NOT NULL",
-        ] {
-            let mut stmt = conn
-                .prepare(sql)
-                .map_err(|err| StorageError::database(format!("segmented audit prepare: {err}")))?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(|err| StorageError::database(format!("segmented audit query: {err}")))?;
-            for row in rows {
-                let hash = row.map_err(|err| StorageError::database(err.to_string()))?;
-                if !hash.is_empty() {
-                    refs.insert(hash.to_ascii_lowercase());
+
+        let scan_res = (|| -> Result<(), StorageError> {
+            while !self.ref_cursor.clip_done || !self.ref_cursor.format_done {
+                if *slice_entries >= max_entries
+                    || *slice_bytes >= max_bytes
+                    || slice_start.elapsed() >= max_dur
+                    || lock_t0.elapsed() >= max_lock
+                {
+                    break;
+                }
+                let remaining = max_entries - *slice_entries;
+                let fetch_limit = i64::try_from(remaining).unwrap_or(i64::MAX);
+
+                if !self.ref_cursor.clip_done {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT id, thumb_ref FROM clip_items WHERE id > ?1 ORDER BY id ASC LIMIT ?2",
+                        )
+                        .map_err(|err| {
+                            StorageError::database(format!("segmented audit prepare clips: {err}"))
+                        })?;
+                    let mut rows = stmt
+                        .query(params![self.ref_cursor.clip_cursor_id, fetch_limit])
+                        .map_err(|err| {
+                            StorageError::database(format!("segmented audit query clips: {err}"))
+                        })?;
+                    let mut fetched = 0usize;
+                    let mut budget_stopped = false;
+                    while let Some(row) = rows
+                        .next()
+                        .map_err(|err| StorageError::database(err.to_string()))?
+                    {
+                        let row_id: i64 = row
+                            .get(0)
+                            .map_err(|err| StorageError::database(err.to_string()))?;
+                        let thumb_ref: Option<String> = row
+                            .get(1)
+                            .map_err(|err| StorageError::database(err.to_string()))?;
+                        self.ref_cursor.clip_cursor_id = row_id;
+                        self.ref_cursor.scanned_rows_total += 1;
+                        fetched += 1;
+                        *slice_entries += 1;
+                        let hash_bytes = thumb_ref.as_ref().map_or(0, |s| s.len() as u64);
+                        *slice_bytes = slice_bytes
+                            .saturating_add(REF_ROW_BASE_BYTES.saturating_add(hash_bytes));
+                        if let Some(ref hash) = thumb_ref
+                            && !hash.is_empty()
+                        {
+                            self.ref_bloom.insert(hash);
+                            self.ref_cursor.non_empty_refs_seen += 1;
+                        }
+                        if *slice_entries >= max_entries
+                            || *slice_bytes >= max_bytes
+                            || slice_start.elapsed() >= max_dur
+                            || lock_t0.elapsed() >= max_lock
+                        {
+                            budget_stopped = true;
+                            break;
+                        }
+                    }
+                    if !budget_stopped && fetched < remaining {
+                        self.ref_cursor.clip_done = true;
+                    }
+                } else if !self.ref_cursor.format_done {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT id, blob_hash FROM item_formats WHERE id > ?1 ORDER BY id ASC LIMIT ?2",
+                        )
+                        .map_err(|err| {
+                            StorageError::database(format!("segmented audit prepare formats: {err}"))
+                        })?;
+                    let mut rows = stmt
+                        .query(params![self.ref_cursor.format_cursor_id, fetch_limit])
+                        .map_err(|err| {
+                            StorageError::database(format!("segmented audit query formats: {err}"))
+                        })?;
+                    let mut fetched = 0usize;
+                    let mut budget_stopped = false;
+                    while let Some(row) = rows
+                        .next()
+                        .map_err(|err| StorageError::database(err.to_string()))?
+                    {
+                        let row_id: i64 = row
+                            .get(0)
+                            .map_err(|err| StorageError::database(err.to_string()))?;
+                        let blob_hash: Option<String> = row
+                            .get(1)
+                            .map_err(|err| StorageError::database(err.to_string()))?;
+                        self.ref_cursor.format_cursor_id = row_id;
+                        self.ref_cursor.scanned_rows_total += 1;
+                        fetched += 1;
+                        *slice_entries += 1;
+                        let hash_bytes = blob_hash.as_ref().map_or(0, |s| s.len() as u64);
+                        *slice_bytes = slice_bytes
+                            .saturating_add(REF_ROW_BASE_BYTES.saturating_add(hash_bytes));
+                        if let Some(ref hash) = blob_hash
+                            && !hash.is_empty()
+                        {
+                            self.ref_bloom.insert(hash);
+                            self.ref_cursor.non_empty_refs_seen += 1;
+                        }
+                        if *slice_entries >= max_entries
+                            || *slice_bytes >= max_bytes
+                            || slice_start.elapsed() >= max_dur
+                            || lock_t0.elapsed() >= max_lock
+                        {
+                            budget_stopped = true;
+                            break;
+                        }
+                    }
+                    if !budget_stopped && fetched < remaining {
+                        self.ref_cursor.format_done = true;
+                    }
                 }
             }
+            Ok(())
+        })();
+
+        drop(conn);
+        let hold_ms = u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+        *slice_max_lock_ms = (*slice_max_lock_ms).max(hold_ms);
+
+        scan_res?;
+        Ok(self.ref_cursor.clip_done && self.ref_cursor.format_done)
+    }
+
+    /// Resolves whether `hash` is currently referenced by SQLite using the fixed-size Bloom filter
+    /// as a fast zero-lock negative gate and an indexed single-row query on Bloom hit to eliminate
+    /// false positives.
+    fn is_hash_referenced(&self, hash: &str) -> Result<(bool, u64), StorageError> {
+        if !self.ref_bloom.might_contain(hash) {
+            return Ok((false, 0));
         }
-        let count = refs.len();
-        self.live_refs = refs;
-        Ok(count)
+        let lock_t0 = Instant::now();
+        let conn = self.store.lock_conn()?;
+        let referenced: bool = conn
+            .query_row(GC_BLOB_REFERENCED_EXISTS_SQL, params![hash], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map(|flag| flag != 0)
+            .map_err(|err| StorageError::database(format!("segmented audit ref recheck: {err}")))?;
+        drop(conn);
+        let hold_ms = u64::try_from(lock_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok((referenced, hold_ms))
     }
 
     fn audit_single_pending_entry(
@@ -648,7 +854,16 @@ impl SegmentedCasAuditJob {
                 return;
             }
         };
-        let committed = self.live_refs.contains(hash);
+        let committed = match self.is_hash_referenced(hash) {
+            Ok((referenced, _)) => referenced,
+            Err(_) => {
+                self.pending_safe_for_orphan_gc = false;
+                self.report.io_errors += 1;
+                self.report.skipped_unprotected_orphan_scan = true;
+                self.active_pending_hashes.insert(hash.to_owned());
+                return;
+            }
+        };
         let should_remove = if committed {
             true
         } else {
@@ -784,9 +999,16 @@ impl SegmentedCasAuditJob {
             }
         };
         let file_bytes = meta.len();
-        if self.live_refs.contains(hash) {
-            self.store.blobs().mark_blobs_committed(&[hash.to_owned()]);
-            return (file_bytes, 0);
+        match self.is_hash_referenced(hash) {
+            Ok((true, hold_ms)) => {
+                self.store.blobs().mark_blobs_committed(&[hash.to_owned()]);
+                return (file_bytes, hold_ms);
+            }
+            Ok((false, _)) => {}
+            Err(_) => {
+                self.report.io_errors += 1;
+                return (file_bytes, 0);
+            }
         }
         if !self.pending_safe_for_orphan_gc {
             self.report.skipped_pending_blobs += 1;
