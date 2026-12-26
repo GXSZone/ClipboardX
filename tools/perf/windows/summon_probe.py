@@ -56,6 +56,21 @@ from probe_common import (  # noqa: E402
 u32 = C.WinDLL("user32", use_last_error=True)
 g32 = C.WinDLL("gdi32")
 dwm = C.WinDLL("dwmapi")
+u32.GetDC.argtypes = [W.HWND]
+u32.GetDC.restype = W.HDC
+u32.ReleaseDC.argtypes = [W.HWND, W.HDC]
+u32.GetForegroundWindow.restype = W.HWND
+u32.GetWindowThreadProcessId.argtypes = [W.HWND, C.POINTER(W.DWORD)]
+g32.CreateCompatibleDC.argtypes = [W.HDC]
+g32.CreateCompatibleDC.restype = W.HDC
+g32.CreateCompatibleBitmap.argtypes = [W.HDC, C.c_int, C.c_int]
+g32.CreateCompatibleBitmap.restype = W.HBITMAP
+g32.SelectObject.argtypes = [W.HDC, W.HGDIOBJ]
+g32.SelectObject.restype = W.HGDIOBJ
+g32.DeleteObject.argtypes = [W.HGDIOBJ]
+g32.DeleteDC.argtypes = [W.HDC]
+g32.BitBlt.argtypes = [W.HDC, C.c_int, C.c_int, C.c_int, C.c_int, W.HDC, C.c_int, C.c_int, W.DWORD]
+g32.GetDIBits.argtypes = [W.HDC, W.HBITMAP, W.UINT, W.UINT, C.c_void_p, C.c_void_p, W.UINT]
 try:
     imm32 = C.WinDLL("imm32", use_last_error=True)
     imm32.ImmAssociateContext.argtypes = [W.HWND, W.HANDLE]
@@ -221,7 +236,7 @@ REG_VALUES = [
 
 
 def now_us() -> int:
-    return time.time_ns() // 1000
+    return time.perf_counter_ns() // 1000
 
 
 class KEYBDINPUT(C.Structure):
@@ -270,13 +285,19 @@ def send_chord(chord: str) -> None:
     u32.SendInput(len(seq), arr, C.sizeof(INPUT))
 
 
-def send_key(char: str) -> None:
+def send_key(char: str) -> bool:
     vk = ord(char.upper())
     arr = (INPUT * 2)(
         INPUT(type=1, ki=KEYBDINPUT(wVk=vk, dwFlags=0)),
         INPUT(type=1, ki=KEYBDINPUT(wVk=vk, dwFlags=2)),
     )
-    u32.SendInput(2, arr, C.sizeof(INPUT))
+    return u32.SendInput(2, arr, C.sizeof(INPUT)) == 2
+
+
+def foreground_pid() -> int:
+    pid = W.DWORD()
+    u32.GetWindowThreadProcessId(u32.GetForegroundWindow(), C.byref(pid))
+    return pid.value
 
 
 def read_reg() -> dict:
@@ -337,21 +358,39 @@ class Grabber:
         self.screen = u32.GetDC(None)
         self.mem = g32.CreateCompatibleDC(self.screen)
         self.bmp = g32.CreateCompatibleBitmap(self.screen, self.w, self.h)
-        g32.SelectObject(self.mem, self.bmp)
+        self.previous_bitmap = None
         self.buf = (C.c_ubyte * (self.w * self.h * 4))()
         self.bi = BITMAPINFOHEADER(
             C.sizeof(BITMAPINFOHEADER), self.w, -self.h, 1, 32, 0, 0, 0, 0, 0, 0
         )
 
     def grab(self) -> bytes:
-        g32.BitBlt(self.mem, 0, 0, self.w, self.h, self.screen, self.x, self.y, 0x00CC0020)
-        g32.GetDIBits(self.mem, self.bmp, 0, self.h, self.buf, C.byref(self.bi), 0)
+        self.previous_bitmap = g32.SelectObject(self.mem, self.bmp)
+        if not self.previous_bitmap:
+            return b""
+        copied = g32.BitBlt(self.mem, 0, 0, self.w, self.h, self.screen, self.x, self.y, 0x00CC0020)
+        g32.SelectObject(self.mem, self.previous_bitmap)
+        if not copied:
+            return b""
+        if g32.GetDIBits(self.mem, self.bmp, 0, self.h, self.buf, C.byref(self.bi), 0) != self.h:
+            return b""
         return bytes(self.buf)
 
     def close(self) -> None:
         g32.DeleteObject(self.bmp)
         g32.DeleteDC(self.mem)
         u32.ReleaseDC(None, self.screen)
+
+    def crop(self, frame: bytes, rect: tuple[int, int, int, int]) -> bytes:
+        x, y, width, height = rect
+        x -= self.x
+        y -= self.y
+        if not frame or x < 0 or y < 0 or x + width > self.w or y + height > self.h:
+            return b""
+        return b"".join(
+            frame[4 * (row * self.w + x):4 * (row * self.w + x + width)]
+            for row in range(y, y + height)
+        )
 
 
 class Target:
@@ -485,17 +524,93 @@ class Probe:
             raise RuntimeError(f"schema bootstrap via --smoke-test failed with code {res.returncode}")
         db_path = os.path.join(self.data, "history.db")
         return seed_isolated_history_db(
-            db_path, count=self.args.corpus_count, marker_hex=self.expected_hex
+            db_path, count=self.args.corpus_count, marker_hex=self.expected_hex,
+            search_marker_hex=self.args.search_marker_hex if self.args.cold_start else None,
         )
 
-    def launch(self) -> None:
+    def launch(self, background: bool = True) -> None:
+        flags = ["--background"] if background else []
         self.proc = subprocess.Popen(
-            [self.exe, "--background", "--data-dir", self.data],
+            [self.exe, *flags, "--data-dir", self.data],
             env=self.env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
         self.ps = psutil.Process(self.proc.pid)
+
+    def cold_start(self, target: Target) -> bool:
+        """Measures a visible launch and verifies input through the synthetic search result."""
+        target.focus()
+        desktop = Grabber(*(u32.GetSystemMetrics(metric) for metric in (76, 77, 78, 79)))
+        grab = None
+        try:
+            backdrop = desktop.grab()
+            if not backdrop:
+                self.log("cold_start", "status=FAIL", "reason=desktop_capture_failed")
+                return False
+            t_launch = now_us()
+            self.launch(background=False)
+            self.log("cold_launch", f"launch_requested_us={t_launch}", f"launch_returned_us={now_us()}")
+            deadline = t_launch + int(self.args.timeout_ms * 1000)
+            t_map = None
+            t_first_frame = None
+            t_search_submit = None
+            t_search_frame = None
+            first_verdict = None
+            rect = None
+            search_rgb = parse_hex_rgb(self.args.search_marker_hex)
+            while now_us() < deadline and self.proc.poll() is None:
+                live_rect = self.panel_rect()
+                if live_rect is None or foreground_pid() != self.proc.pid:
+                    time.sleep(0.001)
+                    continue
+                if t_map is None:
+                    t_map = now_us()
+                if live_rect != rect:
+                    if grab is not None:
+                        grab.close()
+                    rect = live_rect
+                    scale = dpi_scale_for_rect(rect)
+                    region = (rect[0], rect[1], rect[2] - rect[0], min(rect[3] - rect[1], int(360 * scale)))
+                    grab = Grabber(*region)
+                    before = desktop.crop(backdrop, region)
+                started = now_us()
+                frame = grab.grab()
+                captured = now_us()
+                expected = search_rgb if t_search_submit is not None else self.expected_rgb
+                forbidden = self.expected_rgb if t_search_submit is not None else self.forbidden_rgb
+                check = evaluate_frame_bgra(before, frame, expected, forbidden, sample_step_pixels=2)
+                self.log("cold_frame", f"capture_start_us={started}", f"capture_end_us={captured}",
+                         f"classified_us={now_us()}", f"verdict={check.verdict}")
+                if not frame or not before or captured > deadline:
+                    break
+                if t_search_submit is None:
+                    if first_verdict is None and check.verdict != "no_change":
+                        first_verdict = check.verdict
+                    if check.verdict == "valid" and foreground_pid() == self.proc.pid:
+                        t_first_frame = captured
+                        save_bgra_bmp(os.path.join(self.out, "cold_first_frame.bmp"), frame, grab.w, grab.h)
+                        submitted = now_us()
+                        if submitted > deadline or not send_key("z"):
+                            break
+                        t_search_submit = submitted
+                elif check.verdict == "valid" and captured >= t_search_submit:
+                    t_search_frame = captured
+                    save_bgra_bmp(os.path.join(self.out, "cold_search_result.bmp"), frame, grab.w, grab.h)
+                    break
+            passed = first_verdict == "valid" and t_search_frame is not None
+            self.log(
+                "cold_start", f"status={'PASS' if passed else 'FAIL'}", f"first_verdict={first_verdict}",
+                f"window_mapped_us={t_map}", f"valid_first_frame_us={t_first_frame}",
+                f"search_submit_us={t_search_submit}", f"search_result_frame_us={t_search_frame}",
+                f"t4_search_ms={format_opt_ms(t_search_submit or t_launch, t_search_frame)}",
+                f"t6_launch_to_valid_and_input_ms={format_opt_ms(t_launch, t_search_frame)}",
+            )
+            return passed
+        finally:
+            if grab is not None:
+                grab.close()
+            desktop.close()
 
     def sample(self, label: str) -> None:
         m = self.ps.memory_full_info()
@@ -581,14 +696,22 @@ class Probe:
         t_send = now_us()
         t_map = None
         t_valid = None
+        first_drawn = None
         last_check = FrameCheckResult("no_change", 0.0, 0, 0, 0, "background")
-        timeout_us = int(self.args.timeout_ms * 1000)
+        deadline_us = t_send + int(self.args.timeout_ms * 1000)
 
         send_chord(TEST_HOTKEYS["toggle_hotkey"])
-        while now_us() - t_send < timeout_us and (t_map is None or t_valid is None):
-            if t_map is None and self.is_shown():
-                t_map = now_us()
-            if t_valid is None:
+        while now_us() < deadline_us and t_valid is None:
+            rect = self.panel_rect()
+            if rect is None or rect[:2] != (grab.x, grab.y):
+                continue
+            mapped_at = now_us()
+            if mapped_at > deadline_us:
+                break
+            if t_map is None:
+                t_map = mapped_at
+            if foreground_pid() == self.proc.pid:
+                t_capture_start = now_us()
                 frame = grab.grab()
                 t_frame = now_us()
                 check = evaluate_frame_bgra(
@@ -599,7 +722,17 @@ class Probe:
                     sample_step_pixels=2,
                 )
                 last_check = check
-                if check.verdict == "valid":
+                self.log(
+                    "frame", label, f"capture_start_us={t_capture_start}",
+                    f"capture_end_us={t_frame}", f"classified_us={now_us()}",
+                    f"verdict={check.verdict}",
+                )
+                if not frame:
+                    first_drawn = first_drawn or FrameCheckResult("capture_failed", 0.0, 0, 0, 0, "empty")
+                    break
+                if check.verdict != "no_change" and first_drawn is None:
+                    first_drawn = check
+                if check.verdict == "valid" and t_frame <= deadline_us:
                     t_valid = t_frame
 
         time.sleep(0.2)
@@ -609,7 +742,7 @@ class Probe:
             t_send_us=t_send,
             t_map_us=t_map,
             t_valid_frame_us=t_valid,
-            last_frame_check=last_check,
+            last_frame_check=first_drawn or last_check,
             expected_marker=self.expected_hex,
             page_reads=str(reads),
         )
@@ -624,6 +757,8 @@ class Probe:
             f"lost_toggle={rec.lost_toggle}",
             f"observed={rec.observed_marker}",
             f"page_reads={reads}",
+            f"window_mapped_us={t_map}",
+            f"valid_frame_us={t_valid}",
         )
 
     def hide(self, label: str, target: Target, grab: Grabber, background: bytes) -> None:
@@ -653,29 +788,30 @@ class Probe:
         t_unmap = None
         t_pix = None
         t_key = None
-        probe_key_sent = False
-        timeout_us = int(self.args.timeout_ms * 1000)
+        t_key_sent = None
+        deadline_us = t_send + int(self.args.timeout_ms * 1000)
 
         send_chord(TEST_HOTKEYS["toggle_hotkey"])
-        while now_us() - t_send < timeout_us and (
+        while now_us() < deadline_us and (
             t_fg is None or t_unmap is None or t_pix is None or t_key is None
         ):
+            if t_fg is None and target.is_foreground():
+                t_fg = now_us()
+                t_key_sent = now_us()
+                send_key("x")
+            if t_key_sent is not None and t_key is None:
+                received = target.latest_arrival("x", t_key_sent)
+                if received is not None and received <= deadline_us:
+                    t_key = received
             if t_unmap is None and not self.is_shown():
                 t_unmap = now_us()
-            if t_unmap is not None and t_fg is None and target.is_foreground():
-                t_fg = now_us()
             if t_pix is None:
                 frame = grab.grab()
                 t_frame = now_us()
-                if frame_mean_diff_bgra(background, frame) < 3.0:
+                if frame and t_frame <= deadline_us and frame_mean_diff_bgra(background, frame) < 3.0:
                     t_pix = t_frame
-            if t_unmap is not None and t_fg is not None and not probe_key_sent:
-                send_key("x")
-                probe_key_sent = True
-            if probe_key_sent and t_key is None:
-                t_key = target.latest_arrival("x", t_send)
 
-        ok = t_fg is not None and t_unmap is not None and t_pix is not None and t_key is not None
+        ok = t_key is not None and t_unmap is not None and t_unmap <= deadline_us and t_pix is not None
         reason = "ok" if ok else "hide_or_handback_timeout"
         rec = AttemptRecord(
             attempt_id=label,
@@ -700,6 +836,11 @@ class Probe:
             f"unmap_ms={rec.map_ms}",
             f"pixels_restored_ms={rec.valid_frame_ms}",
             f"input_ready_ms={rec.input_ready_ms}",
+            f"foreground_us={t_fg}",
+            f"probe_key_sent_us={t_key_sent}",
+            f"target_received_us={t_key}",
+            f"window_unmapped_us={t_unmap}",
+            f"pixels_restored_us={t_pix}",
         )
 
     def stop(self) -> None:
@@ -873,6 +1014,8 @@ def main() -> int:
     ap.add_argument("--timeout-ms", type=int, default=2500)
     ap.add_argument("--marker-hex", default=DEFAULT_MARKER_HEX)
     ap.add_argument("--forbidden-hex", default=DEFAULT_FORBIDDEN_HEX)
+    ap.add_argument("--cold-start", action="store_true", help="run one visible launch and validate its first search result")
+    ap.add_argument("--search-marker-hex", default="#00CC66")
     args = ap.parse_args()
 
     if args.self_test_counterexamples:
@@ -885,6 +1028,10 @@ def main() -> int:
         )
     if not args.exe or not args.out:
         ap.error("--exe and --out are required unless --self-test-counterexamples or --calibrate-four-states is set")
+    if args.cold_start and (
+        args.corpus_count < 2 or parse_hex_rgb(args.marker_hex) == parse_hex_rgb(args.search_marker_hex)
+    ):
+        ap.error("--cold-start requires at least two corpus rows and distinct first-frame and search markers")
 
     os.makedirs(args.out, exist_ok=True)
     others = [
@@ -904,6 +1051,9 @@ def main() -> int:
     try:
         seeded = probe.seed_offline_corpus()
         probe.log("start", args.mode, f"seeded_rows={seeded}", f"marker={args.marker_hex}")
+        if args.cold_start:
+            target = Target()
+            return 0 if probe.cold_start(target) else 1
         probe.launch()
         time.sleep(6)
         probe.sample("boot+6s")

@@ -47,6 +47,7 @@ def seed_isolated_history_db(
     db_path: str,
     count: int = 50,
     marker_hex: str = DEFAULT_MARKER_HEX,
+    search_marker_hex: Optional[str] = None,
 ) -> int:
     """Populates an already-initialized isolated history.db with synthetic entries.
 
@@ -56,6 +57,9 @@ def seed_isolated_history_db(
     if count < 1:
         raise ValueError("count must be >= 1")
     norm_hex = rgb_to_hex(parse_hex_rgb(marker_hex))
+    search_hex = rgb_to_hex(parse_hex_rgb(search_marker_hex)) if search_marker_hex else None
+    if search_hex and count < 2:
+        raise ValueError("the search marker requires at least two corpus rows")
     now_ms = int(time.time() * 1000)
 
     conn = sqlite3.connect(db_path, timeout=10)
@@ -66,10 +70,11 @@ def seed_isolated_history_db(
                 # Older synthetic text rows first; newest row (idx == count - 1) is the color anchor.
                 ts = now_ms - (count - 1 - idx) * 1000
                 is_anchor = idx == count - 1
-                if is_anchor:
-                    text = norm_hex
+                is_search_marker = search_hex is not None and idx == count - 2
+                if is_anchor or is_search_marker:
+                    text = search_hex if is_search_marker else norm_hex
                     subtype = "color"
-                    meta_json = json.dumps({"color_hex": norm_hex}, separators=(",", ":"))
+                    meta_json = json.dumps({"color_hex": text}, separators=(",", ":"))
                     source_app = "ProbeAnchor"
                 else:
                     text = f"probe synthetic clip {idx + 1:04d} alpha beta gamma delta"
@@ -78,6 +83,7 @@ def seed_isolated_history_db(
                     source_app = "ProbeCorpus"
 
                 raw_bytes = text.encode("utf-8")
+                search_text = "z-cold-probe" if is_search_marker else text
                 content_hash = hashlib.sha256(
                     f"probe-seed:{idx}:{text}".encode("utf-8")
                 ).hexdigest()
@@ -108,7 +114,7 @@ def seed_isolated_history_db(
                         content_hash,
                         subtype,
                         text,
-                        text,
+                        search_text,
                         meta_json,
                         source_app,
                         len(raw_bytes),
@@ -324,7 +330,7 @@ def evaluate_summon_attempt(
     input_ready_ms: str = "na",
 ) -> AttemptRecord:
     """Evaluates a single non-retried summon attempt strictly from its original `t_send_us`."""
-    if t_map_us is None and t_valid_frame_us is None:
+    if t_map_us is None:
         return AttemptRecord(
             attempt_id=attempt_id,
             kind="summon",
@@ -353,7 +359,7 @@ def evaluate_summon_attempt(
             reason=reason,
             t_send_us=t_send_us,
             map_ms=format_opt_ms(t_send_us, t_map_us),
-            valid_frame_ms="timeout",
+            valid_frame_ms=format_opt_ms(t_send_us, t_valid_frame_us),
             input_ready_ms=input_ready_ms,
             lost_toggle=0,
             expected_marker=expected_marker,
@@ -484,6 +490,10 @@ def run_counterexample_self_test() -> int:
     good_res = evaluate_frame_bgra(bg, good_frame, expected, forbidden)
     pos = evaluate_summon_attempt("pos_valid_frame", t0, t0 + 15_000, t0 + 42_000, good_res, DEFAULT_MARKER_HEX)
     print(f"POS_VALID_FRAME\tstatus={pos.status}\treason={pos.reason}\tvalid_ms={pos.valid_frame_ms}\tobserved={pos.observed_marker}")
+    recovered = evaluate_summon_attempt("wrong_then_valid", t0, t0 + 16_000, t0 + 42_000, wrong_res, DEFAULT_MARKER_HEX)
+    print(f"CE_WRONG_THEN_VALID\tstatus={recovered.status}\tvalid_ms={recovered.valid_frame_ms}")
+    unmapped = evaluate_summon_attempt("unmapped_marker", t0, None, t0 + 42_000, good_res, DEFAULT_MARKER_HEX)
+    print(f"CE_UNMAPPED_MARKER\tstatus={unmapped.status}\treason={unmapped.reason}")
 
     ok = (
         ce_lost.status == "FAIL"
@@ -499,6 +509,9 @@ def run_counterexample_self_test() -> int:
         and ce_wrong.reason == "wrong_first_frame"
         and pos.status == "PASS"
         and pos.valid_frame_ms == "42.0"
+        and recovered.status == "FAIL"
+        and recovered.valid_frame_ms == "42.0"
+        and unmapped.status == "FAIL"
     )
     print(f"SELF_TEST_VERDICT={'PASS' if ok else 'FAIL'}")
     return 0 if ok else 1

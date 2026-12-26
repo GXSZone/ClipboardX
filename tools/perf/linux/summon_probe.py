@@ -102,7 +102,7 @@ class XWindowAttributes(C.Structure):
 
 
 def now_us() -> int:
-    return time.time_ns() // 1000
+    return time.perf_counter_ns() // 1000
 
 
 class X:
@@ -134,6 +134,17 @@ class X:
             C.POINTER(C.c_uint),
         ]
         self.x11.XGetWindowAttributes.argtypes = [C.c_void_p, Window, C.POINTER(XWindowAttributes)]
+        self.x11.XInternAtom.argtypes = [C.c_void_p, C.c_char_p, C.c_int]
+        self.x11.XInternAtom.restype = C.c_ulong
+        self.x11.XGetWindowProperty.argtypes = [
+            C.c_void_p, Window, C.c_ulong, C.c_long, C.c_long, C.c_int, C.c_ulong,
+            C.POINTER(C.c_ulong), C.POINTER(C.c_int), C.POINTER(C.c_ulong),
+            C.POINTER(C.c_ulong), C.POINTER(C.c_void_p),
+        ]
+        self.x11.XTranslateCoordinates.argtypes = [
+            C.c_void_p, Window, Window, C.c_int, C.c_int,
+            C.POINTER(C.c_int), C.POINTER(C.c_int), C.POINTER(Window),
+        ]
         self.x11.XStringToKeysym.restype = C.c_ulong
         self.x11.XStringToKeysym.argtypes = [C.c_char_p]
         self.x11.XKeysymToKeycode.restype = C.c_ubyte
@@ -147,6 +158,8 @@ class X:
         if not self.dpy:
             raise SystemExit("cannot open X display")
         self.root = self.x11.XDefaultRootWindow(self.dpy)
+        self.pid_atom = self.x11.XInternAtom(self.dpy, b"_NET_WM_PID", 0)
+        self.client_list_atom = self.x11.XInternAtom(self.dpy, b"_NET_CLIENT_LIST", 0)
         self.toggle = [
             self.x11.XKeysymToKeycode(self.dpy, self.x11.XStringToKeysym(k.encode()))
             for k in TOGGLE_KEYSYMS
@@ -169,22 +182,50 @@ class X:
         self.x11.XFree(img)
         return data
 
-    def viewable_rects(self, min_w: int = 200, min_h: int = 100) -> list[tuple[int, int, int, int]]:
+    def property_values(self, window: int, atom: int, kind: int, limit: int) -> list[int]:
+        actual_type, count, remaining = C.c_ulong(), C.c_ulong(), C.c_ulong()
+        data_format, data = C.c_int(), C.c_void_p()
+        status = self.x11.XGetWindowProperty(
+            self.dpy, window, atom, 0, limit, 0, kind,
+            C.byref(actual_type), C.byref(data_format), C.byref(count),
+            C.byref(remaining), C.byref(data),
+        )
+        if not data:
+            return []
+        try:
+            if status or actual_type.value != kind or data_format.value != 32:
+                return []
+            return C.cast(data, C.POINTER(C.c_ulong))[:count.value]
+        finally:
+            self.x11.XFree(data)
+
+    def client_windows(self) -> list[int]:
+        windows = self.property_values(self.root, self.client_list_atom, 33, 4096)
+        if windows:
+            return windows
         r, p, n = Window(), Window(), C.c_uint()
         kids = C.POINTER(Window)()
+        if not self.x11.XQueryTree(self.dpy, self.root, C.byref(r), C.byref(p), C.byref(kids), C.byref(n)) or not kids:
+            return []
+        try:
+            return kids[:n.value]
+        finally:
+            self.x11.XFree(kids)
+
+    def viewable_rects(self, pid: int, min_w: int = 200, min_h: int = 100) -> list[tuple[int, int, int, int]]:
         out = []
-        if self.x11.XQueryTree(self.dpy, self.root, C.byref(r), C.byref(p), C.byref(kids), C.byref(n)):
-            for i in range(n.value):
-                a = XWindowAttributes()
-                if (
-                    self.x11.XGetWindowAttributes(self.dpy, kids[i], C.byref(a))
-                    and a.map_state == 2
-                    and a.width > min_w
-                    and a.height > min_h
-                ):
-                    out.append((a.x, a.y, a.x + a.width, a.y + a.height))
-            if kids:
-                self.x11.XFree(kids)
+        for window in self.client_windows():
+            a = XWindowAttributes()
+            if (
+                self.x11.XGetWindowAttributes(self.dpy, window, C.byref(a))
+                and a.map_state == 2
+                and a.width > min_w
+                and a.height > min_h
+                and self.property_values(window, self.pid_atom, 6, 1) == [pid]
+            ):
+                x, y, child = C.c_int(), C.c_int(), Window()
+                if self.x11.XTranslateCoordinates(self.dpy, window, self.root, 0, 0, C.byref(x), C.byref(y), C.byref(child)):
+                    out.append((x.value, y.value, x.value + a.width, y.value + a.height))
         return out
 
 
@@ -304,7 +345,7 @@ class Probe:
     def wait_rect(self, timeout: float = 3.0) -> tuple[int, int, int, int] | None:
         deadline = time.time() + timeout
         while time.time() < deadline:
-            rects = self.x.viewable_rects()
+            rects = self.x.viewable_rects(self.proc.pid)
             if rects:
                 return max(rects, key=lambda r: (r[2] - r[0]) * (r[3] - r[1]))
             time.sleep(0.005)
@@ -315,14 +356,20 @@ class Probe:
         t_send = now_us()
         t_map = None
         t_valid = None
+        first_drawn = None
         last_check = FrameCheckResult("no_change", 0.0, 0, 0, 0, "background")
-        timeout_us = int(self.args.timeout_ms * 1000)
+        deadline_us = t_send + int(self.args.timeout_ms * 1000)
 
         self.x.send_toggle()
-        while now_us() - t_send < timeout_us and (t_map is None or t_valid is None):
-            if t_map is None and self.x.viewable_rects():
-                t_map = now_us()
-            if t_valid is None:
+        while now_us() < deadline_us and t_valid is None:
+            rects = self.x.viewable_rects(self.proc.pid)
+            if any(rect[:2] == region[:2] for rect in rects):
+                mapped_at = now_us()
+                if mapped_at > deadline_us:
+                    break
+                if t_map is None:
+                    t_map = mapped_at
+                capture_started = now_us()
                 frame = self.x.grab(*region)
                 t_frame = now_us()
                 check = evaluate_frame_bgra(
@@ -333,7 +380,17 @@ class Probe:
                     sample_step_pixels=2,
                 )
                 last_check = check
-                if check.verdict == "valid":
+                self.log(
+                    "frame", label, f"capture_start_us={capture_started}",
+                    f"capture_end_us={t_frame}", f"classified_us={now_us()}",
+                    f"verdict={check.verdict}",
+                )
+                if not frame:
+                    first_drawn = first_drawn or FrameCheckResult("capture_failed", 0.0, 0, 0, 0, "empty")
+                    break
+                if check.verdict != "no_change" and first_drawn is None:
+                    first_drawn = check
+                if check.verdict == "valid" and t_frame <= deadline_us:
                     t_valid = t_frame
 
         _, maj1 = proc_faults(self.proc.pid)
@@ -342,7 +399,7 @@ class Probe:
             t_send_us=t_send,
             t_map_us=t_map,
             t_valid_frame_us=t_valid,
-            last_frame_check=last_check,
+            last_frame_check=first_drawn or last_check,
             expected_marker=self.expected_hex,
             page_reads=str(max(0, maj1 - maj0)),
         )
@@ -357,6 +414,8 @@ class Probe:
             f"lost_toggle={rec.lost_toggle}",
             f"observed={rec.observed_marker}",
             f"majflt_delta={rec.page_reads}",
+            f"window_mapped_us={t_map}",
+            f"valid_frame_us={t_valid}",
         )
 
     def hide(self, label: str, region: tuple[int, int, int, int], background: bytes) -> None:
@@ -367,17 +426,20 @@ class Probe:
 
         self.x.send_toggle()
         while now_us() - t_send < timeout_us and (t_unmap is None or t_pix is None):
-            if t_unmap is None and not self.x.viewable_rects():
+            if t_unmap is None and not self.x.viewable_rects(self.proc.pid):
                 t_unmap = now_us()
-            if t_pix is None and frame_mean_diff_bgra(background, self.x.grab(*region)) < 3.0:
-                t_pix = now_us()
+            if t_pix is None:
+                frame = self.x.grab(*region)
+                captured_at = now_us()
+                if frame and captured_at - t_send <= timeout_us and frame_mean_diff_bgra(background, frame) < 3.0:
+                    t_pix = captured_at
 
-        ok = t_unmap is not None and t_pix is not None
+        ok = t_unmap is not None and t_unmap - t_send <= timeout_us and t_pix is not None
         rec = AttemptRecord(
             attempt_id=label,
             kind="hide",
             status="PASS" if ok else "FAIL",
-            reason="ok" if ok else "hide_timeout",
+            reason="unmapped_only_target_receipt_unmeasured" if ok else "hide_timeout",
             t_send_us=t_send,
             map_ms=format_opt_ms(t_send, t_unmap),
             valid_frame_ms=format_opt_ms(t_send, t_pix),

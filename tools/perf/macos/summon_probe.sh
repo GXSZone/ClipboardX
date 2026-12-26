@@ -15,7 +15,7 @@ HERE="$(cd "$(dirname "$0")" && pwd -P)"
 PERF_ROOT="$(cd "$HERE/.." && pwd -P)"
 RUN="$OUT/run"; APP="$RUN/ClipboardX.app"; EXE="$APP/Contents/MacOS/ClipboardX"; DATA="$RUN/data"
 PROBE="$RUN/probe"
-EV="$OUT/events.tsv"; ATTEMPTS="$OUT/attempts.tsv"
+EV="$OUT/events.tsv"; ATTEMPTS="$OUT/attempts.tsv"; TIMING="$OUT/timeline.tsv"
 FAILURES=0
 
 pid() { pgrep -f "^$EXE --background" | head -1; }
@@ -68,6 +68,7 @@ python3 "$PERF_ROOT/probe_common.py" --seed-db "$DATA/history.db" --count 50 --m
 
 : > "$EV"
 printf 'attempt_id\tkind\tstatus\treason\tt_send_us\tmap_ms\tvalid_frame_ms\tinput_ready_ms\tlost_toggle\texpected_marker\tobserved_marker\tpage_reads\n' > "$ATTEMPTS"
+printf 'attempt_id\tkind\tstate\tmap_ms\tfirst_capture_verdict\tvalid_frame_ms\tt_send_us\tmap_us\tcapture_started_us\tcapture_completed_us\tclassified_us\tprobe_exit\n' > "$TIMING"
 log() { printf '%s\n' "$*" | tee -a "$EV"; }
 
 PERMS=$("$PROBE" perms)
@@ -85,33 +86,42 @@ sample() {
 }
 
 flip_once() {
-  local expect="$1" label="$2" t_send r status reason ms obs lost
-  t_send=$(python3 -c 'import time; print(time.time_ns() // 1000)')
-  if [ "$TRIGGER" = key ]; then
-    r=$("$PROBE" flip 2500 key "$MARKER_HEX")
+  local expect="$1" label="$2" t_send r status reason map_ms frame_ms obs lost rc=0 target
+  target=$(pid)
+  if [ -z "$target" ]; then
+    r=$'missing_process\ttimeout\tmissing_process\tna\tna\tna\tna\tna\tna'
+    rc=1
+  elif [ "$TRIGGER" = key ]; then
+    r=$("$PROBE" flip 2500 "$target" key "$MARKER_HEX" 2> "$OUT/frames-$expect-$label.tsv") || rc=$?
   else
-    r=$("$PROBE" flip 2500 cmd "$MARKER_HEX" "$EXE" --toggle --data-dir "$DATA")
+    r=$("$PROBE" flip 2500 "$target" cmd "$MARKER_HEX" "$EXE" --toggle --data-dir "$DATA" 2> "$OUT/frames-$expect-$label.tsv") || rc=$?
   fi
   log "lat $expect $label $r"
-  ms=$(printf '%s' "$r" | awk -F'\t' '{print $2}')
+  printf '%s\t%s\t%s\t%s\n' "$label" "$expect" "$r" "$rc" >> "$TIMING"
+  map_ms=$(printf '%s' "$r" | awk -F'\t' '{print $2}')
   obs=$(printf '%s' "$r" | awk -F'\t' '{print $3}')
+  frame_ms=$(printf '%s' "$r" | awk -F'\t' '{print $4}')
+  t_send=$(printf '%s' "$r" | awk -F'\t' '{print $5}')
   status="FAIL"; reason="unexpected_state"; lost=1
   if [ "$expect" = "show" ]; then
     case "$r" in
       shown*$'\t'valid_marker*) status="PASS"; reason="ok"; lost=0 ;;
       shown*$'\t'metadata_only*) status="FAIL"; reason="unverified_first_frame_no_screen_capture"; lost=0 ;;
-      shown*) status="FAIL"; reason="wrong_or_blank_first_frame"; lost=0 ;;
+      shown*) status="FAIL"; reason="${obs:-unverified_first_frame}"; lost=0 ;;
       *) status="FAIL"; reason="lost_toggle"; lost=1 ;;
     esac
   else
     case "$r" in
-      hidden*) status="PASS"; reason="ok"; lost=0 ;;
+      hidden*) status="PASS"; reason="unmapped_only_target_receipt_unmeasured"; lost=0 ;;
       *) status="FAIL"; reason="hide_timeout"; lost=1 ;;
     esac
   fi
+  if [ "$rc" -ne 0 ] && [ "$status" = "PASS" ]; then
+    status="FAIL"; reason="probe_exit_$rc"
+  fi
   [ "$status" != "PASS" ] && FAILURES=$((FAILURES + 1))
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\tna\t%s\t%s\t%s\tna\n' \
-    "$label" "$expect" "$status" "$reason" "$t_send" "$ms" "$ms" "$lost" "$MARKER_HEX" "${obs:-none}" >> "$ATTEMPTS"
+    "$label" "$expect" "$status" "$reason" "${t_send:-na}" "${map_ms:-na}" "${frame_ms:-na}" "$lost" "$MARKER_HEX" "${obs:-none}" >> "$ATTEMPTS"
 }
 
 CLIPBOARDX_PERF_TRACE="$OUT/trace.tsv" \

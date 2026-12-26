@@ -2,10 +2,10 @@
 //
 //   probe perms                                      -> prints AX / event-post / screen-capture state
 //   probe self-test                                  -> validates 4-state frame classifier and permission branch
-//   probe flip <timeout_ms> key <marker_hex>         -> posts Ctrl+Opt+Shift+F9
-//   probe flip <timeout_ms> cmd <marker_hex> ARGS... -> runs ARGS (e.g. `ClipboardX --toggle`)
+//   probe flip <timeout_ms> <pid> key <marker_hex>         -> posts Ctrl+Opt+Shift+F9
+//   probe flip <timeout_ms> <pid> cmd <marker_hex> ARGS... -> runs ARGS (e.g. `ClipboardX --toggle`)
 //
-// Outputs `<shown|hidden|stayed-*>\t<ms|timeout>\t<marker_status>`.
+// Outputs state, map time, verdict, valid frame time, and monotonic event timestamps.
 // Uses ScreenCaptureKit (`SCScreenshotManager.captureImage`) on macOS 14+ instead of the
 // obsoleted `CGWindowListCreateImage` API. When Screen Recording permission is not granted,
 // it explicitly reports `metadata_only_unverified_first_frame` rather than fabricating a pass.
@@ -19,11 +19,11 @@ struct PanelInfo {
     let bounds: CGRect
 }
 
-func findVisiblePanel() -> PanelInfo? {
+func findVisiblePanel(ownerPID: Int) -> PanelInfo? {
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else {
         return nil
     }
-    for w in list where (w[kCGWindowOwnerName as String] as? String) == "ClipboardX" {
+    for w in list where (w[kCGWindowOwnerPID as String] as? Int) == ownerPID {
         guard let b = w[kCGWindowBounds as String] as? [String: Any],
               let x = b["X"] as? Double, let y = b["Y"] as? Double,
               let width = b["Width"] as? Double, let height = b["Height"] as? Double,
@@ -78,13 +78,47 @@ func classifyRGBAFrame(
     return "valid_marker(hits=\(expectedHits),buckets=\(buckets.count))"
 }
 
-func captureWindowViaScreenCaptureKit(_ info: PanelInfo) -> CGImage? {
+func uptimeNS() -> UInt64 {
+    DispatchTime.now().uptimeNanoseconds
+}
+
+struct CapturedFrame {
+    let image: CGImage?
+    let completedNS: UInt64
+}
+
+final class CaptureResult: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: CapturedFrame?
+    private var expired = false
+
+    func deliver(_ image: CGImage?) {
+        let completedNS = uptimeNS()
+        lock.lock()
+        defer { lock.unlock() }
+        if !expired {
+            result = CapturedFrame(image: image, completedNS: completedNS)
+        }
+    }
+
+    func finish(signaled: Bool, deadlineNS: UInt64) -> CapturedFrame? {
+        lock.lock()
+        defer { lock.unlock() }
+        expired = true
+        guard signaled, let result = result, result.completedNS <= deadlineNS else {
+            return nil
+        }
+        return result
+    }
+}
+
+func captureWindowViaScreenCaptureKit(_ info: PanelInfo, deadlineNS: UInt64) -> CapturedFrame? {
     guard #available(macOS 14.0, *) else {
         return nil
     }
     let sem = DispatchSemaphore(value: 0)
-    var captured: CGImage?
-    Task {
+    let result = CaptureResult()
+    let capture = Task {
         defer { sem.signal() }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(
@@ -92,6 +126,7 @@ func captureWindowViaScreenCaptureKit(_ info: PanelInfo) -> CGImage? {
                 onScreenWindowsOnly: true
             )
             guard let target = content.windows.first(where: { $0.windowID == info.windowID }) else {
+                result.deliver(nil)
                 return
             }
             let filter = SCContentFilter(desktopIndependentWindow: target)
@@ -101,25 +136,22 @@ func captureWindowViaScreenCaptureKit(_ info: PanelInfo) -> CGImage? {
             config.height = max(1, Int(target.frame.height.rounded()) * scale)
             config.scalesToFit = false
             config.showsCursor = false
-            captured = try await SCScreenshotManager.captureImage(
+            let image = try await SCScreenshotManager.captureImage(
                 contentFilter: filter,
                 configuration: config
             )
+            result.deliver(image)
         } catch {
-            captured = nil
+            result.deliver(nil)
         }
     }
-    _ = sem.wait(timeout: .now() + .seconds(2))
-    return captured
+    let signaled = sem.wait(timeout: DispatchTime(uptimeNanoseconds: deadlineNS)) == .success
+    let frame = result.finish(signaled: signaled, deadlineNS: deadlineNS)
+    if !signaled { capture.cancel() }
+    return frame
 }
 
-func inspectWindowPixels(_ info: PanelInfo, expectedRGB: (Int, Int, Int)) -> String {
-    if !CGPreflightScreenCaptureAccess() {
-        return "metadata_only_unverified_first_frame"
-    }
-    guard let img = captureWindowViaScreenCaptureKit(info) else {
-        return "capture_failed"
-    }
+func inspectWindowPixels(_ img: CGImage, expectedRGB: (Int, Int, Int)) -> String {
     let w = img.width
     let h = min(img.height, 720)
     guard w > 0, h > 0 else { return "empty_image" }
@@ -211,41 +243,75 @@ if args.count >= 2 && args[1] == "perms" {
 if args.count >= 2 && args[1] == "self-test" {
     exit(runSelfTest())
 }
-guard args.count >= 5, args[1] == "flip", let timeoutMs = Double(args[2]),
-      let expectedRGB = parseHexRGB(args[4]) else {
-    print("usage: probe perms | probe self-test | probe flip <timeout_ms> key <marker_hex> | probe flip <timeout_ms> cmd <marker_hex> ARGS...")
+guard args.count >= 6, args[1] == "flip", let timeoutMs = Double(args[2]),
+      timeoutMs > 0, timeoutMs <= 60000, let ownerPID = Int(args[3]), ownerPID > 0,
+      let expectedRGB = parseHexRGB(args[5]),
+      args[4] == "key" || (args[4] == "cmd" && args.count >= 7) else {
+    print("usage: probe perms | probe self-test | probe flip <timeout_ms> <pid> key <marker_hex> | probe flip <timeout_ms> <pid> cmd <marker_hex> ARGS...")
     exit(2)
 }
 
-let initial = findVisiblePanel() != nil
-let t0 = DispatchTime.now().uptimeNanoseconds
-if args[3] == "key" {
+let initial = findVisiblePanel(ownerPID: ownerPID) != nil
+let t0 = uptimeNS()
+let deadlineNS = t0 + UInt64(timeoutMs * 1_000_000)
+if args[4] == "key" {
     postToggleChord()
-} else if args[3] == "cmd", args.count >= 6 {
+} else {
     let p = Process()
-    p.executableURL = URL(fileURLWithPath: args[5])
-    p.arguments = Array(args.dropFirst(6))
+    p.executableURL = URL(fileURLWithPath: args[6])
+    p.arguments = Array(args.dropFirst(7))
     p.standardOutput = FileHandle.nullDevice
     p.standardError = FileHandle.nullDevice
-    do { try p.run() } catch { print("spawn_error\ttimeout\tspawn_error"); exit(1) }
+    do { try p.run() } catch {
+        print("spawn_error\ttimeout\tspawn_error\tna\t\(t0 / 1000)\tna\tna\tna\tna")
+        exit(1)
+    }
 }
 
-while true {
-    let ms = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000
-    let panel = findVisiblePanel()
-    let v = panel != nil
-    if v != initial {
+while uptimeNS() <= deadlineNS {
+    let panel = findVisiblePanel(ownerPID: ownerPID)
+    let mappedNS = uptimeNS()
+    if (panel != nil) != initial && mappedNS <= deadlineNS {
+        let mapMs = String(format: "%.3f", Double(mappedNS - t0) / 1_000_000)
+        let timestamps = "\(t0 / 1000)\t\(mappedNS / 1000)"
         if let shownPanel = panel {
-            let status = inspectWindowPixels(shownPanel, expectedRGB: expectedRGB)
-            print(String(format: "shown\t%.1f\t%@", ms, status))
+            guard CGPreflightScreenCaptureAccess() else {
+                print("shown\t\(mapMs)\tmetadata_only_unverified_first_frame\tna\t\(timestamps)\tna\tna\tna")
+                exit(1)
+            }
+            var firstVerdict: String?
+            var captureStart = uptimeNS()
+            var completedUS = "na"
+            var classifiedUS = "na"
+            var frameMs = "na"
+            while captureStart <= deadlineNS {
+                guard let frame = captureWindowViaScreenCaptureKit(shownPanel, deadlineNS: deadlineNS) else {
+                    firstVerdict = firstVerdict ?? "capture_timeout_or_unavailable"
+                    fputs("frame\tstart_us=\(captureStart / 1000)\tend_us=na\tverdict=capture_timeout_or_unavailable\n", stderr)
+                    break
+                }
+                let verdict = frame.image.map { inspectWindowPixels($0, expectedRGB: expectedRGB) } ?? "capture_failed"
+                firstVerdict = firstVerdict ?? verdict
+                completedUS = String(frame.completedNS / 1000)
+                classifiedUS = String(uptimeNS() / 1000)
+                fputs("frame\tstart_us=\(captureStart / 1000)\tend_us=\(completedUS)\tclassified_us=\(classifiedUS)\tverdict=\(verdict)\n", stderr)
+                if verdict.hasPrefix("valid_marker") {
+                    frameMs = String(format: "%.3f", Double(frame.completedNS - t0) / 1_000_000)
+                    break
+                }
+                if verdict == "capture_failed" { break }
+                captureStart = uptimeNS()
+            }
+            let verdict = firstVerdict ?? "capture_timeout_or_unavailable"
+            let valid = verdict.hasPrefix("valid_marker") && frameMs != "na"
+            print("shown\t\(mapMs)\t\(verdict)\t\(frameMs)\t\(timestamps)\t\(captureStart / 1000)\t\(completedUS)\t\(classifiedUS)")
+            exit(valid ? 0 : 1)
         } else {
-            print(String(format: "hidden\t%.1f\tbackground", ms))
+            print("hidden\t\(mapMs)\tunmapped\tna\t\(timestamps)\tna\tna\tna")
+            exit(0)
         }
-        exit(0)
-    }
-    if ms > timeoutMs {
-        print("stayed-\(initial ? "visible" : "hidden")\ttimeout\tlost_toggle")
-        exit(1)
     }
     usleep(500)
 }
+print("stayed-\(initial ? "visible" : "hidden")\ttimeout\tlost_toggle\tna\t\(t0 / 1000)\tna\tna\tna\tna")
+exit(1)
