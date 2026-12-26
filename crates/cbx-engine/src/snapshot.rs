@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use arc_swap::{ArcSwap, Guard};
 use cbx_domain::{
@@ -38,6 +38,7 @@ pub struct SnapshotRevocationGate {
     privacy_epoch: AtomicU64,
     suppressed_clips: RwLock<HashSet<ClipItemId>>,
     suppressed_vault_entries: RwLock<HashSet<VaultEntryId>>,
+    vault_transition_lock: Mutex<()>,
 }
 
 impl Default for SnapshotRevocationGate {
@@ -55,7 +56,19 @@ impl SnapshotRevocationGate {
             privacy_epoch: AtomicU64::new(1),
             suppressed_clips: RwLock::new(HashSet::new()),
             suppressed_vault_entries: RwLock::new(HashSet::new()),
+            vault_transition_lock: Mutex::new(()),
         }
+    }
+
+    /// Serializes nanosecond-scale in-memory vault epoch transitions and snapshot publications so
+    /// a concurrent lock revocation and an unlock publication establish a strict total order with
+    /// zero post-lock readable window. Never hold across I/O, KDF, or blocking channels.
+    pub fn with_vault_transition_lock<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self
+            .vault_transition_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        f()
     }
 
     /// Reads the current `(dataset, vault, privacy)` epochs atomically.

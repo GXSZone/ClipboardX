@@ -115,8 +115,9 @@ pub use render_snapshot::{
 pub use settings::{
     AppConfig, CapsuleExpandTrigger, HotkeyTriggerMode, ListItemStyle, LocalMachineConfig, Locale,
     OcrLanguageStrategy, PasteActionMode, PortablePreferences, RetentionPolicy, SettingsTab,
-    SoundCue, UpdateChannel, VaultLockReason, VaultTrustedUnlockOrigin, VaultUnlockPolicy,
-    WebDavSyncCadence, WindowBlurBehavior, WindowGeometryState, WindowPopupPosition,
+    SoundCue, UpdateChannel, VaultAuthOrigin, VaultAuthTicket, VaultLockReason,
+    VaultTrustedUnlockOrigin, VaultUnlockPolicy, WebDavSyncCadence, WindowBlurBehavior,
+    WindowGeometryState, WindowPopupPosition,
 };
 pub use shortcuts::{
     FOOTER_HINTS_DUAL, FOOTER_HINTS_SLIM, FooterHintSpec, PassivePanelKeyEvent, SHORTCUT_SPECS,

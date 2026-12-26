@@ -38,6 +38,18 @@ impl CoreEngine {
         self.vault.unlock_with_passphrase(passphrase, cache_trusted)
     }
 
+    pub(crate) fn attach_vault_passphrase_raw(
+        &mut self,
+        next: &[u8],
+    ) -> Result<(), ClipboardXError> {
+        self.vault.attach_passphrase_while_unlocked(next)
+    }
+
+    pub(crate) fn clear_vault_rows_cache(&mut self) {
+        self.vault_rows_cache = std::sync::Arc::from([]);
+        self.vault_cache_query = None;
+    }
+
     pub(crate) fn publish_vault_state_snapshot(&mut self) -> Result<(), ClipboardXError> {
         self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)
     }

@@ -242,6 +242,13 @@ impl ShellPort for HostProjection {
 }
 
 impl VaultSessionPort for HostProjection {
+    fn begin_vault_auth_ticket(
+        &self,
+        origin: cbx_domain::VaultAuthOrigin,
+    ) -> cbx_domain::VaultAuthTicket {
+        self.0.vault().begin_vault_auth_ticket(origin)
+    }
+
     fn auth_service(&self) -> Arc<dyn VaultAuthService> {
         self.0.vault().auth_service()
     }

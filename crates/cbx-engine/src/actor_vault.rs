@@ -1,17 +1,17 @@
 //! Generation-guarded vault authentication and initialization execution on [`CoreEngineActor`].
 //!
-//! Captures the active lock generation, dataset epoch, and vault epoch at request acceptance time
-//! and enforces sequential-consistency linearization checks before work starts, after credential
-//! verification/persistence, and immediately after snapshot publication so no queued, in-flight,
-//! or late-completing unlock/initialization task can ever reopen a vault after a newer lock
-//! request, reset, dataset switch, or shutdown.
+//! Binds each unlock, initialization, or passphrase-attachment intent to a single immutable
+//! [`VaultAuthTicket`] minted at UI acceptance time and enforces linearized checks before queue
+//! admission, before credential work, inside the atomic vault-transition publish lock, and after
+//! publication so no queued, in-flight, or late-completing request can ever reopen a vault or
+//! expose a post-lock readable window after a newer lock, reset, dataset switch, or shutdown.
 
 use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
 
 use cbx_domain::{
-    ClipboardXError, DatasetEpoch, StorageError, VaultEpoch, VaultLockReason,
-    VaultTrustedUnlockOrigin,
+    ClipboardXError, DatasetEpoch, StorageError, VaultAuthOrigin, VaultAuthTicket, VaultEpoch,
+    VaultLockReason, VaultTrustedUnlockOrigin,
 };
 use crossbeam_channel::{Receiver, bounded};
 use zeroize::Zeroizing;
@@ -32,15 +32,15 @@ pub enum VaultAuthOutcome {
         vault_epoch: VaultEpoch,
         dataset_epoch: DatasetEpoch,
     },
-    /// Trusted unlock policy was disabled, vault was not yet initialized, or no trusted DEK was
-    /// available; the vault remains locked without error.
+    /// Trusted unlock policy was disabled, suppressed by lock reason, vault was not yet
+    /// initialized, or no trusted DEK was available; the vault remains locked without error.
     NotUnlocked,
     /// A newer lock request, vault reset, dataset epoch transition, or shutdown invalidated this
     /// request. The vault session and published snapshot remain strictly locked.
     ///
-    /// When `persisted_init` is `true`, an initialization request had already durably written the
-    /// encrypted vault database before the superseding lock arrived, and its in-memory session key
-    /// was immediately zeroized without opening the session.
+    /// When `persisted_init` is `true`, an initialization or passphrase-attachment request had
+    /// already durably written to disk before the superseding lock arrived, and its in-memory
+    /// session key was immediately zeroized without opening the session.
     SupersededByLock { persisted_init: bool },
 }
 
@@ -51,10 +51,10 @@ pub enum VaultAuthStage {
     /// Fired after dequeuing and passing the initial ticket check, right before credential
     /// verification or keyring access begins.
     BeforeAuthWork,
-    /// Fired immediately after credential verification or vault initialization completes on the
-    /// engine thread and before publishing the unlocked snapshot.
+    /// Fired after credential verification/persistence and pre-built unlocked snapshot assembly
+    /// complete on the engine thread, strictly before atomic publication into `snapshot_cell`.
     AfterAuthBeforePublish,
-    /// Fired after publishing the unlocked snapshot and before sending the reply back to the
+    /// Fired after atomic unlocked snapshot publication and before sending the reply back to the
     /// caller.
     AfterPublishBeforeReply,
 }
@@ -62,20 +62,12 @@ pub enum VaultAuthStage {
 /// Optional deterministic stage hook invoked during guarded vault auth execution.
 pub type VaultAuthStageHook = Arc<dyn Fn(VaultAuthStage) + Send + Sync>;
 
-/// Immutable authorization ticket captured at the exact moment a vault unlock or initialization
-/// request is accepted by [`CoreEngineActor`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VaultAuthTicket {
-    pub accepted_lock_gen: u64,
-    pub accepted_dataset_epoch: DatasetEpoch,
-    pub accepted_vault_epoch: VaultEpoch,
-}
-
 #[derive(Clone, Copy)]
 enum VaultAuthOpKind {
     TrustedUnlock(VaultTrustedUnlockOrigin),
     PassphraseUnlock,
     PassphraseInit,
+    AttachPassphrase,
 }
 
 fn is_ticket_valid(
@@ -92,6 +84,16 @@ fn is_ticket_valid(
     }
     let live = gate.current_epochs();
     live.dataset == ticket.accepted_dataset_epoch && live.vault == ticket.accepted_vault_epoch
+}
+
+fn immediate_outcome_receiver(
+    outcome: VaultAuthOutcome,
+) -> Receiver<Result<VaultAuthOutcome, ClipboardXError>> {
+    let (tx, rx) = bounded(1);
+    if tx.send(Ok(outcome)).is_err() {
+        tracing::debug!("immediate vault auth outcome receiver dropped before read");
+    }
+    rx
 }
 
 struct GuardedAuthRequest<'a> {
@@ -130,6 +132,7 @@ fn execute_guarded_vault_auth(
         VaultAuthOpKind::TrustedUnlock(VaultTrustedUnlockOrigin::AutoRefresh)
     ) && !control_state.allows_auto_trusted_unlock()
     {
+        drop(passphrase);
         return Ok(VaultAuthOutcome::NotUnlocked);
     }
 
@@ -148,6 +151,7 @@ fn execute_guarded_vault_auth(
         VaultAuthOpKind::TrustedUnlock(VaultTrustedUnlockOrigin::AutoRefresh)
     ) && !control_state.allows_auto_trusted_unlock()
     {
+        drop(passphrase);
         return Ok(VaultAuthOutcome::NotUnlocked);
     }
 
@@ -178,30 +182,63 @@ fn execute_guarded_vault_auth(
             persisted_init = true;
             true
         }
+        VaultAuthOpKind::AttachPassphrase => {
+            let secret = passphrase.unwrap_or_else(|| Zeroizing::new(Vec::new()));
+            let res = engine.attach_vault_passphrase_raw(&secret);
+            drop(secret);
+            res?;
+            persisted_init = true;
+            engine.is_vault_unlocked()
+        }
     };
 
-    // 3. Post-work / pre-publish check: if a lock or dataset switch arrived during KDF or keyring
-    //    access, zeroize the DEK immediately and never expose an unlocked snapshot.
-    fire_hook(VaultAuthStage::AfterAuthBeforePublish);
-
-    if !is_ticket_valid(ticket, control_state, gate) {
-        engine.force_lock_vault_session();
-        return Ok(VaultAuthOutcome::SupersededByLock { persisted_init });
-    }
-
     if !unlocked {
+        fire_hook(VaultAuthStage::AfterAuthBeforePublish);
+        if !is_ticket_valid(ticket, control_state, gate) {
+            engine.force_lock_vault_session();
+            return Ok(VaultAuthOutcome::SupersededByLock { persisted_init });
+        }
         engine.publish_vault_state_snapshot()?;
         return Ok(VaultAuthOutcome::NotUnlocked);
     }
 
-    // 4. Advance VaultEpoch for this newly opened session, publish the unlocked snapshot, then
-    //    perform SeqCst linearization re-checks so any concurrent lock immediately rolls back.
-    let unlocked_vault_epoch = gate.bump_vault_epoch();
+    // 3. Assemble the candidate unlocked snapshot in memory while `snapshot_cell` still holds
+    //    the prior locked view, then pause at `AfterAuthBeforePublish` before entering the
+    //    atomic publication lock.
+    engine.clear_vault_rows_cache();
+    let (mut candidate_snap, _pre_vault_epoch) = engine.build_render_snapshot_without_storing()?;
+
+    fire_hook(VaultAuthStage::AfterAuthBeforePublish);
+
+    // 4. Linearize ticket validation, VaultEpoch bump, snapshot publication, and lock-reason
+    //    reset inside the nanosecond-scale vault transition lock so any lock arriving before
+    //    this critical section leaves zero unlocked snapshot window, and any lock arriving after
+    //    immediately revokes the published VaultEpoch before returning.
+    let published = gate.with_vault_transition_lock(|| {
+        if !is_ticket_valid(ticket, control_state, gate) {
+            return None;
+        }
+        let unlocked_vault_epoch = gate.bump_vault_epoch();
+        let live = gate.current_epochs();
+        candidate_snap.dataset_epoch = live.dataset;
+        candidate_snap.privacy_epoch = live.privacy;
+        candidate_snap.vault_epoch = unlocked_vault_epoch;
+        let rev = engine.commit_prebuilt_snapshot_locked(candidate_snap);
+        control_state.set_lock_reason(VaultLockReason::InitialEntry);
+        Some((unlocked_vault_epoch, rev))
+    });
+
+    let Some((unlocked_vault_epoch, committed_rev)) = published else {
+        engine.force_lock_vault_session();
+        return Ok(VaultAuthOutcome::SupersededByLock { persisted_init });
+    };
+
+    engine.finish_published_snapshot_wakeup(committed_rev);
+
     let published_ticket = VaultAuthTicket {
         accepted_vault_epoch: unlocked_vault_epoch,
         ..ticket
     };
-    engine.publish_vault_state_snapshot()?;
 
     if !is_ticket_valid(published_ticket, control_state, gate) {
         engine.force_lock_vault_session();
@@ -215,10 +252,6 @@ fn execute_guarded_vault_auth(
         return Ok(VaultAuthOutcome::SupersededByLock { persisted_init });
     }
 
-    // Only clear a prior manual/timeout/sleep lock suppression after this unlock has been
-    // durably published and linearized against all concurrent lock requests.
-    control_state.set_lock_reason(VaultLockReason::InitialEntry);
-
     Ok(VaultAuthOutcome::Unlocked {
         vault_epoch: unlocked_vault_epoch,
         dataset_epoch: ticket.accepted_dataset_epoch,
@@ -226,17 +259,20 @@ fn execute_guarded_vault_auth(
 }
 
 impl CoreEngineActor {
-    /// Captures the current monotonic lock generation, dataset epoch, and vault epoch at request
-    /// acceptance time.
-    pub fn capture_vault_auth_ticket(&self) -> VaultAuthTicket {
-        fence(Ordering::SeqCst);
-        let epochs = self.snapshot.gate().current_epochs();
-        let accepted_lock_gen = self.control_state.desired_lock_gen();
-        VaultAuthTicket {
-            accepted_lock_gen,
-            accepted_dataset_epoch: epochs.dataset,
-            accepted_vault_epoch: epochs.vault,
-        }
+    /// Captures the current monotonic lock generation, dataset epoch, and vault epoch bound to
+    /// `origin` at UI or caller acceptance time.
+    pub fn capture_vault_auth_ticket(&self, origin: VaultAuthOrigin) -> VaultAuthTicket {
+        self.snapshot.gate().with_vault_transition_lock(|| {
+            fence(Ordering::SeqCst);
+            let epochs = self.snapshot.gate().current_epochs();
+            let accepted_lock_gen = self.control_state.desired_lock_gen();
+            VaultAuthTicket {
+                origin,
+                accepted_lock_gen,
+                accepted_dataset_epoch: epochs.dataset,
+                accepted_vault_epoch: epochs.vault,
+            }
+        })
     }
 
     /// Installs or clears a deterministic stage hook for guarded vault auth interleaving tests.
@@ -246,50 +282,6 @@ impl CoreEngineActor {
         }
     }
 
-    fn enqueue_guarded_vault_auth(
-        &self,
-        op_kind: VaultAuthOpKind,
-        passphrase: Option<Zeroizing<Vec<u8>>>,
-        cache_trusted: bool,
-    ) -> Result<Receiver<Result<VaultAuthOutcome, ClipboardXError>>, ClipboardXError> {
-        let ticket = self.capture_vault_auth_ticket();
-        let (reply_tx, reply_rx) = bounded(1);
-        let control_state = Arc::clone(&self.control_state);
-        let gate = Arc::clone(self.snapshot.gate());
-        let stage_hook = self.vault_auth_hook.lock().ok().and_then(|s| s.clone());
-        let secret_bytes = passphrase.as_ref().map_or(0, |s| s.len());
-        let estimated_bytes = secret_bytes.saturating_add(512);
-        let cancel_gen = self.accounting.current_cancel_generation();
-
-        let envelope = WorkEnvelope {
-            class: EngineTaskClass::InteractiveWrite,
-            estimated_bytes,
-            cancel_gen,
-            task: Box::new(move |engine| {
-                let res = execute_guarded_vault_auth(
-                    engine,
-                    GuardedAuthRequest {
-                        ticket,
-                        control_state: &control_state,
-                        gate: &gate,
-                        stage_hook: stage_hook.as_ref(),
-                        op_kind,
-                        passphrase,
-                        cache_trusted,
-                    },
-                );
-                if reply_tx.send(res).is_err() {
-                    tracing::debug!("vault auth caller dropped before receiving guarded outcome");
-                }
-            }),
-        };
-
-        self.accounting
-            .try_enqueue(&self.work_tx, envelope)
-            .map_err(crate::actor::enqueue_reject_to_error)?;
-        Ok(reply_rx)
-    }
-
     /// Immediately revokes vault read authorization via `VaultEpoch` bump and records a
     /// coalesced manual lock-vault request without ever blocking on a saturated control channel.
     pub fn lock_vault_with_receipt(&self) -> VaultLockReceipt {
@@ -297,20 +289,27 @@ impl CoreEngineActor {
     }
 
     /// Immediately revokes vault read authorization via `VaultEpoch` bump, stamps the authoritative
-    /// [`VaultLockReason`], and records a coalesced lock-vault request without ever blocking on a
-    /// saturated control channel.
+    /// [`VaultLockReason`], and records a coalesced lock-vault request inside the vault transition
+    /// lock so every concurrent unlock publication and independent reader sees a strict total order.
     pub fn lock_vault_with_reason_receipt(&self, reason: VaultLockReason) -> VaultLockReceipt {
-        // Always stamp lock reason and revoke read authorization first so stale readers and
-        // passive refreshes are blocked immediately even while the actor is busy or shutting down.
-        self.control_state.set_lock_reason(reason);
-        self.snapshot.gate().bump_vault_epoch();
-        fence(Ordering::SeqCst);
-        if self.control_state.is_closed() {
+        let (is_closed, request_gen) = self.snapshot.gate().with_vault_transition_lock(|| {
+            self.control_state.set_lock_reason(reason);
+            self.snapshot.gate().bump_vault_epoch();
+            fence(Ordering::SeqCst);
+            if self.control_state.is_closed() {
+                (true, 0)
+            } else {
+                (
+                    false,
+                    self.control_state.request_lock_vault_with_reason(reason),
+                )
+            }
+        });
+        if is_closed {
             return VaultLockReceipt::Closed {
                 reason: actor_closed_error().to_string(),
             };
         }
-        let request_gen = self.control_state.request_lock_vault_with_reason(reason);
         match self.control_tx.try_send(ControlCommand::LockVault) {
             Ok(()) => {
                 if self.control_state.is_closed()
@@ -377,9 +376,11 @@ impl CoreEngineActor {
     }
 
     pub fn reset_vault(&self) -> Result<(), ClipboardXError> {
-        let _gen = self
-            .control_state
-            .request_lock_vault_with_reason(VaultLockReason::VaultReset);
+        let _gen = self.snapshot.gate().with_vault_transition_lock(|| {
+            self.snapshot.gate().bump_vault_epoch();
+            self.control_state
+                .request_lock_vault_with_reason(VaultLockReason::VaultReset)
+        });
         self.exec(CoreEngine::reset_vault)
     }
 
@@ -397,8 +398,13 @@ impl CoreEngineActor {
         &self,
         next: &[u8],
     ) -> Result<(), ClipboardXError> {
-        let nxt = Zeroizing::new(next.to_vec());
-        self.exec(move |e| e.attach_vault_passphrase_while_unlocked(&nxt))
+        let ticket = self.capture_vault_auth_ticket(VaultAuthOrigin::AttachPassphrase);
+        match self.attach_vault_passphrase_checked_with_ticket(ticket, next)? {
+            VaultAuthOutcome::Unlocked { .. } => Ok(()),
+            VaultAuthOutcome::NotUnlocked | VaultAuthOutcome::SupersededByLock { .. } => {
+                Err(ClipboardXError::Storage(StorageError::VaultLocked))
+            }
+        }
     }
 
     pub fn enable_vault_trusted_while_unlocked(&self) -> Result<(), ClipboardXError> {
@@ -421,22 +427,198 @@ impl CoreEngineActor {
         })
     }
 
+    fn enqueue_guarded_vault_auth_with_ticket(
+        &self,
+        ticket: VaultAuthTicket,
+        op_kind: VaultAuthOpKind,
+        passphrase: Option<Zeroizing<Vec<u8>>>,
+        cache_trusted: bool,
+    ) -> Result<Receiver<Result<VaultAuthOutcome, ClipboardXError>>, ClipboardXError> {
+        // Pre-admission gate: reject stale acceptance tickets before consuming queue slots,
+        // touching OS keyrings, or running KDF work.
+        if matches!(
+            op_kind,
+            VaultAuthOpKind::TrustedUnlock(VaultTrustedUnlockOrigin::AutoRefresh)
+        ) && !self.control_state.allows_auto_trusted_unlock()
+        {
+            drop(passphrase);
+            return Ok(immediate_outcome_receiver(VaultAuthOutcome::NotUnlocked));
+        }
+
+        if !is_ticket_valid(ticket, &self.control_state, self.snapshot.gate()) {
+            drop(passphrase);
+            return Ok(immediate_outcome_receiver(
+                VaultAuthOutcome::SupersededByLock {
+                    persisted_init: false,
+                },
+            ));
+        }
+
+        let (reply_tx, reply_rx) = bounded(1);
+        let control_state = Arc::clone(&self.control_state);
+        let gate = Arc::clone(self.snapshot.gate());
+        let stage_hook = self.vault_auth_hook.lock().ok().and_then(|s| s.clone());
+        let secret_bytes = passphrase.as_ref().map_or(0, |s| s.len());
+        let estimated_bytes = secret_bytes.saturating_add(512);
+        let cancel_gen = self.accounting.current_cancel_generation();
+
+        let envelope = WorkEnvelope {
+            class: EngineTaskClass::InteractiveWrite,
+            estimated_bytes,
+            cancel_gen,
+            task: Box::new(move |engine| {
+                let res = execute_guarded_vault_auth(
+                    engine,
+                    GuardedAuthRequest {
+                        ticket,
+                        control_state: &control_state,
+                        gate: &gate,
+                        stage_hook: stage_hook.as_ref(),
+                        op_kind,
+                        passphrase,
+                        cache_trusted,
+                    },
+                );
+                if reply_tx.send(res).is_err() {
+                    tracing::debug!("vault auth caller dropped before receiving guarded outcome");
+                }
+            }),
+        };
+
+        self.accounting
+            .try_enqueue(&self.work_tx, envelope)
+            .map_err(crate::actor::enqueue_reject_to_error)?;
+        Ok(reply_rx)
+    }
+
+    /// Non-blocking submission of a ticket-bound trusted-device unlock attempt.
+    pub fn submit_try_unlock_vault_trusted_with_ticket(
+        &self,
+        ticket: VaultAuthTicket,
+    ) -> Result<Receiver<Result<VaultAuthOutcome, ClipboardXError>>, ClipboardXError> {
+        let origin = ticket
+            .origin
+            .trusted_origin()
+            .unwrap_or(VaultTrustedUnlockOrigin::AutoRefresh);
+        self.enqueue_guarded_vault_auth_with_ticket(
+            ticket,
+            VaultAuthOpKind::TrustedUnlock(origin),
+            None,
+            false,
+        )
+    }
+
+    /// Non-blocking submission of a ticket-bound passphrase unlock request.
+    pub fn submit_unlock_vault_with_passphrase_with_ticket(
+        &self,
+        ticket: VaultAuthTicket,
+        passphrase: &[u8],
+        cache_trusted: bool,
+    ) -> Result<Receiver<Result<VaultAuthOutcome, ClipboardXError>>, ClipboardXError> {
+        let secret = Zeroizing::new(passphrase.to_vec());
+        self.enqueue_guarded_vault_auth_with_ticket(
+            ticket,
+            VaultAuthOpKind::PassphraseUnlock,
+            Some(secret),
+            cache_trusted,
+        )
+    }
+
+    /// Non-blocking submission of a ticket-bound vault initialization request.
+    pub fn submit_init_vault_with_passphrase_with_ticket(
+        &self,
+        ticket: VaultAuthTicket,
+        passphrase: &[u8],
+        cache_trusted: bool,
+    ) -> Result<Receiver<Result<VaultAuthOutcome, ClipboardXError>>, ClipboardXError> {
+        let secret = Zeroizing::new(passphrase.to_vec());
+        self.enqueue_guarded_vault_auth_with_ticket(
+            ticket,
+            VaultAuthOpKind::PassphraseInit,
+            Some(secret),
+            cache_trusted,
+        )
+    }
+
+    /// Non-blocking submission of a ticket-bound passphrase attachment on an already-unlocked
+    /// trusted vault.
+    pub fn submit_attach_vault_passphrase_with_ticket(
+        &self,
+        ticket: VaultAuthTicket,
+        passphrase: &[u8],
+    ) -> Result<Receiver<Result<VaultAuthOutcome, ClipboardXError>>, ClipboardXError> {
+        let secret = Zeroizing::new(passphrase.to_vec());
+        self.enqueue_guarded_vault_auth_with_ticket(
+            ticket,
+            VaultAuthOpKind::AttachPassphrase,
+            Some(secret),
+            false,
+        )
+    }
+
+    /// Executes a ticket-bound trusted-device unlock and returns its explicit outcome.
+    pub fn try_unlock_vault_trusted_checked_with_ticket(
+        &self,
+        ticket: VaultAuthTicket,
+    ) -> Result<VaultAuthOutcome, ClipboardXError> {
+        let rx = self.submit_try_unlock_vault_trusted_with_ticket(ticket)?;
+        rx.recv()
+            .unwrap_or_else(|_| Err(crate::actor::actor_closed_error()))
+    }
+
+    /// Executes a ticket-bound passphrase unlock and returns its explicit outcome.
+    pub fn unlock_vault_with_passphrase_checked_with_ticket(
+        &self,
+        ticket: VaultAuthTicket,
+        passphrase: &[u8],
+        cache_trusted: bool,
+    ) -> Result<VaultAuthOutcome, ClipboardXError> {
+        let rx = self.submit_unlock_vault_with_passphrase_with_ticket(
+            ticket,
+            passphrase,
+            cache_trusted,
+        )?;
+        rx.recv()
+            .unwrap_or_else(|_| Err(crate::actor::actor_closed_error()))
+    }
+
+    /// Executes a ticket-bound vault initialization and returns its explicit outcome.
+    pub fn init_vault_with_passphrase_checked_with_ticket(
+        &self,
+        ticket: VaultAuthTicket,
+        passphrase: &[u8],
+        cache_trusted: bool,
+    ) -> Result<VaultAuthOutcome, ClipboardXError> {
+        let rx =
+            self.submit_init_vault_with_passphrase_with_ticket(ticket, passphrase, cache_trusted)?;
+        rx.recv()
+            .unwrap_or_else(|_| Err(crate::actor::actor_closed_error()))
+    }
+
+    /// Executes a ticket-bound passphrase attachment on an already-unlocked trusted vault and
+    /// returns its explicit outcome.
+    pub fn attach_vault_passphrase_checked_with_ticket(
+        &self,
+        ticket: VaultAuthTicket,
+        passphrase: &[u8],
+    ) -> Result<VaultAuthOutcome, ClipboardXError> {
+        let rx = self.submit_attach_vault_passphrase_with_ticket(ticket, passphrase)?;
+        rx.recv()
+            .unwrap_or_else(|_| Err(crate::actor::actor_closed_error()))
+    }
+
     /// Non-blocking submission of a generation-guarded trusted-device unlock attempt tagged with
-    /// its trigger `origin`.
+    /// its trigger `origin`, capturing an acceptance ticket immediately on the caller thread.
     pub fn submit_try_unlock_vault_trusted(
         &self,
         origin: VaultTrustedUnlockOrigin,
     ) -> Result<Receiver<Result<VaultAuthOutcome, ClipboardXError>>, ClipboardXError> {
-        if origin == VaultTrustedUnlockOrigin::AutoRefresh
-            && !self.control_state.allows_auto_trusted_unlock()
-        {
-            let (tx, rx) = bounded(1);
-            if tx.send(Ok(VaultAuthOutcome::NotUnlocked)).is_err() {
-                tracing::debug!("suppressed trusted unlock receiver dropped immediately");
-            }
-            return Ok(rx);
-        }
-        self.enqueue_guarded_vault_auth(VaultAuthOpKind::TrustedUnlock(origin), None, false)
+        let auth_origin = match origin {
+            VaultTrustedUnlockOrigin::AutoRefresh => VaultAuthOrigin::AutoTrustedRefresh,
+            VaultTrustedUnlockOrigin::ExplicitUser => VaultAuthOrigin::ExplicitTrusted,
+        };
+        let ticket = self.capture_vault_auth_ticket(auth_origin);
+        self.submit_try_unlock_vault_trusted_with_ticket(ticket)
     }
 
     /// Non-blocking submission of a generation-guarded passphrase unlock request.
@@ -445,12 +627,8 @@ impl CoreEngineActor {
         passphrase: &[u8],
         cache_trusted: bool,
     ) -> Result<Receiver<Result<VaultAuthOutcome, ClipboardXError>>, ClipboardXError> {
-        let secret = Zeroizing::new(passphrase.to_vec());
-        self.enqueue_guarded_vault_auth(
-            VaultAuthOpKind::PassphraseUnlock,
-            Some(secret),
-            cache_trusted,
-        )
+        let ticket = self.capture_vault_auth_ticket(VaultAuthOrigin::ExplicitPassphrase);
+        self.submit_unlock_vault_with_passphrase_with_ticket(ticket, passphrase, cache_trusted)
     }
 
     /// Non-blocking submission of a generation-guarded vault initialization request.
@@ -459,12 +637,8 @@ impl CoreEngineActor {
         passphrase: &[u8],
         cache_trusted: bool,
     ) -> Result<Receiver<Result<VaultAuthOutcome, ClipboardXError>>, ClipboardXError> {
-        let secret = Zeroizing::new(passphrase.to_vec());
-        self.enqueue_guarded_vault_auth(
-            VaultAuthOpKind::PassphraseInit,
-            Some(secret),
-            cache_trusted,
-        )
+        let ticket = self.capture_vault_auth_ticket(VaultAuthOrigin::ExplicitPassphrase);
+        self.submit_init_vault_with_passphrase_with_ticket(ticket, passphrase, cache_trusted)
     }
 
     /// Executes a generation-guarded trusted-device unlock and returns its explicit outcome.
@@ -488,8 +662,7 @@ impl CoreEngineActor {
             .unwrap_or_else(|_| Err(crate::actor::actor_closed_error()))
     }
 
-    /// Executes a generation-guarded vault initialization and returns its explicit outcome,
-    /// distinguishing durable initialization followed by a superseding lock from an open session.
+    /// Executes a generation-guarded vault initialization and returns its explicit outcome.
     pub fn init_vault_with_passphrase_checked(
         &self,
         passphrase: &[u8],
@@ -508,8 +681,7 @@ impl CoreEngineActor {
         }
     }
 
-    /// Generation-guarded vault initialization; returns `Err(VaultLocked)` if superseded by a lock
-    /// (keeping any already-persisted vault closed rather than leaving an unlocked session).
+    /// Generation-guarded vault initialization; returns `Err(VaultLocked)` if superseded by a lock.
     pub fn init_vault_with_passphrase(
         &self,
         passphrase: &[u8],

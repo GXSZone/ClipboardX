@@ -2,8 +2,8 @@
 use std::sync::Arc;
 
 use cbx_domain::{
-    ClipboardXError, DatasetEpoch, VaultEpoch, VaultFailureKind, VaultLockReason,
-    VaultPassphraseChangePlan, VaultTrustedUnlockOrigin,
+    ClipboardXError, DatasetEpoch, VaultAuthOrigin, VaultAuthTicket, VaultEpoch, VaultFailureKind,
+    VaultLockReason, VaultPassphraseChangePlan,
 };
 use zeroize::Zeroizing;
 
@@ -20,22 +20,25 @@ pub enum VaultAsyncAuthOutcome {
     NotUnlocked,
     /// A newer lock, reset, dataset switch, or shutdown superseded this authentication attempt.
     ///
-    /// When `persisted_init` is `true`, vault initialization had already written the encrypted
-    /// database before the superseding lock arrived, and the in-memory DEK was immediately zeroed.
+    /// When `persisted_init` is `true`, vault initialization or passphrase attachment had already
+    /// durably written to disk before the superseding lock arrived, and the in-memory DEK was
+    /// immediately zeroed without opening the session.
     SupersededByLock { persisted_init: bool },
 }
 
 /// Background-safe (`Send + Sync`) vault authentication service executed off the UI thread so
 /// OS keyring I/O, Argon2id derivation, and single-writer backpressure never block rendering.
 pub trait VaultAuthService: Send + Sync {
-    /// Attempts trusted-device unlock via the OS keyring under the specified trigger `origin`.
+    /// Attempts trusted-device unlock via the OS keyring bound to the caller's acceptance `ticket`.
     fn try_unlock_vault_trusted(
         &self,
-        origin: VaultTrustedUnlockOrigin,
+        ticket: VaultAuthTicket,
     ) -> Result<VaultAsyncAuthOutcome, VaultFailureKind>;
-    /// Unlocks, attaches a passphrase to, or initializes the vault using `passphrase`.
+    /// Unlocks, attaches a passphrase to, or initializes the vault using `passphrase`, bound to
+    /// the caller's acceptance `ticket`.
     fn unlock_or_init_vault_with_passphrase(
         &self,
+        ticket: VaultAuthTicket,
         passphrase: Zeroizing<Vec<u8>>,
     ) -> Result<VaultAsyncAuthOutcome, VaultFailureKind>;
     /// Caches the live DEK in the OS keyring while the vault is already unlocked.
@@ -49,6 +52,9 @@ pub trait VaultAuthService: Send + Sync {
 /// Blocking authentication and keyring operations are exposed exclusively through
 /// [`Self::auth_service`] so UI callers dispatch them onto background executors.
 pub trait VaultSessionPort {
+    /// Captures an immutable authorization ticket from the authoritative engine state at UI
+    /// acceptance time before spawning background authentication work.
+    fn begin_vault_auth_ticket(&self, origin: VaultAuthOrigin) -> VaultAuthTicket;
     /// Background-safe vault authentication service for off-UI-thread unlock and policy work.
     fn auth_service(&self) -> Arc<dyn VaultAuthService>;
     /// Locks the vault due to an explicit user action (`ManualUserLock`) without blocking.

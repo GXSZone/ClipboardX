@@ -5,7 +5,7 @@
 //! initialization onto GPUI background executors with single-flight coalescing, operation
 //! generation guards, dataset/vault epoch reconciliation, and immediate passphrase zeroization.
 
-use cbx_domain::{FilterTab, VaultFailureKind, VaultTrustedUnlockOrigin, VaultUnlockPolicy};
+use cbx_domain::{FilterTab, VaultAuthOrigin, VaultFailureKind, VaultUnlockPolicy};
 use cbx_ipc::host::VaultAsyncAuthOutcome;
 use cbx_ui_core::platform_bridge::supports_trusted_vault_keyring;
 use gpui_kit::{Context, Window};
@@ -84,13 +84,15 @@ impl HistoryPanel {
         let op_id = self.vault_auth_gen;
         self.vault_auth_in_flight = Some(VaultAuthRequestKind::AutoTrusted);
 
+        let ticket = self
+            .ports
+            .vault()
+            .begin_vault_auth_ticket(VaultAuthOrigin::AutoTrustedRefresh);
         let auth = self.ports.vault().auth_service();
         self.vault_auth_task = Some(cx.spawn(async move |weak, cx| {
             let outcome = cx
                 .background_executor()
-                .spawn(async move {
-                    auth.try_unlock_vault_trusted(VaultTrustedUnlockOrigin::AutoRefresh)
-                })
+                .spawn(async move { auth.try_unlock_vault_trusted(ticket) })
                 .await;
 
             let _ = weak.update(cx, |panel, cx| {
@@ -154,13 +156,15 @@ impl HistoryPanel {
         self.vault_ui.unlock_key_mismatch = false;
         cx.notify();
 
+        let ticket = self
+            .ports
+            .vault()
+            .begin_vault_auth_ticket(VaultAuthOrigin::ExplicitTrusted);
         let auth = self.ports.vault().auth_service();
         self.vault_auth_task = Some(cx.spawn_in(window, async move |weak, cx| {
             let outcome = cx
                 .background_executor()
-                .spawn(async move {
-                    auth.try_unlock_vault_trusted(VaultTrustedUnlockOrigin::ExplicitUser)
-                })
+                .spawn(async move { auth.try_unlock_vault_trusted(ticket) })
                 .await;
 
             let _ = weak.update_in(cx, |panel, window, cx| {
@@ -264,11 +268,17 @@ impl HistoryPanel {
         self.vault_ui.unlock_key_mismatch = false;
         cx.notify();
 
+        let auth_origin = if pre_snap.vault_unlocked && !pre_snap.vault_has_passphrase {
+            VaultAuthOrigin::AttachPassphrase
+        } else {
+            VaultAuthOrigin::ExplicitPassphrase
+        };
+        let ticket = self.ports.vault().begin_vault_auth_ticket(auth_origin);
         let auth = self.ports.vault().auth_service();
         self.vault_auth_task = Some(cx.spawn_in(window, async move |weak, cx| {
             let outcome = cx
                 .background_executor()
-                .spawn(async move { auth.unlock_or_init_vault_with_passphrase(pass_bytes) })
+                .spawn(async move { auth.unlock_or_init_vault_with_passphrase(ticket, pass_bytes) })
                 .await;
 
             let _ = weak.update_in(cx, |panel, window, cx| {

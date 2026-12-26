@@ -983,13 +983,13 @@ impl RuntimeVaultAuthService {
 impl VaultAuthService for RuntimeVaultAuthService {
     fn try_unlock_vault_trusted(
         &self,
-        origin: cbx_domain::VaultTrustedUnlockOrigin,
+        ticket: cbx_domain::VaultAuthTicket,
     ) -> Result<VaultAsyncAuthOutcome, VaultFailure> {
         if !self.capabilities.secret_store_state().is_supported() {
             return Ok(VaultAsyncAuthOutcome::NotUnlocked);
         }
         self.engine
-            .try_unlock_vault_trusted_checked(origin)
+            .try_unlock_vault_trusted_checked_with_ticket(ticket)
             .map(Self::map_engine_outcome)
             .map_err(|err| {
                 tracing::warn!(error = %err, "background trusted vault unlock failed");
@@ -999,6 +999,7 @@ impl VaultAuthService for RuntimeVaultAuthService {
 
     fn unlock_or_init_vault_with_passphrase(
         &self,
+        ticket: cbx_domain::VaultAuthTicket,
         passphrase: Zeroizing<Vec<u8>>,
     ) -> Result<VaultAsyncAuthOutcome, VaultFailure> {
         if passphrase.len() < 4 {
@@ -1006,30 +1007,27 @@ impl VaultAuthService for RuntimeVaultAuthService {
         }
         let snap = self.engine.snapshot_handle().load();
         let cache_trusted = self.should_cache_trusted();
-        let res = if !snap.vault_exists || !snap.vault_has_passphrase {
+        let res = if ticket.origin == cbx_domain::VaultAuthOrigin::AttachPassphrase {
+            self.engine
+                .attach_vault_passphrase_checked_with_ticket(ticket, &passphrase)
+        } else if !snap.vault_exists || !snap.vault_has_passphrase {
             if snap.vault_unlocked {
                 self.engine
-                    .attach_vault_passphrase_while_unlocked(&passphrase)
-                    .map(|()| {
-                        let live = self.engine.snapshot_handle().load();
-                        if live.vault_unlocked {
-                            VaultAuthOutcome::Unlocked {
-                                dataset_epoch: live.dataset_epoch,
-                                vault_epoch: live.vault_epoch,
-                            }
-                        } else {
-                            VaultAuthOutcome::SupersededByLock {
-                                persisted_init: true,
-                            }
-                        }
-                    })
+                    .attach_vault_passphrase_checked_with_ticket(ticket, &passphrase)
             } else {
-                self.engine
-                    .init_vault_with_passphrase_checked(&passphrase, cache_trusted)
+                self.engine.init_vault_with_passphrase_checked_with_ticket(
+                    ticket,
+                    &passphrase,
+                    cache_trusted,
+                )
             }
         } else {
             self.engine
-                .unlock_vault_with_passphrase_checked(&passphrase, cache_trusted)
+                .unlock_vault_with_passphrase_checked_with_ticket(
+                    ticket,
+                    &passphrase,
+                    cache_trusted,
+                )
         };
         drop(passphrase);
         res.map(Self::map_engine_outcome).map_err(|err| {
@@ -1048,6 +1046,12 @@ impl VaultAuthService for RuntimeVaultAuthService {
 }
 
 impl VaultSessionPort for AppRuntime {
+    fn begin_vault_auth_ticket(
+        &self,
+        origin: cbx_domain::VaultAuthOrigin,
+    ) -> cbx_domain::VaultAuthTicket {
+        self.engine.capture_vault_auth_ticket(origin)
+    }
     fn auth_service(&self) -> Arc<dyn VaultAuthService> {
         Arc::new(RuntimeVaultAuthService {
             engine: self.engine.clone(),

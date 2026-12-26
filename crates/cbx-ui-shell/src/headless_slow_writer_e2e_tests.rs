@@ -563,12 +563,16 @@ mod tests {
             build_tracking_runtime(&dir, Arc::clone(&focus), Some((6, 6, 4 * 1024 * 1024)));
 
         // Initialize and unlock vault so real UI lock transitions are observable.
+        let init_ticket = runtime
+            .vault()
+            .begin_vault_auth_ticket(cbx_domain::VaultAuthOrigin::ExplicitPassphrase);
         runtime
             .vault()
             .auth_service()
-            .unlock_or_init_vault_with_passphrase(zeroize::Zeroizing::new(
-                b"rev08-test-passphrase-!@#".to_vec(),
-            ))
+            .unlock_or_init_vault_with_passphrase(
+                init_ticket,
+                zeroize::Zeroizing::new(b"rev08-test-passphrase-!@#".to_vec()),
+            )
             .unwrap_or_else(|err| panic!("init_vault failed: {err:?}"));
         let _ = runtime.history().sync_barrier();
         assert!(runtime.render_snapshot().vault_unlocked);
@@ -664,12 +668,16 @@ mod tests {
         }
 
         // --- Round 2: unlock + re-summon + dual-full -> UI lock + hide + cancel + ordered shutdown ---
+        let reunlock_ticket = runtime
+            .vault()
+            .begin_vault_auth_ticket(cbx_domain::VaultAuthOrigin::ExplicitPassphrase);
         runtime
             .vault()
             .auth_service()
-            .unlock_or_init_vault_with_passphrase(zeroize::Zeroizing::new(
-                b"rev08-test-passphrase-!@#".to_vec(),
-            ))
+            .unlock_or_init_vault_with_passphrase(
+                reunlock_ticket,
+                zeroize::Zeroizing::new(b"rev08-test-passphrase-!@#".to_vec()),
+            )
             .unwrap_or_else(|err| panic!("re-unlock failed: {err:?}"));
         let _ = runtime.history().sync_barrier();
         assert!(runtime.render_snapshot().vault_unlocked);

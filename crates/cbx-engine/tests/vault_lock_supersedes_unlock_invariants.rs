@@ -325,3 +325,165 @@ fn consecutive_locks_and_dataset_reload_invalidate_old_unlocks_while_new_explici
     actor.shutdown();
     Ok(())
 }
+
+/// Verifies zero post-lock readable window across both `AfterAuthBeforePublish` (candidate
+/// snapshot assembled but not yet published) and `AfterPublishBeforeReply` (published but not yet
+/// replied), using an independent concurrent reader thread that inspects sanitized snapshots,
+/// `authorize_vault_access`, and synthetic marker exposure at every checkpoint.
+#[test]
+fn independent_readers_observe_zero_post_lock_readable_window_and_attach_passphrase_is_ticket_bound()
+-> TestResult {
+    const MARKER_TITLE: &str = "SYNTHETIC_MARKER_VAULT_ENTRY";
+
+    // Part 1: Pre-publish and post-publish lock injection with independent concurrent reader.
+    for target_stage in [
+        VaultAuthStage::AfterAuthBeforePublish,
+        VaultAuthStage::AfterPublishBeforeReply,
+    ] {
+        let (_dir, actor) = spawn_actor_with_vault(
+            "zero_window_publish_order",
+            EngineQueueLimits::default(),
+            VaultUnlockPolicy::default(),
+        )?;
+        actor.init_vault_with_passphrase(b"zero-window-pass", false)?;
+        let entry_id = actor.create_vault_entry(sample_draft(MARKER_TITLE))?;
+        actor.lock_vault()?;
+        actor.sync_barrier()?;
+
+        let (hit_tx, hit_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let go_rx = Arc::new(Mutex::new(go_rx));
+        let hit_tx = Arc::new(Mutex::new(hit_tx));
+        actor.set_vault_auth_stage_hook(Some(Arc::new(move |stage| {
+            if stage == target_stage {
+                if let Ok(tx) = hit_tx.lock() {
+                    let _ = tx.send(());
+                }
+                if let Ok(rx) = go_rx.lock() {
+                    let _ = rx.recv_timeout(Duration::from_secs(10));
+                }
+            }
+        })));
+
+        let ticket =
+            actor.capture_vault_auth_ticket(cbx_domain::VaultAuthOrigin::ExplicitPassphrase);
+        let unlock_rx = actor.submit_unlock_vault_with_passphrase_with_ticket(
+            ticket,
+            b"zero-window-pass",
+            false,
+        )?;
+        hit_rx.recv_timeout(Duration::from_secs(5))?;
+
+        let snap_handle = actor.snapshot_handle();
+        let gate = snap_handle.gate();
+
+        if target_stage == VaultAuthStage::AfterAuthBeforePublish {
+            // Before publication, even prior to the lock, candidate snapshot is NOT yet visible.
+            let pre_lock_snap = snap_handle.load();
+            assert!(!pre_lock_snap.vault_unlocked);
+            assert!(pre_lock_snap.vault_rows.is_empty());
+        }
+
+        // Inject authoritative lock at the exact checkpoint.
+        let lock_receipt = actor.lock_vault_with_receipt();
+        assert!(lock_receipt.is_accepted());
+
+        // Immediately after lock_vault_with_receipt returns (lock effective point), an independent
+        // reader thread must observe zero unlocked rows and zero synthetic marker exposure both
+        // while the engine is still parked AND across release + completion.
+        let stop_reader = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let violations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reader_handle = {
+            let snap_handle = snap_handle.clone();
+            let gate = Arc::clone(gate);
+            let stop_reader = Arc::clone(&stop_reader);
+            let violations = Arc::clone(&violations);
+            std::thread::spawn(move || {
+                while !stop_reader.load(std::sync::atomic::Ordering::Acquire) {
+                    let snap = snap_handle.load();
+                    let live = gate.current_epochs();
+                    let marker_present = snap
+                        .vault_rows
+                        .iter()
+                        .any(|r| r.title.contains(MARKER_TITLE));
+                    if snap.vault_unlocked || !snap.vault_rows.is_empty() || marker_present {
+                        violations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if gate.authorize_vault_access(entry_id, live.dataset, snap.vault_epoch)
+                        && snap.vault_unlocked
+                    {
+                        violations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    std::thread::yield_now();
+                }
+            })
+        };
+
+        // Let the independent reader sample while parked, then release the auth stage.
+        std::thread::sleep(Duration::from_millis(20));
+        let _ = go_tx.send(());
+        let outcome = unlock_rx.recv_timeout(Duration::from_secs(5))??;
+        assert_eq!(
+            outcome,
+            VaultAuthOutcome::SupersededByLock {
+                persisted_init: false,
+            },
+            "lock at {target_stage:?} must supersede and return SupersededByLock"
+        );
+        actor.set_vault_auth_stage_hook(None);
+        actor.sync_barrier()?;
+
+        stop_reader.store(true, std::sync::atomic::Ordering::Release);
+        let _ = reader_handle.join();
+        assert_eq!(
+            violations.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "independent reader observed post-lock readable window at {target_stage:?}"
+        );
+        assert!(actor.load_vault_secret(entry_id).is_err());
+        actor.shutdown();
+    }
+
+    // Part 2: Fourth entry path — attaching a passphrase to an already-unlocked vault is bound
+    // to the caller's acceptance ticket and rejects stale intents after a lock without opening
+    // or mutating the locked session.
+    {
+        let (dir, actor) = spawn_actor_with_vault(
+            "attach_passphrase_ticket_bound",
+            EngineQueueLimits::default(),
+            VaultUnlockPolicy::default(),
+        )?;
+        actor.init_vault_with_passphrase(b"initial-pass-01", false)?;
+        let stale_attach_ticket =
+            actor.capture_vault_auth_ticket(cbx_domain::VaultAuthOrigin::AttachPassphrase);
+        assert!(actor.lock_vault_with_receipt().is_accepted());
+        actor.sync_barrier()?;
+
+        let attach_out = actor.attach_vault_passphrase_checked_with_ticket(
+            stale_attach_ticket,
+            b"new-attached-pass-99",
+        )?;
+        assert_eq!(
+            attach_out,
+            VaultAuthOutcome::SupersededByLock {
+                persisted_init: false,
+            },
+            "stale AttachPassphrase ticket after lock must be superseded before execution"
+        );
+        assert!(!actor.current_snapshot().vault_unlocked);
+        actor.shutdown();
+
+        // Cold reopen confirms original passphrase remained untouched.
+        let (store2, vault2) = open_services(dir.path())?;
+        let engine2 = CoreEngine::new(store2, vault2, AppConfig::default())?;
+        let actor2 = CoreEngineActor::spawn(engine2)?;
+        assert!(
+            actor2
+                .unlock_vault_with_passphrase_checked(b"initial-pass-01", false)
+                .is_ok()
+        );
+        actor2.shutdown();
+    }
+
+    Ok(())
+}

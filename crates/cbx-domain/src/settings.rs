@@ -181,6 +181,46 @@ pub enum VaultTrustedUnlockOrigin {
     ExplicitUser,
 }
 
+/// Authoritative origin of a vault authentication or passphrase attachment request captured at
+/// UI acceptance time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VaultAuthOrigin {
+    /// Passive background/UI refresh trusted-device unlock probe.
+    AutoTrustedRefresh,
+    /// Explicit user-initiated trusted-device unlock or policy transition.
+    ExplicitTrusted,
+    /// Explicit user passphrase unlock or fresh vault initialization.
+    ExplicitPassphrase,
+    /// Explicit user passphrase attachment on an already-unlocked trusted vault.
+    AttachPassphrase,
+}
+
+impl VaultAuthOrigin {
+    /// Maps trusted-unlock origins to [`VaultTrustedUnlockOrigin`], returning `None` for
+    /// passphrase operations.
+    pub const fn trusted_origin(self) -> Option<VaultTrustedUnlockOrigin> {
+        match self {
+            Self::AutoTrustedRefresh => Some(VaultTrustedUnlockOrigin::AutoRefresh),
+            Self::ExplicitTrusted => Some(VaultTrustedUnlockOrigin::ExplicitUser),
+            Self::ExplicitPassphrase | Self::AttachPassphrase => None,
+        }
+    }
+}
+
+/// Immutable authorization ticket minted by the authoritative session state at the exact moment
+/// a user gesture or passive refresh is accepted.
+///
+/// The same ticket travels unchanged across UI, background worker, host service, and engine
+/// queue boundaries so a background thread can never mint a fresher ticket to override an
+/// intervening lock, reset, or dataset switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VaultAuthTicket {
+    pub origin: VaultAuthOrigin,
+    pub accepted_lock_gen: u64,
+    pub accepted_dataset_epoch: crate::render_snapshot::DatasetEpoch,
+    pub accepted_vault_epoch: crate::render_snapshot::VaultEpoch,
+}
+
 /// Release channel for background auto-update checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]

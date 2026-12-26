@@ -398,6 +398,10 @@ impl SettingsView {
         let op_id = self.vault.policy_op_gen;
         self.vault.policy_op_in_flight = true;
 
+        let ticket = self
+            .ports
+            .vault()
+            .begin_vault_auth_ticket(cbx_domain::VaultAuthOrigin::ExplicitTrusted);
         let auth = self.ports.vault().auth_service();
         self.vault.policy_op_task = Some(cx.spawn(async move |weak, cx| {
             let outcome: Result<Option<VaultUnlockPolicy>, String> = cx
@@ -413,11 +417,9 @@ impl SettingsView {
                                 .map_err(|e| e.to_string())
                         },
                         || {
-                            auth.try_unlock_vault_trusted(
-                                cbx_domain::VaultTrustedUnlockOrigin::ExplicitUser,
-                            )
-                            .map(|_| ())
-                            .map_err(|kind| format!("{kind:?}"))
+                            auth.try_unlock_vault_trusted(ticket)
+                                .map(|_| ())
+                                .map_err(|kind| format!("{kind:?}"))
                         },
                         || {
                             auth.clear_vault_trusted_cache()

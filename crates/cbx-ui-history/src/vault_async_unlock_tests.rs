@@ -12,8 +12,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use cbx_domain::{
-        AppConfig, ClipboardXError, DatasetEpoch, FilterTab, PlatformCapabilities,
-        VaultFailureKind, VaultLockReason, VaultPassphraseChangePlan, VaultTrustedUnlockOrigin,
+        AppConfig, ClipboardXError, DatasetEpoch, FilterTab, PlatformCapabilities, VaultAuthOrigin,
+        VaultAuthTicket, VaultFailureKind, VaultLockReason, VaultPassphraseChangePlan,
     };
     use cbx_host::runtime::AppRuntime;
     use cbx_host::test_support::{IsolatedTestDir, pause_engine_writer};
@@ -84,7 +84,7 @@ mod tests {
     impl VaultAuthService for ControlledVaultAuth {
         fn try_unlock_vault_trusted(
             &self,
-            origin: VaultTrustedUnlockOrigin,
+            ticket: VaultAuthTicket,
         ) -> Result<VaultAsyncAuthOutcome, VaultFailureKind> {
             self.trusted_calls.fetch_add(1, Ordering::SeqCst);
             if let Ok(mut g) = self.worker_thread_id.lock() {
@@ -101,11 +101,12 @@ mod tests {
             {
                 return res;
             }
-            self.inner.try_unlock_vault_trusted(origin)
+            self.inner.try_unlock_vault_trusted(ticket)
         }
 
         fn unlock_or_init_vault_with_passphrase(
             &self,
+            ticket: VaultAuthTicket,
             passphrase: Zeroizing<Vec<u8>>,
         ) -> Result<VaultAsyncAuthOutcome, VaultFailureKind> {
             self.passphrase_calls.fetch_add(1, Ordering::SeqCst);
@@ -123,7 +124,8 @@ mod tests {
             {
                 return res;
             }
-            self.inner.unlock_or_init_vault_with_passphrase(passphrase)
+            self.inner
+                .unlock_or_init_vault_with_passphrase(ticket, passphrase)
         }
 
         fn enable_vault_trusted_while_unlocked(&self) -> Result<(), ClipboardXError> {
@@ -141,6 +143,9 @@ mod tests {
     }
 
     impl VaultSessionPort for ControlledVaultHost {
+        fn begin_vault_auth_ticket(&self, origin: VaultAuthOrigin) -> VaultAuthTicket {
+            self.runtime.vault().begin_vault_auth_ticket(origin)
+        }
         fn auth_service(&self) -> Arc<dyn VaultAuthService> {
             Arc::clone(&self.auth) as Arc<dyn VaultAuthService>
         }
@@ -215,13 +220,17 @@ mod tests {
         let Ok(runtime) = AppRuntime::new_for_headless_ui_test(dir.path()) else {
             panic!("failed to boot headless runtime");
         };
+        let init_ticket = runtime
+            .vault()
+            .begin_vault_auth_ticket(VaultAuthOrigin::ExplicitPassphrase);
         assert!(
             runtime
                 .vault()
                 .auth_service()
-                .unlock_or_init_vault_with_passphrase(Zeroizing::new(
-                    b"vault-unlock-test-pass".to_vec(),
-                ))
+                .unlock_or_init_vault_with_passphrase(
+                    init_ticket,
+                    Zeroizing::new(b"vault-unlock-test-pass".to_vec()),
+                )
                 .is_ok()
         );
         assert!(
@@ -333,11 +342,17 @@ mod tests {
         let Ok(runtime) = AppRuntime::new_for_headless_ui_test(dir.path()) else {
             panic!("failed to boot headless runtime");
         };
+        let init_ticket = runtime
+            .vault()
+            .begin_vault_auth_ticket(VaultAuthOrigin::ExplicitPassphrase);
         assert!(
             runtime
                 .vault()
                 .auth_service()
-                .unlock_or_init_vault_with_passphrase(Zeroizing::new(b"coalesce-pass-123".to_vec()))
+                .unlock_or_init_vault_with_passphrase(
+                    init_ticket,
+                    Zeroizing::new(b"coalesce-pass-123".to_vec()),
+                )
                 .is_ok()
         );
         assert!(runtime.lock_vault_session().is_ok());
@@ -447,12 +462,16 @@ mod tests {
 
         // 4. Confirm the `Send + Sync` auth service executes cleanly on an independent OS thread
         //    distinct from the UI thread.
+        let bg_ticket = runtime
+            .vault()
+            .begin_vault_auth_ticket(VaultAuthOrigin::ExplicitPassphrase);
         let bg_auth = runtime.vault().auth_service();
         let bg_tid = std::thread::spawn(move || {
             let tid = std::thread::current().id();
-            let res = bg_auth.unlock_or_init_vault_with_passphrase(Zeroizing::new(
-                b"coalesce-pass-123".to_vec(),
-            ));
+            let res = bg_auth.unlock_or_init_vault_with_passphrase(
+                bg_ticket,
+                Zeroizing::new(b"coalesce-pass-123".to_vec()),
+            );
             (tid, res)
         })
         .join()
@@ -482,11 +501,17 @@ mod tests {
         let Ok(runtime) = AppRuntime::new_for_headless_ui_test(dir.path()) else {
             panic!("failed to boot headless runtime");
         };
+        let init_ticket = runtime
+            .vault()
+            .begin_vault_auth_ticket(VaultAuthOrigin::ExplicitPassphrase);
         assert!(
             runtime
                 .vault()
                 .auth_service()
-                .unlock_or_init_vault_with_passphrase(Zeroizing::new(b"correct-pass-777".to_vec()))
+                .unlock_or_init_vault_with_passphrase(
+                    init_ticket,
+                    Zeroizing::new(b"correct-pass-777".to_vec()),
+                )
                 .is_ok()
         );
         assert!(runtime.lock_vault_session().is_ok());
@@ -668,11 +693,17 @@ mod tests {
             c.local.vault_unlock_policy = cbx_domain::VaultUnlockPolicy::TrustedDeviceNoPrompt;
         });
         let _ = runtime.engine.sync_barrier();
+        let init_ticket = runtime
+            .vault()
+            .begin_vault_auth_ticket(VaultAuthOrigin::ExplicitPassphrase);
         assert!(
             runtime
                 .vault()
                 .auth_service()
-                .unlock_or_init_vault_with_passphrase(Zeroizing::new(b"trusted-pass-888".to_vec()))
+                .unlock_or_init_vault_with_passphrase(
+                    init_ticket,
+                    Zeroizing::new(b"trusted-pass-888".to_vec()),
+                )
                 .is_ok(),
             "vault initialization with trusted keyring cache must succeed"
         );
@@ -855,13 +886,17 @@ mod tests {
             c.local.vault_unlock_policy = cbx_domain::VaultUnlockPolicy::TrustedDeviceNoPrompt;
         });
         let _ = runtime.engine.sync_barrier();
+        let init_ticket = runtime
+            .vault()
+            .begin_vault_auth_ticket(VaultAuthOrigin::ExplicitPassphrase);
         assert!(
             runtime
                 .vault()
                 .auth_service()
-                .unlock_or_init_vault_with_passphrase(Zeroizing::new(
-                    b"multi-win-pass-123".to_vec()
-                ))
+                .unlock_or_init_vault_with_passphrase(
+                    init_ticket,
+                    Zeroizing::new(b"multi-win-pass-123".to_vec()),
+                )
                 .is_ok()
         );
         let entry_id = runtime
@@ -979,12 +1014,16 @@ mod tests {
                 c.local.vault_unlock_policy = cbx_domain::VaultUnlockPolicy::TrustedDeviceNoPrompt;
             });
             let _ = rt_b.engine.sync_barrier();
+            let init_ticket = rt_b
+                .vault()
+                .begin_vault_auth_ticket(VaultAuthOrigin::ExplicitPassphrase);
             assert!(
                 rt_b.vault()
                     .auth_service()
-                    .unlock_or_init_vault_with_passphrase(Zeroizing::new(
-                        b"dataset-b-pass-999".to_vec(),
-                    ))
+                    .unlock_or_init_vault_with_passphrase(
+                        init_ticket,
+                        Zeroizing::new(b"dataset-b-pass-999".to_vec()),
+                    )
                     .is_ok()
             );
         }
@@ -1001,12 +1040,16 @@ mod tests {
                 c.local.vault_unlock_policy = cbx_domain::VaultUnlockPolicy::TrustedDeviceNoPrompt;
             });
             let _ = rt_a.engine.sync_barrier();
+            let init_ticket = rt_a
+                .vault()
+                .begin_vault_auth_ticket(VaultAuthOrigin::ExplicitPassphrase);
             assert!(
                 rt_a.vault()
                     .auth_service()
-                    .unlock_or_init_vault_with_passphrase(Zeroizing::new(
-                        b"dataset-a-pass-111".to_vec(),
-                    ))
+                    .unlock_or_init_vault_with_passphrase(
+                        init_ticket,
+                        Zeroizing::new(b"dataset-a-pass-111".to_vec()),
+                    )
                     .is_ok()
             );
         }
@@ -1183,5 +1226,185 @@ mod tests {
             !rt_b.render_snapshot().vault_unlocked,
             "missing credential for dataset B must stay locked"
         );
+    }
+
+    /// Verifies that an authorization ticket captured at UI acceptance time stays bound across
+    /// both pre-spawn handoff and post-spawn pre-admission handoff: intervening locks or dataset
+    /// switches invalidate the stale intent before it reaches the engine, while a subsequent
+    /// explicit unlock with a fresh ticket succeeds once.
+    #[gpui_kit::test]
+    fn ui_acceptance_ticket_bound_across_background_handoff_before_engine_admission(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let _lock = acquire_headless_ui_test_lock();
+        cx.update(gpui_kit::init);
+
+        let dir = IsolatedTestDir::new("vault_ticket_handoff_race");
+        let secrets = Arc::new(CountingTrustedSecretStore::new());
+        let Ok(runtime) = AppRuntime::new_for_headless_ui_test_with_vault_secret(
+            dir.path(),
+            Arc::clone(&secrets) as Arc<dyn cbx_domain::SecretStore>,
+        ) else {
+            panic!("failed to boot headless runtime");
+        };
+        runtime.config().update_config(|c| {
+            c.local.vault_unlock_policy = cbx_domain::VaultUnlockPolicy::TrustedDeviceNoPrompt;
+        });
+        let _ = runtime.engine.sync_barrier();
+        let init_ticket = runtime
+            .vault()
+            .begin_vault_auth_ticket(VaultAuthOrigin::ExplicitPassphrase);
+        assert!(
+            runtime
+                .vault()
+                .auth_service()
+                .unlock_or_init_vault_with_passphrase(
+                    init_ticket,
+                    Zeroizing::new(b"handoff-race-pass-42".to_vec()),
+                )
+                .is_ok()
+        );
+        let entry_id = runtime
+            .engine
+            .create_vault_entry(cbx_domain::VaultEntryDraft::basic(
+                "Synthetic Vault Entry",
+                "race-user",
+                "SYNTHETIC_RACE_SECRET",
+                "note",
+                false,
+            ))
+            .unwrap_or_else(|e| panic!("failed to seed vault entry: {e}"));
+        assert!(runtime.lock_vault_session().is_ok());
+        let _ = runtime.engine.sync_barrier();
+
+        // Point 1: UI accepted ticket BEFORE background thread starts, then manual lock arrives
+        // before spawning the worker.
+        let pre_spawn_pass_ticket = runtime
+            .vault()
+            .begin_vault_auth_ticket(VaultAuthOrigin::ExplicitPassphrase);
+        let pre_spawn_trusted_ticket = runtime
+            .vault()
+            .begin_vault_auth_ticket(VaultAuthOrigin::ExplicitTrusted);
+        assert!(runtime.lock_vault_session().is_ok());
+        let _ = runtime.engine.sync_barrier();
+        let loads_before_pre_spawn = secrets.load_count();
+        let pre_spawn_pass_out = runtime
+            .vault()
+            .auth_service()
+            .unlock_or_init_vault_with_passphrase(
+                pre_spawn_pass_ticket,
+                Zeroizing::new(b"handoff-race-pass-42".to_vec()),
+            );
+        let pre_spawn_trusted_out = runtime
+            .vault()
+            .auth_service()
+            .try_unlock_vault_trusted(pre_spawn_trusted_ticket);
+        assert_eq!(
+            pre_spawn_pass_out,
+            Ok(VaultAsyncAuthOutcome::SupersededByLock {
+                persisted_init: false,
+            })
+        );
+        assert_eq!(
+            pre_spawn_trusted_out,
+            Ok(VaultAsyncAuthOutcome::SupersededByLock {
+                persisted_init: false,
+            })
+        );
+        assert_eq!(
+            secrets.load_count(),
+            loads_before_pre_spawn,
+            "superseded pre-spawn ticket must not even touch trusted credential store"
+        );
+        assert!(!runtime.render_snapshot().vault_unlocked);
+
+        // Point 2: Background thread ALREADY started and parked before engine admission, then
+        // dataset reload arrives, then the real auth service call executes.
+        let post_spawn_ticket = runtime
+            .vault()
+            .begin_vault_auth_ticket(VaultAuthOrigin::ExplicitPassphrase);
+        let inner_auth = runtime.vault().auth_service();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            let _ = go_rx.recv_timeout(Duration::from_secs(5));
+            inner_auth.unlock_or_init_vault_with_passphrase(
+                post_spawn_ticket,
+                Zeroizing::new(b"handoff-race-pass-42".to_vec()),
+            )
+        });
+        assert!(started_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+
+        // Intervening dataset switch arrives after worker started and before engine admission.
+        assert!(runtime.engine.reload_from_storage().is_ok());
+        assert!(go_tx.send(()).is_ok());
+        let outcome = worker
+            .join()
+            .unwrap_or_else(|_| panic!("worker thread panicked"));
+
+        assert_eq!(
+            outcome,
+            Ok(VaultAsyncAuthOutcome::SupersededByLock {
+                persisted_init: false,
+            }),
+            "pre-admission dataset switch must supersede stale UI ticket"
+        );
+        assert!(!runtime.render_snapshot().vault_unlocked);
+        assert!(runtime.engine.load_vault_secret(entry_id).is_err());
+
+        // Positive control: fresh UI panel submission under 2s stalled writer remains responsive,
+        // cleans up stale cancel/hide/window-switch intents, and a brand-new explicit submission
+        // succeeds cleanly once.
+        let (mut vcx, panel) = open_vault_panel(cx, &runtime);
+        let latch = pause_engine_writer(&runtime, Duration::from_secs(2));
+        let t0 = Instant::now();
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.active_tab = FilterTab::Accounts;
+                p.vault_ui.passphrase_input.update(cx, |s, cx| {
+                    s.set_value("handoff-race-pass-42", window, cx);
+                });
+                p.submit_vault_unlock_passphrase(window, cx);
+                assert!(p.vault_ui.unlock_in_flight);
+                p.search_input.update(cx, |s, cx| {
+                    s.set_value("live-input-ok", window, cx);
+                });
+                assert_eq!(p.search_input.read(cx).value().as_ref(), "live-input-ok");
+                p.lock_vault_now(window, cx);
+                let _ = p.release_full_preview_image();
+                assert!(!p.vault_ui.unlock_in_flight);
+            });
+        });
+        assert!(t0.elapsed() < Duration::from_millis(300));
+        latch.release();
+        let _ = runtime.engine.sync_barrier();
+        vcx.run_until_parked();
+        assert!(!runtime.render_snapshot().vault_unlocked);
+
+        // Fresh explicit unlock succeeds once and zeroes passphrase input.
+        vcx.update(|window, cx| {
+            panel.update(cx, |p, cx| {
+                p.vault_ui.passphrase_input.update(cx, |s, cx| {
+                    s.set_value("handoff-race-pass-42", window, cx);
+                });
+                p.submit_vault_unlock_passphrase(window, cx);
+            });
+        });
+        for _ in 0..10 {
+            vcx.run_until_parked();
+            let _ = runtime.engine.sync_barrier();
+            if runtime.render_snapshot().vault_unlocked {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(runtime.render_snapshot().vault_unlocked);
+        vcx.update(|_, cx| {
+            let p = panel.read(cx);
+            assert!(!p.vault_ui.unlock_in_flight);
+            assert!(p.vault_auth_task.is_none());
+            assert!(p.vault_ui.passphrase_input.read(cx).value().is_empty());
+        });
     }
 }

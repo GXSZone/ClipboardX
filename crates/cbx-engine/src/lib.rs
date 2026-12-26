@@ -38,8 +38,9 @@ pub use actor_queue::{
     estimate_create_text_bytes, estimate_restore_batch_bytes, estimate_sync_batch_events_bytes,
     estimate_update_item_text_bytes, estimate_vault_draft_bytes,
 };
-pub use actor_vault::{VaultAuthOutcome, VaultAuthStage, VaultAuthStageHook, VaultAuthTicket};
+pub use actor_vault::{VaultAuthOutcome, VaultAuthStage, VaultAuthStageHook};
 pub use archive::{CbxArchive, merge_imported_preferences_for_os};
+pub use cbx_domain::{VaultAuthOrigin, VaultAuthTicket};
 pub use cbx_storage::detect_default_ditto_db_path;
 #[cfg(feature = "sync")]
 pub use cbx_sync::{

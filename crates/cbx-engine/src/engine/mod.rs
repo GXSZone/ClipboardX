@@ -846,7 +846,7 @@ impl CoreEngine {
     /// `<= 128 KiB`) directly from in-memory [`HotIndex`] without touching SQLite so hidden-mode
     /// captures keep the instant summon projection fresh and redacted.
     pub(super) fn publish_first_screen_projection(&mut self) {
-        let epochs = self.revocation_gate.current_epochs();
+        let pre_vault_epoch = self.revocation_gate.current_epochs().vault;
         let hide_favorites = self.config.portable.hide_favorites_in_all;
         let mask_sensitive = self.config.portable.mask_sensitive_preview;
         let ctx = SearchContext {
@@ -872,10 +872,13 @@ impl CoreEngine {
             ))
         });
         let data_rev = DataRevision(self.data_revision);
-        let proj = FirstScreenProjection::build_bounded(
-            epochs.dataset,
-            epochs.vault,
-            epochs.privacy,
+        let vault_exists = self.vault.exists();
+        let vault_has_passphrase = self.vault.has_passphrase_envelope();
+        let raw_vault_unlocked = self.vault.is_unlocked();
+        let mut proj = FirstScreenProjection::build_bounded(
+            self.revocation_gate.current_epochs().dataset,
+            pre_vault_epoch,
+            self.revocation_gate.current_epochs().privacy,
             data_rev,
             ProjectionRevision(self.data_revision),
             projected_iter,
@@ -883,11 +886,30 @@ impl CoreEngine {
             Arc::clone(&self.groups_cache),
             Arc::clone(&self.tags_cache),
             self.pending_eviction_cache,
-            self.vault.exists(),
-            self.vault.has_passphrase_envelope(),
-            self.vault.is_unlocked(),
+            vault_exists,
+            vault_has_passphrase,
+            raw_vault_unlocked,
         );
-        self.first_screen_cell.store(Arc::new(proj));
+        let revoked_during_build = self.revocation_gate.with_vault_transition_lock(|| {
+            let live = self.revocation_gate.current_epochs();
+            proj.dataset_epoch = live.dataset;
+            proj.privacy_epoch = live.privacy;
+            if raw_vault_unlocked && live.vault != pre_vault_epoch {
+                proj.vault_epoch = live.vault;
+                proj.vault_unlocked = false;
+                self.first_screen_cell.store(Arc::new(proj));
+                true
+            } else {
+                proj.vault_epoch = live.vault;
+                self.first_screen_cell.store(Arc::new(proj));
+                false
+            }
+        });
+        if revoked_during_build {
+            self.vault.lock();
+            self.vault_rows_cache = Arc::from([]);
+            self.vault_cache_query = None;
+        }
     }
 
     fn publish_background_snapshot(&mut self) -> Result<(), ClipboardXError> {
@@ -938,8 +960,14 @@ impl CoreEngine {
         }
     }
 
-    pub(super) fn publish_snapshot(&mut self) -> Result<(), ClipboardXError> {
-        self.publish_first_screen_projection();
+    /// Builds a complete [`RenderSnapshot`] in memory without storing it into `snapshot_cell`.
+    ///
+    /// Used both by [`Self::publish_snapshot`] and by guarded vault unlock publication so the
+    /// final `ArcSwap::store` can be linearized inside `vault_transition_lock`.
+    pub(crate) fn build_render_snapshot_without_storing(
+        &mut self,
+    ) -> Result<(RenderSnapshot, cbx_domain::VaultEpoch), ClipboardXError> {
+        let pre_vault_epoch = self.revocation_gate.current_epochs().vault;
         let parsed = parse_query(&self.view_filter.search_query);
         let invalid_regex = cbx_content::validate_query_regex(&parsed)
             .err()
@@ -1006,15 +1034,13 @@ impl CoreEngine {
             Arc::clone(&self.vault_rows_cache)
         };
 
-        self.snapshot_dirty = false;
-        self.revision = self.revision.saturating_add(1);
-        let next_revision = self.revision;
+        let next_revision = self.revision.saturating_add(1);
         let epochs = self.revocation_gate.current_epochs();
         let projected_bytes = clips.iter().map(estimate_clip_summary_bytes).sum();
         let snap = RenderSnapshot {
             revision: next_revision,
             dataset_epoch: epochs.dataset,
-            vault_epoch: epochs.vault,
+            vault_epoch: pre_vault_epoch,
             privacy_epoch: epochs.privacy,
             data_revision: DataRevision(self.data_revision),
             projection_revision: ProjectionRevision(self.data_revision),
@@ -1038,7 +1064,52 @@ impl CoreEngine {
             invalid_regex,
             query_error: None,
         };
+        Ok((snap, pre_vault_epoch))
+    }
+
+    /// Commits a pre-built snapshot directly into `snapshot_cell` while the caller already holds
+    /// the vault transition lock, returning the committed revision for post-lock wakeup dispatch.
+    pub(crate) fn commit_prebuilt_snapshot_locked(&mut self, snap: RenderSnapshot) -> u64 {
+        let rev = snap.revision;
+        self.snapshot_dirty = false;
+        self.revision = rev;
         self.snapshot_cell.store(Arc::new(snap));
+        rev
+    }
+
+    /// Dispatches the optional UI wakeup callback and updates the bounded first-screen projection
+    /// after releasing the vault transition lock.
+    pub(crate) fn finish_published_snapshot_wakeup(&mut self, revision: u64) {
+        self.publish_first_screen_projection();
+        if let Some(cb) = &self.wakeup {
+            cb(revision);
+        }
+    }
+
+    pub(super) fn publish_snapshot(&mut self) -> Result<(), ClipboardXError> {
+        self.publish_first_screen_projection();
+        let (mut snap, pre_vault_epoch) = self.build_render_snapshot_without_storing()?;
+        let gate = Arc::clone(&self.revocation_gate);
+        let (next_revision, revoked_during_build) = gate.with_vault_transition_lock(|| {
+            let live = gate.current_epochs();
+            snap.dataset_epoch = live.dataset;
+            snap.privacy_epoch = live.privacy;
+            let revoked = snap.vault_unlocked && live.vault != pre_vault_epoch;
+            if revoked {
+                snap.vault_unlocked = false;
+                snap.vault_rows = Arc::from([]);
+            }
+            snap.vault_epoch = live.vault;
+            let rev = self.commit_prebuilt_snapshot_locked(snap);
+            (rev, revoked)
+        });
+
+        if revoked_during_build {
+            self.vault.lock();
+            self.vault_rows_cache = Arc::from([]);
+            self.vault_cache_query = None;
+            self.publish_first_screen_projection();
+        }
 
         if let Some(cb) = &self.wakeup {
             cb(next_revision);

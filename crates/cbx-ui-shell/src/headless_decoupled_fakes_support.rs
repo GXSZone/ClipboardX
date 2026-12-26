@@ -511,12 +511,13 @@ struct FakeVaultAuth;
 impl VaultAuthService for FakeVaultAuth {
     fn try_unlock_vault_trusted(
         &self,
-        _origin: cbx_domain::VaultTrustedUnlockOrigin,
+        _ticket: cbx_domain::VaultAuthTicket,
     ) -> Result<VaultAsyncAuthOutcome, VaultFailureKind> {
         Ok(VaultAsyncAuthOutcome::NotUnlocked)
     }
     fn unlock_or_init_vault_with_passphrase(
         &self,
+        _ticket: cbx_domain::VaultAuthTicket,
         _passphrase: Zeroizing<Vec<u8>>,
     ) -> Result<VaultAsyncAuthOutcome, VaultFailureKind> {
         Ok(VaultAsyncAuthOutcome::NotUnlocked)
@@ -530,6 +531,17 @@ impl VaultAuthService for FakeVaultAuth {
 }
 
 impl VaultSessionPort for FakePortsImpl {
+    fn begin_vault_auth_ticket(
+        &self,
+        origin: cbx_domain::VaultAuthOrigin,
+    ) -> cbx_domain::VaultAuthTicket {
+        cbx_domain::VaultAuthTicket {
+            origin,
+            accepted_lock_gen: 0,
+            accepted_dataset_epoch: cbx_domain::DatasetEpoch(1),
+            accepted_vault_epoch: cbx_domain::VaultEpoch(1),
+        }
+    }
     fn auth_service(&self) -> Arc<dyn VaultAuthService> {
         Arc::new(FakeVaultAuth)
     }
