@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use cbx_config::ConfigStore;
-use cbx_domain::{AppConfig, PlatformError};
+use cbx_domain::{AppConfig, ClipboardXError, PlatformError, VaultUnlockPolicy};
 
 pub use crate::host::shared::should_skip_captured_payload;
 
@@ -140,6 +140,26 @@ pub struct ConfigPersister {
 }
 
 impl ConfigPersister {
+    /// Saves the policy before publishing it to readers or the normal asynchronous writer.
+    pub(super) fn commit_vault_policy(
+        &self,
+        config_write_lock: &Mutex<()>,
+        target: VaultUnlockPolicy,
+    ) -> Result<AppConfig, ClipboardXError> {
+        let _serial = self
+            .persist_lock
+            .lock()
+            .map_err(|_| ClipboardXError::config("config persistence lock poisoned"))?;
+        let _write = config_write_lock
+            .lock()
+            .map_err(|_| ClipboardXError::config("config mutation lock poisoned"))?;
+        let mut config = (**self.config.load()).clone();
+        config.local.vault_unlock_policy = target;
+        self.config_store.save_config_file(&config)?;
+        self.config.store(Arc::new(config.clone()));
+        Ok(config)
+    }
+
     pub fn spawn(
         config_store: ConfigStore,
         config: Arc<ArcSwap<AppConfig>>,

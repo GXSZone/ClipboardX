@@ -997,9 +997,9 @@ impl AppRuntime {
         desktop
             .sync_launch_at_startup(enabled)
             .map_err(|err| err.to_string())?;
-        let (next_arc, ()) = self.mutate_config_locked(|cfg| cfg.local.launch_at_startup = enabled);
+        self.mutate_config_locked(|cfg| cfg.local.launch_at_startup = enabled);
         self.save_config(None);
-        let _ = self.engine.update_config((*next_arc).clone());
+        self.refresh_engine_config();
         self.notify_ui(UiEvent::ConfigUpdated);
         Ok(())
     }

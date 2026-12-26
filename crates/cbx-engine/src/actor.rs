@@ -692,7 +692,15 @@ impl CoreEngineActor {
     }
 
     pub fn update_config(&self, config: AppConfig) -> Result<(), ClipboardXError> {
-        self.fire_logged("update_config", move |e| e.update_config(config))
+        self.refresh_config(move || config)
+    }
+
+    /// Loads the latest configuration on the writer so queued updates cannot restore older settings.
+    pub fn refresh_config(
+        &self,
+        load: impl FnOnce() -> AppConfig + Send + 'static,
+    ) -> Result<(), ClipboardXError> {
+        self.fire_logged("update_config", move |e| e.update_config(load()))
     }
 
     pub fn purge_expired_otp(&self) -> Result<usize, ClipboardXError> {

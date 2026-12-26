@@ -5,7 +5,7 @@
 //! initialization onto GPUI background executors with single-flight coalescing, operation
 //! generation guards, dataset/vault epoch reconciliation, and immediate passphrase zeroization.
 
-use cbx_domain::{FilterTab, VaultAuthOrigin, VaultFailureKind, VaultUnlockPolicy};
+use cbx_domain::{FilterTab, VaultAuthOrigin, VaultFailureKind};
 use cbx_ipc::host::VaultAsyncAuthOutcome;
 use cbx_ui_core::platform_bridge::supports_trusted_vault_keyring;
 use gpui_kit::{Context, Window};
@@ -188,9 +188,6 @@ impl HistoryPanel {
                         && live_snap.dataset_epoch == dataset_epoch
                         && live_snap.vault_epoch == vault_epoch =>
                     {
-                        panel.ports.config().update_config(|c| {
-                            c.local.vault_unlock_policy = VaultUnlockPolicy::TrustedDeviceNoPrompt
-                        });
                         panel.vault_ui.unlock_error = None;
                         panel.vault_ui.unlock_key_mismatch = false;
                         panel.focus_for_trigger(

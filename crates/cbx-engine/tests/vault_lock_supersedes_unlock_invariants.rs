@@ -59,6 +59,58 @@ fn install_writer_latch(
 }
 
 #[test]
+fn queued_request_with_old_vault_epoch_cannot_lock_newer_successful_session() -> TestResult {
+    let (_dir, actor) = spawn_actor_with_vault(
+        "stale_request_preserves_new_vault_session",
+        EngineQueueLimits::default(),
+        VaultUnlockPolicy::PromptWithTimeout,
+    )?;
+    actor.init_vault_with_passphrase(b"secret-pass", false)?;
+    let entry_id = actor.create_vault_entry(sample_draft("Synthetic vault item"))?;
+    actor.lock_vault()?;
+    actor.sync_barrier()?;
+
+    let release = install_writer_latch(&actor)?;
+    let first_ticket =
+        actor.capture_vault_auth_ticket(cbx_domain::VaultAuthOrigin::ExplicitPassphrase);
+    let second_ticket =
+        actor.capture_vault_auth_ticket(cbx_domain::VaultAuthOrigin::ExplicitPassphrase);
+    let first = actor.submit_unlock_vault_with_passphrase_with_ticket(
+        first_ticket,
+        b"secret-pass",
+        false,
+    )?;
+    let second = actor.submit_unlock_vault_with_passphrase_with_ticket(
+        second_ticket,
+        b"secret-pass",
+        false,
+    )?;
+    assert_eq!(actor.queue_metrics().work_current_depth, 2);
+    release.send(())?;
+
+    let first = first.recv_timeout(Duration::from_secs(5))??;
+    let second = second.recv_timeout(Duration::from_secs(5))??;
+    let VaultAuthOutcome::Unlocked { vault_epoch, .. } = first else {
+        panic!("first queued request did not unlock the vault: {first:?}");
+    };
+    assert_eq!(
+        second,
+        VaultAuthOutcome::SupersededByLock {
+            persisted_init: false
+        }
+    );
+    let live = actor.current_snapshot();
+    assert_eq!(live.vault_epoch, vault_epoch);
+    assert!(
+        live.vault_unlocked,
+        "older queued request closed a newer session"
+    );
+    assert!(actor.load_vault_secret(entry_id).is_ok());
+    actor.shutdown();
+    Ok(())
+}
+
+#[test]
 fn queued_passphrase_and_trusted_unlocks_fail_closed_under_normal_and_dual_full_queues()
 -> TestResult {
     for (dual_full, trusted_mode) in [(false, false), (true, false), (true, true)] {

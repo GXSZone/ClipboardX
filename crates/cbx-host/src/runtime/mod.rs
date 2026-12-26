@@ -19,6 +19,7 @@ mod sync_worker;
 mod tray_hotkeys;
 mod ui_event_routes;
 mod update_worker;
+mod vault_auth;
 mod worker_supervisor;
 
 use cbx_ipc::host::HotkeySlot;

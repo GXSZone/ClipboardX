@@ -16,6 +16,7 @@
 ## 2. 存储并发安全、保险箱与 WebDAV 同步
 
 - **CAS Blob 并发删除安全**：[history_maintenance.rs](../../crates/cbx-storage/src/history_maintenance.rs) 的 GC 与孤立清理在连接锁内执行，并通过 [BlobStore::lock_blob_lifecycle](../../crates/cbx-storage/src/crypto.rs) 获取 `<blob_root>/.gc.lock` 跨进程独占锁（同线程嵌套可重入，外层有界等待默认 `10s`，超时返回 `StorageError::BlobIo`）。[BlobStore::put_bytes](../../crates/cbx-storage/src/crypto.rs) 先写 `.pending/<hash>.pending` 标记（600s 宽限）再原子落盘，入库提交后调用 `mark_blobs_committed` 清除标记再触发 GC，避免并发窗口误删。
+- **保险箱免密策略**：[授权宿主](../../crates/cbx-host/src/runtime/vault_auth.rs) 在单写者校验显式授权票据、核对可信凭据后保存策略。配置写入或授权检查失败时尝试恢复此前的系统凭据，恢复失败时报告需要核对。配置与系统凭据分开保存，异常重启后缺少有效可信凭据时维持锁定，需通过口令或可用的显式授权恢复。
 - **OTP 与远端同步事务**：`purge_expired_otp` 在同一 `IMMEDIATE` 事务内完成查询、保护列复验与 tombstone；`apply_remote_sync_event` 仅在 LWW 守卫通过后物化远端 inline 图像 CAS；组名统一经 `validate_group_name` 校验。
 - **密码保险箱与主密钥**：[VaultStore::init_with_passphrase](../../crates/cbx-storage/src/vault.rs) 初始化或信封写失败时清理新建 `vault.db`/WAL/SHM；[aead_envelope.rs](../../crates/cbx-storage/src/aead_envelope.rs) 口令下限 8 字节；[fs_atomic.rs](../../crates/cbx-config/src/fs_atomic.rs) 在 Unix 用 `0o600`、Windows 用 owner-only ACL。[FileMasterKeyMigration::resolve](../../crates/cbx-storage/src/keyring.rs) 以 create-if-absent 发布 `.master.key`，并发失败方重读获胜密钥而不覆盖；凭据清除失败必须向上报错（`NotFound` 视为已清除）。
 - **图像解码与查询上限**：图像解码统一走 `image::Limits`（最大边 `16384`、最大分配 `256 MiB`）；[history_queries.rs](../../crates/cbx-storage/src/history_queries.rs) 后置过滤使用有界 overfetch；[history_sync_export.rs](../../crates/cbx-storage/src/history_sync_export.rs) 批量预加载避免 N+1 查询。

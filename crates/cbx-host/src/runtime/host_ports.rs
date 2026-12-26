@@ -16,10 +16,10 @@ use cbx_domain::{
     PortablePreferences, QuickPasteHotkeyPrefix, QuickPasteTargetOverride, RenderSnapshot,
     ScreenPixelGrid, ScreenPoint, ScreenRect, SelfUpdateStrategy, SoundCue, StorageError,
     SyncDirection, SyncRunReport, UndoCaptureBudget, UpdateReleaseInfo, VaultEntryDraft,
-    VaultEntryId, VaultFailureKind as VaultFailure, VaultFailureKind, VaultPassphraseChangePlan,
-    VaultSecretDetail, VaultUnlockPolicy, ViewFilterState, WebDavSyncStatusRecord,
+    VaultEntryId, VaultFailureKind, VaultPassphraseChangePlan, VaultSecretDetail, ViewFilterState,
+    WebDavSyncStatusRecord,
 };
-use cbx_engine::{CoreEngineActor, SnapshotReadHandle, VaultAuthOutcome, WebDavSyncOptions};
+use cbx_engine::{CoreEngineActor, SnapshotReadHandle, WebDavSyncOptions};
 use cbx_sync::{LanDropServer, LanReceivedItem};
 use zeroize::Zeroizing;
 
@@ -30,8 +30,8 @@ use cbx_ipc::host::{
     HotkeyPort, HotkeySlot, LanDropSession, LoadedSyncCredentials, ModalDialogGuard,
     OcrDownloadStatus, OcrPluginInstaller, OcrPort, PastePort, PreviewConfigPort, PreviewCopyPort,
     ShellPort, StorageBreakdown, SyncPort, SyncRunFailure, SyncService, ToastPort,
-    UiEvent as HostUiEvent, UpdatePort, UpdateStatus, VaultAsyncAuthOutcome, VaultAuthService,
-    VaultDataPort, VaultSessionPort, WebDavSyncRequest, WebDavSyncUiSnapshot,
+    UiEvent as HostUiEvent, UpdatePort, UpdateStatus, VaultDataPort, VaultSessionPort,
+    WebDavSyncRequest, WebDavSyncUiSnapshot,
 };
 use cbx_ocr::OcrPluginManager;
 use cbx_platform::PlatformBundle;
@@ -948,132 +948,6 @@ impl DataPort for AppRuntime {
         let data_dir = AppRuntime::data_dir(self).to_path_buf();
         let updates_dir = AppRuntime::updates_dir(self).to_path_buf();
         Arc::new(move || super::prune_transient_disk_caches(&data_dir, &updates_dir))
-    }
-}
-
-struct RuntimeVaultAuthService {
-    engine: CoreEngineActor,
-    config: Arc<arc_swap::ArcSwap<AppConfig>>,
-    capabilities: PlatformCapabilities,
-}
-
-impl RuntimeVaultAuthService {
-    fn map_engine_outcome(outcome: VaultAuthOutcome) -> VaultAsyncAuthOutcome {
-        match outcome {
-            VaultAuthOutcome::Unlocked {
-                dataset_epoch,
-                vault_epoch,
-            } => VaultAsyncAuthOutcome::Unlocked {
-                dataset_epoch,
-                vault_epoch,
-            },
-            VaultAuthOutcome::NotUnlocked => VaultAsyncAuthOutcome::NotUnlocked,
-            VaultAuthOutcome::SupersededByLock { persisted_init } => {
-                VaultAsyncAuthOutcome::SupersededByLock { persisted_init }
-            }
-        }
-    }
-
-    fn should_cache_trusted(&self) -> bool {
-        self.capabilities.secret_store_state().is_supported()
-            && self.config.load().local.vault_unlock_policy
-                == VaultUnlockPolicy::TrustedDeviceNoPrompt
-    }
-}
-
-impl VaultAuthService for RuntimeVaultAuthService {
-    fn try_unlock_vault_trusted(
-        &self,
-        ticket: cbx_domain::VaultAuthTicket,
-    ) -> Result<VaultAsyncAuthOutcome, VaultFailure> {
-        if !self.capabilities.secret_store_state().is_supported() {
-            return Ok(VaultAsyncAuthOutcome::NotUnlocked);
-        }
-        self.engine
-            .try_unlock_vault_trusted_checked_with_ticket(ticket)
-            .map(Self::map_engine_outcome)
-            .map_err(|err| {
-                tracing::warn!(error = %err, "background trusted vault unlock failed");
-                VaultFailureKind::classify(&err)
-            })
-    }
-
-    fn unlock_or_init_vault_with_passphrase(
-        &self,
-        ticket: cbx_domain::VaultAuthTicket,
-        passphrase: Zeroizing<Vec<u8>>,
-    ) -> Result<VaultAsyncAuthOutcome, VaultFailure> {
-        if passphrase.len() < 4 {
-            return Err(VaultFailureKind::PassphraseTooShort);
-        }
-        let snap = self.engine.snapshot_handle().load();
-        let cache_trusted = self.should_cache_trusted();
-        let res = if ticket.origin == cbx_domain::VaultAuthOrigin::AttachPassphrase {
-            self.engine
-                .attach_vault_passphrase_checked_with_ticket(ticket, &passphrase)
-        } else if !snap.vault_exists || !snap.vault_has_passphrase {
-            if snap.vault_unlocked {
-                self.engine
-                    .attach_vault_passphrase_checked_with_ticket(ticket, &passphrase)
-            } else {
-                self.engine.init_vault_with_passphrase_checked_with_ticket(
-                    ticket,
-                    &passphrase,
-                    cache_trusted,
-                )
-            }
-        } else {
-            self.engine
-                .unlock_vault_with_passphrase_checked_with_ticket(
-                    ticket,
-                    &passphrase,
-                    cache_trusted,
-                )
-        };
-        drop(passphrase);
-        res.map(Self::map_engine_outcome).map_err(|err| {
-            tracing::warn!(error = %err, "background passphrase vault unlock failed");
-            VaultFailureKind::classify(&err)
-        })
-    }
-
-    fn enable_vault_trusted_while_unlocked(&self) -> Result<(), ClipboardXError> {
-        self.engine.enable_vault_trusted_while_unlocked()
-    }
-
-    fn clear_vault_trusted_cache(&self) -> Result<(), ClipboardXError> {
-        self.engine.clear_vault_trusted_cache()
-    }
-}
-
-impl VaultSessionPort for AppRuntime {
-    fn begin_vault_auth_ticket(
-        &self,
-        origin: cbx_domain::VaultAuthOrigin,
-    ) -> cbx_domain::VaultAuthTicket {
-        self.engine.capture_vault_auth_ticket(origin)
-    }
-    fn auth_service(&self) -> Arc<dyn VaultAuthService> {
-        Arc::new(RuntimeVaultAuthService {
-            engine: self.engine.clone(),
-            config: Arc::clone(&self.config),
-            capabilities: self.capabilities(),
-        })
-    }
-    fn lock_vault_session_with_reason(
-        &self,
-        reason: cbx_domain::VaultLockReason,
-    ) -> Result<(), ClipboardXError> {
-        AppRuntime::lock_vault_session_with_reason(self, reason)
-    }
-    fn vault_lock_reason(&self) -> cbx_domain::VaultLockReason {
-        self.engine.vault_lock_reason()
-    }
-    fn reset_vault_session(&self) -> Result<(), ClipboardXError> {
-        AppRuntime::reset_vault_session(self)
-    }
-    fn prepare_vault_passphrase_change(&self) -> VaultPassphraseChangePlan {
-        AppRuntime::prepare_vault_passphrase_change(self)
     }
 }
 

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use cbx_domain::{
     ClipboardXError, DatasetEpoch, VaultAuthOrigin, VaultAuthTicket, VaultEpoch, VaultFailureKind,
-    VaultLockReason, VaultPassphraseChangePlan,
+    VaultLockReason, VaultPassphraseChangePlan, VaultPolicyChangeOutcome, VaultUnlockPolicy,
 };
 use zeroize::Zeroizing;
 
@@ -41,10 +41,12 @@ pub trait VaultAuthService: Send + Sync {
         ticket: VaultAuthTicket,
         passphrase: Zeroizing<Vec<u8>>,
     ) -> Result<VaultAsyncAuthOutcome, VaultFailureKind>;
-    /// Caches the live DEK in the OS keyring while the vault is already unlocked.
-    fn enable_vault_trusted_while_unlocked(&self) -> Result<(), ClipboardXError>;
-    /// Clears any cached OS-keyring-trusted DEK.
-    fn clear_vault_trusted_cache(&self) -> Result<(), ClipboardXError>;
+    /// Applies and persists an explicit unlock policy under the caller's acceptance ticket.
+    fn change_vault_policy(
+        &self,
+        ticket: VaultAuthTicket,
+        target: VaultUnlockPolicy,
+    ) -> Result<VaultPolicyChangeOutcome, ClipboardXError>;
 }
 
 /// UI-thread vault session control handle.

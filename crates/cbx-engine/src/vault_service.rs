@@ -12,6 +12,7 @@ use cbx_domain::{
 use cbx_storage::VaultStore;
 
 use cbx_content::pinyin_index::build_pinyin_index;
+use zeroize::Zeroizing;
 
 /// Orchestrates encrypted `vault.db` access, OS keyring trusted caching,
 /// passphrase lifecycle, and pinyin-indexed credential search.
@@ -72,6 +73,11 @@ impl VaultService {
         if policy != VaultUnlockPolicy::TrustedDeviceNoPrompt {
             return Ok(false);
         }
+        self.try_unlock_cached()
+    }
+
+    /// Verifies the existing credential for an explicit trusted-policy change.
+    pub(crate) fn try_unlock_cached(&self) -> Result<bool, ClipboardXError> {
         match self.store.unlock_trusted(&*self.secret_store) {
             Ok(()) => Ok(true),
             Err(StorageError::VaultLocked) => Ok(false),
@@ -131,6 +137,41 @@ impl VaultService {
     pub fn clear_trusted_cache(&self) -> Result<(), ClipboardXError> {
         self.secret_store.clear_vault_trusted_dek()?;
         Ok(())
+    }
+
+    /// Restores the prior keyring entry if the policy update following a keyring mutation fails.
+    pub(crate) fn with_trusted_cache_change<T>(
+        &self,
+        enable: bool,
+        commit: impl FnOnce() -> Result<Option<T>, ClipboardXError>,
+    ) -> Result<Option<T>, ClipboardXError> {
+        let previous: Option<Zeroizing<Vec<u8>>> = self.secret_store.load_vault_trusted_dek()?;
+        let changed = if enable {
+            self.enable_trusted_while_unlocked()
+        } else {
+            self.clear_trusted_cache()
+        };
+        let result = changed.and_then(|()| {
+            if self.secret_store.load_vault_trusted_dek()?.is_some() != enable {
+                return Err(StorageError::keyring(
+                    "trusted credential state did not match the keyring operation",
+                )
+                .into());
+            }
+            commit()
+        });
+        if !matches!(result, Ok(Some(_))) {
+            let restored = match previous {
+                Some(secret) => self.secret_store.save_vault_trusted_dek(&secret),
+                None => self.secret_store.clear_vault_trusted_dek(),
+            };
+            if restored.is_err() {
+                return Err(ClipboardXError::config(
+                    "vault policy could not be saved and trusted credential state needs verification",
+                ));
+            }
+        }
+        result
     }
 
     pub fn change_passphrase(&self, current: &[u8], next: &[u8]) -> Result<(), ClipboardXError> {

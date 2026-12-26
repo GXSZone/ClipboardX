@@ -212,7 +212,8 @@ impl ConfigStore {
         })
     }
 
-    fn save_config_file(&self, config: &AppConfig) -> Result<(), ClipboardXError> {
+    /// Atomically saves static preferences and machine-local settings without saving window geometry.
+    pub fn save_config_file(&self, config: &AppConfig) -> Result<(), ClipboardXError> {
         let encoded = toml::to_string_pretty(config)
             .map_err(|err| ClipboardXError::config(format!("serialize config failed: {err}")))?;
         write_bytes_atomic(&self.path, encoded.as_bytes())

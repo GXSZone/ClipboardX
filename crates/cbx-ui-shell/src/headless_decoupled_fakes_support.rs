@@ -522,11 +522,12 @@ impl VaultAuthService for FakeVaultAuth {
     ) -> Result<VaultAsyncAuthOutcome, VaultFailureKind> {
         Ok(VaultAsyncAuthOutcome::NotUnlocked)
     }
-    fn enable_vault_trusted_while_unlocked(&self) -> Result<(), ClipboardXError> {
-        Ok(())
-    }
-    fn clear_vault_trusted_cache(&self) -> Result<(), ClipboardXError> {
-        Ok(())
+    fn change_vault_policy(
+        &self,
+        _ticket: cbx_domain::VaultAuthTicket,
+        _target: cbx_domain::VaultUnlockPolicy,
+    ) -> Result<cbx_domain::VaultPolicyChangeOutcome, ClipboardXError> {
+        Ok(cbx_domain::VaultPolicyChangeOutcome::CredentialUnavailable)
     }
 }
 

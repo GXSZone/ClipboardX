@@ -389,48 +389,18 @@ impl SettingsView {
         if self.vault.policy_op_in_flight {
             return;
         }
-        let cur_snap = self.ports.maintenance().maintenance_status();
-        let captured_ds = cur_snap.dataset_epoch;
-        let vault_unlocked = cur_snap.vault_unlocked;
-        let vault_exists = cur_snap.vault_exists;
-
         self.vault.policy_op_gen = self.vault.policy_op_gen.wrapping_add(1);
         let op_id = self.vault.policy_op_gen;
         self.vault.policy_op_in_flight = true;
-
         let ticket = self
             .ports
             .vault()
             .begin_vault_auth_ticket(cbx_domain::VaultAuthOrigin::ExplicitTrusted);
         let auth = self.ports.vault().auth_service();
         self.vault.policy_op_task = Some(cx.spawn(async move |weak, cx| {
-            let outcome: Result<Option<VaultUnlockPolicy>, String> = cx
+            let outcome = cx
                 .background_executor()
-                .spawn(async move {
-                    let mut saved_policy = None;
-                    apply_trusted_policy_transition(
-                        target,
-                        vault_unlocked,
-                        vault_exists,
-                        || {
-                            auth.enable_vault_trusted_while_unlocked()
-                                .map_err(|e| e.to_string())
-                        },
-                        || {
-                            auth.try_unlock_vault_trusted(ticket)
-                                .map(|_| ())
-                                .map_err(|kind| format!("{kind:?}"))
-                        },
-                        || {
-                            auth.clear_vault_trusted_cache()
-                                .map_err(|e| e.to_string())
-                        },
-                        |policy| {
-                            saved_policy = Some(policy);
-                        },
-                    )?;
-                    Ok(saved_policy)
-                })
+                .spawn(async move { auth.change_vault_policy(ticket, target) })
                 .await;
 
             let _ = weak.update(cx, |this, cx| {
@@ -439,42 +409,32 @@ impl SettingsView {
                 }
                 this.vault.policy_op_in_flight = false;
                 this.vault.policy_op_task = None;
-
-                let live_snap = this.ports.maintenance().maintenance_status();
-                if live_snap.dataset_epoch != captured_ds {
+                let live = this.ports.maintenance().maintenance_status();
+                if live.dataset_epoch != ticket.accepted_dataset_epoch {
+                    cx.notify();
                     return;
                 }
 
-                match outcome {
-                    Ok(Some(policy)) => {
-                        this.ports.config().update_config(|c| {
-                            c.local.vault_unlock_policy = policy;
-                        });
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        let key = if target == VaultUnlockPolicy::TrustedDeviceNoPrompt {
-                            tracing::warn!(error = %err, "failed to enable trusted vault unlock policy");
-                            "settings.vault_privacy.trusted_enable_failed_toast"
-                        } else {
-                            tracing::warn!(error = %err, "failed to clear trusted vault cache");
-                            "settings.vault_privacy.trusted_clear_failed_toast"
-                        };
-                        let msg = if key == "settings.vault_privacy.trusted_enable_failed_toast" {
-                            cbx_config::t!(
-                                "settings.vault_privacy.trusted_enable_failed_toast",
-                                error = err
-                            )
-                            .into_owned()
-                        } else {
-                            cbx_config::t!(
-                                "settings.vault_privacy.trusted_clear_failed_toast",
-                                error = err
-                            )
-                            .into_owned()
-                        };
-                        this.show_feedback_toast(msg, true, cx);
-                    }
+                let feedback = match outcome {
+                    Ok(cbx_domain::VaultPolicyChangeOutcome::Applied { .. }) => None,
+                    Ok(cbx_domain::VaultPolicyChangeOutcome::CredentialUnavailable) => Some(
+                        cbx_config::t!("settings.vault_privacy.trusted_credential_unavailable")
+                            .into_owned(),
+                    ),
+                    Ok(cbx_domain::VaultPolicyChangeOutcome::Superseded) => Some(
+                        cbx_config::t!("settings.vault_privacy.policy_change_superseded")
+                            .into_owned(),
+                    ),
+                    Err(err) => Some(
+                        cbx_config::t!(
+                            "settings.vault_privacy.policy_change_failed",
+                            error = err.to_string()
+                        )
+                        .into_owned(),
+                    ),
+                };
+                if let Some(message) = feedback {
+                    this.show_feedback_toast(message, true, cx);
                 }
                 cx.notify();
             });
@@ -572,124 +532,5 @@ impl SettingsView {
                 )),
         )
         .into_any_element()
-    }
-}
-
-/// Applies the required OS keychain mutation before persisting `target_policy`, ensuring the
-/// saved vault unlock policy never diverges from the live keychain state.
-fn apply_trusted_policy_transition(
-    target_policy: VaultUnlockPolicy,
-    vault_unlocked: bool,
-    vault_exists: bool,
-    enable_while_unlocked: impl FnOnce() -> Result<(), String>,
-    try_trusted_unlock: impl FnOnce() -> Result<(), String>,
-    clear_trusted_cache: impl FnOnce() -> Result<(), String>,
-    persist_policy: impl FnOnce(VaultUnlockPolicy),
-) -> Result<(), String> {
-    match target_policy {
-        VaultUnlockPolicy::TrustedDeviceNoPrompt => {
-            if vault_unlocked {
-                enable_while_unlocked()?;
-            } else if vault_exists {
-                try_trusted_unlock()?;
-            }
-        }
-        VaultUnlockPolicy::PromptWithTimeout | VaultUnlockPolicy::OncePerSession => {
-            clear_trusted_cache()?;
-        }
-    }
-    persist_policy(target_policy);
-    Ok(())
-}
-
-#[cfg(test)]
-mod vault_policy_tests {
-    use cbx_domain::VaultUnlockPolicy;
-
-    use super::apply_trusted_policy_transition;
-
-    #[test]
-    fn counterexample_keychain_write_and_delete_failures_keep_policy_unchanged() {
-        let mut policy = VaultUnlockPolicy::PromptWithTimeout;
-        let enable_err = apply_trusted_policy_transition(
-            VaultUnlockPolicy::TrustedDeviceNoPrompt,
-            true,
-            true,
-            || Err("keychain write denied".to_owned()),
-            || Ok(()),
-            || Ok(()),
-            |next| policy = next,
-        );
-        assert!(enable_err.is_err());
-        assert_eq!(policy, VaultUnlockPolicy::PromptWithTimeout);
-
-        policy = VaultUnlockPolicy::TrustedDeviceNoPrompt;
-        let clear_err = apply_trusted_policy_transition(
-            VaultUnlockPolicy::OncePerSession,
-            true,
-            true,
-            || Ok(()),
-            || Ok(()),
-            || Err("keychain delete denied".to_owned()),
-            |next| policy = next,
-        );
-        assert!(clear_err.is_err());
-        assert_eq!(policy, VaultUnlockPolicy::TrustedDeviceNoPrompt);
-    }
-
-    #[test]
-    fn property_vault_policy_persists_if_and_only_if_keychain_transition_succeeds() {
-        for target in [
-            VaultUnlockPolicy::TrustedDeviceNoPrompt,
-            VaultUnlockPolicy::PromptWithTimeout,
-            VaultUnlockPolicy::OncePerSession,
-        ] {
-            for (unlocked, exists) in [(true, true), (false, true), (false, false)] {
-                for keychain_ok in [true, false] {
-                    let initial = match target {
-                        VaultUnlockPolicy::TrustedDeviceNoPrompt => {
-                            VaultUnlockPolicy::PromptWithTimeout
-                        }
-                        _ => VaultUnlockPolicy::TrustedDeviceNoPrompt,
-                    };
-                    let mut saved = initial;
-                    let res = apply_trusted_policy_transition(
-                        target,
-                        unlocked,
-                        exists,
-                        || {
-                            if keychain_ok {
-                                Ok(())
-                            } else {
-                                Err("write failed".to_owned())
-                            }
-                        },
-                        || {
-                            if keychain_ok {
-                                Ok(())
-                            } else {
-                                Err("unlock failed".to_owned())
-                            }
-                        },
-                        || {
-                            if keychain_ok {
-                                Ok(())
-                            } else {
-                                Err("clear failed".to_owned())
-                            }
-                        },
-                        |next| saved = next,
-                    );
-                    let needs_keychain = match target {
-                        VaultUnlockPolicy::TrustedDeviceNoPrompt => unlocked || exists,
-                        VaultUnlockPolicy::PromptWithTimeout
-                        | VaultUnlockPolicy::OncePerSession => true,
-                    };
-                    let should_succeed = !needs_keychain || keychain_ok;
-                    assert_eq!(res.is_ok(), should_succeed);
-                    assert_eq!(saved, if should_succeed { target } else { initial });
-                }
-            }
-        }
     }
 }

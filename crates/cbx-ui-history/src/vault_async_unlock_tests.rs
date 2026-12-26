@@ -128,12 +128,12 @@ mod tests {
                 .unlock_or_init_vault_with_passphrase(ticket, passphrase)
         }
 
-        fn enable_vault_trusted_while_unlocked(&self) -> Result<(), ClipboardXError> {
-            self.inner.enable_vault_trusted_while_unlocked()
-        }
-
-        fn clear_vault_trusted_cache(&self) -> Result<(), ClipboardXError> {
-            self.inner.clear_vault_trusted_cache()
+        fn change_vault_policy(
+            &self,
+            ticket: VaultAuthTicket,
+            target: cbx_domain::VaultUnlockPolicy,
+        ) -> Result<cbx_domain::VaultPolicyChangeOutcome, ClipboardXError> {
+            self.inner.change_vault_policy(ticket, target)
         }
     }
 

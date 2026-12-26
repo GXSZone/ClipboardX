@@ -69,14 +69,16 @@ where
             match result {
                 Ok(installed) => {
                     let plugin_id = installed.manifest.id;
-                    let updated = {
+                    {
                         let _guard = config_write_lock.lock();
                         let mut next = (**config_arc.load()).clone();
                         next.local.active_ocr_plugin = Some(plugin_id.clone());
-                        config_arc.store(Arc::new(next.clone()));
-                        next
-                    };
-                    let _ = engine.update_config(updated);
+                        config_arc.store(Arc::new(next));
+                    }
+                    let updated = Arc::clone(&config_arc);
+                    if let Err(err) = engine.refresh_config(move || (**updated.load()).clone()) {
+                        tracing::warn!(error = %err, "failed to enqueue OCR configuration update");
+                    }
                     ocr_registry.refresh(Some(&plugin_id));
                     config_persister.schedule_save(None);
                     if let Some(ref worker) = maintenance_worker {

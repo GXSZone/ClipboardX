@@ -57,7 +57,7 @@ impl AppRuntime {
         self.capture_gate.update_from_config(&snapshot);
         self.platform
             .sync_user_app_paste_rules(&self.paths.data_dir, &snapshot.portable.app_paste_rules);
-        let _ = self.engine.update_config(snapshot.clone());
+        self.refresh_engine_config();
         self.notify_ui(UiEvent::ConfigUpdated);
 
         let sync_startup = (snapshot.local.launch_at_startup != prev_startup)
@@ -70,6 +70,16 @@ impl AppRuntime {
     pub(super) fn save_config(&self, sync_startup: Option<bool>) {
         self.config_persister.schedule_save(sync_startup);
         self.dispatch.notify_config_changed();
+    }
+
+    pub(super) fn refresh_engine_config(&self) {
+        let config = Arc::clone(&self.config);
+        if let Err(err) = self
+            .engine
+            .refresh_config(move || (**config.load()).clone())
+        {
+            tracing::warn!(error = %err, "failed to enqueue runtime configuration update");
+        }
     }
 
     pub(super) fn save_window_state(&self) {
@@ -86,11 +96,11 @@ impl AppRuntime {
         if self.config.load().window.is_compact_mode == compact {
             return;
         }
-        let (next_arc, should_save) = self.mutate_config_locked(|cfg| {
+        let (_, should_save) = self.mutate_config_locked(|cfg| {
             cfg.window.is_compact_mode = compact;
             cfg.portable.remember_compact_mode
         });
-        let _ = self.engine.update_config((*next_arc).clone());
+        self.refresh_engine_config();
         if should_save {
             self.save_window_state();
         }

@@ -1,10 +1,21 @@
 //! Encrypted account vault lifecycle and credential CRUD operations on [`CoreEngine`].
 
-use cbx_domain::{ClipboardXError, StorageError, VaultEntryDraft, VaultEntryId, VaultSecretDetail};
+use cbx_domain::{
+    AppConfig, ClipboardXError, StorageError, VaultEntryDraft, VaultEntryId, VaultSecretDetail,
+};
 
 use super::{CoreEngine, MutationEffects};
 
 impl CoreEngine {
+    pub(crate) fn adopt_vault_policy(&mut self, config: &AppConfig) -> bool {
+        self.config.local.vault_unlock_policy = config.local.vault_unlock_policy;
+        self.config.local.vault_timeout_minutes = config.local.vault_timeout_minutes;
+        self.vault.set_lock_config(
+            config.local.vault_unlock_policy,
+            config.local.vault_timeout_minutes,
+        )
+    }
+
     /// Passively checks whether the active vault session has timed out, zeroing its DEK and
     /// publishing a locked snapshot immediately when an unlocked session transitions to locked.
     pub fn expire_vault_if_timed_out(&mut self) -> Result<bool, ClipboardXError> {

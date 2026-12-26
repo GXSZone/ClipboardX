@@ -123,6 +123,17 @@ pub enum VaultUnlockPolicy {
     OncePerSession,
 }
 
+/// Outcome of authorizing and persisting an explicit vault policy change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultPolicyChangeOutcome {
+    Applied {
+        dataset_epoch: crate::render_snapshot::DatasetEpoch,
+        vault_epoch: crate::render_snapshot::VaultEpoch,
+    },
+    CredentialUnavailable,
+    Superseded,
+}
+
 /// Authoritative reason explaining why the account vault is currently locked.
 ///
 /// Governs whether passive UI refreshes or notifications may trigger a silent trusted-device

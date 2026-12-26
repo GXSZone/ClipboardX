@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{Ordering, fence};
 
 use cbx_domain::{
-    ClipboardXError, DatasetEpoch, StorageError, VaultAuthOrigin, VaultAuthTicket, VaultEpoch,
-    VaultLockReason, VaultTrustedUnlockOrigin,
+    AppConfig, ClipboardXError, DatasetEpoch, StorageError, VaultAuthOrigin, VaultAuthTicket,
+    VaultEpoch, VaultLockReason, VaultPolicyChangeOutcome, VaultTrustedUnlockOrigin,
+    VaultUnlockPolicy,
 };
 use crossbeam_channel::{Receiver, bounded};
 use zeroize::Zeroizing;
@@ -35,8 +36,7 @@ pub enum VaultAuthOutcome {
     /// Trusted unlock policy was disabled, suppressed by lock reason, vault was not yet
     /// initialized, or no trusted DEK was available; the vault remains locked without error.
     NotUnlocked,
-    /// A newer lock request, vault reset, dataset epoch transition, or shutdown invalidated this
-    /// request. The vault session and published snapshot remain strictly locked.
+    /// A state change invalidated this request before it could authorize access.
     ///
     /// When `persisted_init` is `true`, an initialization or passphrase-attachment request had
     /// already durably written to disk before the superseding lock arrived, and its in-memory
@@ -138,7 +138,6 @@ fn execute_guarded_vault_auth(
 
     if !is_ticket_valid(ticket, control_state, gate) {
         drop(passphrase);
-        engine.force_lock_vault_session();
         return Ok(VaultAuthOutcome::SupersededByLock {
             persisted_init: false,
         });
@@ -157,7 +156,6 @@ fn execute_guarded_vault_auth(
 
     if !is_ticket_valid(ticket, control_state, gate) {
         drop(passphrase);
-        engine.force_lock_vault_session();
         return Ok(VaultAuthOutcome::SupersededByLock {
             persisted_init: false,
         });
@@ -259,6 +257,111 @@ fn execute_guarded_vault_auth(
 }
 
 impl CoreEngineActor {
+    /// Verifies the target policy's prerequisites and commits it on the single writer.
+    ///
+    /// `persist` runs after the accepted ticket was checked again following keyring access.
+    pub fn change_vault_policy(
+        &self,
+        ticket: VaultAuthTicket,
+        target: VaultUnlockPolicy,
+        persist: impl FnOnce(VaultUnlockPolicy) -> Result<AppConfig, ClipboardXError> + Send + 'static,
+    ) -> Result<VaultPolicyChangeOutcome, ClipboardXError> {
+        let control_state = Arc::clone(&self.control_state);
+        let gate = Arc::clone(self.snapshot.gate());
+        self.exec_sized(std::mem::size_of::<VaultAuthTicket>(), move |engine| {
+            let valid = || is_ticket_valid(ticket, &control_state, &gate);
+            if ticket.origin != VaultAuthOrigin::ExplicitTrusted || !valid() {
+                return Ok(VaultPolicyChangeOutcome::Superseded);
+            }
+            let vault = engine.vault().clone();
+            let enable = target == VaultUnlockPolicy::TrustedDeviceNoPrompt;
+            let was_unlocked = engine.is_vault_unlocked();
+            let mut opened = false;
+            let clear_cache = !enable
+                && engine.config().local.vault_unlock_policy
+                    == VaultUnlockPolicy::TrustedDeviceNoPrompt;
+            if clear_cache && vault.exists() && !vault.has_passphrase_envelope() {
+                return Err(ClipboardXError::config(
+                    "set a vault passphrase before removing the trusted credential",
+                ));
+            }
+            if enable && !was_unlocked {
+                if !vault.try_unlock_cached()? {
+                    return Ok(if valid() {
+                        VaultPolicyChangeOutcome::CredentialUnavailable
+                    } else {
+                        VaultPolicyChangeOutcome::Superseded
+                    });
+                }
+                opened = true;
+            }
+
+            // The validity check linearizes authorization against lock and session revocation.
+            // Keep keyring and config IO outside the transition lock.
+            let commit = || {
+                if !gate.with_vault_transition_lock(valid) {
+                    return Ok(None);
+                }
+                persist(target).map(Some)
+            };
+            let next_config = if (enable && was_unlocked) || clear_cache {
+                vault.with_trusted_cache_change(enable, commit)
+            } else {
+                commit()
+            };
+            let next_config = match next_config {
+                Ok(Some(config)) => config,
+                Ok(None) => {
+                    if opened {
+                        engine.force_lock_vault_session();
+                    }
+                    return Ok(VaultPolicyChangeOutcome::Superseded);
+                }
+                Err(err) => {
+                    if opened {
+                        engine.force_lock_vault_session();
+                    }
+                    return Err(err);
+                }
+            };
+
+            let expired = engine.adopt_vault_policy(&next_config);
+            if opened || expired {
+                engine.clear_vault_rows_cache();
+                match engine.build_render_snapshot_without_storing() {
+                    Ok((mut candidate, _)) => {
+                        let revision = gate.with_vault_transition_lock(|| {
+                            if !valid() {
+                                return None;
+                            }
+                            candidate.vault_epoch = gate.bump_vault_epoch();
+                            control_state.set_lock_reason(if expired {
+                                VaultLockReason::IdleTimeout
+                            } else {
+                                VaultLockReason::InitialEntry
+                            });
+                            Some(engine.commit_prebuilt_snapshot_locked(candidate))
+                        });
+                        if let Some(revision) = revision {
+                            engine.finish_published_snapshot_wakeup(revision);
+                        } else {
+                            engine.force_lock_vault_session();
+                        }
+                    }
+                    Err(err) => {
+                        engine.force_lock_vault_session();
+                        tracing::warn!(error = %err, "failed to refresh snapshot after vault policy change");
+                    }
+                }
+            }
+            let live = gate.current_epochs();
+            Ok(VaultPolicyChangeOutcome::Applied {
+                dataset_epoch: live.dataset,
+                vault_epoch: live.vault,
+            })
+        })
+    }
+
     /// Captures the current monotonic lock generation, dataset epoch, and vault epoch bound to
     /// `origin` at UI or caller acceptance time.
     pub fn capture_vault_auth_ticket(&self, origin: VaultAuthOrigin) -> VaultAuthTicket {
