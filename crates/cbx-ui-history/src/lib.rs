@@ -20,6 +20,7 @@ mod hover_guard;
 mod lan_drop_modal;
 mod list_view;
 pub mod overlays;
+mod ports;
 pub mod preview;
 pub mod preview_cache;
 pub mod preview_loader;
@@ -66,6 +67,7 @@ use gpui_kit::{
 };
 use zeroize::Zeroizing;
 
+pub use self::ports::{HistoryPanelPorts, ProjectionRebuilder};
 use crate::chrome::PanelChromeCtx;
 use crate::color_picker::ColorPickerOverlayState;
 use crate::drag_paste::MultiSelection;
@@ -76,7 +78,6 @@ use crate::preview::{PreparedPreview, clamp_textarea_preview_text};
 use crate::preview_cache::{BoundedPreviewCache, ImageViewportState, search_placeholder_for_tab};
 use crate::query_scheduler::{SingleFlightQueryCoordinator, allocate_view_instance_id};
 use crate::undo::DeletedClipUndoStack;
-use cbx_client::Host;
 use cbx_ui_core::focus_driver::{focus_raw_handle, focus_text_input, focus_text_input_in_place};
 use cbx_ui_core::image_registry::ImageRegistry;
 use cbx_ui_core::image_registry::{
@@ -272,7 +273,7 @@ pub(crate) fn filter_tab_index(tab: FilterTab) -> usize {
 /// unified hover-sticky highlight, spring-animated 8-tab track, instant image preview,
 /// multi-select batch actions, in-memory delete undo, and zero-border context menus.
 pub struct HistoryPanel {
-    pub(crate) host: Host,
+    pub(crate) ports: HistoryPanelPorts,
     pub(crate) images: Rc<ImageRegistry>,
     pub(crate) on_request: Rc<dyn Fn(PanelRequest)>,
     pub(crate) focus_handle: FocusHandle,
@@ -391,15 +392,15 @@ impl HistoryPanel {
         Rc::clone(&self.images)
     }
 
-    /// Constructs a new panel bound to the host, the shared image caches and window controls.
+    /// Constructs a new panel bound to narrow capability ports, shared image caches, and window controls.
     pub fn new(
-        host: Host,
+        ports: HistoryPanelPorts,
         images: Rc<ImageRegistry>,
         on_request: Rc<dyn Fn(PanelRequest)>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        let cfg = host.config().snapshot_config();
+        let cfg = ports.config().snapshot_config();
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
 
         let is_slim = cfg.window.is_compact_mode;
@@ -509,7 +510,7 @@ impl HistoryPanel {
             cfg.scaled_list_row_stride_for(cbx_domain::LayoutSpec::LIST_ROW_HEIGHT, 2.0);
 
         let mut panel = Self {
-            host,
+            ports,
             images,
             on_request,
             focus_handle,
@@ -717,7 +718,7 @@ impl HistoryPanel {
 
     /// Synchronizes the embedded [`FocusStack`] with the active tab and topmost overlay layer.
     pub(crate) fn sync_focus_stack(&mut self) {
-        let vault_unlocked = self.host.history().render_snapshot().vault_unlocked;
+        let vault_unlocked = self.ports.query().render_snapshot().vault_unlocked;
         self.focus_stack
             .reset_for_panel_open(self.active_tab, vault_unlocked);
         if let Some(layer) = self.active_overlay().focus_target() {
@@ -737,7 +738,7 @@ impl HistoryPanel {
     pub fn is_dragging_clip(&self) -> bool {
         self.row_icon_drag.is_some()
             || self.native_drag_in_flight.load(Ordering::Acquire)
-            || self.host.desktop().is_native_drag_active()
+            || self.ports.desktop().is_native_drag_active()
     }
 
     /// Returns `true` when focus loss should be ignored (temporarily pinned window, editing form,
@@ -751,7 +752,7 @@ impl HistoryPanel {
             || self.is_color_picker_open()
             || self.has_active_ime_composition(cx)
             || self.is_dragging_clip()
-            || self.host.shell().has_active_modal_dialog()
+            || self.ports.shell().has_active_modal_dialog()
     }
 
     pub fn is_blur_exempt(&self, cx: &App) -> bool {
@@ -968,7 +969,7 @@ impl HistoryPanel {
             }
             self.replace_cached_image(None, false);
         }
-        self.host.config().set_compact_mode(target_slim);
+        self.ports.config().set_compact_mode(target_slim);
 
         if target_slim && !FilterTab::ALL_FULL.contains(&self.active_tab) {
             self.active_tab = FilterTab::All;
@@ -994,7 +995,7 @@ impl HistoryPanel {
     pub(crate) fn retarget_tab_spring(&mut self, tab: FilterTab) {
         let target_idx = filter_tab_index(tab) as f32;
         if self
-            .host
+            .ports
             .config()
             .snapshot_config()
             .portable
@@ -1056,7 +1057,7 @@ impl HistoryPanel {
         if !self.images.take_deferred_allocator_trim() {
             return;
         }
-        let runtime = self.host.clone();
+        let runtime = self.ports.clone();
         self.deferred_allocator_trim_task = Some(cx.spawn(async move |_, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(350))

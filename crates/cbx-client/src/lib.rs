@@ -409,6 +409,46 @@ impl Host {
         )
     }
 
+    /// Projects a standalone capture port handle for composition roots.
+    pub fn capture_port(&self) -> Rc<dyn CapturePort> {
+        projection::project_capture(Rc::clone(&self.ports))
+    }
+
+    /// Projects a standalone configuration port handle for composition roots.
+    pub fn config_port(&self) -> Rc<dyn ConfigPort> {
+        projection::project_config(Rc::clone(&self.ports))
+    }
+
+    /// Projects a standalone paste port handle for composition roots.
+    pub fn paste_port(&self) -> Rc<dyn PastePort> {
+        projection::project_paste(Rc::clone(&self.ports))
+    }
+
+    /// Projects a standalone sync port handle for composition roots.
+    pub fn sync_port(&self) -> Rc<dyn SyncPort> {
+        projection::project_sync(Rc::clone(&self.ports))
+    }
+
+    /// Projects a standalone OCR port handle for composition roots.
+    pub fn ocr_port(&self) -> Rc<dyn OcrPort> {
+        projection::project_ocr(Rc::clone(&self.ports))
+    }
+
+    /// Projects a standalone update port handle for composition roots.
+    pub fn update_port(&self) -> Rc<dyn UpdatePort> {
+        projection::project_updates(Rc::clone(&self.ports))
+    }
+
+    /// Projects a standalone data port handle for composition roots.
+    pub fn data_port(&self) -> Rc<dyn DataPort> {
+        projection::project_data(Rc::clone(&self.ports))
+    }
+
+    /// Projects a standalone shell port handle for composition roots.
+    pub fn shell_port(&self) -> Rc<dyn ShellPort> {
+        projection::project_shell(Rc::clone(&self.ports))
+    }
+
     /// Update checks and installation.
     pub fn updates(&self) -> &dyn UpdatePort {
         self.ports.updates()

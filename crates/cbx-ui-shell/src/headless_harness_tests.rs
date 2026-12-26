@@ -10,12 +10,8 @@ pub(crate) fn test_history_panel(
     window: &mut gpui_kit::Window,
     cx: &mut gpui_kit::Context<'_, cbx_ui_history::HistoryPanel>,
 ) -> cbx_ui_history::HistoryPanel {
-    let images = cbx_ui_core::image_registry::ImageRegistry::new(rt.history(), rt.desktop());
-    cbx_ui_history::HistoryPanel::new(
-        cbx_client::Host::new(rt.clone()),
-        Rc::new(images),
-        on_request,
-        window,
-        cx,
-    )
+    let ws_ports = crate::startup::project_runtime_to_workspace_ports(rt);
+    let images =
+        cbx_ui_core::image_registry::ImageRegistry::new(ws_ports.query(), ws_ports.desktop());
+    cbx_ui_history::HistoryPanel::new(ws_ports.history, Rc::new(images), on_request, window, cx)
 }

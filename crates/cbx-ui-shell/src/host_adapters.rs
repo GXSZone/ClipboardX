@@ -1,46 +1,71 @@
-//! Shell-layer adapters bridging a scoped [`Host`] handle and [`PlatformBundle`] to the narrow
-//! consumer view ports in [`cbx_ui_core::view_ports`].
+//! Shell-layer narrow capability adapter bridging scoped capability ports and [`PlatformBundle`]
+//! to the consumer view ports in [`cbx_ui_core::view_ports`].
 //!
-//! Keeping concrete adapters inside the shell composition layer prevents UI view crates from
-//! depending on `AppRuntime` or escalating beyond their declared capability.
+//! Holds only minimal narrow ports (`PreviewCapability`, `CapturePort`, `PastePort`, `OcrPort`)
+//! without retaining `AppRuntime`, `Host`, or `HostPorts`.
 
 use std::rc::Rc;
 use std::sync::Arc;
 
-use cbx_client::Host;
+use cbx_client::PreviewCapability;
 use cbx_domain::{
     AppConfig, ClipItemId, ClipboardPayload, ClipboardXError, ScreenPixelGrid, ScreenRect,
 };
+use cbx_ipc::host::{CapturePort, OcrPort, PastePort};
 use cbx_platform::PlatformBundle;
 use cbx_ui_core::view_ports::{
     ColorLoupePort, ContextMenuPort, HoverPreviewPort, PinStickerPort, TrayMenuPort,
 };
 
-/// Narrow adapter wrapper exposing only the trait-scoped view ports without holding `AppRuntime`.
+/// Narrow adapter wrapper exposing only the trait-scoped sub-window view ports without holding
+/// `AppRuntime`, `Host`, or `HostPorts`.
 #[derive(Clone)]
 pub(crate) struct ShellViewPorts {
-    host: Host,
+    preview: PreviewCapability,
+    capture: Rc<dyn CapturePort>,
+    paste: Rc<dyn PastePort>,
+    ocr: Rc<dyn OcrPort>,
     platform: Arc<PlatformBundle>,
 }
 
 impl ShellViewPorts {
-    pub(crate) fn new(host: Host, platform: Arc<PlatformBundle>) -> Rc<Self> {
-        Rc::new(Self { host, platform })
+    pub(crate) fn new(
+        preview: PreviewCapability,
+        capture: Rc<dyn CapturePort>,
+        paste: Rc<dyn PastePort>,
+        ocr: Rc<dyn OcrPort>,
+        platform: Arc<PlatformBundle>,
+    ) -> Rc<Self> {
+        Rc::new(Self {
+            preview,
+            capture,
+            paste,
+            ocr,
+            platform,
+        })
     }
 }
 
-/// Adapts any [`cbx_ipc::host::HostPorts`] implementation and [`PlatformBundle`] into the
-/// trait-backed view port wrapper without retaining any concrete runtime type.
+/// Test-only helper adapting a [`cbx_ipc::host::HostPorts`] + [`PlatformBundle`] into narrow
+/// [`ShellViewPorts`] without exposing `HostPorts` to production sub-window callers.
+#[cfg(test)]
 pub(crate) fn adapt_view_ports(
     ports: Rc<dyn cbx_ipc::host::HostPorts>,
     platform: Arc<PlatformBundle>,
 ) -> Rc<ShellViewPorts> {
-    ShellViewPorts::new(Host::new(ports), platform)
+    let host = cbx_client::Host::new(ports);
+    ShellViewPorts::new(
+        host.preview_capability(),
+        host.capture_port(),
+        host.paste_port(),
+        host.ocr_port(),
+        platform,
+    )
 }
 
 impl ColorLoupePort for ShellViewPorts {
     fn snapshot_config(&self) -> Arc<AppConfig> {
-        self.host.config().snapshot_config()
+        self.preview.config().snapshot_config()
     }
 
     fn is_left_mouse_button_down(&self) -> bool {
@@ -70,27 +95,27 @@ impl ColorLoupePort for ShellViewPorts {
 
 impl TrayMenuPort for ShellViewPorts {
     fn snapshot_config(&self) -> Arc<AppConfig> {
-        self.host.config().snapshot_config()
+        self.preview.config().snapshot_config()
     }
 
     fn is_paused(&self) -> bool {
-        self.host.capture().is_paused()
+        self.capture.is_paused()
     }
 
     fn is_ignore_next_copy_armed(&self) -> bool {
-        self.host.capture().is_ignore_next_copy_armed()
+        self.capture.is_ignore_next_copy_armed()
     }
 }
 
 impl ContextMenuPort for ShellViewPorts {
     fn snapshot_config(&self) -> Arc<AppConfig> {
-        self.host.config().snapshot_config()
+        self.preview.config().snapshot_config()
     }
 }
 
 impl PinStickerPort for ShellViewPorts {
     fn snapshot_config(&self) -> Arc<AppConfig> {
-        self.host.config().snapshot_config()
+        self.preview.config().snapshot_config()
     }
 
     fn execute_paste(
@@ -99,31 +124,33 @@ impl PinStickerPort for ShellViewPorts {
         plain_only: bool,
         copy_only: bool,
     ) -> Result<(), ClipboardXError> {
-        self.host.paste().execute_paste(id, plain_only, copy_only)
+        self.paste.execute_paste(id, plain_only, copy_only)
     }
 
     fn write_clipboard_with_copy_cue(
         &self,
         payload: &ClipboardPayload,
     ) -> Result<(), ClipboardXError> {
-        self.host
+        self.preview
             .paste()
             .write_clipboard_with_copy_cue(payload)
             .map_err(ClipboardXError::Platform)
     }
 
     fn trigger_ocr_now(&self, id: ClipItemId) {
-        self.host.ocr().trigger_ocr_now(id);
+        self.ocr.trigger_ocr_now(id);
     }
 }
 
 impl HoverPreviewPort for ShellViewPorts {
     fn snapshot_config(&self) -> Arc<AppConfig> {
-        self.host.config().snapshot_config()
+        self.preview.config().snapshot_config()
     }
 
     fn persist_hover_zoom_steps(&self, is_image: bool, steps: i32) {
-        self.host.config().persist_hover_zoom_steps(is_image, steps);
+        self.preview
+            .config()
+            .persist_hover_zoom_steps(is_image, steps);
     }
 
     fn cursor_screen_pos(&self) -> Option<(i32, i32)> {
@@ -146,14 +173,14 @@ impl HoverPreviewPort for ShellViewPorts {
         &self,
         payload: &ClipboardPayload,
     ) -> Result<(), ClipboardXError> {
-        self.host
+        self.preview
             .paste()
             .write_clipboard_with_copy_cue(payload)
             .map_err(ClipboardXError::Platform)
     }
 
     fn push_toast(&self, message: String) {
-        self.host.shell().push_toast(message);
+        self.preview.push_toast(message);
     }
 
     fn local_utc_offset_seconds(&self) -> i32 {

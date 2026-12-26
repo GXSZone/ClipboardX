@@ -199,13 +199,13 @@ impl AppWorkspaceView {
             h.set_drawer_transition(None, cx);
         });
         if self.platform.window_focus.is_own_process_foreground() {
-            let host = self.host.clone();
+            let host = self.ports.clone();
             cx.spawn(async move |_, _| {
                 host.paste().restore_foreground_now();
             })
             .detach();
         }
-        self.host.shell().mark_trigger_hidden();
+        self.ports.shell().mark_trigger_hidden();
 
         let now = Instant::now();
         let scale = window.scale_factor().max(0.5);
@@ -319,7 +319,7 @@ impl AppWorkspaceView {
         self.platform
             .window_frame
             .set_main_window_no_activate_click(true);
-        self.host.shell().mark_trigger_hidden();
+        self.ports.shell().mark_trigger_hidden();
 
         let fallback_scale = window.scale_factor().max(0.5);
         let platform = &self.platform;
@@ -601,7 +601,7 @@ impl AppWorkspaceView {
             SpringState::with_velocity(1.0, 1.0, -2.5, SpringConfig::capsule_bounce()),
             Instant::now(),
         ));
-        self.host.shell().mark_trigger_hidden();
+        self.ports.shell().mark_trigger_hidden();
         cx.notify();
         true
     }
@@ -652,7 +652,7 @@ impl AppWorkspaceView {
         self.locked_shell_rect = None;
         self.locked_shell_hide_content = false;
         let baseline = self.render_count;
-        self.host.shell().mark_trigger_hidden();
+        self.ports.shell().mark_trigger_hidden();
         cx.notify();
         Some(baseline)
     }
@@ -728,8 +728,8 @@ impl AppWorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.host.history().set_ui_visible(true);
-        self.host.sync().notify_panel_summoned_for_sync();
+        self.ports.engine().set_ui_visible(true);
+        self.ports.sync().notify_panel_summoned_for_sync();
         let now = Instant::now();
         if !from_hover {
             self.is_focused = true;
@@ -755,7 +755,7 @@ impl AppWorkspaceView {
         self.pending_stage_transition = true;
         self.hover_expanded_panel = from_hover;
         self.reset_history_for_panel_summon(cx);
-        self.host.shell().mark_trigger_shown();
+        self.ports.shell().mark_trigger_shown();
 
         let target_w = if self.page == ActivePage::Settings || !self.history.read(cx).is_slim() {
             self.dual_width()
@@ -765,7 +765,7 @@ impl AppWorkspaceView {
         let capsule_scale = window.scale_factor().max(0.5);
         let win_handle = window.window_handle();
 
-        let cfg = self.host.config().snapshot_config();
+        let cfg = self.ports.config().snapshot_config();
         let platform = Arc::clone(&self.platform);
         let opening_settings = self.page == ActivePage::Settings;
         let use_passive_key_hook =
@@ -783,7 +783,7 @@ impl AppWorkspaceView {
         }
         let keep_topmost = cbx_shell_fsm::resolve_visible_panel_topmost(
             opening_settings,
-            self.host.shell().has_active_modal_dialog(),
+            self.ports.shell().has_active_modal_dialog(),
             self.window_pinned,
         );
         let primary_logical = cx.primary_display().map(|d| {

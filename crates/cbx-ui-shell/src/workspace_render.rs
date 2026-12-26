@@ -22,7 +22,7 @@ impl Render for AppWorkspaceView {
         self.render_count = self.render_count.wrapping_add(1);
         let now = Instant::now();
         if !self.has_active_animations() {
-            let cfg = self.host.config().snapshot_config();
+            let cfg = self.ports.config().snapshot_config();
             let resolved = ThemeSignature::from_config(&cfg, window.appearance());
             if resolved != self.active_theme_sig && self.theme_transition.is_none() {
                 self.sync_theme_transition(window, cx);
@@ -364,7 +364,7 @@ impl AppWorkspaceView {
         match self.stage {
             FloatingStage::MiniCapsuleIdle => {
                 let act = Rc::clone(&self.on_action);
-                let queue_snap = self.host.paste().paste_queue_snapshot();
+                let queue_snap = self.ports.paste().paste_queue_snapshot();
                 render_idle_mini_capsule(
                     self.capsule_placement.is_horizontal(),
                     motion.capsule_scale,
@@ -435,7 +435,7 @@ impl AppWorkspaceView {
                 };
                 if motion.capsule_glass_blend > 0.01 {
                     let act = Rc::clone(&self.on_action);
-                    let queue_snap = self.host.paste().paste_queue_snapshot();
+                    let queue_snap = self.ports.paste().paste_queue_snapshot();
                     let capsule_overlay = render_idle_mini_capsule(
                         self.capsule_placement.is_horizontal(),
                         1.0,
@@ -474,7 +474,7 @@ impl AppWorkspaceView {
         let now = Instant::now();
         if hovered {
             if self.stage == FloatingStage::MiniCapsuleIdle {
-                self.host.capture().remember_foreground_window();
+                self.ports.capture().remember_foreground_window();
                 (self.on_action)(ShellAction::WakeStandby);
                 self.is_pointer_over = true;
                 if !self.suppress_hover_until_leave

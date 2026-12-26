@@ -128,7 +128,7 @@ pub(super) fn format_switch_confirmation_dialog(
 
 impl SettingsView {
     pub(super) fn open_storage_dir_picker(&mut self, cx: &mut Context<'_, Self>) {
-        let modal_guard = self.host.shell().enter_modal_dialog();
+        let modal_guard = self.ports.shell().enter_modal_dialog();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -137,8 +137,8 @@ impl SettingsView {
                 cbx_config::t!("settings.storage.choose_data_dir_prompt").into_owned(),
             )),
         });
-        let paths_snapshot = self.host.data().app_paths_snapshot();
-        let system = self.host.desktop();
+        let paths_snapshot = self.ports.data().app_paths_snapshot();
+        let system = self.ports.desktop();
 
         cx.spawn(async move |this, cx| {
             let _modal_guard = modal_guard;
@@ -162,10 +162,10 @@ impl SettingsView {
     }
 
     pub(super) fn trigger_restore_default_storage_dir(&mut self, cx: &mut Context<'_, Self>) {
-        let modal_guard = self.host.shell().enter_modal_dialog();
-        let paths_snapshot = self.host.data().app_paths_snapshot();
+        let modal_guard = self.ports.shell().enter_modal_dialog();
+        let paths_snapshot = self.ports.data().app_paths_snapshot();
         let target_default = paths_snapshot.bootstrap_dir.clone();
-        let system = self.host.desktop();
+        let system = self.ports.desktop();
 
         cx.spawn(async move |this, cx| {
             let _modal_guard = modal_guard;
@@ -223,7 +223,7 @@ impl SettingsView {
         match confirmed {
             Ok(true) => {
                 let _ = this.update(cx, |view, cx| {
-                    if let Err(err) = view.host.data().stage_storage_switch_and_relaunch(&plan) {
+                    if let Err(err) = view.ports.data().stage_storage_switch_and_relaunch(&plan) {
                         view.set_storage_feedback(err.to_string(), true, false, cx);
                     }
                 });
@@ -245,12 +245,12 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let s = ui_scale;
-        let source = self.host.data().data_dir_source();
-        let data_dir_str = self.host.data().data_dir().to_string_lossy().into_owned();
+        let source = self.ports.data().data_dir_source();
+        let data_dir_str = self.ports.data().data_dir().to_string_lossy().into_owned();
         let dir_for_copy = data_dir_str.clone();
         let dir_for_open = data_dir_str.clone();
-        let rt_copy = self.host.clone();
-        let rt_open = self.host.clone();
+        let rt_copy = self.ports.clone();
+        let rt_open = self.ports.clone();
 
         let can_customize = !source.is_externally_locked();
         let can_restore_default = source.is_custom_pointer();
@@ -367,7 +367,7 @@ impl SettingsView {
                         let payload = ClipboardPayload::Text {
                             plain: dir_for_copy.clone(),
                         };
-                        match rt_copy.paste().write_clipboard_with_copy_cue(&payload) {
+                        match rt_copy.copy().write_clipboard_with_copy_cue(&payload) {
                             Ok(()) => {
                                 let msg =
                                     cbx_config::t!("settings.storage.path_copied_msg").into_owned();
@@ -559,7 +559,7 @@ mod tests {
             let handle = cx.open_window(size(px(860.0), px(640.0)), move |window, cx| {
                 let view = cx.new(|cx| {
                     let mut v = SettingsView::new(
-                        cbx_client::Host::new(rt.clone()),
+                        crate::ports::test_ports_from_host(&cbx_client::Host::new(rt.clone())),
                         Rc::new(|_, _| {}),
                         window,
                         cx,

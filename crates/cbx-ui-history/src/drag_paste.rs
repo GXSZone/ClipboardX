@@ -405,7 +405,7 @@ fn filter_draggable_file_paths(raw_paths: Vec<String>) -> FilteredDraggablePaths
 }
 
 fn prepare_native_drag_payload_off_thread(
-    history: &dyn cbx_ipc::host::HistoryService,
+    history: &dyn cbx_ipc::host::HistoryQueryPort,
     desktop: &dyn cbx_ipc::host::DesktopPort,
     palette: &ThemePalette,
     id: ClipItemId,
@@ -481,7 +481,7 @@ impl HistoryPanel {
         self.row_icon_drag = None;
         self.pressed_clip_intent = None;
         (self.on_request)(PanelRequest::HoverPreview(None));
-        let history = self.host.history();
+        let history = self.ports.query();
         let expected_epochs = history.live_epochs();
         if !history.authorize_clip_access(id, expected_epochs.0, expected_epochs.2) {
             self.item_cache.remove(&id);
@@ -506,7 +506,7 @@ impl HistoryPanel {
             return;
         };
 
-        let desktop = self.host.desktop();
+        let desktop = self.ports.desktop();
         let palette = self.palette.clone();
         self.drag_prepare_gen = self.drag_prepare_gen.wrapping_add(1);
         let prep_gen = self.drag_prepare_gen;
@@ -531,7 +531,7 @@ impl HistoryPanel {
                     return;
                 }
                 panel.drag_prepare_task = None;
-                let live_history = panel.host.history();
+                let live_history = panel.ports.query();
                 if !crate::async_preview::epochs_and_clip_still_authorized(
                     &live_history,
                     id,
@@ -581,8 +581,8 @@ impl HistoryPanel {
                         cx,
                     );
                 }
-                let drag_backend = panel.host.desktop();
-                let runtime_for_drag = panel.host.clone();
+                let drag_backend = panel.ports.desktop();
+                let runtime_for_drag = panel.ports.clone();
                 cx.notify();
                 // Defer modal OS native drag execution to the top-level foreground executor tick
                 // so it runs outside GPUI's `AppCell`/`Entity` mutable borrow stack.
@@ -637,7 +637,7 @@ impl HistoryPanel {
         }
 
         let horizontal_pull_out = dx.abs() >= 36.0 && dx.abs() > dy.abs() * 1.35;
-        let outside_panel = self.host.desktop().is_cursor_over_main_window() == Some(false);
+        let outside_panel = self.ports.desktop().is_cursor_over_main_window() == Some(false);
         if !drag.is_top_pinned || outside_panel || horizontal_pull_out {
             self.launch_native_drag_for_clip(drag.item_id, cx);
             return;
@@ -645,7 +645,7 @@ impl HistoryPanel {
 
         let pinned_count = self.pinned_clip_count();
         if pinned_count > 1 {
-            let cfg = self.host.config().snapshot_config();
+            let cfg = self.ports.config().snapshot_config();
             let stride = self.current_list_row_stride(&cfg).max(20.0);
             let delta_rows = (dy / stride).round() as isize;
             let base_pin_idx = self
@@ -685,8 +685,8 @@ impl HistoryPanel {
         if drag.is_top_pinned
             && let Some(target_idx) = drag.target_pinned_index
             && self
-                .host
-                .history()
+                .ports
+                .commands()
                 .move_pinned_to(drag.item_id, target_idx)
                 .is_ok()
         {

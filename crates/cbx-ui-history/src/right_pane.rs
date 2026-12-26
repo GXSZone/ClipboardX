@@ -112,7 +112,7 @@ impl HistoryPanel {
             self.rows = Rc::from([]);
             self.total_count = 0;
             self.active_index = None;
-            let cfg = self.host.config().snapshot_config();
+            let cfg = self.ports.config().snapshot_config();
             let stride = self.current_list_row_stride(&cfg);
             self.list_state
                 .reset_with_uniform_height(0, gpui_kit::px(stride));
@@ -122,7 +122,7 @@ impl HistoryPanel {
 
     pub(super) fn lock_vault_now(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.cancel_in_flight_vault_auth();
-        if let Err(err) = self.host.vault().lock_vault_session() {
+        if let Err(err) = self.ports.vault().lock_vault_session() {
             tracing::warn!(error = %err, "lock_vault_now failed");
             self.show_toast(err.to_string(), cx);
         }
@@ -149,15 +149,15 @@ impl HistoryPanel {
                 })
             })
             .or_else(|| {
-                self.host
-                    .history()
+                self.ports
+                    .vault_data()
                     .load_vault_secret(id)
                     .ok()
                     .map(|s| s.username.clone())
             });
         if let Some(username) = username_opt.filter(|u| !u.is_empty()) {
             let payload = ClipboardPayload::Text { plain: username };
-            match self.host.paste().write_clipboard_with_copy_cue(&payload) {
+            match self.ports.paste().write_clipboard_with_copy_cue(&payload) {
                 Ok(()) => self.show_toast(cbx_config::t!("preview.copied").to_string(), cx),
                 Err(err) => {
                     tracing::warn!(error = %err, "copy vault username failed");
@@ -176,10 +176,10 @@ impl HistoryPanel {
         id: VaultEntryId,
         cx: &mut Context<'_, Self>,
     ) -> bool {
-        match self.host.history().load_vault_secret(id) {
+        match self.ports.vault_data().load_vault_secret(id) {
             Ok(secret) if !secret.password.is_empty() => {
                 match self
-                    .host
+                    .ports
                     .paste()
                     .write_vault_secret_to_clipboard(&secret.password)
                 {
@@ -216,14 +216,14 @@ impl HistoryPanel {
         id: VaultEntryId,
         cx: &mut Context<'_, Self>,
     ) -> bool {
-        match self.host.history().load_vault_secret(id) {
+        match self.ports.vault_data().load_vault_secret(id) {
             Ok(secret) => {
                 let Some(totp) = evaluate_totp_at(&secret.totp_secret, current_unix_seconds())
                 else {
                     return false;
                 };
                 match self
-                    .host
+                    .ports
                     .paste()
                     .write_vault_secret_to_clipboard(&totp.digits)
                 {
@@ -272,7 +272,7 @@ impl HistoryPanel {
             return;
         }
 
-        let (dataset_epoch, vault_epoch, _) = self.host.history().live_epochs();
+        let (dataset_epoch, vault_epoch, _) = self.ports.query().live_epochs();
         let session_id = self.vault_ui.editor_session_id;
         let editing_id = self.vault_ui.editing_id;
         let expected_updated_at_ms = self.vault_ui.editing_updated_at_ms;
@@ -280,7 +280,7 @@ impl HistoryPanel {
         self.vault_ui.editor_error = None;
         cx.notify();
 
-        let history = self.host.history();
+        let history = self.ports.vault_data();
         cx.spawn_in(window, async move |weak, cx| {
             let outcome: cbx_domain::WriteOutcome<()> = cx
                 .background_executor()
@@ -301,7 +301,7 @@ impl HistoryPanel {
                 .await;
 
             let _ = weak.update_in(cx, |panel, window, cx| {
-                let (live_ds, live_vault, _) = panel.host.history().live_epochs();
+                let (live_ds, live_vault, _) = panel.ports.query().live_epochs();
                 let auth_still_valid = live_ds == dataset_epoch && live_vault == vault_epoch;
                 let session_still_active =
                     panel.vault_ui.editor_session_id == session_id && panel.vault_ui.editor_open;
@@ -321,11 +321,11 @@ impl HistoryPanel {
                             error = %error,
                             "background vault save committed with pending projection after session change; rebuilding"
                         );
-                        let rebuild_history = panel.host.history();
+                        let rebuild_history = panel.ports.rebuild_projections_fn();
                         cx.spawn(async move |weak, cx| {
                             let _ = cx
                                 .background_executor()
-                                .spawn(async move { rebuild_history.rebuild_projections() })
+                                .spawn(async move { rebuild_history() })
                                 .await;
                             let _ = weak.update(cx, |panel, cx| panel.refresh_items(cx));
                         })
@@ -363,11 +363,11 @@ impl HistoryPanel {
                             window,
                             cx,
                         );
-                        let rebuild_history = panel.host.history();
+                        let rebuild_history = panel.ports.rebuild_projections_fn();
                         cx.spawn(async move |weak, cx| {
                             let _ = cx
                                 .background_executor()
-                                .spawn(async move { rebuild_history.rebuild_projections() })
+                                .spawn(async move { rebuild_history() })
                                 .await;
                             let _ = weak.update(cx, |panel, cx| panel.refresh_items(cx));
                         })
@@ -428,11 +428,11 @@ impl HistoryPanel {
             })
         });
 
-        let active_ocr_tag = self.host.ocr().active_ocr_short_name();
+        let active_ocr_tag = self.ports.ocr().active_ocr_short_name();
         let ocr_running = self
             .selected_item
             .as_ref()
-            .is_some_and(|it| self.host.ocr().is_ocr_running(it.summary.id));
+            .is_some_and(|it| self.ports.ocr().is_ocr_running(it.summary.id));
 
         let selected_snippet = selected_textarea_snippet(&self.preview_textarea, cx);
         let reveal_sensitive = self
@@ -458,7 +458,7 @@ impl HistoryPanel {
                 group_name,
                 copied_badge,
                 native_ocr_tag: &active_ocr_tag,
-                ocr_engine_available: self.host.ocr().has_available_ocr_engine(),
+                ocr_engine_available: self.ports.ocr().has_available_ocr_engine(),
                 ocr_running,
                 search_query: &self.search_query,
                 ui_scale: cfg.ui_scale_factor(),
@@ -518,11 +518,11 @@ impl HistoryPanel {
         &self,
         cx: &mut Context<'_, Self>,
     ) -> PreviewClipboardCallbacks {
-        let runtime_copy = self.host.clone();
+        let runtime_copy = self.ports.clone();
         let on_req_copy = Rc::clone(&self.on_request);
-        let runtime_snippet = self.host.clone();
-        let runtime_url = self.host.clone();
-        let runtime_reveal = self.host.clone();
+        let runtime_snippet = self.ports.clone();
+        let runtime_url = self.ports.clone();
+        let runtime_reveal = self.ports.clone();
         let weak_snippet = cx.weak_entity();
         PreviewClipboardCallbacks {
             on_copy: Rc::new(move |id, plain| {
@@ -729,8 +729,8 @@ impl HistoryPanel {
         &self,
         cx: &mut Context<'_, Self>,
     ) -> PreviewClipOpCallbacks {
-        let runtime_ocr = self.host.clone();
-        let runtime_pin = self.host.clone();
+        let runtime_ocr = self.ports.clone();
+        let runtime_pin = self.ports.clone();
         let weak_top_pin = cx.weak_entity();
         let weak_jump = cx.weak_entity();
         PreviewClipOpCallbacks {
@@ -748,7 +748,7 @@ impl HistoryPanel {
                     if was_blind_drag_consumed() {
                         return;
                     }
-                    if let Ok(now_favorited) = runtime_pin.history().toggle_favorite(id)
+                    if let Ok(now_favorited) = runtime_pin.commands().toggle_favorite(id)
                         && super::batch_actions::should_notify_moved_to_favorites(
                             now_favorited,
                             runtime_pin
@@ -843,7 +843,7 @@ impl HistoryPanel {
                 }
             }),
             on_open_external_editor: Rc::new({
-                let runtime_ext = self.host.clone();
+                let runtime_ext = self.ports.clone();
                 move |id| {
                     if was_blind_drag_consumed() {
                         return;
@@ -906,7 +906,7 @@ impl HistoryPanel {
             }
             VaultAction::ResetVault => {
                 self.cancel_in_flight_vault_auth();
-                if let Err(err) = self.host.vault().reset_vault_session() {
+                if let Err(err) = self.ports.vault().reset_vault_session() {
                     tracing::warn!(error = %err, "vault reset failed");
                     self.vault_ui.unlock_error = Some(err.to_string());
                     cx.notify();
@@ -922,7 +922,7 @@ impl HistoryPanel {
             }
             VaultAction::Lock => self.lock_vault_now(window, cx),
             VaultAction::Autofill(id, autofill) => {
-                self.host.paste().execute_vault_autofill(id, autofill);
+                self.ports.paste().execute_vault_autofill(id, autofill);
                 (self.on_request)(PanelRequest::AfterPaste);
             }
             VaultAction::ToggleReveal => {
@@ -931,7 +931,7 @@ impl HistoryPanel {
                     self.revealed_vault_secret = None;
                     cx.notify();
                 } else if let Some(id) = self.selected_vault.as_ref().map(|e| e.id) {
-                    match self.host.history().load_vault_secret(id) {
+                    match self.ports.vault_data().load_vault_secret(id) {
                         Ok(secret) => {
                             self.revealed_vault_secret =
                                 Some((id, Zeroizing::new(secret.password.clone())));
@@ -948,15 +948,15 @@ impl HistoryPanel {
                 }
             }
             VaultAction::ToggleEntrySubmit(id) => {
-                let (dataset_epoch, vault_epoch, _) = self.host.history().live_epochs();
-                let history = self.host.history();
+                let (dataset_epoch, vault_epoch, _) = self.ports.query().live_epochs();
+                let history = self.ports.vault_data();
                 cx.spawn(async move |weak, cx| {
                     let res = cx
                         .background_executor()
                         .spawn(async move { history.toggle_vault_auto_submit(id) })
                         .await;
                     let _ = weak.update(cx, |panel, cx| {
-                        let (live_ds, live_vault, _) = panel.host.history().live_epochs();
+                        let (live_ds, live_vault, _) = panel.ports.query().live_epochs();
                         if live_ds != dataset_epoch || live_vault != vault_epoch {
                             return;
                         }
@@ -992,7 +992,7 @@ impl HistoryPanel {
                 let Some(row_meta) = row_opt else {
                     return;
                 };
-                match self.host.history().load_vault_secret(id) {
+                match self.ports.vault_data().load_vault_secret(id) {
                     Ok(secret) => {
                         self.vault_ui.open_edit(&row_meta, &secret, window, cx);
                         cx.notify();
@@ -1093,8 +1093,8 @@ impl HistoryPanel {
                         Some(snapshot) => Some(snapshot),
                         None => {
                             let next = self
-                                .host
-                                .history()
+                                .ports
+                                .vault_data()
                                 .load_vault_secret_passive(sel.id)
                                 .ok()
                                 .and_then(|secret| evaluate_totp_at(&secret.totp_secret, now));

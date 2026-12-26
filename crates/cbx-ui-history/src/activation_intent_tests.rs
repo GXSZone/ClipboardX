@@ -230,9 +230,13 @@ mod tests {
         let after_paste_cb = Arc::clone(after_paste_count);
         let handle = cx.open_window(size(px(860.0), px(560.0)), move |window, cx| {
             let panel = cx.new(|cx| {
+                let host = cbx_client::Host::new(Rc::clone(&ports));
                 HistoryPanel::new(
-                    cbx_client::Host::new(Rc::clone(&ports)),
-                    Rc::new(ImageRegistry::new(ports.history(), ports.desktop())),
+                    crate::ports::test_ports_from_host(&host),
+                    Rc::new(ImageRegistry::new(
+                        host.query_capability().history(),
+                        host.desktop(),
+                    )),
                     Rc::new(move |req| {
                         if matches!(req, PanelRequest::AfterPaste) {
                             after_paste_cb.fetch_add(1, Ordering::AcqRel);
@@ -318,7 +322,7 @@ mod tests {
             panel.update(cx, |p, cx| {
                 let beta_id = p.test_first_clip_id().expect("beta clip present");
                 let beta_intent = p.capture_clip_intent_for_id(beta_id).expect("beta intent");
-                let del = p.host.history().execute_delete_item(DeleteItemCommand {
+                let del = p.ports.commands().execute_delete_item(DeleteItemCommand {
                     command_id: CommandId(906_001),
                     id: beta_id,
                     expected_dataset_epoch: None,

@@ -175,8 +175,8 @@ impl HistoryPanel {
         })?;
         let (applied_ds, applied_vault, applied_priv) = self.query_coordinator.applied_epochs();
         if !self
-            .host
-            .history()
+            .ports
+            .query()
             .authorize_clip_access(clip_id, applied_ds, applied_priv)
         {
             return None;
@@ -189,7 +189,7 @@ impl HistoryPanel {
                 dataset_epoch: applied_ds,
                 vault_epoch: applied_vault,
                 privacy_epoch: applied_priv,
-                expected_foreground: self.host.capture().current_foreground_target(),
+                expected_foreground: self.ports.capture().current_foreground_target(),
             },
         })
     }
@@ -239,7 +239,7 @@ impl HistoryPanel {
                 reason: cbx_domain::ActivationCancelReason::ItemVersionMismatch,
             };
         }
-        let history = self.host.history();
+        let history = self.ports.query();
         let (live_ds, _live_vault, live_priv) = history.live_epochs();
         if live_ds != intent.precondition.dataset_epoch
             || live_priv != intent.precondition.privacy_epoch
@@ -259,7 +259,7 @@ impl HistoryPanel {
         }
         if !copy_only
             && intent.precondition.expected_foreground.is_some()
-            && self.host.capture().current_foreground_target()
+            && self.ports.capture().current_foreground_target()
                 != intent.precondition.expected_foreground
         {
             return cbx_domain::ActivationOutcome::CancelledBeforeWrite {
@@ -289,7 +289,7 @@ impl HistoryPanel {
         };
 
         let outcome = self
-            .host
+            .ports
             .paste()
             .execute_checked_activation(kind, intent.precondition);
         match &outcome {
@@ -380,7 +380,7 @@ impl HistoryPanel {
             };
         }
         let (applied_ds, applied_vault, applied_priv) = self.query_coordinator.applied_epochs();
-        let history = self.host.history();
+        let history = self.ports.query();
         let (live_ds, live_vault, _live_priv) = history.live_epochs();
         if live_ds != applied_ds
             || live_vault != applied_vault
@@ -409,9 +409,9 @@ impl HistoryPanel {
             dataset_epoch: applied_ds,
             vault_epoch: applied_vault,
             privacy_epoch: applied_priv,
-            expected_foreground: self.host.capture().current_foreground_target(),
+            expected_foreground: self.ports.capture().current_foreground_target(),
         };
-        let outcome = self.host.paste().execute_checked_activation(
+        let outcome = self.ports.paste().execute_checked_activation(
             cbx_domain::CheckedActivationKind::VaultAutofill {
                 id: entry.id,
                 updated_at_ms: entry.updated_at_ms,
@@ -508,7 +508,7 @@ impl HistoryPanel {
             }
             ContextMenuAction::ClipCopyOcr(ocr_text) => {
                 let payload = ClipboardPayload::Text { plain: ocr_text };
-                match self.host.paste().write_clipboard_with_copy_cue(&payload) {
+                match self.ports.paste().write_clipboard_with_copy_cue(&payload) {
                     Ok(()) => self.record_copied_feedback("ocr".to_owned(), cx),
                     Err(err) => {
                         tracing::warn!(error = %err, "copy OCR text to clipboard failed");
@@ -536,14 +536,14 @@ impl HistoryPanel {
                 self.delete_clip_with_undo(id, cx);
             }
             ContextMenuAction::VaultAutofill { id, action } => {
-                self.host.paste().execute_vault_autofill(id, action);
+                self.ports.paste().execute_vault_autofill(id, action);
                 (self.on_request)(PanelRequest::AfterPaste);
             }
             ContextMenuAction::VaultEdit(row_meta) => {
                 if self.is_slim {
                     self.toggle_compact(window, cx);
                 }
-                match self.host.history().load_vault_secret(row_meta.id) {
+                match self.ports.vault_data().load_vault_secret(row_meta.id) {
                     Ok(secret) => {
                         self.vault_ui.open_edit(&row_meta, &secret, window, cx);
                         cx.notify();
@@ -811,7 +811,7 @@ impl HistoryPanel {
         let in_subform = self.is_subform_focused(window, cx);
 
         if key == "z" && secondary && !mods.shift && !mods.alt {
-            let live_epochs = self.host.history().live_epochs();
+            let live_epochs = self.ports.query().live_epochs();
             let has_undo = self.undo_stack.has_valid_at(Instant::now(), live_epochs);
             if should_handle_undo_shortcut(in_subform, search_focused, search_empty, has_undo) {
                 self.undo_last_delete(cx);
@@ -851,7 +851,11 @@ impl HistoryPanel {
             return;
         }
 
-        let primary_is_cmd = self.host.shell().capabilities().primary_modifier_is_command;
+        let primary_is_cmd = self
+            .ports
+            .shell()
+            .capabilities()
+            .primary_modifier_is_command;
         let unhandled_super_or_raw_ctrl = (!primary_is_cmd && mods.platform)
             || (primary_is_cmd && mods.control && !key.eq_ignore_ascii_case("tab"));
         if unhandled_super_or_raw_ctrl {
@@ -904,7 +908,7 @@ impl HistoryPanel {
     /// composes it; otherwise the character is inserted literally and the filter runs at once.
     pub fn type_search_char(&mut self, ch: char, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.focus_for_trigger(SearchFocusTrigger::ExplicitShortcut, window, cx);
-        if window.is_window_active() && self.host.desktop().hand_off_typed_char(ch) {
+        if window.is_window_active() && self.ports.desktop().hand_off_typed_char(ch) {
             return;
         }
         self.search_input.update(cx, |state, cx| {

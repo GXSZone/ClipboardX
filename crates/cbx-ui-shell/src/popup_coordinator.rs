@@ -61,29 +61,28 @@ impl ShellController {
         cx: &mut App,
     ) {
         if !show_tray_icon {
-            if self.runtime.has_tray() {
+            if self.ports.control.has_tray() {
                 self.close_tray_menu(cx);
-                self.runtime.destroy_tray();
+                self.ports.control.destroy_tray();
             }
             self.tray_retry.reset();
             return;
         }
 
-        if self.runtime.has_tray() {
+        if self.ports.control.has_tray() {
             self.tray_retry.reset();
-            let ignore_armed = self.runtime.capture().is_ignore_next_copy_armed();
+            let ignore_armed = self.ports.capture().is_ignore_next_copy_armed();
             if ignore_armed != self.last_tray_ignore_next_armed {
                 self.last_tray_ignore_next_armed = ignore_armed;
-                self.runtime.sync_tray_labels();
+                self.ports.control.sync_tray_labels();
             }
             return;
         }
 
         if self.tray_retry.should_retry(now) {
-            let ok = self.runtime.ensure_tray_created();
+            let ok = self.ports.control.ensure_tray_created();
             if ok {
-                self.last_tray_ignore_next_armed =
-                    self.runtime.capture().is_ignore_next_copy_armed();
+                self.last_tray_ignore_next_armed = self.ports.capture().is_ignore_next_copy_armed();
             }
             self.tray_retry.record_attempt(now, ok);
         }
@@ -98,7 +97,7 @@ impl ShellController {
 
         if !wanted {
             if self.fullscreen_watch_armed {
-                let _ = self.runtime.platform.window_focus.watch_fullscreen(None);
+                let _ = self.ports.platform.window_focus.watch_fullscreen(None);
                 self.fullscreen_watch_armed = false;
             }
             self.last_fullscreen_active = false;
@@ -113,7 +112,7 @@ impl ShellController {
         {
             let tx = self.action_tx.clone();
             let installed = self
-                .runtime
+                .ports
                 .platform
                 .window_focus
                 .watch_fullscreen(Some(Arc::new(move |change| {
@@ -122,11 +121,8 @@ impl ShellController {
                     }
                 })));
             self.fullscreen_watch_armed = installed;
-            self.last_fullscreen_active = self
-                .runtime
-                .platform
-                .window_focus
-                .is_fullscreen_app_active();
+            self.last_fullscreen_active =
+                self.ports.platform.window_focus.is_fullscreen_app_active();
         }
 
         self.apply_fullscreen_capsule_state(self.last_fullscreen_active, cfg, cx);
@@ -135,7 +131,7 @@ impl ShellController {
     /// Handles an OS fullscreen transition event reported by the platform window-focus backend.
     pub(crate) fn on_fullscreen_changed(&mut self, change: FullscreenChange, cx: &mut App) {
         self.last_fullscreen_active = change.fullscreen;
-        let cfg = self.runtime.config().snapshot_config();
+        let cfg = self.ports.config().snapshot_config();
         self.apply_fullscreen_capsule_state(change.fullscreen, &cfg, cx);
     }
 
@@ -182,14 +178,14 @@ impl ShellController {
         self.suppress_focus_expand_until = Some(Instant::now() + Duration::from_millis(600));
 
         if let Some((handle, view)) = self.active_window.as_ref().cloned() {
-            let cursor_pos = self.runtime.platform.display.cursor_screen_pos();
+            let cursor_pos = self.ports.platform.display.cursor_screen_pos();
             let hide_capture = self
-                .runtime
+                .ports
                 .config()
                 .snapshot_config()
                 .portable
                 .hide_from_screen_capture;
-            let platform = Arc::clone(&self.runtime.platform);
+            let platform = Arc::clone(&self.ports.platform);
             let mut capsule_bounds = None;
             let mut refreshed_native = self.main_native_handle;
             let alive = handle
@@ -291,17 +287,17 @@ impl ShellController {
             }
             TrayAction::TogglePause => {
                 self.close_tray_menu(cx);
-                let _ = self.runtime.capture().toggle_pause();
-                self.runtime.shell().notify_ui(UiEvent::HistoryUpdated);
+                let _ = self.ports.capture().toggle_pause();
+                self.ports.shell().notify_ui(UiEvent::HistoryUpdated);
             }
             TrayAction::IgnoreNextCopy => {
                 self.close_tray_menu(cx);
-                self.runtime.capture().ignore_next_copy();
+                self.ports.capture().ignore_next_copy();
                 self.last_tray_ignore_next_armed = true;
-                self.runtime
+                self.ports
                     .shell()
                     .push_toast(t!("toast.ignore_next_copy_armed").into_owned());
-                self.runtime.shell().notify_ui(UiEvent::HistoryUpdated);
+                self.ports.shell().notify_ui(UiEvent::HistoryUpdated);
             }
             TrayAction::OpenSettings => {
                 self.show_settings_inline(cx);
@@ -324,7 +320,7 @@ impl ShellController {
             return true;
         }
         if let Some(over) = self
-            .runtime
+            .ports
             .platform
             .window_focus
             .is_cursor_over_hover_preview()
@@ -360,7 +356,7 @@ impl ShellController {
         }
         self.hover_preview_visible = false;
         if self
-            .runtime
+            .ports
             .platform
             .window_frame
             .main_window_visual_rect()
@@ -459,9 +455,9 @@ impl ShellController {
             if let Some(req) = next_hover
                 && !self.context_popup_opening
             {
-                let cursor_pos = self.runtime.platform.display.cursor_screen_pos();
+                let cursor_pos = self.ports.platform.display.cursor_screen_pos();
                 let over_popup = self
-                    .runtime
+                    .ports
                     .platform
                     .window_focus
                     .is_cursor_over_tray_menu()
@@ -501,7 +497,7 @@ impl ShellController {
                     self.show_hover_preview_now(req, cx);
                 } else if self.hover_preview_visible {
                     let now = Instant::now();
-                    let cursor = self.runtime.platform.display.cursor_screen_pos();
+                    let cursor = self.ports.platform.display.cursor_screen_pos();
                     // Safe Hover Triangle corridor: defer switching rows while the pointer travels
                     // diagonally toward the active preview card.
                     if self.hover_preview_active_target != Some(req.target)
@@ -595,7 +591,7 @@ impl ShellController {
                     self.hover_preview_aim_deferred = false;
                 }
             } else if let Some(cur_pos) =
-                cursor_override.or_else(|| self.runtime.platform.display.cursor_screen_pos())
+                cursor_override.or_else(|| self.ports.platform.display.cursor_screen_pos())
             {
                 if self.hover_preview_aim_deferred {
                     if !self.hover_aim.should_defer_row_switch(Some(cur_pos), now)
@@ -637,7 +633,7 @@ impl ShellController {
             return;
         }
         let over_main = self
-            .runtime
+            .ports
             .platform
             .window_focus
             .is_cursor_over_main_window()
@@ -709,7 +705,7 @@ impl ShellController {
             return;
         };
 
-        let cfg = self.runtime.config().snapshot_config();
+        let cfg = self.ports.config().snapshot_config();
         let active_zoom_steps = resolve_hover_zoom_steps_for_content(
             &content,
             cfg.window.hover_image_zoom_steps,
@@ -717,7 +713,7 @@ impl ShellController {
         );
         let global_ui_scale = cfg.ui_scale_factor();
         let geom = compute_spec_geometry_for_scale(&content, global_ui_scale, active_zoom_steps);
-        let platform = Arc::clone(&self.runtime.platform);
+        let platform = Arc::clone(&self.ports.platform);
         let main_rect_opt = platform.window_frame.main_window_visual_rect();
         let work_area_opt = platform.display.main_window_monitor_work_area();
 
@@ -777,9 +773,9 @@ impl ShellController {
         self.tray_menu_opening = true;
 
         let pad = window_shadow_margin() * 2.0;
-        let ui_scale = self.runtime.config().snapshot_config().ui_scale_factor();
+        let ui_scale = self.ports.config().snapshot_config().ui_scale_factor();
         let (menu_w, menu_h) = tray_menu_scaled_size(ui_scale);
-        let platform = Arc::clone(&self.runtime.platform);
+        let platform = Arc::clone(&self.ports.platform);
         let work_area = platform
             .display
             .cursor_monitor_work_area()
@@ -809,10 +805,7 @@ impl ShellController {
 
         let (tray_gen, tray_token) = bump_effect_gen(&self.tray_menu_gen);
         let tray_port: Rc<dyn cbx_ui_core::view_ports::TrayMenuPort> =
-            crate::host_adapters::adapt_view_ports(
-                Rc::clone(&self.runtime) as Rc<dyn cbx_ipc::host::HostPorts>,
-                Arc::clone(&self.runtime.platform),
-            );
+            Rc::clone(&self.ports.view_ports) as Rc<dyn cbx_ui_core::view_ports::TrayMenuPort>;
         let tx = self.tray_menu_tx.clone();
         let dismiss_tx = self.action_tx.clone();
         let act_tx = self.action_tx.clone();
@@ -926,7 +919,7 @@ impl ShellController {
 
     pub(super) fn open_pin_sticker(&mut self, item_id: ClipItemId, cx: &mut App) {
         self.close_hover_preview(cx);
-        let Ok(item) = self.runtime.history().load_cold_clip(item_id) else {
+        let Ok(item) = self.ports.query().load_cold_clip(item_id) else {
             return;
         };
         let prepared = PreparedPreview::from_item(&item);
@@ -953,7 +946,7 @@ impl ShellController {
         };
 
         let (raw_w, raw_h) = compute_pin_base_size(&item, &prepared, image_dims);
-        let ui_scale = self.runtime.config().snapshot_config().ui_scale_factor();
+        let ui_scale = self.ports.config().snapshot_config().ui_scale_factor();
         let (base_w, base_h) = scale_pin_base_size_for_ui_scale(raw_w, raw_h, ui_scale);
         let (total_w, total_h) = pin_window_total_size(base_w, base_h);
 
@@ -1002,11 +995,8 @@ impl ShellController {
         };
 
         let sticker_port: Rc<dyn cbx_ui_core::view_ports::PinStickerPort> =
-            crate::host_adapters::adapt_view_ports(
-                Rc::clone(&self.runtime) as Rc<dyn cbx_ipc::host::HostPorts>,
-                Arc::clone(&self.runtime.platform),
-            );
-        let platform = Arc::clone(&self.runtime.platform);
+            Rc::clone(&self.ports.view_ports) as Rc<dyn cbx_ui_core::view_ports::PinStickerPort>;
+        let platform = Arc::clone(&self.ports.platform);
         let close_tx = self.pin_close_tx.clone();
         let wake = Rc::clone(&self.wake_drain);
         let built_view_slot: Rc<RefCell<Option<Entity<PinStickerView>>>> =
@@ -1057,7 +1047,7 @@ impl ShellController {
                             .pin_stickers
                             .push((sticker_id, handle.into(), opened_native, view));
                         schedule_pin_sticker_window_bind(opened_native, cx);
-                        if shell.runtime.config().snapshot_config().portable.pin_hide_panel_after_pin {
+                        if shell.ports.config().snapshot_config().portable.pin_hide_panel_after_pin {
                             shell.handle_after_paste(cx);
                         }
                     }
@@ -1083,7 +1073,7 @@ impl ShellController {
     }
 
     pub(super) fn sync_pin_stickers_theme(&mut self, cx: &mut App) {
-        let platform = Arc::clone(&self.runtime.platform);
+        let platform = Arc::clone(&self.ports.platform);
         self.pin_stickers.retain(|(_, handle, native, view)| {
             let view = view.clone();
             let alive = handle
@@ -1105,10 +1095,11 @@ impl ShellController {
         if self.pin_stickers.is_empty() {
             return;
         }
-        let runtime = Rc::clone(&self.runtime);
+        let query = self.ports.query();
+        let platform = Arc::clone(&self.ports.platform);
         self.pin_stickers.retain(|(_, handle, native, view)| {
             let item_id = view.read(cx).item_id();
-            let alive = if let Ok(latest) = runtime.history().load_cold_clip(item_id) {
+            let alive = if let Ok(latest) = query.load_cold_clip(item_id) {
                 let view = view.clone();
                 handle
                     .update(cx, |_, window, cx| {
@@ -1121,8 +1112,7 @@ impl ShellController {
                 handle.update(cx, |_, _, _| {}).is_ok()
             };
             if !alive && let Some(h) = *native {
-                runtime
-                    .platform
+                platform
                     .window_frame
                     .unbind_window_role(WindowRole::PinSticker, Some(h));
             }
@@ -1137,7 +1127,7 @@ impl ShellController {
                 window.remove_window();
             });
             if let Some(h) = native {
-                self.runtime
+                self.ports
                     .platform
                     .window_frame
                     .unbind_window_role(WindowRole::PinSticker, Some(h));

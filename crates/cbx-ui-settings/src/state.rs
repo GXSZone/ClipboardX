@@ -217,7 +217,7 @@ mod tests {
         let handle = cx.open_window(size(px(860.0), px(640.0)), move |window, cx| {
             let view = cx.new(|cx| {
                 SettingsView::new(
-                    cbx_client::Host::new(rt.clone()),
+                    crate::ports::test_ports_from_host(&cbx_client::Host::new(rt.clone())),
                     Rc::new(|_, _| {}),
                     window,
                     cx,

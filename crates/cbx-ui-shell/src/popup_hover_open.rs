@@ -98,7 +98,7 @@ impl ShellController {
         let Some((handle, view)) = self.hover_preview_window.as_ref().cloned() else {
             return false;
         };
-        let platform = Arc::clone(&self.runtime.platform);
+        let platform = Arc::clone(&self.ports.platform);
         let animate_entrance = !self.hover_preview_visible;
         let on_left = if let Some(main_rect) = ctx.main_rect_opt {
             estimate_hover_popup_on_left(main_rect, ctx.work_area_opt, ctx.layout_input)
@@ -187,7 +187,7 @@ impl ShellController {
         }
         self.hover_preview_opening = true;
 
-        let platform = Arc::clone(&self.runtime.platform);
+        let platform = Arc::clone(&self.ports.platform);
         let (bounds, initial_on_left) = resolve_initial_hover_preview_bounds(&req, &ctx, cx);
         let compositor = cx.compositor_name();
         let options = apply_borderless_window_chrome(
@@ -208,10 +208,7 @@ impl ShellController {
 
         let (gen_cell, open_token) = bump_effect_gen(&self.hover_op_gen);
         let hover_port: Rc<dyn cbx_ui_core::view_ports::HoverPreviewPort> =
-            crate::host_adapters::adapt_view_ports(
-                Rc::clone(&self.runtime) as Rc<dyn cbx_ipc::host::HostPorts>,
-                Arc::clone(&self.runtime.platform),
-            );
+            Rc::clone(&self.ports.view_ports) as Rc<dyn cbx_ui_core::view_ports::HoverPreviewPort>;
         let hover_op_gen = Rc::clone(&self.hover_op_gen);
         let focus_tx = self.action_tx.clone();
         let wake_focus = Rc::clone(&self.wake_drain);

@@ -112,7 +112,7 @@ fn clip_item_text_to_lan_shared(item: &ClipItem) -> Option<LanSharedClip> {
 }
 
 fn clip_item_to_lan_shared_off_thread(
-    history: &dyn cbx_ipc::host::HistoryService,
+    history: &dyn cbx_ipc::host::HistoryQueryPort,
     item: &ClipItem,
 ) -> Option<LanSharedClip> {
     match item.summary.kind {
@@ -189,7 +189,7 @@ impl HistoryPanel {
 
         let received_count = Arc::new(AtomicUsize::new(0));
         let received_for_cb = Arc::clone(&received_count);
-        let server = match self.host.sync().start_lan_drop(
+        let server = match self.ports.sync().start_lan_drop(
             config.clone(),
             Arc::new(move || {
                 received_for_cb.fetch_add(1, Ordering::AcqRel);
@@ -340,7 +340,7 @@ impl HistoryPanel {
             return;
         };
         let target_id = expected_summary.id;
-        let history = self.host.history();
+        let history = self.ports.query();
         let expected_epochs = history.live_epochs();
         if !history.authorize_clip_access(target_id, expected_epochs.0, expected_epochs.2) {
             self.lan_drop_sync_gen = self.lan_drop_sync_gen.wrapping_add(1);
@@ -405,7 +405,7 @@ impl HistoryPanel {
                     return;
                 }
                 panel.lan_drop_sync_task = None;
-                let live_history = panel.host.history();
+                let live_history = panel.ports.query();
                 if !crate::async_preview::epochs_and_clip_still_authorized(
                     &live_history,
                     target_id,
@@ -446,7 +446,7 @@ impl HistoryPanel {
             return;
         };
         if let Err(err) = self
-            .host
+            .ports
             .paste()
             .write_clipboard_with_copy_cue(&ClipboardPayload::Text { plain: url })
         {

@@ -69,7 +69,7 @@ impl SettingsView {
             &self.appearance.accent_hex_input
         };
         input.update(cx, |s, cx| s.set_value(display, window, cx));
-        self.host.config().update_config(|c| {
+        self.ports.config().update_config(|c| {
             if is_surface {
                 c.portable.custom_surface_hex = hex;
             } else {
@@ -93,7 +93,7 @@ impl SettingsView {
         match parse_custom_hex_input(&raw) {
             ParsedCustomHex::Clear => {
                 self.appearance.custom_color_error = None;
-                self.host.config().update_config(|c| {
+                self.ports.config().update_config(|c| {
                     if is_surface {
                         c.portable.custom_surface_hex = None;
                     } else {
@@ -412,7 +412,7 @@ impl SettingsView {
                 } else {
                     cfg.portable.light_theme == theme_id
                 };
-                let rt = self.host.clone();
+                let rt = self.ports.clone();
                 miniature_theme_card(
                     theme_id,
                     &name,
@@ -599,8 +599,8 @@ impl SettingsView {
             ..SegmentedTrackSpec::settings_compact(ui_scale)
         };
         let is_custom_pct = !AppConfig::UI_SCALE_PRESETS.contains(&cur_pct);
-        let rt_dec = self.host.clone();
-        let rt_inc = self.host.clone();
+        let rt_dec = self.ports.clone();
+        let rt_inc = self.ports.clone();
 
         let controls = div()
             .flex()

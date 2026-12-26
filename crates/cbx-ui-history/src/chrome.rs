@@ -80,7 +80,7 @@ impl HistoryPanel {
 
         let search_box = self.render_topbar_search_box(ctx, cx);
 
-        let sync_ui = self.host.sync().webdav_sync_ui_snapshot();
+        let sync_ui = self.ports.sync().webdav_sync_ui_snapshot();
         let sync_has_error = sync_ui.enabled_and_configured
             && sync_ui
                 .last_status
@@ -284,7 +284,7 @@ impl HistoryPanel {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> Option<AnyElement> {
-        let snap = self.host.paste().paste_queue_snapshot();
+        let snap = self.ports.paste().paste_queue_snapshot();
         if !snap.is_active() {
             return None;
         }
@@ -376,7 +376,7 @@ impl HistoryPanel {
                             true,
                             ui_scale,
                             cx.listener(|this, _, _, cx| {
-                                let _ = this.host.paste().toggle_sequential_queue_recording();
+                                let _ = this.ports.paste().toggle_sequential_queue_recording();
                                 cx.notify();
                             }),
                         ))
@@ -403,7 +403,7 @@ impl HistoryPanel {
                             true,
                             ui_scale,
                             cx.listener(|this, _, _, cx| {
-                                this.host.paste().clear_sequential_paste_queue();
+                                this.ports.paste().clear_sequential_paste_queue();
                                 cx.notify();
                             }),
                         )),
@@ -419,12 +419,12 @@ impl HistoryPanel {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> Option<AnyElement> {
-        let update_state = self.host.updates().update_status();
-        if self.host.updates().is_update_banner_dismissed() {
+        let update_state = self.ports.updates().update_status();
+        if self.ports.updates().is_update_banner_dismissed() {
             return None;
         }
         let info = update_state.release_info()?.clone();
-        let update_strategy = self.host.updates().self_update_strategy();
+        let update_strategy = self.ports.updates().self_update_strategy();
         let is_external_manual = matches!(
             update_strategy,
             cbx_domain::SelfUpdateStrategy::ExternalManual
@@ -456,7 +456,7 @@ impl HistoryPanel {
             cbx_ui_core::formatting::update_banner_cta_label(update_strategy, update_is_ready);
         let manual_release_url = info.release_url.clone();
 
-        let rt_apply = self.host.clone();
+        let rt_apply = self.ports.clone();
         let on_req_banner = Rc::clone(&self.on_request);
         let on_req_cta = Rc::clone(&self.on_request);
         let weak_update_toast = cx.weak_entity();

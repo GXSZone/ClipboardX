@@ -21,7 +21,6 @@ use gpui_kit::{
 };
 
 use crate::effect_executor::{bump_effect_gen, schedule_hover_popup_restore_main_focus};
-use crate::host_adapters::adapt_view_ports;
 use crate::{ShellAction, ShellController};
 use cbx_ui_core::focus_driver::focus_raw_handle;
 use cbx_ui_core::platform_bridge::{
@@ -776,13 +775,7 @@ impl ShellController {
                 });
             });
         }
-        if !was_non_activating
-            && self
-                .runtime
-                .platform
-                .window_focus
-                .is_own_process_foreground()
-        {
+        if !was_non_activating && self.ports.platform.window_focus.is_own_process_foreground() {
             schedule_hover_popup_restore_main_focus(&self.hover_op_gen, cx);
         }
         if let Some(req) = next_req {
@@ -829,7 +822,7 @@ impl ShellController {
         let activate_popup = !keep_no_activate;
         self.context_popup_opening = true;
         self.context_popup_non_activating = keep_no_activate;
-        let cfg = self.runtime.config().snapshot_config();
+        let cfg = self.ports.config().snapshot_config();
         let ui_scale = cfg.ui_scale_factor();
         let (vis_w_log, vis_h_log) = external_context_menu_visual_size(&built_menu, ui_scale);
         let (sub_w_log, sub_h_log) = compute_text_clean_card_size(ui_scale);
@@ -838,7 +831,7 @@ impl ShellController {
         let pad_log = shadow_margin * 2.0;
         let use_fixed_dual_slot_canvas = shadow_margin > 0.0 && built_menu.clean_source.is_some();
 
-        let platform = Arc::clone(&self.runtime.platform);
+        let platform = Arc::clone(&self.ports.platform);
         let main_rect_opt = platform.window_frame.main_window_visual_rect();
         let work_area_opt = platform
             .display
@@ -990,7 +983,7 @@ impl ShellController {
             self.close_external_context_menu(cx);
             return;
         }
-        let platform = &self.runtime.platform;
+        let platform = &self.ports.platform;
         let cursor_pos = cursor_override.or_else(|| platform.display.cursor_screen_pos());
         let over_popup = platform
             .window_focus
@@ -1050,10 +1043,8 @@ struct ExternalPopupLaunchInputs {
 impl ShellController {
     /// Opens the standalone external context menu window and wires its async open completion.
     fn launch_external_context_popup(&self, input: ExternalPopupLaunchInputs, cx: &mut App) {
-        let menu_port: Rc<dyn ContextMenuPort> = adapt_view_ports(
-            Rc::clone(&self.runtime) as Rc<dyn cbx_ipc::host::HostPorts>,
-            Arc::clone(&self.runtime.platform),
-        );
+        let menu_port: Rc<dyn ContextMenuPort> =
+            Rc::clone(&self.ports.view_ports) as Rc<dyn ContextMenuPort>;
         let weak_ctrl = self.weak_self.clone();
         let ExternalPopupLaunchInputs {
             options,

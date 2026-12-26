@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use cbx_content::{decode_image_to_bgra_for_gpu, downscale_image_for_gpu_budget};
 use cbx_domain::{ClipItem, ClipKind, ClipSummary};
-use cbx_ipc::host::{DesktopPort, HistoryService};
+use cbx_ipc::host::{DesktopPort, HistoryQueryPort};
 use cbx_platform_shared::{PreviewableImageFile, read_bounded_image_file_bytes};
 use gpui_kit::{Image, ImageFormat};
 
@@ -125,7 +125,7 @@ pub fn decode_gpu_bounded_png_off_thread(
 
 /// Loads and decodes an image clip's thumbnail off the UI thread from a [`ClipSummary`].
 pub fn load_image_thumb_from_summary_off_thread(
-    history: &dyn HistoryService,
+    history: &dyn HistoryQueryPort,
     desktop: &dyn DesktopPort,
     summary: &ClipSummary,
 ) -> Option<DecodedImageReady> {
@@ -159,7 +159,7 @@ pub fn load_image_thumb_from_summary_off_thread(
 
 /// Loads and decodes an image clip off the UI thread for the requested [`ImagePreviewLoadTier`].
 pub fn load_image_for_tier_from_item_off_thread(
-    history: &dyn HistoryService,
+    history: &dyn HistoryQueryPort,
     desktop: &dyn DesktopPort,
     item: &ClipItem,
     tier: ImagePreviewLoadTier,

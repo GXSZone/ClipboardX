@@ -46,7 +46,7 @@ impl SettingsView {
     ) -> AnyElement {
         let s = cfg.ui_scale_factor();
         let bold = ui_weight_bold();
-        let update_state = self.host.updates().update_status();
+        let update_state = self.ports.updates().update_status();
         let env_warning = resolve_environment_capability_hint(
             &self.cached_capabilities,
             self.cached_update_strategy,
@@ -124,7 +124,7 @@ impl SettingsView {
             hint.message,
             cbx_config::t!("capabilities.open_accessibility_settings")
         );
-        let desktop = self.host.desktop();
+        let desktop = self.ports.desktop();
         status_banner(
             message,
             palette.accent_amber_soft,
@@ -217,7 +217,7 @@ impl SettingsView {
         let is_downloading = matches!(update_state, UpdateStatus::Downloading(_));
         let is_ready = matches!(update_state, UpdateStatus::ReadyToRestart { .. });
         let compact_brand_bar = self.render_about_update_brand_bar(cfg, s, palette, cx);
-        let update_strategy = self.host.updates().self_update_strategy();
+        let update_strategy = self.ports.updates().self_update_strategy();
         let is_external_manual = matches!(update_strategy, SelfUpdateStrategy::ExternalManual);
         let status_pill_label = super::shared::update_status_pill_label(
             update_strategy,
@@ -337,7 +337,7 @@ impl SettingsView {
                 false,
                 s,
                 cx.listener(|this, _, _, cx| {
-                    let res = this.host.data().copy_diagnostic_report_to_clipboard();
+                    let res = this.ports.data().copy_diagnostic_report_to_clipboard();
                     this.toast_diagnostic_result(res, "settings.about.diag_copied_toast", cx);
                 }),
             ))
@@ -354,7 +354,7 @@ impl SettingsView {
                 false,
                 s,
                 cx.listener(|this, _, _, cx| {
-                    let res = this.host.data().open_logs_directory();
+                    let res = this.ports.data().open_logs_directory();
                     this.toast_diagnostic_result(res, "settings.about.logs_opened_toast", cx);
                 }),
             ))
@@ -450,8 +450,8 @@ impl SettingsView {
                     false,
                     s,
                     cx.listener(|this, _, _, cx| {
-                        let res = this.host.desktop().install_desktop_companion_bridge();
-                        this.cached_capabilities = this.host.shell().capabilities();
+                        let res = this.ports.desktop().install_desktop_companion_bridge();
+                        this.cached_capabilities = this.ports.shell().capabilities();
                         match res {
                             Ok(report) => {
                                 let toast = if report.status_after.is_active() {
@@ -500,7 +500,7 @@ impl SettingsView {
                 false,
                 s,
                 cx.listener(|this, _, _, cx| {
-                    this.cached_capabilities = this.host.shell().capabilities();
+                    this.cached_capabilities = this.ports.shell().capabilities();
                     this.show_feedback_toast(
                         cbx_config::t!("settings.about.companion_bridge_toast_rechecked")
                             .into_owned(),
@@ -557,7 +557,7 @@ impl SettingsView {
     ) -> AnyElement {
         let s = cfg.ui_scale_factor();
         let bold = ui_weight_bold();
-        let system = self.host.desktop();
+        let system = self.ports.desktop();
         let credits = [
             (
                 "GPUI & gpui-component",

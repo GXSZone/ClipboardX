@@ -85,7 +85,7 @@ impl ShellController {
     /// successor window handle.
     pub(super) fn unbind_main_window_handle(&mut self) {
         if let Some(expected) = self.main_native_handle.take() {
-            self.runtime
+            self.ports
                 .platform
                 .window_frame
                 .unbind_window_role(WindowRole::Main, Some(expected));
@@ -95,7 +95,7 @@ impl ShellController {
     /// CAS-unbinds the tracked pooled hover-preview [`NativeWindowHandle`].
     pub(super) fn unbind_hover_preview_handle(&mut self) {
         if let Some(expected) = self.hover_preview_native_handle.take() {
-            self.runtime
+            self.ports
                 .platform
                 .window_focus
                 .unbind_popup_window_role(WindowRole::HoverPreview, Some(expected));
@@ -105,7 +105,7 @@ impl ShellController {
     /// CAS-unbinds the tracked custom tray-menu [`NativeWindowHandle`].
     pub(super) fn unbind_tray_menu_handle(&mut self) {
         if let Some(expected) = self.tray_menu_native_handle.take() {
-            self.runtime
+            self.ports
                 .platform
                 .window_focus
                 .unbind_popup_window_role(WindowRole::TrayMenu, Some(expected));
@@ -115,7 +115,7 @@ impl ShellController {
     /// CAS-unbinds the tracked external context-popup [`NativeWindowHandle`].
     pub(super) fn unbind_context_popup_handle(&mut self) {
         if let Some(expected) = self.context_popup_native_handle.take() {
-            self.runtime
+            self.ports
                 .platform
                 .window_focus
                 .unbind_popup_window_role(WindowRole::ContextPopup, Some(expected));
@@ -125,7 +125,7 @@ impl ShellController {
     /// CAS-unbinds the tracked screen color-loupe [`NativeWindowHandle`].
     pub(super) fn unbind_color_loupe_handle(&mut self) {
         if let Some(expected) = self.color_loupe_native_handle.take() {
-            self.runtime
+            self.ports
                 .platform
                 .window_focus
                 .unbind_popup_window_role(WindowRole::ColorLoupe, Some(expected));
@@ -171,12 +171,12 @@ impl ShellController {
 
     pub(super) fn trigger_advance_paste_queue(&mut self, cx: &mut App) {
         if !self
-            .runtime
+            .ports
             .paste()
             .paste_queue_snapshot()
             .has_pending_items()
         {
-            let _ = self.runtime.paste().advance_sequential_paste_queue();
+            let _ = self.ports.paste().advance_sequential_paste_queue();
             if !self.is_full_panel_visible(cx) {
                 self.show_panel(cx);
             }
@@ -184,7 +184,7 @@ impl ShellController {
         }
         if self.is_full_panel_visible(cx) {
             self.close_hover_preview(cx);
-            self.runtime.paste().restore_foreground_now();
+            self.ports.paste().restore_foreground_now();
             let is_favorite = !self.main_window_hidden
                 && self
                     .active_window
@@ -196,7 +196,7 @@ impl ShellController {
                 self.enter_pinned_bystander(cx);
             }
         }
-        let _ = self.runtime.paste().advance_sequential_paste_queue();
+        let _ = self.ports.paste().advance_sequential_paste_queue();
     }
 
     /// Permanently tears down the resident main window on application exit.
@@ -229,32 +229,30 @@ impl ShellController {
             cbx_shell_fsm::InputEvent::Cancel(cbx_shell_fsm::CancelReason::WindowLost),
             cx,
         );
-        self.runtime
+        self.ports
             .platform
             .window_frame
             .set_main_window_no_activate_click(false);
         self.last_applied_topmost = None;
         self.awaiting_initial_focus = false;
         self.queue_focus(cbx_shell_fsm::FocusInput::PanelHidden);
-        if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
-            sm.mark_hidden();
-        }
+        self.ports.control.trigger_mark_hidden();
     }
 
     /// Gracefully closes all auxiliary windows, unregisters platform event watches, cancels
     /// pending shell timers, flushes pending config writes, checkpoints both SQLite WAL journals,
     /// releases OS hotkey and tray handles, and exits the GPUI application.
     pub(super) fn shutdown_and_quit(&mut self, cx: &mut App) {
-        self.runtime.platform.input.set_passive_overlay_wakeup(None);
-        self.runtime
+        self.ports.platform.input.set_passive_overlay_wakeup(None);
+        self.ports
             .platform
             .window_focus
             .watch_foreground_changes(None);
-        let _ = self.runtime.platform.window_focus.watch_fullscreen(None);
+        let _ = self.ports.platform.window_focus.watch_fullscreen(None);
         self.fullscreen_watch_armed = false;
-        let _ = self.runtime.platform.input.watch_pointer_buttons(None);
+        let _ = self.ports.platform.input.watch_pointer_buttons(None);
         self.pointer_watch_armed = false;
-        let _ = self.runtime.platform.input.watch_pointer_motion(None);
+        let _ = self.ports.platform.input.watch_pointer_motion(None);
         self.pointer_motion_watch_armed = false;
         self.disarm_hotkey_release_watch();
         cbx_platform_shared::global_window_chrome().set_size_move_end_sink(None);
@@ -267,7 +265,7 @@ impl ShellController {
         self.close_external_context_menu(cx);
         self.close_color_loupe_picker(cx);
         self.destroy_main_window(cx);
-        self.runtime.shell().shutdown_gracefully();
+        self.ports.shell().shutdown_gracefully();
         cx.quit();
     }
 }

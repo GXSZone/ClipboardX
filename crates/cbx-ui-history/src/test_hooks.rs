@@ -213,11 +213,12 @@ mod regression_tests {
         let rt = runtime.clone();
         let handle = cx.open_window(size(px(760.0), px(520.0)), move |window, cx| {
             let panel = cx.new(|cx| {
+                let host = cbx_client::Host::new(rt.clone());
                 HistoryPanel::new(
-                    cbx_client::Host::new(rt.clone()),
+                    crate::ports::test_ports_from_host(&host),
                     Rc::new(cbx_ui_core::image_registry::ImageRegistry::new(
-                        rt.history(),
-                        rt.desktop(),
+                        host.query_capability().history(),
+                        host.desktop(),
                     )),
                     Rc::new(|_| {}),
                     window,
@@ -317,11 +318,12 @@ mod regression_tests {
         let rt = runtime.clone();
         let handle = cx.open_window(size(px(820.0), px(540.0)), move |window, cx| {
             let panel = cx.new(|cx| {
+                let host = cbx_client::Host::new(rt.clone());
                 HistoryPanel::new(
-                    cbx_client::Host::new(rt.clone()),
+                    crate::ports::test_ports_from_host(&host),
                     Rc::new(cbx_ui_core::image_registry::ImageRegistry::new(
-                        rt.history(),
-                        rt.desktop(),
+                        host.query_capability().history(),
+                        host.desktop(),
                     )),
                     Rc::new(move |req| {
                         if matches!(req, PanelRequest::AfterPaste) {
@@ -353,7 +355,7 @@ mod regression_tests {
                     1,
                     "positive control: unlocked Accounts tab shows the vault entry"
                 );
-                let frozen_unlocked = p.host.history().render_snapshot();
+                let frozen_unlocked = p.ports.query().render_snapshot();
                 assert!(frozen_unlocked.vault_unlocked);
 
                 // Select the vault entry before locking.
@@ -361,7 +363,7 @@ mod regression_tests {
                 assert!(p.selected_vault.is_some());
 
                 // Lock vault: VaultEpoch advances.
-                assert!(p.host.history().lock_vault().is_ok());
+                assert!(p.ports.vault_data().lock_vault().is_ok());
 
                 // Attempt keyboard activation of still-held row after lock -> must be rejected.
                 let before_act = after_paste_count.get();
@@ -444,7 +446,7 @@ mod regression_tests {
             panel.update(cx, |p, cx| {
                 p.test_switch_filter_tab(FilterTab::All, cx);
                 p.test_set_search_query("Canary", cx);
-                let snap = p.host.history().render_snapshot();
+                let snap = p.ports.query().render_snapshot();
                 assert!(
                     p.rows
                         .iter()
@@ -474,8 +476,8 @@ mod regression_tests {
 
                 // Delete `doomed_id` (same dataset/privacy epoch, suppressed by ID).
                 let del = p
-                    .host
-                    .history()
+                    .ports
+                    .commands()
                     .execute_delete_item(cbx_domain::DeleteItemCommand::new(doomed_id));
                 assert!(del.is_committed());
 

@@ -87,7 +87,7 @@ impl HistoryPanel {
             .color_picker
             .as_ref()
             .map_or(DEFAULT_COLOR_PICKER_GRID_RADIUS, |s| s.grid.radius);
-        if let Some(sampled) = self.host.desktop().sample_cursor_pixel_grid(radius)
+        if let Some(sampled) = self.ports.desktop().sample_cursor_pixel_grid(radius)
             && let Some(st) = self.color_picker.as_mut()
         {
             st.grid = sampled;
@@ -108,7 +108,7 @@ impl HistoryPanel {
         let next_y = cur_grid.center_y.saturating_add(dy);
         let next_grid = if live
             && let Some(sampled) =
-                self.host
+                self.ports
                     .desktop()
                     .sample_screen_pixel_grid(next_x, next_y, cur_grid.radius)
         {
@@ -160,16 +160,16 @@ impl HistoryPanel {
         self.color_picker = None;
         let hex = color.to_hex_uppercase();
         let clipboard_res = self
-            .host
+            .ports
             .paste()
             .write_clipboard_with_copy_cue(&ClipboardPayload::Text { plain: hex.clone() });
         if let Err(ref err) = clipboard_res {
             tracing::warn!(error = %err, "failed to write sampled screen color to clipboard");
         }
-        let (dataset_epoch, _, _) = self.host.history().live_epochs();
+        let (dataset_epoch, _, _) = self.ports.query().live_epochs();
         let cmd = cbx_domain::CreateTextCommand::new(hex.clone(), String::new(), self.active_group)
             .with_dataset_epoch(dataset_epoch);
-        let outcome = self.host.history().execute_create_text(cmd);
+        let outcome = self.ports.commands().execute_create_text(cmd);
         let mut needs_refresh = false;
         let (created_id, history_res): (Option<cbx_domain::ClipItemId>, Result<(), String>) =
             match outcome {
@@ -188,11 +188,11 @@ impl HistoryPanel {
                         error = %error,
                         "sampled screen color committed with pending projection refresh; rebuilding"
                     );
-                    let history = self.host.history();
+                    let rebuild = self.ports.rebuild_projections_fn();
                     cx.spawn(async move |weak, cx| {
                         let _ = cx
                             .background_executor()
-                            .spawn(async move { history.rebuild_projections() })
+                            .spawn(async move { rebuild() })
                             .await;
                         let _ = weak.update(cx, |panel, cx| panel.refresh_items(cx));
                     })

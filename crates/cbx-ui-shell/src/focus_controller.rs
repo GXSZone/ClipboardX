@@ -72,28 +72,21 @@ impl ShellController {
         self.close_hover_preview(cx);
         self.scrub_pooled_hover_preview_for_standby_or_lock(cx);
         self.close_external_context_menu(cx);
-        if self
-            .runtime
-            .platform
-            .window_focus
-            .is_own_process_foreground()
-        {
-            self.runtime.paste().restore_foreground_now();
+        if self.ports.platform.window_focus.is_own_process_foreground() {
+            self.ports.paste().restore_foreground_now();
         }
-        self.runtime
+        self.ports
             .platform
             .window_frame
             .set_main_window_no_activate_click(true);
         self.awaiting_initial_focus = false;
         self.queue_focus(FocusInput::PanelParked);
-        if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
-            sm.mark_hidden();
-        }
+        self.ports.control.trigger_mark_hidden();
         if self.main_window_opening && self.active_window.is_none() {
             self.pending_open_standby = true;
             return;
         }
-        let cfg = self.runtime.config().snapshot_config();
+        let cfg = self.ports.config().snapshot_config();
         match effective_blur_behavior(&cfg) {
             WindowBlurBehavior::DockRightCapsule => {
                 self.main_window_hidden = false;
@@ -143,7 +136,7 @@ impl ShellController {
             });
         }
         cbx_host::perf_trace::mark("dismiss_panel");
-        if effective_blur_behavior(&self.runtime.config().snapshot_config())
+        if effective_blur_behavior(&self.ports.config().snapshot_config())
             == WindowBlurBehavior::DockRightCapsule
         {
             self.suppress_focus_expand_until =
@@ -194,8 +187,8 @@ impl ShellController {
         for image in full_images {
             release_gpu_image(image, None, cx);
         }
-        self.runtime.data().reclaim_storage_memory();
-        self.runtime.platform.system.trim_allocator_caches();
+        self.ports.data().reclaim_storage_memory();
+        self.ports.platform.system.trim_allocator_caches();
     }
 
     /// Deep standby reclamation (`60s` quiet capsule/tray): destroys the hidden hover preview
@@ -232,7 +225,7 @@ impl ShellController {
             release_gpu_image(image, None, cx);
         }
 
-        let blur_behavior = effective_blur_behavior(&self.runtime.config().snapshot_config());
+        let blur_behavior = effective_blur_behavior(&self.ports.config().snapshot_config());
         let (on_settings, blur_exempt) = self
             .active_window
             .as_ref()
@@ -251,14 +244,14 @@ impl ShellController {
                 main_window_opening: self.main_window_opening,
                 on_settings,
                 blur_exempt,
-                has_active_modal_dialog: self.runtime.shell().has_active_modal_dialog(),
+                has_active_modal_dialog: self.ports.shell().has_active_modal_dialog(),
             });
         if teardown_hidden_window {
             self.teardown_hidden_main_window_for_deep_idle(cx);
         }
 
         self.standby_background_dirty_since = None;
-        self.runtime.data().reclaim_storage_memory();
+        self.ports.data().reclaim_storage_memory();
         let _ = cleanup_stale_temp_drag_pngs(Duration::from_secs(300));
     }
 
@@ -289,7 +282,7 @@ impl ShellController {
                 if let Some(ctrl) = weak_ctrl.upgrade() {
                     let shell = ctrl.borrow();
                     if shell.active_window.is_none() && !shell.main_window_opening {
-                        shell.runtime.data().reclaim_storage_memory();
+                        shell.ports.data().reclaim_storage_memory();
                     }
                 }
             });
@@ -329,8 +322,8 @@ impl ShellController {
                     .map(|dirty_since| now.duration_since(dirty_since));
                 if should_run_standby_background_trim(self.idle_reclaim_tier, dirty_elapsed) {
                     self.standby_background_dirty_since = None;
-                    self.runtime.data().reclaim_storage_memory();
-                    self.runtime.platform.system.trim_allocator_caches();
+                    self.ports.data().reclaim_storage_memory();
+                    self.ports.platform.system.trim_allocator_caches();
                 }
             }
         } else {
@@ -367,15 +360,15 @@ impl ShellController {
     pub(super) fn trigger_quick_paste_slot(&mut self, slot: u8, cx: &mut App) {
         let target_override = if !self.main_window_hidden && self.is_full_panel_visible(cx) {
             let ov = cbx_domain::QuickPasteTargetOverride {
-                window: self.runtime.capture().current_foreground_target(),
-                app_name: self.runtime.capture().last_foreground_app_name(),
+                window: self.ports.capture().current_foreground_target(),
+                app_name: self.ports.capture().last_foreground_app_name(),
             };
             self.dismiss_panel_explicitly(0, cx);
             Some(ov)
         } else {
             None
         };
-        self.runtime
+        self.ports
             .paste()
             .execute_quick_paste_slot(slot, target_override);
     }
@@ -387,7 +380,7 @@ impl ShellController {
         event: cbx_platform_shared::PointerButtonEvent,
         cx: &App,
     ) {
-        let cfg = self.runtime.config().snapshot_config();
+        let cfg = self.ports.config().snapshot_config();
         let Some(trigger_button) =
             cbx_platform_shared::PointerButton::for_trigger(cfg.portable.mouse_trigger_button)
         else {
@@ -406,9 +399,9 @@ impl ShellController {
         }
         let other_or_panel_active = self.is_full_panel_visible(cx)
             || self.tray_menu_window.is_some()
-            || self.runtime.platform.input.is_left_mouse_button_down();
-        let scale = self
-            .estimated_target_scale(self.runtime.platform.display.cursor_monitor_work_area(), cx);
+            || self.ports.platform.input.is_left_mouse_button_down();
+        let scale =
+            self.estimated_target_scale(self.ports.platform.display.cursor_monitor_work_area(), cx);
         if self
             .mouse_hold_fsm
             .pressed(
@@ -426,15 +419,15 @@ impl ShellController {
 
     /// Evaluates the armed mouse-hold deadline when its one-shot timer fires.
     pub(crate) fn on_mouse_hold_deadline(&mut self, now: Instant, cx: &mut App) {
-        let cfg = self.runtime.config().snapshot_config();
+        let cfg = self.ports.config().snapshot_config();
         if !cfg.portable.mouse_trigger_button.is_enabled() {
             self.mouse_hold_fsm.reset();
             return;
         }
         let other_or_panel_active = self.is_full_panel_visible(cx)
             || self.tray_menu_window.is_some()
-            || self.runtime.platform.input.is_left_mouse_button_down();
-        let cursor_pos = self.runtime.platform.display.cursor_screen_pos();
+            || self.ports.platform.input.is_left_mouse_button_down();
+        let cursor_pos = self.ports.platform.display.cursor_screen_pos();
         if let MouseHoldOutcome::SummonAtCursor { cursor_x, cursor_y } = self
             .mouse_hold_fsm
             .deadline(now, cursor_pos, other_or_panel_active)

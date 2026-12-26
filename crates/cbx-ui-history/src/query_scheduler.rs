@@ -330,7 +330,7 @@ impl HistoryPanel {
             active_tab: self.active_tab,
             active_group_id: self.active_group,
             search_query: self.search_query.clone(),
-            active_app: self.host.capture().last_foreground_app_name(),
+            active_app: self.ports.capture().last_foreground_app_name(),
             limit: self.fetch_limit,
         }
     }
@@ -359,9 +359,9 @@ impl HistoryPanel {
         center_on_anchor: bool,
     ) {
         let filter = self.current_view_filter();
-        let live_epochs = self.host.history().live_epochs();
-        let raw_snap = self.host.history().render_snapshot();
-        let snap = self.host.history().sanitize_stale_snapshot(&raw_snap);
+        let live_epochs = self.ports.query().live_epochs();
+        let raw_snap = self.ports.query().render_snapshot();
+        let snap = self.ports.query().sanitize_stale_snapshot(&raw_snap);
 
         if !self.query_coordinator.has_in_flight()
             && snap.confirmed
@@ -398,7 +398,7 @@ impl HistoryPanel {
         center_on_anchor: bool,
     ) {
         let filter = self.current_view_filter();
-        let live_epochs = self.host.history().live_epochs();
+        let live_epochs = self.ports.query().live_epochs();
         let mut next = self.query_coordinator.submit(
             filter,
             live_epochs,
@@ -408,7 +408,7 @@ impl HistoryPanel {
         );
         if next.is_none() {
             self.query_task = None;
-            let live = self.host.history().live_epochs();
+            let live = self.ports.query().live_epochs();
             let req = QueryRequest {
                 view_id: allocate_view_instance_id(),
                 query_gen: QueryGeneration(1),
@@ -416,10 +416,10 @@ impl HistoryPanel {
                 expected_dataset_epoch: Some(live.0),
                 expected_privacy_epoch: Some(live.2),
             };
-            let outcome = self.host.history().execute_query(req);
+            let outcome = self.ports.query().execute_query(req);
             if let QueryOutcome::Applied(raw_snap) = outcome {
-                let live = self.host.history().live_epochs();
-                let snap = self.host.history().sanitize_stale_snapshot(&raw_snap);
+                let live = self.ports.query().live_epochs();
+                let snap = self.ports.query().sanitize_stale_snapshot(&raw_snap);
                 if snap.matches_dataset_and_privacy(live.0, live.2)
                     && snap.matches_vault_epoch(live.1)
                     && snap.matches_full_filter(&self.current_view_filter())
@@ -434,14 +434,14 @@ impl HistoryPanel {
             return;
         }
         while let Some(dispatch) = next {
-            let raw_outcome = self.host.history().execute_query(dispatch.request.clone());
+            let raw_outcome = self.ports.query().execute_query(dispatch.request.clone());
             let outcome = match raw_outcome {
                 QueryOutcome::Applied(snap) => {
-                    QueryOutcome::Applied(self.host.history().sanitize_stale_snapshot(&snap))
+                    QueryOutcome::Applied(self.ports.query().sanitize_stale_snapshot(&snap))
                 }
                 other => other,
             };
-            let live = self.host.history().live_epochs();
+            let live = self.ports.query().live_epochs();
             let current_filter = self.current_view_filter();
             let (decision, follow_up) = self.query_coordinator.complete(
                 dispatch.request.query_gen,
@@ -467,7 +467,7 @@ impl HistoryPanel {
         dispatch: PendingQueryDispatch,
         cx: &mut Context<'_, Self>,
     ) {
-        let history = self.host.history();
+        let history = self.ports.query();
         let request = dispatch.request;
         let query_gen = request.query_gen;
         let reset_scroll = dispatch.reset_scroll;
@@ -504,11 +504,11 @@ impl HistoryPanel {
     ) {
         let sanitized_outcome = match outcome {
             QueryOutcome::Applied(snap) => {
-                QueryOutcome::Applied(self.host.history().sanitize_stale_snapshot(&snap))
+                QueryOutcome::Applied(self.ports.query().sanitize_stale_snapshot(&snap))
             }
             other => other,
         };
-        let live_epochs = self.host.history().live_epochs();
+        let live_epochs = self.ports.query().live_epochs();
         let current_filter = self.current_view_filter();
         let (decision, next_dispatch) = self.query_coordinator.complete(
             query_gen,
@@ -532,7 +532,7 @@ impl HistoryPanel {
             self.launch_query_dispatch(next, cx);
         } else if needs_follow_up_refresh {
             let filter = self.current_view_filter();
-            let fresh_epochs = self.host.history().live_epochs();
+            let fresh_epochs = self.ports.query().live_epochs();
             if let Some(refresh_dispatch) = self.query_coordinator.submit(
                 filter,
                 fresh_epochs,
@@ -595,7 +595,7 @@ impl HistoryPanel {
         center_on_anchor: bool,
         cx: &mut Context<'_, Self>,
     ) {
-        let history = self.host.history();
+        let history = self.ports.query();
         let snap = history.sanitize_stale_snapshot(raw_snap);
         let live_epochs = history.live_epochs();
         let now = std::time::Instant::now();
@@ -633,7 +633,7 @@ impl HistoryPanel {
                 .flatten()
         });
         let prev_scroll = self.list_state.logical_scroll_top();
-        let cfg = self.host.config().snapshot_config();
+        let cfg = self.ports.config().snapshot_config();
         let tab = self.active_tab;
         let query = self.search_query.clone();
 
@@ -729,7 +729,7 @@ impl HistoryPanel {
     }
 
     fn apply_query_error_state(&mut self, message: String, cx: &mut Context<'_, Self>) {
-        let cfg = self.host.config().snapshot_config();
+        let cfg = self.ports.config().snapshot_config();
         self.list_invalid_regex = None;
         self.list_query_error = Some(message);
         self.first_screen_confirmed = false;
@@ -743,7 +743,7 @@ impl HistoryPanel {
     }
 
     fn clear_revoked_rows(&mut self, cx: &mut Context<'_, Self>) {
-        let cfg = self.host.config().snapshot_config();
+        let cfg = self.ports.config().snapshot_config();
         self.list_invalid_regex = None;
         self.list_query_error = None;
         self.first_screen_confirmed = false;

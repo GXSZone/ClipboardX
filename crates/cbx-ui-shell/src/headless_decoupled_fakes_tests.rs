@@ -1,0 +1,370 @@
+//! Minimal in-memory fake-port tests covering TrayMenuView, ColorLoupePopupView,
+//! VaultUiState, SettingsView, HistoryPanel, AppWorkspaceView, and ShellController
+//! with zero `AppRuntime`, zero `Host`, zero `HostPorts`, and zero SQLite.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use cbx_domain::{AppConfig, HotkeyEventKind, RgbColor, ScreenPixelGrid, ScreenRect, SettingsTab};
+use cbx_ipc::host::{HotkeyTriggerDecision, UiEvent};
+use cbx_ui_core::image_registry::ImageRegistry;
+use cbx_ui_core::test_support::acquire_headless_ui_test_lock;
+use cbx_ui_core::view_ports::{ColorLoupePort, TrayMenuPort};
+use cbx_ui_history::{HistoryPanel, PanelRequest};
+use cbx_ui_settings::SettingsView;
+use cbx_ui_vault::VaultUiState;
+use gpui_kit::{
+    Context, Entity, Render, TestAppContext, VisualTestContext, Window, prelude::*, px, size,
+};
+
+use crate::color_loupe::{ColorLoupeOutcome, ColorLoupePopupView};
+use crate::headless_decoupled_fakes_support::{build_fake_bundles, sample_clip_summary};
+use crate::tray_menu::{TrayMenuCommand, TrayMenuView};
+use crate::{ActivePage, AppWorkspaceView, ShellController};
+
+#[gpui_kit::test]
+fn fake_tray_menu_and_color_loupe_views_construct_and_render_without_runtime(
+    cx: &mut TestAppContext,
+) {
+    let _lock = acquire_headless_ui_test_lock();
+    cx.update(gpui_kit::init);
+
+    // 1. TrayMenuView driven solely by minimal TrayMenuPort fake.
+    struct MinimalTrayFake {
+        cfg: Arc<AppConfig>,
+        paused: bool,
+    }
+    impl TrayMenuPort for MinimalTrayFake {
+        fn snapshot_config(&self) -> Arc<AppConfig> {
+            Arc::clone(&self.cfg)
+        }
+        fn is_paused(&self) -> bool {
+            self.paused
+        }
+        fn is_ignore_next_copy_armed(&self) -> bool {
+            true
+        }
+    }
+    let actions = Rc::new(RefCell::new(Vec::<TrayMenuCommand>::new()));
+    let act_cb = Rc::clone(&actions);
+    let tray_port: Rc<dyn TrayMenuPort> = Rc::new(MinimalTrayFake {
+        cfg: Arc::new(AppConfig::default()),
+        paused: true,
+    });
+    let tray_win = cx.open_window(size(px(260.0), px(300.0)), move |window, cx| {
+        let view = cx.new(|cx| {
+            TrayMenuView::new(
+                tray_port,
+                Rc::new(move |cmd| act_cb.borrow_mut().push(cmd)),
+                Rc::new(|| {}),
+                Rc::new(|| {}),
+                window,
+                cx,
+            )
+        });
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let mut tray_vcx = VisualTestContext::from_window(tray_win.into(), cx);
+    tray_vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(actions.borrow().is_empty());
+
+    // 2. ColorLoupePopupView driven solely by minimal ColorLoupePort fake.
+    struct MinimalLoupeFake {
+        cfg: Arc<AppConfig>,
+        samples: Cell<usize>,
+    }
+    impl ColorLoupePort for MinimalLoupeFake {
+        fn snapshot_config(&self) -> Arc<AppConfig> {
+            Arc::clone(&self.cfg)
+        }
+        fn is_left_mouse_button_down(&self) -> bool {
+            false
+        }
+        fn is_any_mouse_button_down(&self) -> bool {
+            false
+        }
+        fn sample_cursor_pixel_grid(&self, _radius: u32) -> Option<ScreenPixelGrid> {
+            self.samples.set(self.samples.get() + 1);
+            None
+        }
+        fn sample_screen_pixel_grid(
+            &self,
+            _x: i32,
+            _y: i32,
+            _radius: u32,
+        ) -> Option<ScreenPixelGrid> {
+            None
+        }
+        fn monitor_work_area_at(&self, _x: i32, _y: i32) -> Option<ScreenRect> {
+            Some((0, 0, 1920, 1080))
+        }
+        fn monitor_scale_factor_at(&self, _x: i32, _y: i32) -> Option<f32> {
+            Some(1.0)
+        }
+    }
+    let loupe_outcomes = Rc::new(RefCell::new(Vec::<ColorLoupeOutcome>::new()));
+    let loupe_cb = Rc::clone(&loupe_outcomes);
+    let loupe_port: Rc<dyn ColorLoupePort> = Rc::new(MinimalLoupeFake {
+        cfg: Arc::new(AppConfig::default()),
+        samples: Cell::new(0),
+    });
+    let grid = ScreenPixelGrid {
+        center_x: 100,
+        center_y: 100,
+        radius: 1,
+        side_len: 3,
+        pixels: vec![RgbColor::new(0x11, 0x22, 0x33); 9],
+    };
+    let loupe_win = cx.open_window(size(px(240.0), px(260.0)), move |window, cx| {
+        let view = cx.new(|cx| {
+            ColorLoupePopupView::new(
+                loupe_port,
+                grid,
+                true,
+                Rc::new(move |out| loupe_cb.borrow_mut().push(out)),
+                window,
+                cx,
+            )
+        });
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let mut loupe_vcx = VisualTestContext::from_window(loupe_win.into(), cx);
+    loupe_vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    assert!(loupe_outcomes.borrow().is_empty());
+}
+
+#[gpui_kit::test]
+fn fake_vault_ui_state_operates_standalone_without_runtime(cx: &mut TestAppContext) {
+    let _lock = acquire_headless_ui_test_lock();
+    cx.update(gpui_kit::init);
+
+    struct StandaloneVaultHost {
+        vault_ui: VaultUiState,
+        unlock_hits: usize,
+        save_hits: usize,
+    }
+    impl Render for StandaloneVaultHost {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut Context<'_, Self>,
+        ) -> impl IntoElement {
+            gpui_kit::div()
+        }
+    }
+
+    let slot: Rc<RefCell<Option<Entity<StandaloneVaultHost>>>> = Rc::new(RefCell::new(None));
+    let cap = Rc::clone(&slot);
+    let win = cx.open_window(size(px(400.0), px(300.0)), move |window, cx| {
+        let view = cx.new(|cx| {
+            let vault_ui = VaultUiState::new(
+                window,
+                cx,
+                |this: &mut StandaloneVaultHost, _, _| this.unlock_hits += 1,
+                |this: &mut StandaloneVaultHost, _, _| this.save_hits += 1,
+            );
+            StandaloneVaultHost {
+                vault_ui,
+                unlock_hits: 0,
+                save_hits: 0,
+            }
+        });
+        *cap.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+    let Some(host_view) = slot.borrow().clone() else {
+        panic!("expected StandaloneVaultHost");
+    };
+    vcx.update(|window, cx| {
+        host_view.update(cx, |this, cx| {
+            this.vault_ui.open_new(window, cx);
+            assert!(this.vault_ui.editor_open);
+            this.vault_ui.clear_sensitive_editor(window, cx);
+            assert!(!this.vault_ui.editor_open);
+        });
+        let _ = window.draw(cx);
+    });
+}
+
+#[gpui_kit::test]
+fn fake_settings_history_workspace_and_shell_controller_operate_without_runtime(
+    cx: &mut TestAppContext,
+) {
+    let _lock = acquire_headless_ui_test_lock();
+    cx.update(gpui_kit::init);
+
+    let items = vec![
+        sample_clip_summary(11, "alpha-fake-entry"),
+        sample_clip_summary(12, "beta-fake-entry"),
+    ];
+    let (fake, bg, shell_ports) = build_fake_bundles(items);
+
+    // 1. SettingsView driven solely by minimal SettingsViewPorts.
+    let settings_ports = shell_ports.workspace.settings.clone();
+    let settings_slot: Rc<RefCell<Option<Entity<SettingsView>>>> = Rc::new(RefCell::new(None));
+    let s_cap = Rc::clone(&settings_slot);
+    let s_win = cx.open_window(size(px(820.0), px(580.0)), move |window, cx| {
+        let view = cx.new(|cx| SettingsView::new(settings_ports, Rc::new(|_, _| {}), window, cx));
+        *s_cap.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let mut s_vcx = VisualTestContext::from_window(s_win.into(), cx);
+    let Some(s_view) = settings_slot.borrow().clone() else {
+        panic!("expected SettingsView");
+    };
+    s_vcx.update(|window, cx| {
+        s_view.update(cx, |v, cx| {
+            v.select_tab(SettingsTab::StorageBackup, cx);
+            v.refresh_active_tab_metrics();
+            assert_eq!(v.active_tab, SettingsTab::StorageBackup);
+        });
+        let _ = window.draw(cx);
+    });
+
+    // 2. HistoryPanel driven solely by minimal HistoryPanelPorts.
+    let history_ports = shell_ports.workspace.history.clone();
+    let history_images = Rc::new(ImageRegistry::new(
+        shell_ports.query(),
+        shell_ports.desktop(),
+    ));
+    let panel_reqs = Rc::new(RefCell::new(Vec::<PanelRequest>::new()));
+    let req_cb = Rc::clone(&panel_reqs);
+    let h_slot: Rc<RefCell<Option<Entity<HistoryPanel>>>> = Rc::new(RefCell::new(None));
+    let h_cap = Rc::clone(&h_slot);
+    let h_win = cx.open_window(size(px(760.0), px(520.0)), move |window, cx| {
+        let view = cx.new(|cx| {
+            HistoryPanel::new(
+                history_ports,
+                history_images,
+                Rc::new(move |req| req_cb.borrow_mut().push(req)),
+                window,
+                cx,
+            )
+        });
+        *h_cap.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let mut h_vcx = VisualTestContext::from_window(h_win.into(), cx);
+    let Some(h_view) = h_slot.borrow().clone() else {
+        panic!("expected HistoryPanel");
+    };
+    h_vcx.update(|window, cx| {
+        h_view.update(cx, |panel, cx| {
+            assert_eq!(panel.test_visible_row_count(), 2);
+            panel.test_set_search_query("alpha", cx);
+        });
+        let _ = window.draw(cx);
+    });
+    h_vcx.run_until_parked();
+    assert!(
+        bg.query_requests
+            .lock()
+            .map(|g| g.iter().any(|q| q == "alpha"))
+            .unwrap_or(false),
+        "HistoryPanel search must dispatch through narrow HistoryQueryPort fake"
+    );
+
+    // 3. AppWorkspaceView driven solely by minimal WorkspacePorts.
+    let ws_ports = shell_ports.workspace.clone();
+    let ws_platform = Arc::clone(&shell_ports.platform);
+    let ws_slot: Rc<RefCell<Option<Entity<AppWorkspaceView>>>> = Rc::new(RefCell::new(None));
+    let ws_cap = Rc::clone(&ws_slot);
+    let ws_win = cx.open_window(size(px(760.0), px(520.0)), move |window, cx| {
+        let view = cx.new(|cx| {
+            AppWorkspaceView::new_standalone_with_ports(ws_ports, ws_platform, window, cx)
+        });
+        *ws_cap.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    let mut ws_vcx = VisualTestContext::from_window(ws_win.into(), cx);
+    let Some(ws_view) = ws_slot.borrow().clone() else {
+        panic!("expected AppWorkspaceView");
+    };
+    ws_vcx.update(|window, cx| {
+        ws_view.update(cx, |ws, cx| {
+            ws.open_settings(None, window, cx);
+            assert_eq!(ws.page, ActivePage::Settings);
+            ws.exit_settings(window, cx);
+            assert_eq!(ws.page, ActivePage::History);
+        });
+        let _ = window.draw(cx);
+    });
+
+    // 4. ShellController driven solely by minimal ShellControllerPorts (zero AppRuntime).
+    let ctrl = cx.update(|cx| ShellController::build_with_ports(shell_ports, cx));
+    fake.trace.queued_hotkey_ticks.borrow_mut().push_back((
+        HotkeyEventKind::TogglePausePressed,
+        HotkeyTriggerDecision::None,
+    ));
+    cx.update(|cx| ctrl.borrow_mut().drain_and_reconcile(cx));
+    cx.run_until_parked();
+    assert!(
+        fake.trace.paused.get(),
+        "ShellController must route hotkey pause toggle through narrow CapturePort"
+    );
+    assert!(
+        fake.trace
+            .ui_events_posted
+            .borrow()
+            .contains(&UiEvent::HistoryUpdated),
+        "ShellController must emit UI update notification through narrow ShellPort"
+    );
+
+    // Trigger panel summon & explicit dismiss via ShellController fake control port.
+    fake.trace.queued_hotkey_ticks.borrow_mut().push_back((
+        HotkeyEventKind::TogglePanelPressed,
+        HotkeyTriggerDecision::Show,
+    ));
+    cx.update(|cx| ctrl.borrow_mut().drain_and_reconcile(cx));
+    cx.run_until_parked();
+    assert!(
+        fake.trace.trigger_shown.get() >= 1,
+        "ShellController show must notify ShellControlPort::trigger_mark_shown"
+    );
+    assert!(
+        bg.ui_visible
+            .lock()
+            .map(|g| g.contains(&true))
+            .unwrap_or(false),
+        "ShellController show must notify EngineLifecyclePort::set_ui_visible(true)"
+    );
+
+    cx.update(|cx| ctrl.borrow_mut().hide_panel(cx));
+    cx.run_until_parked();
+    assert!(
+        fake.trace.trigger_hidden.get() >= 1,
+        "ShellController hide_panel must notify ShellControlPort::trigger_mark_hidden"
+    );
+    assert!(
+        bg.ui_visible
+            .lock()
+            .map(|g| g.contains(&false))
+            .unwrap_or(false),
+        "ShellController hide_panel must notify EngineLifecyclePort::set_ui_visible(false)"
+    );
+    assert!(
+        cx.update(|cx| !ctrl.borrow().is_full_panel_visible(cx)),
+        "ShellController hide_panel must leave the full panel hidden"
+    );
+    assert!(
+        ctrl.borrow().main_window_hidden || ctrl.borrow().active_window.is_none(),
+        "ShellController hide_panel must either hide the resident surface or drop it on fallback"
+    );
+
+    // Queue an explicit ShutdownAndRelaunch event and verify narrow ShellPort shutdown path.
+    fake.trace
+        .queued_ui_events
+        .borrow_mut()
+        .push_back(UiEvent::ShutdownAndRelaunch);
+    cx.update(|cx| ctrl.borrow_mut().drain_and_reconcile(cx));
+    assert!(
+        fake.trace.shutdown_calls.get() >= 1,
+        "ShellController shutdown event must invoke ShellPort::shutdown_gracefully"
+    );
+}

@@ -42,7 +42,7 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let s = ui_scale;
-        let system = &self.host.desktop();
+        let system = &self.ports.desktop();
         div()
             .w_full()
             .min_h(px(spx(s, 62.0)))
@@ -185,7 +185,7 @@ impl SettingsView {
             ),
         };
 
-        let rt_check = self.host.clone();
+        let rt_check = self.ports.clone();
         let check_label = if is_checking {
             cbx_config::t!("settings.about.connecting_btn").into_owned()
         } else {
@@ -259,7 +259,7 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let s = ui_scale;
-        let system = &self.host.desktop();
+        let system = &self.ports.desktop();
         div()
             .w_full()
             .min_h(px(spx(s, 36.0)))
@@ -447,10 +447,10 @@ impl SettingsView {
         let is_ready = model.is_ready;
         let is_checking = model.is_checking;
         let is_external_manual = model.is_external_manual;
-        let rt_apply = self.host.clone();
-        let rt_dl = self.host.clone();
-        let rt_ignore = self.host.clone();
-        let rt_recheck = self.host.clone();
+        let rt_apply = self.ports.clone();
+        let rt_dl = self.ports.clone();
+        let rt_ignore = self.ports.clone();
+        let rt_recheck = self.ports.clone();
         let on_close_later = Rc::clone(&self.on_close);
         let ignore_ver = model.info.version.clone();
         let dl_info = model.info.clone();

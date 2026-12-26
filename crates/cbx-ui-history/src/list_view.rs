@@ -8,7 +8,7 @@ mod list_row_widgets;
 #[path = "list_view_rows.rs"]
 mod list_view_rows;
 use self::list_view_rows::{render_clip_row, render_list_empty_state};
-use cbx_client::Host;
+use crate::ports::HistoryPanelPorts;
 
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -253,7 +253,7 @@ fn build_clip_row_actions(
 
 fn build_vault_row_actions(
     list_weak: &WeakEntity<HistoryPanel>,
-    runtime: &Host,
+    runtime: &HistoryPanelPorts,
     on_request: &Rc<dyn Fn(PanelRequest)>,
     on_hover: RowHoverCb,
     on_context_menu: RowContextMenuCb,
@@ -301,7 +301,7 @@ fn build_vault_row_actions(
 impl HistoryPanel {
     pub(super) fn arm_hover_selection_deadzone(&mut self, now: Instant) {
         self.pointer_hovered_index = None;
-        let cursor = self.host.desktop().cursor_screen_pos();
+        let cursor = self.ports.desktop().cursor_screen_pos();
         self.hover_deadzone.arm(cursor, now);
     }
 
@@ -332,7 +332,7 @@ impl HistoryPanel {
         now: Instant,
         cx: &mut Context<'_, Self>,
     ) {
-        let screen_cursor = self.host.desktop().cursor_screen_pos();
+        let screen_cursor = self.ports.desktop().cursor_screen_pos();
         self.handle_row_hover_at(idx, entered, now, screen_cursor, cx);
     }
 
@@ -425,7 +425,7 @@ impl HistoryPanel {
         ctx: &PanelChromeCtx<'_>,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let cfg = self.host.config().snapshot_config();
+        let cfg = self.ports.config().snapshot_config();
         let list_item_style = cfg.portable.list_item_style;
         let ui_scale = ctx.ui_scale;
         let slim_visual = ctx.slim_visual;
@@ -482,7 +482,7 @@ impl HistoryPanel {
             build_clip_row_actions(&list_weak, Rc::clone(&shared_hover), Rc::clone(&shared_ctx));
         let vault_actions_proto = build_vault_row_actions(
             &list_weak,
-            &self.host,
+            &self.ports,
             &self.on_request,
             shared_hover,
             shared_ctx,

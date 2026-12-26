@@ -36,10 +36,13 @@ mod tests {
         let panel_slot: Rc<RefCell<Option<Entity<HistoryPanel>>>> = Rc::new(RefCell::new(None));
         let capture = Rc::clone(&panel_slot);
         let handle = cx.open_window(size(px(860.0), px(580.0)), move |window, cx| {
-            let images = Rc::new(ImageRegistry::new(host.history(), host.desktop()));
+            let images = Rc::new(ImageRegistry::new(
+                host.query_capability().history(),
+                host.desktop(),
+            ));
             let panel = cx.new(|cx| {
                 HistoryPanel::new(
-                    host.clone(),
+                    crate::ports::test_ports_from_host(&host),
                     images,
                     Rc::new(|_: PanelRequest| {}),
                     window,

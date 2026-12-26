@@ -26,10 +26,14 @@ mod tests {
         let capture = Rc::clone(&panel_slot);
         let rt = Rc::clone(runtime);
         let handle = cx.open_window(size(px(860.0), px(580.0)), move |window, cx| {
-            let images = Rc::new(ImageRegistry::new(rt.history(), rt.desktop()));
+            let host = cbx_client::Host::new(rt.clone());
+            let images = Rc::new(ImageRegistry::new(
+                host.query_capability().history(),
+                host.desktop(),
+            ));
             let panel = cx.new(|cx| {
                 HistoryPanel::new(
-                    cbx_client::Host::new(rt.clone()),
+                    crate::ports::test_ports_from_host(&host),
                     images,
                     Rc::new(|_: PanelRequest| {}),
                     window,

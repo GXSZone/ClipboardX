@@ -181,7 +181,7 @@ impl HistoryPanel {
             return;
         };
         let text = self.alias_input.read(cx).value().to_string();
-        if let Err(err) = self.host.history().update_alias(id, text) {
+        if let Err(err) = self.ports.commands().update_alias(id, text) {
             tracing::warn!(error = %err, "update alias failed");
             self.show_toast(
                 cbx_config::t!("editor.save_failed_toast", error = err.to_string()).into_owned(),
@@ -191,9 +191,9 @@ impl HistoryPanel {
         }
         let pending_group = self.group_input.read(cx).value().trim().to_owned();
         if !pending_group.is_empty() {
-            match self.host.history().create_group(pending_group) {
+            match self.ports.commands().create_group(pending_group) {
                 Ok(gid) => {
-                    if let Err(err) = self.host.history().assign_group(id, Some(gid)) {
+                    if let Err(err) = self.ports.commands().assign_group(id, Some(gid)) {
                         tracing::warn!(error = %err, "assign newly created group failed");
                         self.show_toast(
                             cbx_config::t!("editor.save_failed_toast", error = err.to_string())
@@ -229,7 +229,7 @@ impl HistoryPanel {
                 .map(str::to_owned)
                 .collect();
             if !clean_tags.is_empty() {
-                if let Err(err) = self.host.history().add_item_tags(id, clean_tags) {
+                if let Err(err) = self.ports.commands().add_item_tags(id, clean_tags) {
                     tracing::warn!(error = %err, "add tags from alias dialog failed");
                     self.show_toast(
                         cbx_config::t!("tags.add_failed_toast", error = err.to_string())
@@ -261,7 +261,7 @@ impl HistoryPanel {
         group_id: Option<GroupId>,
         cx: &mut Context<'_, Self>,
     ) {
-        if let Err(err) = self.host.history().assign_group(item_id, group_id) {
+        if let Err(err) = self.ports.commands().assign_group(item_id, group_id) {
             tracing::warn!(error = %err, "assign group failed");
             self.show_toast(
                 cbx_config::t!("editor.save_failed_toast", error = err.to_string()).into_owned(),
@@ -296,7 +296,7 @@ impl HistoryPanel {
         };
         let name = self.group_input.read(cx).value().trim().to_owned();
         if !name.is_empty()
-            && let Ok(gid) = self.host.history().create_group(name)
+            && let Ok(gid) = self.ports.commands().create_group(name)
         {
             self.group_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
@@ -305,7 +305,7 @@ impl HistoryPanel {
     }
 
     pub(super) fn delete_custom_group(&mut self, gid: GroupId, cx: &mut Context<'_, Self>) {
-        if self.host.history().delete_group(gid).is_ok() {
+        if self.ports.commands().delete_group(gid).is_ok() {
             if self.active_group == Some(gid) {
                 self.active_group = None;
             }
@@ -333,15 +333,15 @@ impl HistoryPanel {
         );
         cx.notify();
 
-        let engine = self.host.history();
+        let clear_unprotected = self.ports.clear_unprotected_fn();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { engine.clear_unprotected() })
+                .spawn(async move { clear_unprotected() })
                 .await;
             let _ = this.update(cx, |panel, cx| match result {
                 Ok(removed) => {
-                    panel.host.paste().reconcile_paste_queue();
+                    panel.ports.paste().reconcile_paste_queue();
                     panel.item_cache.clear();
                     panel.refresh_items_with_scroll(cx, true);
                     panel.show_toast(
@@ -384,7 +384,8 @@ impl HistoryPanel {
             return;
         };
         let target_id = expected_summary.id;
-        let history = self.host.history();
+        let history = self.ports.query();
+        let commands = self.ports.commands();
         let expected_epochs = history.live_epochs();
         if !history.authorize_clip_access(target_id, expected_epochs.0, expected_epochs.2) {
             self.item_cache.remove(&target_id);
@@ -431,7 +432,7 @@ impl HistoryPanel {
                     let item = history
                         .load_cold_clip(target_id)
                         .map_err(|err| err.to_string())?;
-                    let initial = match history.load_paste_payload(target_id, true) {
+                    let initial = match commands.load_paste_payload(target_id, true) {
                         Ok(ClipboardPayload::Text { plain })
                         | Ok(ClipboardPayload::RichText { plain, .. }) => plain,
                         _ => item
@@ -449,7 +450,7 @@ impl HistoryPanel {
                     return;
                 }
                 panel.content_edit_load_task = None;
-                let live_history = panel.host.history();
+                let live_history = panel.ports.query();
                 if !crate::async_preview::epochs_and_clip_still_authorized(
                     &live_history,
                     target_id,
@@ -565,10 +566,10 @@ impl HistoryPanel {
                 .as_ref()
                 .map(|it| (it.summary.alias.clone(), it.summary.group_id))
                 .unwrap_or_default();
-            let (dataset_epoch, _, _) = self.host.history().live_epochs();
+            let (dataset_epoch, _, _) = self.ports.query().live_epochs();
             let cmd = cbx_domain::CreateTextCommand::new(next_text, alias, gid)
                 .with_dataset_epoch(dataset_epoch);
-            match self.host.history().execute_create_text(cmd) {
+            match self.ports.commands().execute_create_text(cmd) {
                 cbx_domain::WriteOutcome::Committed { value: id, .. } => id,
                 cbx_domain::WriteOutcome::CommittedProjectionPending {
                     value: id,
@@ -581,11 +582,11 @@ impl HistoryPanel {
                         error = %error,
                         "create edited clip committed with pending projection refresh; rebuilding"
                     );
-                    let history = self.host.history();
+                    let rebuild = self.ports.rebuild_projections_fn();
                     cx.spawn(async move |weak, cx| {
                         let _ = cx
                             .background_executor()
-                            .spawn(async move { history.rebuild_projections() })
+                            .spawn(async move { rebuild() })
                             .await;
                         let _ = weak.update(cx, |panel, cx| panel.refresh_items(cx));
                     })
@@ -633,8 +634,8 @@ impl HistoryPanel {
             }
         } else {
             match self
-                .host
-                .history()
+                .ports
+                .commands()
                 .set_derived_text(source_id, Some(next_text))
             {
                 Ok(()) => source_id,
@@ -665,7 +666,7 @@ impl HistoryPanel {
         self.refresh_items(cx);
 
         if paste_after {
-            match self.host.paste().execute_paste(saved_id, false, false) {
+            match self.ports.paste().execute_paste(saved_id, false, false) {
                 Ok(()) => (self.on_request)(PanelRequest::AfterPaste),
                 Err(err) => {
                     tracing::warn!(error = %err, "paste after content edit failed");
@@ -687,7 +688,7 @@ impl HistoryPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if let Err(err) = self.host.history().set_derived_text(id, None) {
+        if let Err(err) = self.ports.commands().set_derived_text(id, None) {
             tracing::warn!(error = %err, item_id = id.0, "restore original content failed");
             self.show_toast(
                 cbx_config::t!("editor.save_failed_toast", error = err.to_string()).into_owned(),
@@ -721,7 +722,7 @@ impl HistoryPanel {
         if self.content_editing_id == Some(id) {
             self.close_content_editor(window, cx);
         }
-        self.host.shell().open_in_external_editor(id);
+        self.ports.shell().open_in_external_editor(id);
     }
 
     pub(super) fn close_content_editor(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -736,13 +737,13 @@ impl HistoryPanel {
 
     pub(super) fn save_image_to_disk(&mut self, id: ClipItemId, cx: &mut Context<'_, Self>) {
         let Ok(ClipboardPayload::Image { png_bytes, .. }) =
-            self.host.history().load_paste_payload(id, false)
+            self.ports.commands().load_paste_payload(id, false)
         else {
             return;
         };
-        let default_dir = self.host.data().backup_dir();
+        let default_dir = self.ports.backup_dir();
         let suggested = format!("clipboardx-{}.png", id.0);
-        let modal_guard = self.host.shell().enter_modal_dialog();
+        let modal_guard = self.ports.shell().enter_modal_dialog();
         let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
         cx.spawn(async move |this, cx| {
             let _modal_guard = modal_guard;
@@ -969,7 +970,7 @@ impl HistoryPanel {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let ui_scale = self.host.config().snapshot_config().ui_scale_factor();
+        let ui_scale = self.ports.config().snapshot_config().ui_scale_factor();
         let current_val = self.content_input.read(cx).value();
         let line_count = current_val.lines().count().max(1);
         let char_count = current_val.chars().count();

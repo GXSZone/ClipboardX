@@ -35,9 +35,9 @@ impl SettingsView {
     ) -> Option<AnyElement> {
         let disabled = !self.cached_capabilities.global_hotkey_state().is_usable();
 
-        let supports_win_v = self.host.desktop().supports_native_win_v_takeover();
+        let supports_win_v = self.ports.desktop().supports_native_win_v_takeover();
         let win_v_active = supports_win_v
-            && self.host.desktop().is_native_win_v_takeover_enabled()
+            && self.ports.desktop().is_native_win_v_takeover_enabled()
             && cfg.portable.toggle_hotkey.eq_ignore_ascii_case("Win+V");
         supports_win_v.then(|| {
             div()
@@ -66,12 +66,12 @@ impl SettingsView {
                         }
                         this.stop_hotkey_recording();
                         let next_enable = !win_v_active;
-                        match this.host.desktop().set_native_win_v_takeover(next_enable) {
+                        match this.ports.desktop().set_native_win_v_takeover(next_enable) {
                             Ok(()) => {
                                 let target_hotkey = if next_enable {
                                     Some("Win+V")
                                 } else if this
-                                    .host
+                                    .ports
                                     .config()
                                     .snapshot_config()
                                     .portable
@@ -83,7 +83,7 @@ impl SettingsView {
                                     None
                                 };
                                 this.hotkeys.error = target_hotkey.and_then(|spec| {
-                                    this.host
+                                    this.ports
                                         .hotkeys()
                                         .update_hotkey(HotkeySlot::Toggle, spec.to_owned())
                                         .err()
@@ -154,7 +154,7 @@ impl SettingsView {
                         Rc::new(cx.listener(move |this, _, _, cx| {
                             this.stop_hotkey_recording();
                             this.hotkeys.error = this
-                                .host
+                                .ports
                                 .hotkeys()
                                 .update_quick_paste_hotkey_prefix(prefix)
                                 .err();
@@ -311,9 +311,9 @@ impl SettingsView {
 
         let hotkey_state = self.cached_capabilities.global_hotkey_state();
         let disabled = !hotkey_state.is_usable();
-        let runtime_issue = self.host.hotkeys().last_hotkey_issue();
+        let runtime_issue = self.ports.hotkeys().last_hotkey_issue();
 
-        let rt_reset = self.host.clone();
+        let rt_reset = self.ports.clone();
         let reset_pill = (!disabled).then(|| {
             sec_pill_btn(
                 "settings-reset-hotkeys",
@@ -374,7 +374,7 @@ impl SettingsView {
                     ))
                 },
             )
-            .when(self.host.hotkeys().is_hotkey_hook_active(), |el| {
+            .when(self.ports.hotkeys().is_hotkey_hook_active(), |el| {
                 el.child(
                     div()
                         .text_size(px(spx(s, SettingsTypography::CONTROL_LABEL_PX)))

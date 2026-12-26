@@ -88,12 +88,12 @@ impl HistoryPanel {
         let mut parts = Vec::with_capacity(ids.len());
         let mut used_ids = Vec::with_capacity(ids.len());
         for id in ids {
-            let Ok(item) = self.host.history().load_cold_clip(id) else {
+            let Ok(item) = self.ports.query().load_cold_clip(id) else {
                 continue;
             };
             let text = match item.summary.kind {
                 ClipKind::Text | ClipKind::RichText => {
-                    match self.host.history().load_paste_payload(id, true) {
+                    match self.ports.commands().load_paste_payload(id, true) {
                         Ok(ClipboardPayload::Text { plain }) => plain,
                         _ => item.full_text,
                     }
@@ -128,7 +128,7 @@ impl HistoryPanel {
             self.show_toast(cbx_config::t!("toast.merge_paste_empty").to_string(), cx);
             return;
         }
-        if let Err(err) = self.host.paste().execute_raw_text_paste(merged) {
+        if let Err(err) = self.ports.paste().execute_raw_text_paste(merged) {
             tracing::warn!(error = %err, "multi-select merge paste failed");
             self.show_toast(
                 cbx_config::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
@@ -137,7 +137,7 @@ impl HistoryPanel {
             return;
         }
         for id in used_ids {
-            self.host.paste().commit_clip_usage(id);
+            self.ports.paste().commit_clip_usage(id);
         }
         cx.notify();
         (self.on_request)(PanelRequest::AfterPaste);
@@ -160,7 +160,7 @@ impl HistoryPanel {
             self.show_toast(cbx_config::t!("toast.merge_paste_empty").to_string(), cx);
             return;
         }
-        if let Err(err) = self.host.paste().execute_raw_text_copy_only(merged) {
+        if let Err(err) = self.ports.paste().execute_raw_text_copy_only(merged) {
             tracing::warn!(error = %err, "multi-select merge copy-only failed");
             self.show_toast(
                 cbx_config::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
@@ -169,7 +169,7 @@ impl HistoryPanel {
             return;
         }
         for id in used_ids {
-            self.host.paste().commit_clip_usage(id);
+            self.ports.paste().commit_clip_usage(id);
         }
         self.record_copied_feedback("clip".to_owned(), cx);
         (self.on_request)(PanelRequest::AfterPaste);
@@ -182,12 +182,12 @@ impl HistoryPanel {
         id: ClipItemId,
         cx: &mut Context<'_, Self>,
     ) {
-        match self.host.history().toggle_favorite(id) {
+        match self.ports.commands().toggle_favorite(id) {
             Ok(now_favorited) => {
                 self.item_cache.remove(&id);
                 self.refresh_items(cx);
                 let hide_fav = self
-                    .host
+                    .ports
                     .config()
                     .snapshot_config()
                     .portable
@@ -213,10 +213,10 @@ impl HistoryPanel {
         is_top_pinned: bool,
         cx: &mut Context<'_, Self>,
     ) {
-        let (dataset_epoch, _, _) = self.host.history().live_epochs();
+        let (dataset_epoch, _, _) = self.ports.query().live_epochs();
         let cmd =
             cbx_domain::PinItemCommand::new(id, !is_top_pinned).with_dataset_epoch(dataset_epoch);
-        match self.host.history().execute_pin_item(cmd) {
+        match self.ports.commands().execute_pin_item(cmd) {
             cbx_domain::WriteOutcome::Committed { .. } => {}
             cbx_domain::WriteOutcome::CommittedProjectionPending { pending, error, .. } => {
                 tracing::warn!(
@@ -225,11 +225,11 @@ impl HistoryPanel {
                     item_id = id.0,
                     "pin toggle committed with pending projection refresh; rebuilding read model"
                 );
-                let history = self.host.history();
+                let rebuild_projections = self.ports.rebuild_projections_fn();
                 cx.spawn(async move |weak, cx| {
                     let _ = cx
                         .background_executor()
-                        .spawn(async move { history.rebuild_projections() })
+                        .spawn(async move { rebuild_projections() })
                         .await;
                     let _ = weak.update(cx, |panel, cx| panel.refresh_items(cx));
                 })
@@ -278,7 +278,7 @@ impl HistoryPanel {
         direction: PinMoveDirection,
         cx: &mut Context<'_, Self>,
     ) {
-        match self.host.history().move_pinned_item(id, direction) {
+        match self.ports.commands().move_pinned_item(id, direction) {
             Ok(_) => {
                 self.item_cache.clear();
                 self.refresh_items(cx);
@@ -295,14 +295,14 @@ impl HistoryPanel {
     /// and displays a bottom Toast capsule with an interactive Undo button.
     pub(super) fn delete_clip_with_undo(&mut self, id: ClipItemId, cx: &mut Context<'_, Self>) {
         let snapshot = self
-            .host
-            .history()
+            .ports
+            .commands()
             .capture_undo_snapshot(id, UNDO_MAX_BLOB_BYTES)
             .ok()
             .flatten();
-        let (dataset_epoch, _, _) = self.host.history().live_epochs();
+        let (dataset_epoch, _, _) = self.ports.query().live_epochs();
         let cmd = cbx_domain::DeleteItemCommand::new(id).with_dataset_epoch(dataset_epoch);
-        match self.host.history().execute_delete_item(cmd) {
+        match self.ports.commands().execute_delete_item(cmd) {
             cbx_domain::WriteOutcome::Committed { .. } => {}
             cbx_domain::WriteOutcome::CommittedProjectionPending { pending, error, .. } => {
                 tracing::warn!(
@@ -311,11 +311,11 @@ impl HistoryPanel {
                     clip_id = id.0,
                     "delete committed with pending projection refresh; scheduling read-model rebuild"
                 );
-                let history = self.host.history();
+                let rebuild_projections = self.ports.rebuild_projections_fn();
                 cx.spawn(async move |weak, cx| {
                     let _ = cx
                         .background_executor()
-                        .spawn(async move { history.rebuild_projections() })
+                        .spawn(async move { rebuild_projections() })
                         .await;
                     let _ = weak.update(cx, |panel, cx| panel.refresh_items(cx));
                 })
@@ -350,11 +350,11 @@ impl HistoryPanel {
                 return;
             }
         }
-        self.host.paste().notify_clip_deleted_for_queue(id);
+        self.ports.paste().notify_clip_deleted_for_queue(id);
         self.item_cache.remove(&id);
         if let Some(snap) = snapshot {
             let now = Instant::now();
-            let live_epochs = self.host.history().live_epochs();
+            let live_epochs = self.ports.query().live_epochs();
             if self
                 .undo_stack
                 .push_at(UndoBatch::new(vec![snap], now, live_epochs), now)
@@ -379,8 +379,11 @@ impl HistoryPanel {
         log_context: &'static str,
         cx: &mut Context<'_, Self>,
     ) {
-        let engine = self.host.history();
-        let expected_epochs = engine.live_epochs();
+        let query = self.ports.query();
+        let commands = self.ports.commands();
+        let reclaim_disk = self.ports.reclaim_disk_space_fn();
+        let rebuild_proj = self.ports.rebuild_projections_fn();
+        let expected_epochs = query.live_epochs();
         let (dataset_epoch, _, _) = expected_epochs;
         let budget = default_batch_undo_budget();
         let ids_for_cache = ids.clone();
@@ -390,12 +393,12 @@ impl HistoryPanel {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    let out = engine.execute_delete_items_batch(cmd);
+                    let out = commands.execute_delete_items_batch(cmd);
                     if let Some((deleted_count, snaps)) = out.value()
                         && *deleted_count > 0
                         && snaps.is_empty()
                     {
-                        match engine.reclaim_disk_space() {
+                        match reclaim_disk() {
                             Ok(outcome) if outcome.wal_checkpoint_busy => {
                                 tracing::info!(
                                     "post-batch-delete WAL truncation deferred due to active reader"
@@ -411,7 +414,7 @@ impl HistoryPanel {
                         }
                     }
                     if out.needs_projection_rebuild() {
-                        let _ = engine.rebuild_projections();
+                        let _ = rebuild_proj();
                     }
                     out
                 })
@@ -429,7 +432,7 @@ impl HistoryPanel {
                         for id in &ids_for_cache {
                             panel.item_cache.remove(id);
                         }
-                        panel.host.paste().reconcile_paste_queue();
+                        panel.ports.paste().reconcile_paste_queue();
                         if reset_scroll {
                             panel.refresh_items_with_scroll(cx, true);
                         } else {
@@ -440,7 +443,7 @@ impl HistoryPanel {
                         }
                         if !snapshots.is_empty() {
                             let now = Instant::now();
-                            let live_epochs = panel.host.history().live_epochs();
+                            let live_epochs = panel.ports.query().live_epochs();
                             let retained = live_epochs == expected_epochs
                                 && panel.undo_stack.push_at(
                                     UndoBatch::new(snapshots, now, live_epochs),
@@ -531,7 +534,7 @@ impl HistoryPanel {
             return;
         }
         let now = Instant::now();
-        let live_epochs = self.host.history().live_epochs();
+        let live_epochs = self.ports.query().live_epochs();
         let Some(peeked) = self.undo_stack.peek_valid_at(now, live_epochs) else {
             self.toast_banner = None;
             cx.notify();
@@ -543,7 +546,8 @@ impl HistoryPanel {
         self.toast_banner = None;
         cx.notify();
 
-        let engine = self.host.history();
+        let engine = self.ports.commands();
+        let rebuild = self.ports.rebuild_projections_fn();
         let (dataset_epoch, _, _) = live_epochs;
         let cmd = cbx_domain::RestoreDeletedBatchCommand::new(submitted_snapshots.clone())
             .with_dataset_epoch(dataset_epoch);
@@ -553,7 +557,7 @@ impl HistoryPanel {
                 .spawn(async move {
                     let out = engine.execute_restore_deleted_batch(cmd);
                     if out.needs_projection_rebuild() {
-                        let _ = engine.rebuild_projections();
+                        let _ = rebuild();
                     }
                     out
                 })
@@ -561,7 +565,7 @@ impl HistoryPanel {
             let _ = this.update(cx, |panel, cx| {
                 panel.undo_restore_in_flight = false;
                 let settle_now = Instant::now();
-                let settle_epochs = panel.host.history().live_epochs();
+                let settle_epochs = panel.ports.query().live_epochs();
                 match outcome {
                     cbx_domain::WriteOutcome::Committed { value: report, .. }
                     | cbx_domain::WriteOutcome::CommittedProjectionPending {
@@ -665,11 +669,11 @@ impl HistoryPanel {
             self.vault_ui.confirm_delete_id = None;
             self.vault_delete_confirm_task = None;
             self.vault_ui.delete_in_flight_id = Some(id);
-            let (dataset_epoch, vault_epoch, _) = self.host.history().live_epochs();
+            let (dataset_epoch, vault_epoch, _) = self.ports.query().live_epochs();
             let session_id = self.vault_ui.editor_session_id;
             let cmd = cbx_domain::DeleteVaultEntryCommand::new(id)
                 .with_epochs(dataset_epoch, vault_epoch);
-            let history = self.host.history();
+            let history = self.ports.vault_data();
             cx.notify();
 
             cx.spawn(async move |weak, cx| {
@@ -681,7 +685,7 @@ impl HistoryPanel {
                     if panel.vault_ui.delete_in_flight_id == Some(id) {
                         panel.vault_ui.delete_in_flight_id = None;
                     }
-                    let (live_ds, live_vault, _) = panel.host.history().live_epochs();
+                    let (live_ds, live_vault, _) = panel.ports.query().live_epochs();
                     let auth_still_valid = live_ds == dataset_epoch && live_vault == vault_epoch;
                     if !auth_still_valid {
                         // Vault locked or dataset switched before reply arrived: never revive
@@ -698,11 +702,11 @@ impl HistoryPanel {
                                 vault_entry_id = id.0,
                                 "vault delete committed with pending projection after auth change; rebuilding"
                             );
-                            let rebuild_history = panel.host.history();
+                            let rebuild_history = panel.ports.rebuild_projections_fn();
                             cx.spawn(async move |weak, cx| {
                                 let _ = cx
                                     .background_executor()
-                                    .spawn(async move { rebuild_history.rebuild_projections() })
+                                    .spawn(async move { rebuild_history() })
                                     .await;
                                 let _ = weak.update(cx, |panel, cx| panel.refresh_items(cx));
                             })
@@ -724,11 +728,11 @@ impl HistoryPanel {
                                 vault_entry_id = id.0,
                                 "vault delete committed with pending projection refresh; rebuilding"
                             );
-                            let rebuild_history = panel.host.history();
+                            let rebuild_history = panel.ports.rebuild_projections_fn();
                             cx.spawn(async move |weak, cx| {
                                 let _ = cx
                                     .background_executor()
-                                    .spawn(async move { rebuild_history.rebuild_projections() })
+                                    .spawn(async move { rebuild_history() })
                                     .await;
                                 let _ = weak.update(cx, |panel, cx| panel.refresh_items(cx));
                             })
@@ -846,13 +850,13 @@ impl HistoryPanel {
         if self.active_tab == FilterTab::Accounts || self.active_tab == FilterTab::Favorites {
             return Vec::new();
         }
-        self.host
-            .history()
+        self.ports
+            .query()
             .query_unprotected_ids_for_filter(ViewFilterState {
                 active_tab: self.active_tab,
                 active_group_id: self.active_group,
                 search_query: self.search_query.clone(),
-                active_app: self.host.capture().last_foreground_app_name(),
+                active_app: self.ports.capture().last_foreground_app_name(),
                 limit: MAX_FETCH_LIMIT,
             })
             .unwrap_or_default()
@@ -983,7 +987,7 @@ impl HistoryPanel {
         );
         cx.notify();
 
-        let engine = self.host.history();
+        let engine = self.ports.commands();
         let ids_for_cache = ids.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -1036,7 +1040,7 @@ impl HistoryPanel {
         if name.is_empty() {
             return;
         }
-        if let Ok(gid) = self.host.history().create_group(name) {
+        if let Ok(gid) = self.ports.commands().create_group(name) {
             self.group_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.refresh_items(cx);
@@ -1045,7 +1049,7 @@ impl HistoryPanel {
     }
 
     pub(super) fn copy_file_paths_for_clip(&mut self, id: ClipItemId, cx: &mut Context<'_, Self>) {
-        let Ok(item) = self.host.history().load_cold_clip(id) else {
+        let Ok(item) = self.ports.query().load_cold_clip(id) else {
             return;
         };
         let paths = extract_file_paths_from_item(&item);
@@ -1054,7 +1058,7 @@ impl HistoryPanel {
             return;
         }
         let payload = ClipboardPayload::Text { plain: joined };
-        if let Err(err) = self.host.paste().write_clipboard_with_copy_cue(&payload) {
+        if let Err(err) = self.ports.paste().write_clipboard_with_copy_cue(&payload) {
             tracing::warn!(error = %err, "copy file paths to clipboard failed");
             return;
         }
@@ -1068,9 +1072,9 @@ impl HistoryPanel {
         copy_only: bool,
         cx: &mut Context<'_, Self>,
     ) {
-        let raw = match self.host.history().load_paste_payload(id, true) {
+        let raw = match self.ports.commands().load_paste_payload(id, true) {
             Ok(ClipboardPayload::Text { plain }) => plain,
-            _ => match self.host.history().load_cold_clip(id) {
+            _ => match self.ports.query().load_cold_clip(id) {
                 Ok(item) => item.full_text,
                 Err(_) => return,
             },
@@ -1078,9 +1082,9 @@ impl HistoryPanel {
         let transformed = apply_text_transform(&raw, kind);
         if copy_only {
             let payload = ClipboardPayload::Text { plain: transformed };
-            match self.host.paste().write_clipboard_with_copy_cue(&payload) {
+            match self.ports.paste().write_clipboard_with_copy_cue(&payload) {
                 Ok(()) => {
-                    self.host.paste().commit_clip_usage(id);
+                    self.ports.paste().commit_clip_usage(id);
                     self.record_copied_feedback("clean".to_owned(), cx);
                     self.show_toast(cbx_config::t!("preview.copied").to_string(), cx);
                 }
@@ -1095,7 +1099,7 @@ impl HistoryPanel {
             }
             return;
         }
-        if let Err(err) = self.host.paste().execute_raw_text_paste(transformed) {
+        if let Err(err) = self.ports.paste().execute_raw_text_paste(transformed) {
             tracing::warn!(error = %err, "clean-transform paste failed");
             self.show_toast(
                 cbx_config::t!("preview.copy_failed_toast", error = err.to_string()).into_owned(),
@@ -1103,7 +1107,7 @@ impl HistoryPanel {
             );
             return;
         }
-        self.host.paste().commit_clip_usage(id);
+        self.ports.paste().commit_clip_usage(id);
         cx.notify();
         (self.on_request)(PanelRequest::AfterPaste);
     }

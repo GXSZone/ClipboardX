@@ -15,7 +15,7 @@ use cbx_platform_shared::{
 use gpui_kit::{Image, ImageFormat, ImageSource, RenderImage};
 use image::{Frame, RgbaImage};
 
-use cbx_ipc::host::{DesktopPort, HistoryService};
+use cbx_ipc::host::{DesktopPort, HistoryQueryPort};
 
 /// Maximum longest-edge pixel bound for shared thumbnail cache textures (`256px` matches the
 /// stored `thumb_ref` thumbnail size 1:1 with zero CPU downscaling and `<= 256 KiB` RGBA).
@@ -379,13 +379,13 @@ impl Default for ImageCacheState {
 /// the history service and returning freed allocator pages through the desktop port.
 pub struct ImageRegistry {
     state: ImageCacheState,
-    history: Arc<dyn HistoryService>,
+    history: Arc<dyn HistoryQueryPort>,
     desktop: Arc<dyn DesktopPort>,
 }
 
 impl ImageRegistry {
-    /// Creates empty caches backed by history and desktop.
-    pub fn new(history: Arc<dyn HistoryService>, desktop: Arc<dyn DesktopPort>) -> Self {
+    /// Creates empty caches backed by history queries and desktop.
+    pub fn new(history: Arc<dyn HistoryQueryPort>, desktop: Arc<dyn DesktopPort>) -> Self {
         Self {
             state: ImageCacheState::default(),
             history,

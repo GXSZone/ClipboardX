@@ -520,9 +520,13 @@ mod tests {
         let capture = Rc::clone(&slot);
         let handle = cx.open_window(size(px(860.0), px(560.0)), move |window, cx| {
             let panel = cx.new(|cx| {
+                let host = cbx_client::Host::new(Rc::clone(&ports));
                 HistoryPanel::new(
-                    cbx_client::Host::new(Rc::clone(&ports)),
-                    Rc::new(ImageRegistry::new(Arc::clone(&history), ports.desktop())),
+                    crate::ports::test_ports_from_host(&host),
+                    Rc::new(ImageRegistry::new(
+                        Arc::clone(&history) as Arc<dyn cbx_ipc::host::HistoryQueryPort>,
+                        ports.desktop(),
+                    )),
                     Rc::new(|_| {}),
                     window,
                     cx,

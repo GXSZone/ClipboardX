@@ -614,12 +614,75 @@ fn app_runtime_field_count(root: &std::path::Path) -> usize {
     fields
 }
 
-/// Registered `Rc<AppRuntime>` occurrences per UI-layer production file; only shrink.
+/// Registered `Rc<AppRuntime>` occurrences per UI-layer production file; restricted strictly to
+/// composition-root startup and smoke-test entrypoints.
 const UI_HOST_COUPLING_BASELINE: &[(&str, usize)] = &[
-    ("crates/cbx-ui-shell/src/lib.rs", 1),
     ("crates/cbx-ui-shell/src/smoke.rs", 1),
     ("crates/cbx-ui-shell/src/startup.rs", 2),
 ];
+
+/// Composition-root files permitted to bind concrete `AppRuntime` and project full `Host` handles
+/// into narrow capabilities during process launch.
+const COMPOSITION_ROOT_ONLY_FILES: &[&str] = &[
+    "crates/cbx-ui-shell/src/startup.rs",
+    "crates/cbx-ui-shell/src/smoke.rs",
+];
+
+/// Audits a single comment/string/test-stripped production UI file for concrete host coupling:
+/// internal `trigger_sm` locks, concrete `AppRuntime` references, or full `Host` / `HostPorts`
+/// handles outside the registered composition-root entrypoints.
+pub(crate) fn ui_decoupling_violations_for_file(rel: &str, stripped_prod: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    if stripped_prod.contains("trigger_sm") {
+        violations.push(format!(
+            "{rel} accesses internal `trigger_sm` lock directly; route through `ShellControlPort`"
+        ));
+    }
+    if COMPOSITION_ROOT_ONLY_FILES.contains(&rel) {
+        return violations;
+    }
+    if stripped_prod.contains("AppRuntime") {
+        violations.push(format!(
+            "{rel} references concrete `AppRuntime` outside composition-root startup; depend on narrow ports"
+        ));
+    }
+    if stripped_prod.contains("HostPorts")
+        || stripped_prod.contains("cbx_client::Host")
+        || stripped_prod.contains("use cbx_client::Host")
+        || stripped_prod.contains("host: Host")
+        || stripped_prod.contains("host: cbx_client::Host")
+    {
+        violations.push(format!(
+            "{rel} retains full `Host` or `HostPorts` handle outside composition-root startup; depend on narrow capability ports"
+        ));
+    }
+    violations
+}
+
+/// Checks whether a parsed view/core crate manifest introduces a forbidden reverse edge to
+/// concrete host/engine/storage crates.
+pub(crate) fn forbidden_ui_reverse_dep_violations(
+    crate_name: &str,
+    unconditional_deps: &std::collections::BTreeSet<String>,
+) -> Vec<String> {
+    const FORBIDDEN_REVERSE_DEPS: &[&str] = &[
+        "cbx-host",
+        "cbx-engine",
+        "cbx-storage",
+        "cbx-sync",
+        "cbx-ocr",
+        "cbx-updater",
+    ];
+    let mut violations = Vec::new();
+    for dep in FORBIDDEN_REVERSE_DEPS {
+        if unconditional_deps.contains(*dep) {
+            violations.push(format!(
+                "UI crate `{crate_name}` introduces forbidden production reverse dependency `{dep}`"
+            ));
+        }
+    }
+    violations
+}
 
 /// Registered `AppRuntime` struct field count; must never grow.
 const APP_RUNTIME_FIELD_CAP: usize = 40;
@@ -660,6 +723,100 @@ fn ui_layers_forbid_new_rc_app_runtime_and_app_runtime_field_growth() {
     assert!(
         fields > 0 && fields <= APP_RUNTIME_FIELD_CAP,
         "AppRuntime field count must stay within the registered cap {APP_RUNTIME_FIELD_CAP}, found {fields}"
+    );
+}
+
+#[test]
+fn ui_controllers_and_views_forbid_concrete_runtime_full_host_and_internal_locks() {
+    let root = workspace_root();
+    let mut violations = Vec::new();
+    let mut ui_dirs = vec!["crates/cbx-ui-core/src"];
+    ui_dirs.extend_from_slice(UI_HOST_COUPLING_DIRS);
+
+    for dir in ui_dirs {
+        let mut files = Vec::new();
+        collect_rs_files(&root.join(dir), &mut files);
+        for file in files {
+            let rel = file
+                .strip_prefix(&root)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel.ends_with("_tests.rs")
+                || rel.ends_with("tests.rs")
+                || rel.ends_with("test_hooks.rs")
+                || rel.contains("/tests/")
+            {
+                continue;
+            }
+            let raw = fs::read_to_string(&file).unwrap_or_default();
+            let prod = strip_production_code(&raw);
+            let stripped = crate::strip_rust_comments_and_strings(&prod);
+            violations.extend(ui_decoupling_violations_for_file(&rel, &stripped));
+        }
+    }
+
+    for krate in [
+        "cbx-ui-core",
+        "cbx-ui-vault",
+        "cbx-ui-history",
+        "cbx-ui-settings",
+    ] {
+        let raw = fs::read_to_string(root.join("crates").join(krate).join("Cargo.toml"))
+            .unwrap_or_default();
+        let parsed = crate::parse_crate_manifest_str(&raw);
+        violations.extend(forbidden_ui_reverse_dep_violations(
+            krate,
+            &parsed.unconditional_deps,
+        ));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "UI controller/view decoupling invariants violated:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn counterexample_ui_decoupling_guardrails_reject_concrete_runtime_full_host_and_reverse_dep() {
+    // 1. Concrete runtime or internal lock re-introduced into ShellController is rejected.
+    let runtime_reintroduced = strip_production_code(
+        "pub struct ShellController { runtime: Rc<AppRuntime> }\nfn f(&self) { let _ = self.runtime.trigger_sm.lock(); }",
+    );
+    let v_runtime = ui_decoupling_violations_for_file(
+        "crates/cbx-ui-shell/src/lib.rs",
+        &crate::strip_rust_comments_and_strings(&runtime_reintroduced),
+    );
+    assert!(
+        v_runtime.iter().any(|m| m.contains("AppRuntime")),
+        "expected concrete AppRuntime violation, got {v_runtime:?}"
+    );
+    assert!(
+        v_runtime.iter().any(|m| m.contains("trigger_sm")),
+        "expected internal trigger_sm lock violation, got {v_runtime:?}"
+    );
+
+    // 2. Full Host handle re-introduced into a view crate is rejected.
+    let full_host_reintroduced =
+        strip_production_code("use cbx_client::Host;\npub struct HistoryPanel { host: Host }");
+    let v_host = ui_decoupling_violations_for_file(
+        "crates/cbx-ui-history/src/lib.rs",
+        &crate::strip_rust_comments_and_strings(&full_host_reintroduced),
+    );
+    assert!(
+        v_host.iter().any(|m| m.contains("full `Host`")),
+        "expected full Host violation, got {v_host:?}"
+    );
+
+    // 3. Reverse dependency from UI core/view crate onto cbx-host is rejected.
+    let reverse_manifest =
+        "[package]\nname = \"cbx-ui-core\"\n[dependencies]\ncbx-host.workspace = true\n";
+    let parsed = crate::parse_crate_manifest_str(reverse_manifest);
+    let v_rev = forbidden_ui_reverse_dep_violations("cbx-ui-core", &parsed.unconditional_deps);
+    assert!(
+        v_rev.iter().any(|m| m.contains("cbx-host")),
+        "expected reverse dependency violation, got {v_rev:?}"
     );
 }
 

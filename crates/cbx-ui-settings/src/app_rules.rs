@@ -77,7 +77,7 @@ impl SettingsView {
         if pattern.is_empty() {
             return;
         }
-        self.host.config().mutate_app_paste_rules(|rules| {
+        self.ports.config().mutate_app_paste_rules(|rules| {
             if !rules
                 .iter()
                 .any(|r| r.app_pattern.trim().eq_ignore_ascii_case(&pattern))
@@ -174,7 +174,7 @@ impl SettingsView {
             for (idx, app_name) in running_candidates.into_iter().enumerate() {
                 let target_app = app_name.to_owned();
                 let label_app = format!("+ {app_name}");
-                let rt_pick = self.host.clone();
+                let rt_pick = self.ports.clone();
                 running_row = running_row.child(
                     div()
                         .id(SharedString::from(format!("app-rule-running-{idx}")))
@@ -277,11 +277,11 @@ impl SettingsView {
             }
         };
 
-        let rt_toggle = self.host.clone();
-        let rt_fmt = self.host.clone();
-        let rt_key = self.host.clone();
-        let rt_delay = self.host.clone();
-        let rt_del = self.host.clone();
+        let rt_toggle = self.ports.clone();
+        let rt_fmt = self.ports.clone();
+        let rt_key = self.ports.clone();
+        let rt_delay = self.ports.clone();
+        let rt_del = self.ports.clone();
 
         div()
             .id(SharedString::from(format!("app-rule-row-{idx}")))

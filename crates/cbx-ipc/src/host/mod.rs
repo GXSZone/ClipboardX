@@ -5,6 +5,7 @@
 //! - Commands report their outcome through the return value or a later event.
 pub mod capture;
 pub mod config;
+pub mod controller;
 pub mod data;
 pub mod desktop;
 pub mod events;
@@ -20,6 +21,7 @@ pub mod update;
 pub mod vault;
 pub use capture::CapturePort;
 pub use config::{ConfigPort, PreviewConfigPort};
+pub use controller::{HotkeyTriggerDecision, ShellControlPort};
 pub use data::{DataPort, StorageBreakdown};
 pub use desktop::DesktopPort;
 pub use events::UiEvent;

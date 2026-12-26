@@ -75,7 +75,7 @@ impl HistoryPanel {
     ) -> bool {
         match action {
             ShortcutAction::UndoDelete => {
-                let live_epochs = self.host.history().live_epochs();
+                let live_epochs = self.ports.query().live_epochs();
                 if self.undo_stack.has_valid_at(Instant::now(), live_epochs) {
                     self.undo_last_delete(cx);
                     return true;
@@ -265,7 +265,7 @@ impl HistoryPanel {
                             return true;
                         }
                         Some(RowEntry::Vault(entry)) => {
-                            if !self.host.history().authorize_vault_access(
+                            if !self.ports.query().authorize_vault_access(
                                 entry.id,
                                 applied_ds,
                                 applied_vault,
@@ -299,14 +299,14 @@ impl HistoryPanel {
                     match self.rows.get(idx).cloned() {
                         Some(RowEntry::Clip(summary)) => {
                             let id = summary.id;
-                            if !self.host.history().authorize_clip_access(
+                            if !self.ports.query().authorize_clip_access(
                                 id,
                                 applied_ds,
                                 applied_priv,
                             ) {
                                 return true;
                             }
-                            match self.host.paste().execute_paste_with_mode(id, false, true) {
+                            match self.ports.paste().execute_paste_with_mode(id, false, true) {
                                 Ok(()) => {
                                     self.record_copied_feedback("clip".to_owned(), cx);
                                     (self.on_request)(PanelRequest::AfterPaste);
@@ -329,7 +329,7 @@ impl HistoryPanel {
                             return true;
                         }
                         Some(RowEntry::Vault(entry)) => {
-                            if !self.host.history().authorize_vault_access(
+                            if !self.ports.query().authorize_vault_access(
                                 entry.id,
                                 applied_ds,
                                 applied_vault,
@@ -356,7 +356,7 @@ impl HistoryPanel {
                     && !summary.ocr_text.trim().is_empty()
                     && let Some(intent) = self.capture_clip_intent_for_id(summary.id)
                 {
-                    let outcome = self.host.paste().execute_checked_activation(
+                    let outcome = self.ports.paste().execute_checked_activation(
                         cbx_domain::CheckedActivationKind::ClipOcrText {
                             version: intent.version,
                             ocr_text: summary.ocr_text.trim().to_owned(),
@@ -415,7 +415,9 @@ impl HistoryPanel {
                             if self.is_slim {
                                 self.toggle_compact(window, cx);
                             }
-                            if let Ok(secret) = self.host.history().load_vault_secret(row_meta.id) {
+                            if let Ok(secret) =
+                                self.ports.vault_data().load_vault_secret(row_meta.id)
+                            {
                                 self.vault_ui.open_edit(&row_meta, &secret, window, cx);
                                 cx.notify();
                             }
@@ -445,7 +447,7 @@ impl HistoryPanel {
                 self.retarget_tab_spring(FilterTab::Accounts);
                 self.revealed_vault_secret = None;
                 self.refresh_items_with_scroll(cx, true);
-                if self.host.history().render_snapshot().vault_unlocked {
+                if self.ports.query().render_snapshot().vault_unlocked {
                     if self.is_slim {
                         self.toggle_compact(window, cx);
                     }
@@ -559,7 +561,9 @@ impl HistoryPanel {
             }
             ShortcutAction::FocusSearch => {
                 (self.on_request)(PanelRequest::CloseExternalContextMenu);
-                self.host.desktop().set_main_window_no_activate_click(false);
+                self.ports
+                    .desktop()
+                    .set_main_window_no_activate_click(false);
                 self.focus_for_trigger(SearchFocusTrigger::ExplicitShortcut, window, cx);
                 true
             }

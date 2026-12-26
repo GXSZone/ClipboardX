@@ -11,7 +11,7 @@ use std::sync::Arc;
 use cbx_config::{AppPaths, DataDirSource, PlannedStorageSwitch};
 use cbx_domain::{
     ActivationOutcome, ActivationPrecondition, AppConfig, AppPasteRule, AutofillAction,
-    CheckedActivationKind, ClipItemId, ClipboardPayload, ClipboardXError,
+    CheckedActivationKind, ClipItemId, ClipboardPayload, ClipboardXError, ForegroundWindowToken,
     HotkeyCaptureSubscription, InstalledOcrPlugin, LanDropConfig, OsKind, PlatformCapabilities,
     PlatformError, PortablePreferences, QuickPasteHotkeyPrefix, QuickPasteTargetOverride,
     SelfUpdateStrategy, StorageError, SyncRunReport, UpdateReleaseInfo, VaultEntryId,
@@ -20,12 +20,12 @@ use cbx_domain::{
 use cbx_shell_fsm::{PasteQueueSnapshot, QueueAdvanceOutcome};
 
 use super::{
-    ConfigPort, DataPort, EngineLifecyclePort, HistoryCommandPort, HistoryMaintenancePort,
-    HistoryQueryPort, HostPorts, HotkeyPort, HotkeySlot, LanDropSession, LoadedSyncCredentials,
-    ModalDialogGuard, OcrDownloadStatus, OcrPluginInstaller, OcrPort, PastePort, PreviewConfigPort,
-    PreviewCopyPort, ShellPort, StorageBreakdown, SyncPort, SyncRunFailure, SyncService, ToastPort,
-    UiEvent, UpdatePort, UpdateStatus, VaultAuthService, VaultDataPort, VaultSessionPort,
-    WebDavSyncUiSnapshot,
+    CapturePort, ConfigPort, DataPort, EngineLifecyclePort, HistoryCommandPort,
+    HistoryMaintenancePort, HistoryQueryPort, HostPorts, HotkeyPort, HotkeySlot, LanDropSession,
+    LoadedSyncCredentials, ModalDialogGuard, OcrDownloadStatus, OcrPluginInstaller, OcrPort,
+    PastePort, PreviewConfigPort, PreviewCopyPort, ShellPort, StorageBreakdown, SyncPort,
+    SyncRunFailure, SyncService, ToastPort, UiEvent, UpdatePort, UpdateStatus, VaultAuthService,
+    VaultDataPort, VaultSessionPort, WebDavSyncUiSnapshot,
 };
 
 struct HostProjection(Rc<dyn HostPorts>);
@@ -523,6 +523,40 @@ impl DataPort for HostProjection {
     fn transient_cache_pruner(&self) -> Arc<dyn Fn() -> u64 + Send + Sync> {
         self.0.data().transient_cache_pruner()
     }
+}
+
+impl CapturePort for HostProjection {
+    fn toggle_pause(&self) -> bool {
+        self.0.capture().toggle_pause()
+    }
+
+    fn is_paused(&self) -> bool {
+        self.0.capture().is_paused()
+    }
+
+    fn ignore_next_copy(&self) {
+        self.0.capture().ignore_next_copy();
+    }
+
+    fn is_ignore_next_copy_armed(&self) -> bool {
+        self.0.capture().is_ignore_next_copy_armed()
+    }
+
+    fn remember_foreground_window(&self) {
+        self.0.capture().remember_foreground_window();
+    }
+
+    fn current_foreground_target(&self) -> Option<ForegroundWindowToken> {
+        self.0.capture().current_foreground_target()
+    }
+
+    fn last_foreground_app_name(&self) -> Option<String> {
+        self.0.capture().last_foreground_app_name()
+    }
+}
+
+pub fn project_capture(ports: Rc<dyn HostPorts>) -> Rc<dyn CapturePort> {
+    Rc::new(HostProjection(ports))
 }
 
 pub fn project_preview_config(ports: Rc<dyn HostPorts>) -> Rc<dyn PreviewConfigPort> {

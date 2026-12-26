@@ -118,7 +118,7 @@ impl SettingsView {
             .map(|k| cbx_config::i18n::translate(k).into_owned())
             .unwrap_or_else(|| cbx_config::t!("settings.general.paste_auto_sub").into_owned());
 
-        let rt_paste = self.host.clone();
+        let rt_paste = self.ports.clone();
         let paste_segments: Vec<(String, bool, SegmentClickHandler)> = vec![
             (
                 cbx_config::t!("settings.general.paste_auto_short").into_owned(),
@@ -312,7 +312,7 @@ impl SettingsView {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let rt_startup = self.host.clone();
+        let rt_startup = self.ports.clone();
         two_col_row(
             bento_switch_card(
                 "toggle-launch-startup",
@@ -371,7 +371,7 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
         toggle: impl Fn(&mut AppConfig) -> bool + 'static,
     ) -> AnyElement {
-        let rt = self.host.clone();
+        let rt = self.ports.clone();
         div()
             .w_full()
             .debug_selector(move || id.to_owned())

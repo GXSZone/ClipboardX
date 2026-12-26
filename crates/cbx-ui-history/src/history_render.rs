@@ -78,7 +78,7 @@ struct LeftColumnContent {
 impl Render for HistoryPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let palette = self.palette.clone();
-        let cfg = self.host.config().snapshot_config();
+        let cfg = self.ports.config().snapshot_config();
         let ui_scale = cfg.ui_scale_factor();
         let drawer = self.compute_history_drawer_layout(&cfg, ui_scale);
         let pre =
@@ -105,7 +105,7 @@ impl Render for HistoryPanel {
                 .map(|(_, img)| img.clone())
         });
 
-        let has_update_badge = self.host.updates().update_status().has_actionable_update();
+        let has_update_badge = self.ports.updates().update_status().has_actionable_update();
 
         let mut right_pane = if layout.show_right || layout.show_slim_locked_vault {
             Some(self.build_right_pane(
@@ -273,8 +273,8 @@ impl HistoryPanel {
         }
         self.sync_pending_toast(cx);
         let copied_badge = self.current_copied_label();
-        let is_paused = self.host.capture().is_paused();
-        let vault_unlocked = self.host.history().render_snapshot().vault_unlocked;
+        let is_paused = self.ports.capture().is_paused();
+        let vault_unlocked = self.ports.query().render_snapshot().vault_unlocked;
         if !vault_unlocked
             && (self.vault_ui.editor_open
                 || self.selected_vault.is_some()

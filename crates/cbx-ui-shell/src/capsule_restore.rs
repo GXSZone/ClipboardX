@@ -52,7 +52,7 @@ impl AppWorkspaceView {
         let cross_monitor_summon = !from_hover
             && is_cross_monitor_cursor_summon(
                 self.platform.as_ref(),
-                self.host
+                self.ports
                     .config()
                     .snapshot_config()
                     .portable
@@ -80,7 +80,7 @@ impl AppWorkspaceView {
             )
         };
         let _ = self.cancel_pending_geometry();
-        self.host.shell().mark_trigger_shown();
+        self.ports.shell().mark_trigger_shown();
         let target_w = if self.page == ActivePage::Settings || !self.history.read(cx).is_slim() {
             self.dual_width()
         } else {

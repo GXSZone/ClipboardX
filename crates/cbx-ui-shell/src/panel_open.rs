@@ -92,7 +92,7 @@ impl ShellController {
     ) {
         cbx_host::perf_trace::mark("ensure_window");
         let open_settings_immediately = settings_target.is_some();
-        self.runtime.capture().remember_foreground_window();
+        self.ports.capture().remember_foreground_window();
         self.transition_machine(ShellInput::PanelShown);
         self.quiet_idle_since = None;
         self.standby_background_dirty_since = None;
@@ -103,7 +103,7 @@ impl ShellController {
             Instant::now() + Duration::from_millis(OPEN_BLUR_SUPPRESS_MS),
         ));
 
-        let cfg = self.runtime.config().snapshot_config();
+        let cfg = self.ports.config().snapshot_config();
         let effective_popup_mode = if cursor_summon_override.is_some() {
             WindowPopupPosition::FollowCursor
         } else {
@@ -116,7 +116,7 @@ impl ShellController {
         let env = PanelOpenEnv {
             cfg,
             effective_popup_mode,
-            platform: Arc::clone(&self.runtime.platform),
+            platform: Arc::clone(&self.ports.platform),
             caps: static_capabilities(),
             primary_logical,
         };
@@ -174,8 +174,8 @@ impl ShellController {
         };
 
         // Flush deferred snapshots before updating UI so waking from hidden/capsule never renders stale data.
-        self.runtime.history().set_ui_visible(true);
-        self.runtime.sync().notify_panel_summoned_for_sync();
+        self.ports.engine().set_ui_visible(true);
+        self.ports.sync().notify_panel_summoned_for_sync();
         // Defer window resize/activate outside `handle.update` so Win32 DPI callbacks never re-enter GPUI.
         let res = handle.update(cx, |_, window, cx| {
             live_scale = window.scale_factor().max(0.5);
@@ -275,7 +275,7 @@ impl ShellController {
             req.open_settings_immediately || presentation.currently_on_settings;
         let keep_topmost = resolve_visible_panel_topmost(
             target_on_settings,
-            self.runtime.shell().has_active_modal_dialog(),
+            self.ports.shell().has_active_modal_dialog(),
             presentation.is_favorite,
         );
         self.last_applied_topmost = Some(keep_topmost);
@@ -335,9 +335,7 @@ impl ShellController {
             presentation.use_passive_key_hook,
             presentation.focus_mode,
         );
-        if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
-            sm.mark_shown();
-        }
+        self.ports.control.trigger_mark_shown();
     }
 
     /// Opens the first borderless floating window and defers placement until the view exists.
@@ -352,9 +350,9 @@ impl ShellController {
         let platform = Arc::clone(&env.platform);
         let caps = env.caps;
         let cfg = &env.cfg;
-        self.runtime.capture().remember_foreground_window();
-        self.runtime.history().set_ui_visible(true);
-        self.runtime.sync().notify_panel_summoned_for_sync();
+        self.ports.capture().remember_foreground_window();
+        self.ports.engine().set_ui_visible(true);
+        self.ports.sync().notify_panel_summoned_for_sync();
         self.summon_input(summon_kind(req.open_settings_immediately), cx);
         let initial_focus_mode = self.panel_focus_mode();
         self.main_window_opening = true;
@@ -413,7 +411,7 @@ impl ShellController {
             compositor,
         );
 
-        let runtime = Rc::clone(&self.runtime);
+        let workspace_ports = self.ports.workspace.clone();
         let images = Rc::clone(&self.images);
         let tx = self.action_tx.clone();
         let wake_actions = Rc::clone(&self.wake_drain);
@@ -432,14 +430,12 @@ impl ShellController {
                 window,
             ));
             sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
-            let host =
-                cbx_client::Host::new(Rc::clone(&runtime) as Rc<dyn cbx_ipc::host::HostPorts>);
-            let plat_ws = Arc::clone(&runtime.platform);
+            let plat_ws = Arc::clone(&plat_open);
             let act_tx = tx.clone();
             let wake = Rc::clone(&wake_actions);
             let view = cx.new(|cx| {
                 let mut ws = AppWorkspaceView::new(
-                    host,
+                    workspace_ports,
                     plat_ws,
                     Rc::clone(&images),
                     Rc::new(move |act| {
@@ -548,7 +544,7 @@ impl ShellController {
         } = opened;
         let platform = &env.platform;
         let caps = env.caps;
-        let latest_cfg = self.runtime.config().snapshot_config();
+        let latest_cfg = self.ports.config().snapshot_config();
         if let Some(h) = opened_native {
             platform.window_frame.bind_window_role(WindowRole::Main, h);
         }
@@ -618,7 +614,7 @@ impl ShellController {
         let target_on_settings = latest_settings.is_some() || env.open_settings_immediately;
         let keep_topmost = resolve_visible_panel_topmost(
             target_on_settings,
-            self.runtime.shell().has_active_modal_dialog(),
+            self.ports.shell().has_active_modal_dialog(),
             false,
         );
         self.last_applied_topmost = Some(keep_topmost);
@@ -646,9 +642,7 @@ impl ShellController {
         self.schedule_presentation(target_bounds, Some(show_act), cx);
         self.note_panel_opened(caps, settled_passive_key_hook, settled_focus_mode);
         self.startup_trim_at = Some(Instant::now() + Duration::from_millis(900));
-        if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
-            sm.mark_shown();
-        }
+        self.ports.control.trigger_mark_shown();
     }
 }
 
@@ -662,7 +656,7 @@ impl ShellController {
         passive_key_hook: bool,
         focus_mode: PanelFocusMode,
     ) {
-        let platform = Arc::clone(&self.runtime.platform);
+        let platform = Arc::clone(&self.ports.platform);
         let focused = if passive_key_hook {
             false
         } else if focus_mode == PanelFocusMode::PassiveOverlay

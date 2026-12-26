@@ -50,8 +50,8 @@ impl SettingsView {
         self.vault.pass_status = None;
         cx.notify();
 
-        let engine = self.host.history();
-        let plan = self.host.vault().prepare_vault_passphrase_change();
+        let engine = self.ports.maintenance();
+        let plan = self.ports.vault().prepare_vault_passphrase_change();
         self.run_settings_background_job_in(
             window,
             cx,
@@ -111,7 +111,11 @@ impl SettingsView {
     ) -> AnyElement {
         let s = cfg.ui_scale_factor();
         let bold = ui_weight_bold();
-        let has_envelope = self.host.history().render_snapshot().vault_has_passphrase;
+        let has_envelope = self
+            .ports
+            .maintenance()
+            .maintenance_status()
+            .vault_has_passphrase;
         let status_card = self.render_vault_status_card(cfg, palette, cx);
         let policy = self.build_vault_policy_segments(cfg, cx);
         let pol_spec = SegmentedTrackSpec {
@@ -193,10 +197,10 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let s = cfg.ui_scale_factor();
-        let snap = self.host.history().render_snapshot();
+        let snap = self.ports.maintenance().maintenance_status();
         let unlocked = snap.vault_unlocked;
         let has_envelope = snap.vault_has_passphrase;
-        let entry_count = snap.vault_rows.len();
+        let entry_count = snap.vault_entry_count;
 
         let (tile_bg, tile_fg) = if unlocked {
             (palette.accent_green_soft, palette.accent_green)
@@ -220,7 +224,7 @@ impl SettingsView {
             cbx_config::t!("settings.vault_privacy.set_pass").into_owned()
         };
 
-        let rt_lock = self.host.clone();
+        let rt_lock = self.ports.clone();
         div()
             .w_full()
             .min_h(px(spx(s, 54.0)))
@@ -385,7 +389,7 @@ impl SettingsView {
         if self.vault.policy_op_in_flight {
             return;
         }
-        let cur_snap = self.host.history().render_snapshot();
+        let cur_snap = self.ports.maintenance().maintenance_status();
         let captured_ds = cur_snap.dataset_epoch;
         let vault_unlocked = cur_snap.vault_unlocked;
         let vault_exists = cur_snap.vault_exists;
@@ -394,7 +398,7 @@ impl SettingsView {
         let op_id = self.vault.policy_op_gen;
         self.vault.policy_op_in_flight = true;
 
-        let auth = self.host.vault().auth_service();
+        let auth = self.ports.vault().auth_service();
         self.vault.policy_op_task = Some(cx.spawn(async move |weak, cx| {
             let outcome: Result<Option<VaultUnlockPolicy>, String> = cx
                 .background_executor()
@@ -432,14 +436,14 @@ impl SettingsView {
                 this.vault.policy_op_in_flight = false;
                 this.vault.policy_op_task = None;
 
-                let live_snap = this.host.history().render_snapshot();
+                let live_snap = this.ports.maintenance().maintenance_status();
                 if live_snap.dataset_epoch != captured_ds {
                     return;
                 }
 
                 match outcome {
                     Ok(Some(policy)) => {
-                        this.host.config().update_config(|c| {
+                        this.ports.config().update_config(|c| {
                             c.local.vault_unlock_policy = policy;
                         });
                     }

@@ -129,7 +129,7 @@ fn counterexample_settings_hotkey_recording_escape_and_disconnected_hook_exit_cl
     let handle = cx.open_window(size(px(860.0), px(620.0)), move |window, cx| {
         let view = cx.new(|cx| {
             SettingsView::new(
-                cbx_client::Host::new(rt.clone()),
+                crate::ports::test_ports_from_host(&cbx_client::Host::new(rt.clone())),
                 Rc::new(|_, _| {}),
                 window,
                 cx,

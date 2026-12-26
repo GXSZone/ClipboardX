@@ -140,7 +140,7 @@ impl ShellController {
     pub(crate) fn install_focus_event_sources(&mut self, remote_wake: Arc<dyn Fn() + Send + Sync>) {
         let tx = self.action_tx.clone();
         let wake = Arc::clone(&remote_wake);
-        self.runtime
+        self.ports
             .platform
             .window_focus
             .watch_foreground_changes(Some(Arc::new(move |change| {
@@ -179,18 +179,15 @@ impl ShellController {
 
     pub(crate) fn on_foreground_changed(&mut self, change: ForegroundChange) {
         if !change.own_process {
-            self.runtime.capture().remember_foreground_window();
+            self.ports.capture().remember_foreground_window();
         }
         if !self.fullscreen_watch_armed {
-            let cfg = self.runtime.config().snapshot_config();
+            let cfg = self.ports.config().snapshot_config();
             if cfg.portable.hide_capsule_in_fullscreen
                 && effective_blur_behavior(&cfg) == WindowBlurBehavior::DockRightCapsule
             {
-                self.last_fullscreen_active = self
-                    .runtime
-                    .platform
-                    .window_focus
-                    .is_fullscreen_app_active();
+                self.last_fullscreen_active =
+                    self.ports.platform.window_focus.is_fullscreen_app_active();
             }
         }
         self.focus_dirty = true;
@@ -219,11 +216,8 @@ impl ShellController {
         if event.pressed {
             let press = self.locate_pointer_press(cx);
             let in_capsule = self.focus_facts.is_some_and(|facts| facts.stage.in_capsule);
-            if !in_capsule
-                && press.over_panel == Some(true)
-                && let Ok(mut sm) = self.runtime.trigger_sm.lock()
-            {
-                sm.mark_interacted();
+            if !in_capsule && press.over_panel == Some(true) {
+                self.ports.control.trigger_mark_interacted();
             }
             self.queue_focus_at(event.occurred_at, FocusInput::PointerPressed(press));
             return;
@@ -259,8 +253,8 @@ impl ShellController {
 
     /// Where a press landed relative to the panel surfaces and the open menus.
     fn locate_pointer_press(&self, cx: &App) -> PointerPress {
-        let focus = &self.runtime.platform.window_focus;
-        let cursor = self.runtime.platform.display.cursor_screen_pos();
+        let focus = &self.ports.platform.window_focus;
+        let cursor = self.ports.platform.display.cursor_screen_pos();
         let over_popup = focus.is_cursor_over_tray_menu();
         PointerPress {
             over_panel: self.panel_pointer_coverage(cx),
@@ -273,12 +267,12 @@ impl ShellController {
     /// Whether the pointer is over the main panel, the hover preview, or (while a context menu
     /// is open) the menu and its corridor; `None` when the platform cannot tell.
     fn panel_pointer_coverage(&self, cx: &App) -> Option<bool> {
-        let focus = &self.runtime.platform.window_focus;
+        let focus = &self.ports.platform.window_focus;
         let context_present = self.context_popup_window.is_some() || self.context_popup_opening;
         let over_context = context_present
             && (focus.is_cursor_over_tray_menu().unwrap_or(false)
                 || self.context_hover_tracker.is_cursor_over_menu_or_bridge(
-                    self.runtime.platform.display.cursor_screen_pos(),
+                    self.ports.platform.display.cursor_screen_pos(),
                     CONTEXT_MENU_CORRIDOR_PX,
                 ));
         merge_panel_cursor_coverage(
@@ -299,7 +293,7 @@ impl ShellController {
         // `exemptions.resizing` can never stay stuck at `true`.
         if !self.pointer_watch_armed
             && crate::is_main_window_user_resizing()
-            && !self.runtime.platform.input.is_left_mouse_button_down()
+            && !self.ports.platform.input.is_left_mouse_button_down()
         {
             self.commit_pending_window_dimensions(cx);
         }
@@ -337,11 +331,11 @@ impl ShellController {
     }
 
     fn sample_focus_facts(&mut self, cx: &mut App) -> FocusFacts {
-        let platform = Arc::clone(&self.runtime.platform);
+        let platform = Arc::clone(&self.ports.platform);
         let anchor = self.passive_anchor_target();
         let mut stage = PanelStage::default();
         let mut exemptions = PanelExemptions {
-            modal_dialog: self.runtime.shell().has_active_modal_dialog(),
+            modal_dialog: self.ports.shell().has_active_modal_dialog(),
             resizing: crate::is_main_window_user_resizing(),
             blind_dragging: is_blind_dragging(),
             hotkey_held: is_hotkey_held(),
@@ -354,7 +348,7 @@ impl ShellController {
         let mut view_pointer_over = false;
         if let Some((handle, view)) = self.active_window.as_ref().cloned() {
             let delay_ms = self
-                .runtime
+                .ports
                 .config()
                 .snapshot_config()
                 .portable
@@ -433,9 +427,7 @@ impl ShellController {
         self.active_window = None;
         self.main_window_hidden = false;
         self.unbind_main_window_handle();
-        if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
-            sm.mark_hidden();
-        }
+        self.ports.control.trigger_mark_hidden();
         self.close_hover_preview(cx);
         self.queue_focus(FocusInput::PanelHidden);
     }
@@ -444,7 +436,7 @@ impl ShellController {
         match effect {
             FocusEffect::DismissPanel => {
                 self.awaiting_initial_focus = false;
-                if effective_blur_behavior(&self.runtime.config().snapshot_config())
+                if effective_blur_behavior(&self.ports.config().snapshot_config())
                     == WindowBlurBehavior::DockRightCapsule
                 {
                     self.enter_standby_for_config(cx);
@@ -523,7 +515,7 @@ impl ShellController {
     /// mouse-button hold summon trigger.
     pub(crate) fn sync_pointer_watch(&mut self) {
         let mouse_trigger_enabled = self
-            .runtime
+            .ports
             .config()
             .snapshot_config()
             .portable
@@ -543,7 +535,7 @@ impl ShellController {
         let Some(remote_wake) = self.remote_wake.clone() else {
             return;
         };
-        let input = &self.runtime.platform.input;
+        let input = &self.ports.platform.input;
         if needed {
             let tx = self.action_tx.clone();
             let installed = input.watch_pointer_buttons(Some(Arc::new(move |event| {
@@ -583,7 +575,7 @@ impl ShellController {
         let Some(remote_wake) = self.remote_wake.clone() else {
             return;
         };
-        let input = &self.runtime.platform.input;
+        let input = &self.ports.platform.input;
         if needed {
             let tx = self.action_tx.clone();
             let installed = input.watch_pointer_motion(Some(Arc::new(move |pos| {
@@ -615,7 +607,7 @@ impl ShellController {
             return;
         }
         self.last_applied_topmost = Some(desired);
-        let platform = Arc::clone(&self.runtime.platform);
+        let platform = Arc::clone(&self.ports.platform);
         cx.spawn(async move |_| {
             platform.window_frame.set_main_window_topmost(desired);
         })
@@ -638,11 +630,11 @@ impl ShellController {
         });
         let pending_h = view.update(cx, |ws, _| ws.take_pending_height_persist());
         if let Some(h) = pending_h {
-            self.runtime.config().persist_window_height(Some(h));
+            self.ports.config().persist_window_height(Some(h));
         }
         let pending_w = view.update(cx, |ws, _| ws.take_pending_width_persist());
         if let Some((is_slim, w)) = pending_w {
-            self.runtime.config().persist_window_width(is_slim, Some(w));
+            self.ports.config().persist_window_width(is_slim, Some(w));
         }
     }
 
@@ -664,7 +656,7 @@ impl ShellController {
         let Some((handle, view)) = self.active_window.as_ref().cloned() else {
             return;
         };
-        let focus = Arc::clone(&self.runtime.platform);
+        let focus = Arc::clone(&self.ports.platform);
         let over_preview = self.is_pointer_over_hover_preview(cx);
         let cursor_over_main = focus.window_focus.is_cursor_over_main_window();
         if self.context_popup_window.is_some() || self.context_popup_opening {

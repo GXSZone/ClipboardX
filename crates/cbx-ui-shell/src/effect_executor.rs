@@ -161,7 +161,7 @@ pub(super) fn is_panel_visible_on_target_monitor(
     cx: &App,
 ) -> bool {
     shell.is_full_panel_visible(cx)
-        && !is_cross_monitor_cursor_summon(shell.runtime.platform.as_ref(), follow_cursor_monitor)
+        && !is_cross_monitor_cursor_summon(shell.ports.platform.as_ref(), follow_cursor_monitor)
 }
 
 /// Builds a [`MainWindowPlacement`] from a converged [`ResolvedPopupPlacement`].
@@ -399,7 +399,7 @@ pub(super) fn schedule_main_window_hide(
                 let mut shell = ctrl.borrow_mut();
                 if shell.main_window_hidden || shell.active_window.is_none() {
                     shell.perform_light_idle_reclaim(cx);
-                    shell.runtime.platform.system.trim_allocator_caches();
+                    shell.ports.platform.system.trim_allocator_caches();
                 }
             }
         });

@@ -8,6 +8,7 @@ mod config_methods;
 pub mod config_persister;
 pub mod external_editor;
 mod host_ports;
+mod host_ports_shell;
 mod maintenance_worker;
 mod ocr_download_worker;
 mod ocr_methods;

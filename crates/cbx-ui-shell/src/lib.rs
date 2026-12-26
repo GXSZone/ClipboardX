@@ -16,6 +16,10 @@ mod focus_events;
 #[cfg(test)]
 mod headless_context_menu_tests;
 #[cfg(test)]
+mod headless_decoupled_fakes_support;
+#[cfg(test)]
+mod headless_decoupled_fakes_tests;
+#[cfg(test)]
 mod headless_focus_tests;
 #[cfg(test)]
 mod headless_harness_tests;
@@ -49,6 +53,7 @@ mod panel_open;
 pub mod pin_sticker;
 mod popup_coordinator;
 mod popup_hover_open;
+pub(crate) mod shell_ports;
 pub mod smoke;
 pub mod startup;
 mod sticker_view;
@@ -58,6 +63,7 @@ mod ui_event_dispatch;
 pub mod workspace_view;
 
 pub use cbx_ui_core::platform_bridge::window_shadow_margin;
+pub use shell_ports::WorkspacePorts;
 pub use workspace_view::AppWorkspaceView;
 
 use std::cell::{Cell, RefCell};
@@ -70,7 +76,6 @@ use std::time::Instant;
 use cbx_shell_fsm::{FocusInput, InputEvent, InputSession, ShellFocusPolicy};
 
 use cbx_domain::{AppConfig, HotkeyEventKind, LayoutSpec, SettingsTab, WindowRole};
-use cbx_platform::TriggerOutcome;
 use cbx_platform_shared::NativeWindowHandle;
 use cbx_shell_fsm::{
     ExternalContextHoverTracker, HoverAimTracker, IdleReclaimTier, MouseHoldTriggerFsm, ShellInput,
@@ -90,8 +95,7 @@ use crate::effect_executor::{
 use crate::hover_preview::HoverPreviewPopupView;
 use crate::pin_sticker::PinStickerView;
 use crate::tray_menu::TrayMenuCommand;
-use cbx_host::runtime::AppRuntime;
-use cbx_ipc::host::UiEvent;
+use cbx_ipc::host::{HotkeyTriggerDecision, UiEvent};
 use cbx_ui_core::image_registry::release_gpu_image;
 use cbx_ui_history::{HoverPreviewRequest, HoverPreviewTarget, PanelRequest};
 
@@ -120,7 +124,7 @@ use self::transient_slot::{ActivePage, FloatingStage, SettingsOpenTarget};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HotkeyReleaseWatchBinding {
     pub watch_token: u64,
-    pub trigger_session: Option<cbx_platform::TriggerSessionId>,
+    pub trigger_session: Option<u64>,
     pub input_session: cbx_shell_fsm::SessionId,
     pub spec: String,
 }
@@ -181,7 +185,7 @@ pub(crate) enum ShellAction {
 /// custom GPUI tray context menu, dual-mode hotkeys, and progressive standby reclamation.
 pub struct ShellController {
     pub(crate) weak_self: Weak<RefCell<Self>>,
-    pub(crate) runtime: Rc<AppRuntime>,
+    pub(crate) ports: shell_ports::ShellControllerPorts,
     pub(crate) images: Rc<cbx_ui_core::image_registry::ImageRegistry>,
     machine: ShellMachine,
     pub(crate) active_window: Option<(AnyWindowHandle, Entity<AppWorkspaceView>)>,
@@ -316,7 +320,7 @@ impl ShellController {
         let probe_x = work.0.saturating_add(work.2.saturating_sub(work.0) / 2);
         let probe_y = work.1.saturating_add(work.3.saturating_sub(work.1) / 2);
         if let Some(hw_scale) = self
-            .runtime
+            .ports
             .platform
             .display
             .monitor_scale_factor_at(probe_x, probe_y)
@@ -358,22 +362,15 @@ impl ShellController {
         self.run_input(InputEvent::Hide, cx);
         if self.main_window_opening && self.active_window.is_none() {
             self.pending_open_standby = true;
-            if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
-                sm.mark_hidden();
-            }
+            self.ports.control.trigger_mark_hidden();
             return;
         }
         reset_window_input_arbiter();
         self.transition_machine(ShellInput::PanelHidden);
         self.close_hover_preview(cx);
         self.close_external_context_menu(cx);
-        if self
-            .runtime
-            .platform
-            .window_focus
-            .is_own_process_foreground()
-        {
-            self.runtime.paste().restore_foreground_now();
+        if self.ports.platform.window_focus.is_own_process_foreground() {
+            self.ports.paste().restore_foreground_now();
         }
         let mut full_images = self.images.drain_full_image_cache();
         full_images.extend(self.images.take_evicted_gpu_images());
@@ -417,23 +414,21 @@ impl ShellController {
             schedule_main_window_hide(
                 &self.window_bounds_gen,
                 &self.window_focus_gen,
-                Arc::clone(&self.runtime.platform),
+                Arc::clone(&self.ports.platform),
                 self.weak_self.clone(),
                 fallback_handle,
                 cx,
             );
         }
-        self.runtime
+        self.ports
             .platform
             .window_frame
             .set_main_window_no_activate_click(false);
         self.last_applied_topmost = None;
         self.awaiting_initial_focus = false;
         self.queue_focus(FocusInput::PanelHidden);
-        self.runtime.history().set_ui_visible(false);
-        if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
-            sm.mark_hidden();
-        }
+        self.ports.engine().set_ui_visible(false);
+        self.ports.control.trigger_mark_hidden();
         self.quiet_idle_since = None;
         self.standby_background_dirty_since = None;
         self.idle_reclaim_tier = IdleReclaimTier::Active;
@@ -441,7 +436,7 @@ impl ShellController {
 
     fn drain_pending_actions(&mut self, cx: &mut App) {
         while let Ok(closed_sid) = self.pin_close_rx.try_recv() {
-            let platform = Arc::clone(&self.runtime.platform);
+            let platform = Arc::clone(&self.ports.platform);
             self.pin_stickers.retain(|(sid, _, native, _)| {
                 if *sid == closed_sid {
                     if let Some(h) = *native {
@@ -467,7 +462,7 @@ impl ShellController {
                     self.close_hover_preview(cx);
                     // Restore foreground focus to the target external window BEFORE hiding the
                     // resident panel while ClipboardX still owns foreground focus rights.
-                    self.runtime.paste().restore_foreground_now();
+                    self.ports.paste().restore_foreground_now();
                     self.dismiss_panel_explicitly(520, cx);
                 }
                 ShellAction::Panel(PanelRequest::AfterPaste) => self.handle_after_paste(cx),
@@ -505,7 +500,7 @@ impl ShellController {
                         });
                         let topmost = resolve_visible_panel_topmost(
                             on_settings,
-                            self.runtime.shell().has_active_modal_dialog(),
+                            self.ports.shell().has_active_modal_dialog(),
                             pinned,
                         );
                         self.last_applied_topmost = Some(topmost);
@@ -561,7 +556,7 @@ impl ShellController {
                 ShellAction::ContextPopupCardResized(card) => {
                     self.context_hover_tracker.update_menu_card(
                         card,
-                        self.runtime.platform.display.cursor_screen_pos(),
+                        self.ports.platform.display.cursor_screen_pos(),
                         Instant::now(),
                     );
                 }
@@ -645,11 +640,11 @@ impl ShellController {
         cbx_host::perf_trace::mark("shell_reconcile");
         self.drain_pending_actions(cx);
 
-        let cfg = self.runtime.config().snapshot_config();
+        let cfg = self.ports.config().snapshot_config();
         self.drain_hotkey_events(&cfg, cx);
         self.sync_hotkey_release_watch(&cfg, cx);
 
-        while let Some(action) = self.runtime.poll_tray_action() {
+        while let Some(action) = self.ports.control.poll_tray_action() {
             self.handle_tray_action(action, cx);
         }
 
@@ -663,8 +658,9 @@ impl ShellController {
     /// Drains all queued global hotkey events and applies their trigger outcomes.
     fn drain_hotkey_events(&mut self, cfg: &AppConfig, cx: &mut App) {
         while let (Some(ev), toggle_outcome) =
-            self.runtime
-                .handle_hotkey_tick(is_panel_visible_on_target_monitor(
+            self.ports
+                .control
+                .poll_hotkey_tick(is_panel_visible_on_target_monitor(
                     self,
                     cfg.portable.follow_cursor_monitor,
                     cx,
@@ -672,10 +668,10 @@ impl ShellController {
         {
             match ev {
                 HotkeyEventKind::TogglePanelPressed => match toggle_outcome {
-                    TriggerOutcome::Show => {
+                    HotkeyTriggerDecision::Show => {
                         cbx_host::perf_trace::mark("toggle_show");
                         let armed_hotkey_hold = self
-                            .runtime
+                            .ports
                             .platform
                             .input
                             .is_hotkey_main_key_held(&cfg.portable.toggle_hotkey)
@@ -693,14 +689,14 @@ impl ShellController {
                             });
                         }
                     }
-                    TriggerOutcome::Hide => {
+                    HotkeyTriggerDecision::Hide => {
                         cbx_host::perf_trace::mark("toggle_hide");
                         self.dismiss_panel_explicitly(360, cx);
                     }
-                    TriggerOutcome::None => {}
+                    HotkeyTriggerDecision::None => {}
                 },
                 HotkeyEventKind::TogglePanelReleased => {
-                    if toggle_outcome == TriggerOutcome::Hide {
+                    if toggle_outcome == HotkeyTriggerDecision::Hide {
                         self.dismiss_panel_explicitly(360, cx);
                     }
                 }
@@ -714,8 +710,8 @@ impl ShellController {
                     }
                 }
                 HotkeyEventKind::TogglePausePressed => {
-                    let _ = self.runtime.capture().toggle_pause();
-                    self.runtime.shell().notify_ui(UiEvent::HistoryUpdated);
+                    let _ = self.ports.capture().toggle_pause();
+                    self.ports.shell().notify_ui(UiEvent::HistoryUpdated);
                 }
                 HotkeyEventKind::AdvancePasteQueuePressed => {
                     self.trigger_advance_paste_queue(cx);
@@ -733,7 +729,7 @@ impl ShellController {
         let next = self.hotkey_release_watch_seq.wrapping_add(1);
         self.hotkey_release_watch_seq = if next == 0 { 1 } else { next };
         if self.hotkey_release_watch.take().is_some() {
-            let _ = self.runtime.platform.input.watch_hotkey_release(None);
+            let _ = self.ports.platform.input.watch_hotkey_release(None);
         }
     }
 
@@ -746,12 +742,7 @@ impl ShellController {
             self.disarm_hotkey_release_watch();
             return;
         }
-        let (needs_hold_watch, trigger_session) = self
-            .runtime
-            .trigger_sm
-            .lock()
-            .map(|sm| (sm.needs_modifier_polling(), sm.active_session()))
-            .unwrap_or((false, None));
+        let (needs_hold_watch, trigger_session) = self.ports.control.trigger_hold_watch_state();
         let needs_key_watch = is_hotkey_held();
         let spec = cfg.portable.toggle_hotkey.trim();
         let wanted = ((needs_hold_watch || needs_key_watch) && !spec.is_empty()).then(|| {
@@ -794,7 +785,7 @@ impl ShellController {
         });
 
         if self
-            .runtime
+            .ports
             .platform
             .input
             .watch_hotkey_release(Some((&spec, sink)))
@@ -806,8 +797,8 @@ impl ShellController {
                 spec: spec.clone(),
             });
             // Re-check once after subscribing in case release raced before registration.
-            let main_held = self.runtime.platform.input.is_hotkey_main_key_held(&spec);
-            let mod_held = self.runtime.platform.input.is_hotkey_modifier_held(&spec);
+            let main_held = self.ports.platform.input.is_hotkey_main_key_held(&spec);
+            let mod_held = self.ports.platform.input.is_hotkey_modifier_held(&spec);
             if !main_held || !mod_held {
                 self.on_hotkey_release(
                     watch_token,
@@ -823,10 +814,8 @@ impl ShellController {
             // Platform refused or lost key-up observation (e.g. Wayland, untrusted macOS, or
             // absent low-level hook): disarm hold state and release physical-hold focus latch so
             // the panel degrades cleanly without trapping visibility or focus.
-            let _ = self.runtime.platform.input.watch_hotkey_release(None);
-            if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
-                sm.disarm_hold_session();
-            }
+            let _ = self.ports.platform.input.watch_hotkey_release(None);
+            self.ports.control.trigger_disarm_hold_session();
             if is_hotkey_held() && poll_hotkey_physical_release(false) {
                 self.restore_root_focus_after_hotkey_release(cx);
             }
@@ -855,12 +844,7 @@ impl ShellController {
             return;
         }
         if let Some(expected_trigger) = binding.trigger_session {
-            let live_trigger = self
-                .runtime
-                .trigger_sm
-                .lock()
-                .ok()
-                .and_then(|sm| sm.active_session());
+            let live_trigger = self.ports.control.trigger_active_session();
             if live_trigger != Some(expected_trigger) {
                 self.disarm_hotkey_release_watch();
                 return;
@@ -870,26 +854,20 @@ impl ShellController {
         if is_hotkey_held() && poll_hotkey_physical_release(ev.main_key_held) {
             self.restore_root_focus_after_hotkey_release(cx);
         }
-        let cfg = self.runtime.config().snapshot_config();
+        let cfg = self.ports.config().snapshot_config();
         let outcome = if let Some(session) = binding.trigger_session {
-            self.runtime
-                .trigger_sm
-                .lock()
-                .map(|mut sm| {
-                    sm.on_hotkey_release_event(
-                        session,
-                        cfg.portable.hotkey_trigger_mode,
-                        ev.main_key_held,
-                        ev.modifier_held,
-                        cfg.portable.hold_threshold_ms,
-                        ev.occurred_at,
-                    )
-                })
-                .unwrap_or(TriggerOutcome::None)
+            self.ports.control.trigger_on_hotkey_release(
+                session,
+                cfg.portable.hotkey_trigger_mode,
+                ev.main_key_held,
+                ev.modifier_held,
+                cfg.portable.hold_threshold_ms,
+                ev.occurred_at,
+            )
         } else {
-            TriggerOutcome::None
+            HotkeyTriggerDecision::None
         };
-        if outcome == TriggerOutcome::Hide {
+        if outcome == HotkeyTriggerDecision::Hide {
             self.disarm_hotkey_release_watch();
             self.dismiss_panel_explicitly(360, cx);
             return;
@@ -912,7 +890,7 @@ impl ShellController {
 
     /// Dispatches drained UI events and applies config/history/update refreshes; returns true on shutdown.
     fn apply_tick_ui_events(&mut self, cfg: &AppConfig, cx: &mut App) -> bool {
-        let updates = self.runtime.drain_ui_events();
+        let updates = self.ports.control.drain_ui_events();
         if !updates.is_empty() {
             let outcome = ui_event_dispatch::dispatch_ui_events(
                 self,
@@ -928,7 +906,7 @@ impl ShellController {
             let update_changed = outcome.update_changed;
             let toast_changed = outcome.toast_changed;
             if config_changed {
-                let latest_cfg = self.runtime.config().snapshot_config();
+                let latest_cfg = self.ports.config().snapshot_config();
                 let mut is_favorite = false;
                 let mut on_settings = false;
                 if !self.main_window_hidden
@@ -941,7 +919,7 @@ impl ShellController {
                 if !self.main_window_hidden {
                     let topmost = resolve_visible_panel_topmost(
                         on_settings,
-                        self.runtime.shell().has_active_modal_dialog(),
+                        self.ports.shell().has_active_modal_dialog(),
                         is_favorite,
                     );
                     self.last_applied_topmost = Some(topmost);
@@ -952,7 +930,7 @@ impl ShellController {
                     );
                 }
                 let _ = self
-                    .runtime
+                    .ports
                     .platform
                     .window_frame
                     .set_main_window_capture_protection(
@@ -973,7 +951,7 @@ impl ShellController {
                         if history_changed {
                             view.update(cx, |ws, cx| {
                                 ws.history_snapshot_dirty = true;
-                                if !ws.host.history().render_snapshot().vault_unlocked {
+                                if !ws.ports.query().render_snapshot().vault_unlocked {
                                     ws.history.update(cx, |h, cx| {
                                         h.clear_vault_editor_if_locked(window, cx);
                                     });
@@ -998,7 +976,7 @@ impl ShellController {
                 }
             }
             if history_changed {
-                let vault_unlocked = self.runtime.history().render_snapshot().vault_unlocked;
+                let vault_unlocked = self.ports.query().render_snapshot().vault_unlocked;
                 self.sync_vault_lock_transition(vault_unlocked, cx);
                 self.refresh_pin_stickers_from_storage(cx);
                 self.on_history_changed_for_idle_reclaim(cx);

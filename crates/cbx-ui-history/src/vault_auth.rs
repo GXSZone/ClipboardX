@@ -70,7 +70,7 @@ impl HistoryPanel {
         if !supports_trusted_vault_keyring() || self.vault_auth_in_flight.is_some() {
             return;
         }
-        let pre_snap = self.host.history().render_snapshot();
+        let pre_snap = self.ports.query().render_snapshot();
         if pre_snap.vault_unlocked {
             return;
         }
@@ -80,7 +80,7 @@ impl HistoryPanel {
         let op_id = self.vault_auth_gen;
         self.vault_auth_in_flight = Some(VaultAuthRequestKind::AutoTrusted);
 
-        let auth = self.host.vault().auth_service();
+        let auth = self.ports.vault().auth_service();
         self.vault_auth_task = Some(cx.spawn(async move |weak, cx| {
             let outcome = cx
                 .background_executor()
@@ -94,7 +94,7 @@ impl HistoryPanel {
                 panel.vault_auth_in_flight = None;
                 panel.vault_auth_task = None;
 
-                let live_snap = panel.host.history().render_snapshot();
+                let live_snap = panel.ports.query().render_snapshot();
                 if live_snap.dataset_epoch != captured_ds {
                     return;
                 }
@@ -134,7 +134,7 @@ impl HistoryPanel {
         ) {
             return;
         }
-        let pre_snap = self.host.history().render_snapshot();
+        let pre_snap = self.ports.query().render_snapshot();
         if pre_snap.vault_unlocked {
             self.refresh_items(cx);
             return;
@@ -148,7 +148,7 @@ impl HistoryPanel {
         self.vault_ui.unlock_key_mismatch = false;
         cx.notify();
 
-        let auth = self.host.vault().auth_service();
+        let auth = self.ports.vault().auth_service();
         self.vault_auth_task = Some(cx.spawn_in(window, async move |weak, cx| {
             let outcome = cx
                 .background_executor()
@@ -163,7 +163,7 @@ impl HistoryPanel {
                 panel.vault_auth_task = None;
                 panel.vault_ui.unlock_in_flight = false;
 
-                let live_snap = panel.host.history().render_snapshot();
+                let live_snap = panel.ports.query().render_snapshot();
                 if live_snap.dataset_epoch != captured_ds {
                     return;
                 }
@@ -176,7 +176,7 @@ impl HistoryPanel {
                         && live_snap.dataset_epoch == dataset_epoch
                         && live_snap.vault_epoch == vault_epoch =>
                     {
-                        panel.host.config().update_config(|c| {
+                        panel.ports.config().update_config(|c| {
                             c.local.vault_unlock_policy = VaultUnlockPolicy::TrustedDeviceNoPrompt
                         });
                         panel.vault_ui.unlock_error = None;
@@ -246,7 +246,7 @@ impl HistoryPanel {
             return;
         }
 
-        let pre_snap = self.host.history().render_snapshot();
+        let pre_snap = self.ports.query().render_snapshot();
         let captured_ds = pre_snap.dataset_epoch;
         self.vault_auth_gen = self.vault_auth_gen.wrapping_add(1);
         let op_id = self.vault_auth_gen;
@@ -256,7 +256,7 @@ impl HistoryPanel {
         self.vault_ui.unlock_key_mismatch = false;
         cx.notify();
 
-        let auth = self.host.vault().auth_service();
+        let auth = self.ports.vault().auth_service();
         self.vault_auth_task = Some(cx.spawn_in(window, async move |weak, cx| {
             let outcome = cx
                 .background_executor()
@@ -271,7 +271,7 @@ impl HistoryPanel {
                 panel.vault_auth_task = None;
                 panel.vault_ui.unlock_in_flight = false;
 
-                let live_snap = panel.host.history().render_snapshot();
+                let live_snap = panel.ports.query().render_snapshot();
                 if live_snap.dataset_epoch != captured_ds {
                     return;
                 }

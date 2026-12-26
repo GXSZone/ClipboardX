@@ -45,7 +45,7 @@ impl ShellController {
 
     /// Starts a new input session for a panel summon anchored on the current foreground window.
     pub(crate) fn summon_input(&mut self, kind: SummonKind, cx: &mut App) {
-        let anchor = self.runtime.capture().current_foreground_target();
+        let anchor = self.ports.capture().current_foreground_target();
         self.run_input(InputEvent::Summon { kind, anchor }, cx);
     }
 
@@ -60,7 +60,7 @@ impl ShellController {
                 }
             }
         }
-        self.runtime
+        self.ports
             .paste()
             .publish_input_session(self.input.current_session());
     }
@@ -81,13 +81,13 @@ impl ShellController {
         if composing {
             // Do not dismiss the panel or overwrite paste hand-off while an IME composition is
             // still uncommitted; discard the queued auto-paste cleanly.
-            self.runtime.paste().discard_pending_auto_paste();
+            self.ports.paste().discard_pending_auto_paste();
             return;
         }
         if self.paste_decision.is_none() {
             // The session was not tracking a visible panel (for example a pinned panel that
             // never took input); return focus and paste for the current session directly.
-            self.runtime.paste().restore_foreground_now();
+            self.ports.paste().restore_foreground_now();
             self.paste_decision = Some(PasteDecision::Paste(self.input.current_session()));
         }
         if keep_visible {
@@ -97,9 +97,9 @@ impl ShellController {
         }
         match self.paste_decision.take() {
             Some(PasteDecision::Paste(session)) => {
-                self.runtime.paste().dispatch_pending_auto_paste(session);
+                self.ports.paste().dispatch_pending_auto_paste(session);
             }
-            Some(PasteDecision::Abort) | None => self.runtime.paste().discard_pending_auto_paste(),
+            Some(PasteDecision::Abort) | None => self.ports.paste().discard_pending_auto_paste(),
         }
     }
 
@@ -110,7 +110,7 @@ impl ShellController {
             return;
         }
         if self.input.is_capture_armed() && self.passive_epoch != 0 {
-            self.runtime
+            self.ports
                 .platform
                 .input
                 .commit_passive_overlay_visible(self.passive_epoch, self.main_native_handle);
@@ -125,12 +125,7 @@ impl ShellController {
         if !cbx_ui_core::platform_bridge::static_capabilities().strict_os_foreground_focus {
             return window_active;
         }
-        window_active
-            && self
-                .runtime
-                .platform
-                .window_focus
-                .is_own_process_foreground()
+        window_active && self.ports.platform.window_focus.is_own_process_foreground()
     }
 
     /// The main window was activated or deactivated. Activation counts as focus only once the
@@ -208,13 +203,13 @@ impl ShellController {
         if take_active_input_promotion_request() {
             self.run_input(InputEvent::Promote, cx);
         }
-        while let Some(key) = self.runtime.platform.input.poll_passive_overlay_key() {
+        while let Some(key) = self.ports.platform.input.poll_passive_overlay_key() {
             let appearing = matches!(self.input.phase(), InputPhase::Summoning { .. });
             if !appearing && (self.main_window_hidden || !self.is_full_panel_visible(cx)) {
                 if self.input.is_visible() {
                     self.run_input(InputEvent::Hide, cx);
                 } else {
-                    self.runtime.platform.input.disarm_passive_overlay_capture();
+                    self.ports.platform.input.disarm_passive_overlay_capture();
                 }
                 break;
             }
@@ -241,7 +236,7 @@ impl ShellController {
     }
 
     fn run_input_effect(&mut self, effect: InputEffect, cx: &mut App) -> Option<InputEvent> {
-        let platform = Arc::clone(&self.runtime.platform);
+        let platform = Arc::clone(&self.ports.platform);
         match effect {
             InputEffect::Show { .. } => None,
             InputEffect::Hide { .. } => {
@@ -275,7 +270,7 @@ impl ShellController {
                 self.request_panel_activation(session, cx)
             }
             InputEffect::ReleaseFocus { session, target } => {
-                self.runtime.paste().restore_foreground_now();
+                self.ports.paste().restore_foreground_now();
                 let confirmed = target
                     .is_some_and(|tok| platform.window_focus.is_anchor_context_foreground(tok));
                 Some(InputEvent::ForegroundRestored { session, confirmed })
@@ -292,9 +287,7 @@ impl ShellController {
     }
 
     fn deliver_stroke(&mut self, stroke: KeyStroke, cx: &mut App) {
-        if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
-            sm.mark_interacted();
-        }
+        self.ports.control.trigger_mark_interacted();
         match stroke.key {
             PassivePanelKeyEvent::Action(action) => {
                 self.with_history_panel(cx, |h, window, cx| {
@@ -365,9 +358,7 @@ impl ShellController {
 
     /// Activates the panel window; when it already holds focus the confirmation is immediate.
     fn request_panel_activation(&mut self, session: SessionId, cx: &mut App) -> Option<InputEvent> {
-        if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
-            sm.mark_interacted();
-        }
+        self.ports.control.trigger_mark_interacted();
         self.awaiting_initial_focus = false;
         self.queue_focus(FocusInput::ActivationRequested);
 
@@ -388,7 +379,7 @@ impl ShellController {
         }
         let keep_topmost = resolve_visible_panel_topmost(
             on_settings,
-            self.runtime.shell().has_active_modal_dialog(),
+            self.ports.shell().has_active_modal_dialog(),
             is_favorite,
         );
         self.last_applied_topmost = Some(keep_topmost);

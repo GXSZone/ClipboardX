@@ -11,7 +11,7 @@ use cbx_domain::{
     ClipItem, ClipItemId, ClipKind, ClipSummary, DatasetEpoch, PrivacyEpoch, SmartSubtype,
     VaultEpoch,
 };
-use cbx_ipc::host::{DesktopPort, HistoryService};
+use cbx_ipc::host::{DesktopPort, HistoryQueryPort};
 use cbx_platform_shared::PreviewableImageFile;
 use cbx_ui_core::image_decode::{
     DecodedImageReady, load_file_image_for_tier_off_thread,
@@ -69,7 +69,7 @@ fn classify_cold_read_error(err: &cbx_domain::ClipboardXError) -> String {
 }
 
 fn load_preview_image_off_thread(
-    history: &dyn HistoryService,
+    history: &dyn HistoryQueryPort,
     desktop: &dyn DesktopPort,
     item: &ClipItem,
     prep: &PreparedPreview,
@@ -137,7 +137,7 @@ impl HistoryPanel {
         start: usize,
         cx: &mut Context<'_, Self>,
     ) {
-        let history = self.host.history();
+        let history = self.ports.query();
         let (expected_ds, _expected_vault, expected_priv) = history.live_epochs();
         let (applied_ds, _applied_vault, applied_priv) = self.query_coordinator.applied_epochs();
         if applied_ds != expected_ds || applied_priv != expected_priv {
@@ -194,7 +194,7 @@ impl HistoryPanel {
             return;
         }
         let warm_gen = self.warm_gen;
-        let desktop = self.host.desktop();
+        let desktop = self.ports.desktop();
         let expected_epochs = (expected_ds, expected_priv);
 
         self.warm_task = Some(cx.spawn(async move |weak, cx| {
@@ -259,7 +259,7 @@ impl HistoryPanel {
                     return;
                 }
                 panel.warm_task = None;
-                let live_history = panel.host.history();
+                let live_history = panel.ports.query();
                 let (live_ds, _live_vault, live_priv) = live_history.live_epochs();
                 if (live_ds, live_priv) != expected_epochs {
                     return;
@@ -306,8 +306,8 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) {
         let id = expected_summary.id;
-        let history = self.host.history();
-        let desktop = self.host.desktop();
+        let history = self.ports.query();
+        let desktop = self.ports.desktop();
         let (expected_ds, _expected_vault, expected_priv) = history.live_epochs();
         if !history.authorize_clip_access(id, expected_ds, expected_priv) {
             self.item_cache.remove(&id);
@@ -359,7 +359,7 @@ impl HistoryPanel {
                     return;
                 }
                 panel.preview_load_task = None;
-                let live_history = panel.host.history();
+                let live_history = panel.ports.query();
                 let (live_ds, _live_vault, live_priv) = live_history.live_epochs();
                 if (live_ds, live_priv) != expected_epochs
                     || !live_history.authorize_clip_access(id, expected_epochs.0, expected_epochs.1)
@@ -477,8 +477,8 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) {
         let id = expected_summary.id;
-        let history = self.host.history();
-        let desktop = self.host.desktop();
+        let history = self.ports.query();
+        let desktop = self.ports.desktop();
         let (expected_ds, _expected_vault, expected_priv) = history.live_epochs();
         if !history.authorize_clip_access(id, expected_ds, expected_priv) {
             return;
@@ -513,7 +513,7 @@ impl HistoryPanel {
                     return;
                 }
                 panel.preview_load_task = None;
-                let live_history = panel.host.history();
+                let live_history = panel.ports.query();
                 let (live_ds, _live_vault, live_priv) = live_history.live_epochs();
                 if (live_ds, live_priv) != expected_epochs
                     || !live_history.authorize_clip_access(id, expected_epochs.0, expected_epochs.1)
@@ -574,7 +574,7 @@ impl HistoryPanel {
 
 /// Checks live authorization epochs against the snapshot captured when a background task started.
 pub(crate) fn epochs_and_clip_still_authorized(
-    history: &Arc<dyn HistoryService>,
+    history: &Arc<dyn HistoryQueryPort>,
     id: ClipItemId,
     expected: (DatasetEpoch, VaultEpoch, PrivacyEpoch),
 ) -> bool {

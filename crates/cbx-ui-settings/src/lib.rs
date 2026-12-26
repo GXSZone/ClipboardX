@@ -10,6 +10,7 @@ mod ditto_import;
 mod general;
 mod hotkeys;
 mod ocr;
+mod ports;
 mod privacy;
 mod release_notes;
 mod release_notes_md;
@@ -42,7 +43,7 @@ use gpui_kit::{
     MouseButton, Render, SharedString, Subscription, Window, div, px,
 };
 
-use cbx_client::Host;
+pub use self::ports::SettingsViewPorts;
 use cbx_ipc::host::{HotkeySlot, StorageBreakdown};
 use cbx_ui_core::focus_driver::focus_raw_handle;
 use cbx_ui_core::platform_bridge::platform_meta_key_label;
@@ -57,7 +58,7 @@ use self::sync_card::{SyncInputEntities, build_sync_input_entities};
 
 /// Borderless nine-page settings center with a three-group navigation rail and `L1` content island.
 pub struct SettingsView {
-    pub(crate) host: Host,
+    pub(crate) ports: SettingsViewPorts,
     pub(crate) on_close: CloseCallback,
     focus_handle: FocusHandle,
     pub active_tab: SettingsTab,
@@ -214,12 +215,12 @@ fn build_settings_input_entities(
 impl SettingsView {
     /// Initializes the nine-page settings center view and binds inline input submission listeners.
     pub fn new(
-        runtime: Host,
+        ports: SettingsViewPorts,
         on_close: cbx_ui_primitives::CloseCallback,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        let cfg = runtime.config().snapshot_config();
+        let cfg = ports.config().snapshot_config();
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         sync_component_theme(&palette, Some(window), cx);
 
@@ -241,7 +242,7 @@ impl SettingsView {
         let sub = subscribe_enter_submit(&blacklist_input, window, cx, |this, state, win, cx| {
             let trimmed = state.read(cx).value().trim().to_owned();
             if !trimmed.is_empty() {
-                this.host.config().update_config(|cfg| {
+                this.ports.config().update_config(|cfg| {
                     push_unique_blacklist_app(&mut cfg.portable.app_blacklist, trimmed);
                 });
                 state.update(cx, |s, cx| s.set_value("", win, cx));
@@ -280,14 +281,14 @@ impl SettingsView {
                 {
                     let val = state.read(cx).value().trim().to_owned();
                     if this
-                        .host
+                        .ports
                         .config()
                         .snapshot_config()
                         .local
                         .external_editor_command
                         != val
                     {
-                        this.host
+                        this.ports
                             .config()
                             .update_config(|c| c.local.external_editor_command = val);
                         cx.notify();
@@ -300,14 +301,14 @@ impl SettingsView {
                 this.submit_app_paste_rule(win, cx);
             });
 
-        let cached_capabilities = runtime.shell().capabilities();
-        let cached_update_strategy = runtime.updates().self_update_strategy();
-        let running_apps = runtime.desktop().list_running_desktop_apps();
+        let cached_capabilities = ports.shell().capabilities();
+        let cached_update_strategy = ports.updates().self_update_strategy();
+        let running_apps = ports.desktop().list_running_desktop_apps();
 
-        let cached_last_sync_status = runtime.sync().load_last_webdav_sync_status();
-        let cached_ditto_path = runtime.data().default_ditto_db_path();
+        let cached_last_sync_status = ports.sync().load_last_webdav_sync_status();
+        let cached_ditto_path = ports.data().default_ditto_db_path();
         Self {
-            host: runtime,
+            ports,
             on_close,
             focus_handle,
             active_tab: SettingsTab::GeneralPaste,
@@ -397,7 +398,7 @@ impl SettingsView {
 
     /// Lightweight refresh of the persisted latest WebDAV sync summary (zero disk tree scan).
     pub fn refresh_last_sync_status(&mut self) {
-        self.sync.cached_last_status = self.host.sync().load_last_webdav_sync_status();
+        self.sync.cached_last_status = self.ports.sync().load_last_webdav_sync_status();
     }
 
     /// Displays a transient floating notification pill anchored at the bottom of the Settings
@@ -481,23 +482,26 @@ impl SettingsView {
     }
 
     pub(crate) fn refresh_tab_metrics(&mut self, tab: SettingsTab) {
-        self.cached_capabilities = self.host.shell().capabilities();
+        self.cached_capabilities = self.ports.shell().capabilities();
         match tab {
             SettingsTab::StorageBackup => {
-                self.storage.cached_total_count =
-                    self.host.history().render_snapshot().total_clip_count;
-                self.storage.cached_usage = self.host.data().storage_breakdown();
-                self.storage.cached_ditto_path = self.host.data().default_ditto_db_path();
-                self.sync.cached_last_status = self.host.sync().load_last_webdav_sync_status();
+                self.storage.cached_total_count = self
+                    .ports
+                    .maintenance()
+                    .maintenance_status()
+                    .total_clip_count;
+                self.storage.cached_usage = self.ports.data().storage_breakdown();
+                self.storage.cached_ditto_path = self.ports.data().default_ditto_db_path();
+                self.sync.cached_last_status = self.ports.sync().load_last_webdav_sync_status();
             }
             SettingsTab::OcrPlugins => {
-                self.cached_ocr_plugins = self.host.ocr().list_ocr_plugins();
+                self.cached_ocr_plugins = self.ports.ocr().list_ocr_plugins();
             }
             SettingsTab::AboutUpdates => {
-                self.cached_update_strategy = self.host.updates().self_update_strategy();
+                self.cached_update_strategy = self.ports.updates().self_update_strategy();
             }
             SettingsTab::GeneralPaste | SettingsTab::PrivacyFilter => {
-                self.privacy.running_apps = self.host.desktop().list_running_desktop_apps();
+                self.privacy.running_apps = self.ports.desktop().list_running_desktop_apps();
             }
             SettingsTab::WindowSticker
             | SettingsTab::Hotkeys
@@ -565,14 +569,14 @@ impl SettingsView {
             .trim()
             .to_owned();
         if self
-            .host
+            .ports
             .config()
             .snapshot_config()
             .local
             .external_editor_command
             != val
         {
-            self.host
+            self.ports
                 .config()
                 .update_config(|c| c.local.external_editor_command = val);
         }
@@ -632,7 +636,7 @@ impl SettingsView {
         self.hotkeys.recording_hotkey = Some(slot);
         self.focus_self(window, cx);
 
-        if let Some(guard) = self.host.hotkeys().start_hotkey_capture() {
+        if let Some(guard) = self.ports.hotkeys().start_hotkey_capture() {
             self.hotkeys.capture_guard = Some(guard);
             let epoch = self.hotkeys.capture_epoch;
             cx.spawn(async move |this, cx| {
@@ -649,7 +653,7 @@ impl SettingsView {
                                 view.stop_hotkey_recording();
                                 return false;
                             };
-                            if !view.host.desktop().is_own_process_foreground() {
+                            if !view.ports.desktop().is_own_process_foreground() {
                                 view.stop_hotkey_recording();
                                 cx.notify();
                                 return false;
@@ -719,14 +723,14 @@ impl SettingsView {
             CapturedHotkeyEvent::Captured(spec) => {
                 // Release the capture hook before registering the new runtime hotkey or hook.
                 self.stop_hotkey_recording();
-                if self.host.hotkeys().is_reserved_system_hotkey(&spec) {
+                if self.ports.hotkeys().is_reserved_system_hotkey(&spec) {
                     self.hotkeys.error = Some(
                         cbx_config::t!("settings.general.hotkey_err_reserved", hotkey = spec)
                             .into_owned(),
                     );
                     return;
                 }
-                match self.host.hotkeys().update_hotkey(slot, spec) {
+                match self.ports.hotkeys().update_hotkey(slot, spec) {
                     Ok(()) => {
                         self.hotkeys.error = None;
                     }
@@ -779,7 +783,7 @@ impl SettingsView {
                 cx.stop_propagation();
                 return;
             }
-            let runtime = self.host.clone();
+            let runtime = self.ports.clone();
             let outcome = format_recorded_hotkey(&ev.keystroke, &|spec| {
                 runtime.hotkeys().is_valid_hotkey_spec(spec)
             });
@@ -845,7 +849,7 @@ impl SettingsView {
     ) -> AnyElement {
         let s = cfg.ui_scale_factor();
         let nav_width = cfg.scaled_settings_nav_width();
-        let has_update_dot = self.host.updates().update_status().has_actionable_update();
+        let has_update_dot = self.ports.updates().update_status().has_actionable_update();
 
         div()
             .id("settings-sidebar")
@@ -1063,8 +1067,8 @@ impl SettingsView {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let rt_zh = self.host.clone();
-        let rt_en = self.host.clone();
+        let rt_zh = self.ports.clone();
+        let rt_en = self.ports.clone();
         div()
             .w_full()
             .flex()

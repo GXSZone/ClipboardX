@@ -12,7 +12,7 @@ impl Render for SettingsView {
             self.stop_hotkey_recording();
         }
         let palette = self.palette.clone();
-        let cfg = self.host.config().snapshot_config();
+        let cfg = self.ports.config().snapshot_config();
         let s = cfg.ui_scale_factor();
 
         let sidebar = self.render_sidebar(&cfg, &palette, cx);

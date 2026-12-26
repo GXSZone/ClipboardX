@@ -25,10 +25,97 @@ use cbx_ui_primitives::init_gpui_kit_with_fonts;
 use gpui_kit::App;
 
 use cbx_host::runtime::AppRuntime;
+use cbx_ipc::host::{HostPorts, PreviewCopyPort, ShellControlPort};
 use cbx_ui_core::platform_bridge::{effective_blur_behavior, global_platform_bundle};
+use cbx_ui_history::HistoryPanelPorts;
+use cbx_ui_settings::SettingsViewPorts;
 
 use super::{ShellAction, ShellController};
 use crate::focus_events::focus_policy_caps;
+use crate::host_adapters::ShellViewPorts;
+use crate::shell_ports::{ShellControllerPorts, WorkspacePorts};
+
+/// Projects the single host [`AppRuntime`] into a least-privilege [`WorkspacePorts`] bundle at
+/// the composition-root boundary.
+pub(crate) fn project_runtime_to_workspace_ports(runtime: &Rc<AppRuntime>) -> WorkspacePorts {
+    let host = cbx_client::Host::new(Rc::clone(runtime) as Rc<dyn HostPorts>);
+    let data = host.data_port();
+    let paste_for_settings = host.paste_port();
+    let maint = host.settings_capability().maintenance();
+    let maint_rebuild = Arc::clone(&maint);
+    let maint_reclaim = Arc::clone(&maint);
+    let maint_clear = Arc::clone(&maint);
+
+    let history = HistoryPanelPorts {
+        query: host.query_capability(),
+        commands: host.command_capability(),
+        vault: host.vault_capability(),
+        capture: host.capture_port(),
+        config: host.config_port(),
+        sync: host.sync_port(),
+        ocr: host.ocr_port(),
+        updates: host.update_port(),
+        shell: host.shell_port(),
+        desktop: host.desktop(),
+        backup_dir: Rc::new(move || data.backup_dir()),
+        rebuild_projections: Arc::new(move || maint_rebuild.rebuild_projections()),
+        reclaim_disk_space: Arc::new(move || maint_reclaim.reclaim_disk_space()),
+        clear_unprotected: Arc::new(move || maint_clear.clear_unprotected()),
+    };
+
+    let settings = SettingsViewPorts {
+        settings: host.settings_capability(),
+        lifecycle: host.lifecycle_capability(),
+        desktop: host.desktop(),
+        copy: Rc::clone(&paste_for_settings) as Rc<dyn PreviewCopyPort>,
+        reconcile_paste_queue: Rc::new(move || paste_for_settings.reconcile_paste_queue()),
+    };
+
+    WorkspacePorts {
+        config: host.config_port(),
+        capture: host.capture_port(),
+        paste: host.paste_port(),
+        sync: host.sync_port(),
+        query: host.query_capability(),
+        lifecycle: host.lifecycle_capability(),
+        desktop: host.desktop(),
+        history,
+        settings,
+    }
+}
+
+/// Projects the single host [`AppRuntime`] into a narrow [`ShellControllerPorts`] bundle at the
+/// composition-root boundary so the running controller holds no concrete runtime reference.
+pub(crate) fn project_runtime_to_shell_ports(runtime: Rc<AppRuntime>) -> ShellControllerPorts {
+    let workspace = project_runtime_to_workspace_ports(&runtime);
+    let host = cbx_client::Host::new(Rc::clone(&runtime) as Rc<dyn HostPorts>);
+    let platform = Arc::clone(&runtime.platform);
+    let paste = host.paste_port();
+    let copy = Rc::clone(&paste) as Rc<dyn PreviewCopyPort>;
+    let view_ports = ShellViewPorts::new(
+        host.preview_capability(),
+        host.capture_port(),
+        Rc::clone(&paste),
+        host.ocr_port(),
+        Arc::clone(&platform),
+    );
+    let control: Rc<dyn ShellControlPort> = runtime;
+    ShellControllerPorts {
+        control,
+        config: host.config_port(),
+        capture: host.capture_port(),
+        paste,
+        copy,
+        sync: host.sync_port(),
+        data: host.data_port(),
+        query: host.query_capability(),
+        lifecycle: host.lifecycle_capability(),
+        desktop: host.desktop(),
+        platform,
+        workspace,
+        view_ports,
+    }
+}
 
 /// Focus loss right after launch is the launcher handing over the foreground, not the user.
 const STARTUP_BLUR_SUPPRESS_MS: u64 = 400;
@@ -50,20 +137,26 @@ impl ShellController {
         controller.borrow_mut().drain_and_reconcile(cx);
     }
 
-    /// Creates the controller with its UI-thread drain hook but without background wakeup pumps, so
-    /// headless tests can drive [`Self::drain_and_reconcile`] deterministically.
+    /// Test helper creating a controller from a concrete runtime via the startup projection.
+    #[cfg(test)]
     pub(crate) fn build(runtime: Rc<AppRuntime>, cx: &mut App) -> Rc<RefCell<Self>> {
-        install_window_selection_copy_handler(&runtime);
+        Self::build_with_ports(project_runtime_to_shell_ports(runtime), cx)
+    }
+
+    /// Creates the controller solely from narrow capability ports without any concrete runtime,
+    /// enabling deterministic headless controller testing with minimal fakes.
+    pub(crate) fn build_with_ports(ports: ShellControllerPorts, cx: &mut App) -> Rc<RefCell<Self>> {
+        install_window_selection_copy_handler(&ports.copy);
         let (action_tx, action_rx) = mpsc::channel();
         let (tray_menu_tx, tray_menu_rx) = mpsc::channel();
         let (pin_close_tx, pin_close_rx) = mpsc::channel();
         let images = Rc::new(cbx_ui_core::image_registry::ImageRegistry::new(
-            runtime.history(),
-            runtime.desktop(),
+            ports.query(),
+            ports.desktop(),
         ));
         let controller = Rc::new(RefCell::new(Self {
             weak_self: Weak::new(),
-            runtime,
+            ports,
             images,
             active_window: None,
             main_native_handle: None,
@@ -179,13 +272,14 @@ impl ShellController {
 
     /// Wakes the controller from runtime and passive-overlay signals delivered off the UI thread.
     fn spawn_wakeup_pump(controller: &Rc<RefCell<Self>>, cx: &mut App) {
-        let runtime_for_wake = Rc::clone(&controller.borrow().runtime);
+        let control_for_wake = Rc::clone(&controller.borrow().ports.control);
+        let platform_for_wake = Arc::clone(&controller.borrow().ports.platform);
         let (ext_wake_tx, ext_wake_rx) = crossbeam_channel::bounded::<()>(1);
         let bg_signal = ext_wake_tx.clone();
         // Background runtime wakeups (clipboard capture, storage snapshot publish, OCR, CLI wakeup)
         // must drain queued events promptly without resetting `quiet_idle_since`; only explicit
         // user interactions emit `ShellAction::WakeStandby`.
-        runtime_for_wake.set_ui_wakeup(Arc::new(move || {
+        control_for_wake.set_ui_wakeup(Arc::new(move || {
             let _ = bg_signal.try_send(());
         }));
         let passive_wake_tx = controller.borrow().action_tx.clone();
@@ -196,8 +290,7 @@ impl ShellController {
                 let _ = remote_signal.try_send(());
             }));
         let passive_signal = ext_wake_tx;
-        runtime_for_wake
-            .platform
+        platform_for_wake
             .input
             .set_passive_overlay_wakeup(Some(Arc::new(move || {
                 let _ = passive_wake_tx.send(ShellAction::WakeStandby);
@@ -233,7 +326,8 @@ impl ShellController {
         if let Some(tab) = initial_settings_tab {
             controller.borrow_mut().show_settings_tab_inline(tab, cx);
         } else if start_minimized {
-            let blur_mode = effective_blur_behavior(&controller.borrow().runtime.snapshot_config());
+            let blur_mode =
+                effective_blur_behavior(&controller.borrow().ports.config().snapshot_config());
             if blur_mode == WindowBlurBehavior::DockRightCapsule {
                 controller.borrow_mut().park_initial_capsule_standby(cx);
             }
@@ -243,13 +337,12 @@ impl ShellController {
     }
 }
 
-/// Routes window-root text selection copies through the host clipboard write path.
-fn install_window_selection_copy_handler(runtime: &Rc<AppRuntime>) {
-    let weak_runtime = Rc::downgrade(runtime);
+/// Routes window-root text selection copies through the narrow clipboard copy port.
+fn install_window_selection_copy_handler(copy_port: &Rc<dyn PreviewCopyPort>) {
+    let weak_copy = Rc::downgrade(copy_port);
     cbx_ui_primitives::set_selection_copy_handler(Some(Rc::new(move |text: String| {
-        if let Some(runtime) = weak_runtime.upgrade()
-            && let Err(err) = runtime
-                .paste()
+        if let Some(copy) = weak_copy.upgrade()
+            && let Err(err) = copy
                 .write_clipboard_with_copy_cue(&cbx_domain::ClipboardPayload::Text { plain: text })
         {
             tracing::warn!(error = %err, "window root selection copy failed");
@@ -404,7 +497,8 @@ pub fn run_ui_binary(bin_name: &str) -> ExitCode {
         init_gpui_kit_with_fonts(cx);
         runtime.init_desktop_integrations();
         runtime.emit_startup_migration_toast_if_any();
-        let controller = ShellController::build(runtime, cx);
+        let controller =
+            ShellController::build_with_ports(project_runtime_to_shell_ports(runtime), cx);
         ShellController::start(&controller, start_minimized, initial_settings_tab, cx);
         if let Some(guard) = startup_guard_for_run.borrow_mut().as_mut() {
             launch::confirm_startup(guard, &platform.system, recovery_notice);

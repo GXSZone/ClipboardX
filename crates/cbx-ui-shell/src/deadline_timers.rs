@@ -99,7 +99,7 @@ impl ShellController {
     /// Brings every one-shot timer and on-demand platform event watch in line with current shell state.
     pub(crate) fn sync_deadlines(&mut self, cx: &mut App) {
         let now = Instant::now();
-        let cfg = self.runtime.config().snapshot_config();
+        let cfg = self.ports.config().snapshot_config();
         let show_tray = cfg.portable.show_tray_icon;
         if !cfg.portable.mouse_trigger_button.is_enabled() {
             self.mouse_hold_fsm.reset();
@@ -128,13 +128,15 @@ impl ShellController {
             ),
             ShellDeadline::TrayRetry => self.tray_retry.next_attempt_at(),
             ShellDeadline::StartupTrim => self.startup_trim_at,
-            ShellDeadline::SupervisorRetry => {
-                self.runtime.has_degraded_background_supervisors().then(|| {
+            ShellDeadline::SupervisorRetry => self
+                .ports
+                .control
+                .has_degraded_background_supervisors()
+                .then(|| {
                     self.deadlines
                         .armed_for(kind)
                         .unwrap_or(now + SUPERVISOR_RETRY_INTERVAL)
-                })
-            }
+                }),
             ShellDeadline::MouseHold => self.mouse_hold_fsm.pending_deadline(),
             ShellDeadline::HoverPreviewPending => self.hover_preview_pending_due(),
             ShellDeadline::HoverPreviewLeave => self.hover_preview_leave_due(),
@@ -186,7 +188,7 @@ impl ShellController {
             ShellDeadline::IdleReclaim => self.advance_idle_reclaim_state(now, cx),
             ShellDeadline::TrayRetry => {
                 let show = self
-                    .runtime
+                    .ports
                     .config()
                     .snapshot_config()
                     .portable
@@ -196,11 +198,11 @@ impl ShellController {
             ShellDeadline::StartupTrim => {
                 if self.startup_trim_at.is_some_and(|due| now >= due) {
                     self.startup_trim_at = None;
-                    self.runtime.data().reclaim_storage_memory();
+                    self.ports.data().reclaim_storage_memory();
                 }
             }
             ShellDeadline::SupervisorRetry => {
-                self.runtime.poll_background_supervisors();
+                self.ports.control.poll_background_supervisors();
             }
             ShellDeadline::MouseHold => {
                 self.on_mouse_hold_deadline(now, cx);

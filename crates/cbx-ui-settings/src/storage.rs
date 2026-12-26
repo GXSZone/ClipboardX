@@ -41,8 +41,8 @@ impl SettingsView {
     }
 
     pub(super) fn open_cbx_export_picker(&mut self, cx: &mut Context<'_, Self>) {
-        let backup_dir = self.host.data().backup_dir();
-        let modal_guard = self.host.shell().enter_modal_dialog();
+        let backup_dir = self.ports.data().backup_dir();
+        let modal_guard = self.ports.shell().enter_modal_dialog();
         let rx = cx.prompt_for_new_path(&backup_dir, Some("clipboardx-backup.cbx"));
         cx.spawn(async move |this, cx| {
             let _modal_guard = modal_guard;
@@ -50,7 +50,7 @@ impl SettingsView {
                 let _ = this.update(cx, |view, cx| {
                     let pass_str =
                         zeroize::Zeroizing::new(view.storage.cbx_pass_input.read(cx).value().to_string());
-                    let engine = view.host.history();
+                    let engine = view.ports.maintenance();
                     view.run_settings_background_job(
                         cx,
                         move || {
@@ -111,7 +111,7 @@ impl SettingsView {
                 let pass_str = zeroize::Zeroizing::new(
                     view.storage.cbx_pass_input.read(cx).value().to_string(),
                 );
-                let engine = view.host.history();
+                let engine = view.ports.maintenance();
                 view.run_settings_background_job(
                     cx,
                     move || {
@@ -120,7 +120,7 @@ impl SettingsView {
                     },
                     |view, result, cx| match result {
                         Ok((stats, restored_cfg_opt)) => {
-                            view.host
+                            view.ports
                                 .data()
                                 .apply_imported_cbx_preferences(stats.source_os, restored_cfg_opt);
                             let msg = if stats.vault_skipped_duplicates > 0 {
@@ -328,9 +328,9 @@ impl SettingsView {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let rt_days = self.host.clone();
-        let rt_items = self.host.clone();
-        let rt_mb = self.host.clone();
+        let rt_days = self.ports.clone();
+        let rt_items = self.ports.clone();
+        let rt_mb = self.ports.clone();
         let current_mb = (cfg.portable.retention.max_item_bytes / (1024 * 1024)).max(1);
 
         let days_value = if cfg.portable.retention.max_days == 0 {
@@ -422,7 +422,7 @@ impl SettingsView {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let rt_prune = self.host.clone();
+        let rt_prune = self.ports.clone();
         card_action_btn(
             "settings-prune-now",
             &t!("settings.storage.prune_now"),
@@ -437,7 +437,7 @@ impl SettingsView {
             s,
             cx.listener(move |this, _, _, cx| {
                 let rt_bg = rt_prune.clone();
-                let engine = rt_bg.history();
+                let engine = rt_bg.maintenance();
                 let prune_caches = rt_bg.data().transient_cache_pruner();
                 this.run_settings_background_job(
                     cx,
@@ -489,7 +489,7 @@ impl SettingsView {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let rt_reclaim = self.host.clone();
+        let rt_reclaim = self.ports.clone();
         card_action_btn(
             "settings-reclaim-disk-space",
             &t!("settings.storage.reclaim_space"),
@@ -504,7 +504,7 @@ impl SettingsView {
             s,
             cx.listener(move |this, _, _, cx| {
                 let before_bytes = this.storage.cached_usage.total_bytes();
-                let engine = rt_reclaim.history();
+                let engine = rt_reclaim.maintenance();
                 let prune_caches = rt_reclaim.data().transient_cache_pruner();
                 this.run_settings_background_job(
                     cx,
@@ -554,7 +554,7 @@ impl SettingsView {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let rt_clear = self.host.clone();
+        let rt_clear = self.ports.clone();
         card_action_btn(
             "settings-clear-unpinned",
             &t!("settings.storage.clear_unpinned_btn"),
@@ -569,7 +569,7 @@ impl SettingsView {
             s,
             cx.listener(move |_, _, _, cx| {
                 let rt_bg = rt_clear.clone();
-                let engine = rt_bg.history();
+                let engine = rt_bg.maintenance();
                 let modal_guard = rt_bg.shell().enter_modal_dialog();
                 cx.spawn(async move |this, cx| {
                     let _modal_guard = modal_guard;
@@ -579,7 +579,7 @@ impl SettingsView {
                         .await;
                     let _ = this.update(cx, |view, cx| match result {
                         Ok(removed) => {
-                            rt_bg.paste().reconcile_paste_queue();
+                            rt_bg.reconcile_paste_queue();
                             let msg = t!("settings.storage.clear_unpinned_msg", count = removed)
                                 .into_owned();
                             view.refresh_tab_metrics(SettingsTab::StorageBackup);
@@ -609,7 +609,11 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let s = ui_scale;
-        let pending = self.host.history().render_snapshot().pending_eviction;
+        let pending = self
+            .ports
+            .maintenance()
+            .maintenance_status()
+            .pending_eviction;
         let has_staged = pending.item_count > 0;
 
         let (badge_text, badge_bg, badge_fg) = if has_staged {
@@ -631,8 +635,8 @@ impl SettingsView {
             )
         };
 
-        let rt_restore = self.host.clone();
-        let rt_purge = self.host.clone();
+        let rt_restore = self.ports.clone();
+        let rt_purge = self.ports.clone();
 
         bento_subcard(
             10.0,
@@ -696,7 +700,7 @@ impl SettingsView {
                     false,
                     s,
                     cx.listener(move |this, _, _, cx| {
-                        let engine = rt_restore.history();
+                        let engine = rt_restore.maintenance();
                         let rt_done = rt_restore.clone();
                         this.run_settings_background_job(
                             cx,
@@ -726,7 +730,7 @@ impl SettingsView {
                     false,
                     s,
                     cx.listener(move |this, _, _, cx| {
-                        let engine = rt_purge.history();
+                        let engine = rt_purge.maintenance();
                         let rt_done = rt_purge.clone();
                         this.run_settings_background_job(
                             cx,

@@ -77,7 +77,7 @@ impl HistoryPanel {
                 .timer(UNDO_TTL.saturating_sub(visual_ttl))
                 .await;
             let _ = weak.update(cx, |panel, _| {
-                let live_epochs = panel.host.history().live_epochs();
+                let live_epochs = panel.ports.query().live_epochs();
                 panel
                     .undo_stack
                     .prune_and_invalidate_at(Instant::now(), live_epochs);
@@ -88,7 +88,7 @@ impl HistoryPanel {
 
     /// Pulls any queued transient Toast notification from `AppRuntime` and schedules auto-dismissal.
     pub fn sync_pending_toast(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(msg) = self.host.shell().take_pending_toast() else {
+        let Some(msg) = self.ports.shell().take_pending_toast() else {
             return;
         };
         self.show_toast(msg, cx);
@@ -138,7 +138,7 @@ impl HistoryPanel {
         center_on_anchor: bool,
     ) {
         self.pointer_hovered_index = None;
-        let pre_snap = self.host.history().render_snapshot();
+        let pre_snap = self.ports.query().render_snapshot();
         if self.active_tab == FilterTab::Accounts
             && supports_trusted_vault_keyring()
             && !pre_snap.vault_unlocked
@@ -251,7 +251,7 @@ impl HistoryPanel {
         self.selected_item = next;
         self.selected_item_hydrated = hydrated && self.selected_item.is_some();
         if dropped_large {
-            self.host.desktop().trim_allocator_caches();
+            self.ports.desktop().trim_allocator_caches();
         }
     }
 
@@ -296,7 +296,7 @@ impl HistoryPanel {
         self.batch_group_modal_open = false;
         self.scoped_clear_ids = None;
         self.multi_selection.clear();
-        let live_epochs = self.host.history().live_epochs();
+        let live_epochs = self.ports.query().live_epochs();
         self.undo_stack
             .prune_and_invalidate_at(Instant::now(), live_epochs);
         self.last_synced_preview_sig = None;
@@ -325,7 +325,7 @@ impl HistoryPanel {
 
     /// Computes the logical vertical top coordinate of list row `ix` inside the visual shell.
     pub(crate) fn row_visual_top_y(&self, ix: usize) -> f32 {
-        let cfg = self.host.config().snapshot_config();
+        let cfg = self.ports.config().snapshot_config();
         let ui_scale = cfg.ui_scale_factor();
         let top_y = (SLIM_LIST_TOP_LOGICAL_Y * ui_scale).round();
         let stride = self.current_list_row_stride(&cfg);
@@ -337,7 +337,7 @@ impl HistoryPanel {
 
     /// Computes the logical vertical center coordinate of list row `ix` inside the visual shell.
     pub(crate) fn row_visual_center_y(&self, ix: usize) -> f32 {
-        let cfg = self.host.config().snapshot_config();
+        let cfg = self.ports.config().snapshot_config();
         let ui_scale = cfg.ui_scale_factor();
         let row_top = self.row_visual_top_y(ix);
         let half = self.current_list_row_stride(&cfg) * 0.5;
@@ -372,7 +372,7 @@ impl HistoryPanel {
         target: HoverPreviewTarget,
         cx: &mut Context<'_, Self>,
     ) -> Option<HoverPreviewContent> {
-        let history = self.host.history();
+        let history = self.ports.query();
         let (live_ds, live_vault, live_priv) = history.live_epochs();
         match target {
             HoverPreviewTarget::Clip(id) => {
@@ -465,8 +465,8 @@ impl HistoryPanel {
                 self.vault_ui.confirm_delete_id = None;
                 let id = summary.id;
                 if !self
-                    .host
-                    .history()
+                    .ports
+                    .query()
                     .authorize_clip_access(id, applied_ds, applied_priv)
                 {
                     self.cancel_active_preview_load();
@@ -647,8 +647,8 @@ impl HistoryPanel {
                 self.replace_cached_image(None, false);
                 self.image_viewport.reset();
                 if !self
-                    .host
-                    .history()
+                    .ports
+                    .query()
                     .authorize_vault_access(entry.id, applied_ds, applied_vault)
                 {
                     self.selected_vault = None;
@@ -782,7 +782,7 @@ impl HistoryPanel {
     /// be offered under the current tab, group, and search filter state.
     pub(super) fn can_jump_clip_to_timeline(&self, clip_is_favorited: bool) -> bool {
         let hide_fav = self
-            .host
+            .ports
             .config()
             .snapshot_config()
             .portable
@@ -816,7 +816,7 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) -> bool {
         let hide_fav = self
-            .host
+            .ports
             .config()
             .snapshot_config()
             .portable
@@ -851,8 +851,8 @@ impl HistoryPanel {
         });
 
         let target_pos = self
-            .host
-            .history()
+            .ports
+            .query()
             .locate_clip_timeline_index(id, target_tab)
             .ok()
             .flatten();
@@ -910,7 +910,7 @@ impl HistoryPanel {
         new_idx: usize,
         cx: &mut Context<'_, Self>,
     ) {
-        let cfg = self.host.config().snapshot_config();
+        let cfg = self.ports.config().snapshot_config();
         let stride = self.current_list_row_stride(&cfg).max(1.0);
         let vp_h = f32::from(self.list_state.viewport_bounds().size.height);
         let effective_h = if vp_h >= stride {

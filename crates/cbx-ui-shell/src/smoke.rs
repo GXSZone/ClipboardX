@@ -243,13 +243,9 @@ fn spawn_smoke_window_lifecycle(
                         (LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
                     );
                 let plat_first = Arc::clone(&rt_first.platform);
+                let ports_first = crate::startup::project_runtime_to_workspace_ports(&rt_first);
                 let view = cx.new(|cx| {
-                    AppWorkspaceView::new_standalone_with_host(
-                        cbx_client::Host::new(rt_first),
-                        plat_first,
-                        window,
-                        cx,
-                    )
+                    AppWorkspaceView::new_standalone_with_ports(ports_first, plat_first, window, cx)
                 });
                 mount_borderless_window_root(view, LayoutSpec::WINDOW_RADIUS, window, cx)
             })
@@ -333,9 +329,10 @@ fn spawn_smoke_window_lifecycle(
                         (LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
                     );
                 let plat_second = Arc::clone(&rt_second.platform);
+                let ports_second = crate::startup::project_runtime_to_workspace_ports(&rt_second);
                 let view = cx.new(|cx| {
-                    AppWorkspaceView::new_standalone_with_host(
-                        cbx_client::Host::new(rt_second),
+                    AppWorkspaceView::new_standalone_with_ports(
+                        ports_second,
                         plat_second,
                         window,
                         cx,

@@ -69,7 +69,7 @@ impl SettingsView {
         self.storage.status = Some((t!("settings.storage.ditto_importing").into_owned(), false));
         cx.notify();
 
-        let history = self.host.history();
+        let history = self.ports.maintenance();
         cx.spawn(async move |this, cx| {
             let opened: Result<Box<dyn cbx_domain::DittoImportRun>, ClipboardXError> = cx
                 .background_executor()
@@ -232,7 +232,7 @@ impl SettingsView {
         // Always refresh metrics and history UI even on mid-stream errors or cancellation because
         // earlier batches are already durably committed in SQLite.
         self.refresh_tab_metrics(SettingsTab::StorageBackup);
-        self.host.shell().notify_ui(UiEvent::HistoryUpdated);
+        self.ports.shell().notify_ui(UiEvent::HistoryUpdated);
 
         match outcome {
             DittoImportUiOutcome::Finished {
@@ -815,7 +815,7 @@ mod tests {
         let handle = cx.open_window(size(px(860.0), px(620.0)), move |window, cx| {
             let view = cx.new(|cx| {
                 SettingsView::new(
-                    cbx_client::Host::new(host_for_view),
+                    crate::ports::test_ports_from_host(&cbx_client::Host::new(host_for_view)),
                     Rc::new(|_, _| {}),
                     window,
                     cx,

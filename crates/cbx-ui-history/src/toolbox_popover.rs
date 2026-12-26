@@ -113,7 +113,7 @@ impl HistoryPanel {
         if !self.toolbox_popover_open {
             return None;
         }
-        let cfg = self.host.config().snapshot_config();
+        let cfg = self.ports.config().snapshot_config();
         let primary_is_cmd = primary_modifier_is_command();
         let state = self.toolbox_popover_state(&cfg, primary_is_cmd, slim_visual, palette);
         let icon_sz = spx(ui_scale, 13.0);
@@ -169,15 +169,15 @@ impl HistoryPanel {
         slim_visual: bool,
         palette: &ThemePalette,
     ) -> ToolboxPopoverState {
-        let is_paused = self.host.capture().is_paused();
-        let q_snap = self.host.paste().paste_queue_snapshot();
+        let is_paused = self.ports.capture().is_paused();
+        let q_snap = self.ports.paste().paste_queue_snapshot();
         let recording = q_snap.capture_recording;
         let has_pending_queue = q_snap.has_pending_items();
-        let supports_color_picker = self.host.desktop().supports_screen_color_picker();
+        let supports_color_picker = self.ports.desktop().supports_screen_color_picker();
         let is_accounts = self.active_tab == FilterTab::Accounts;
         let batch_active = self.is_dual_batch_mode();
         let group_active = self.active_group.is_some();
-        let has_update = self.host.updates().update_status().has_actionable_update();
+        let has_update = self.ports.updates().update_status().has_actionable_update();
 
         let pause_badge = format_compact_hotkey_badge(&cfg.portable.pause_hotkey, primary_is_cmd);
         let queue_badge =
@@ -312,7 +312,7 @@ impl HistoryPanel {
             ui_scale,
             palette,
             cx.listener(|this, _, _, cx| {
-                let _ = this.host.capture().toggle_pause();
+                let _ = this.ports.capture().toggle_pause();
                 this.toolbox_popover_open = false;
                 cx.notify();
             }),
@@ -352,7 +352,7 @@ impl HistoryPanel {
             ui_scale,
             palette,
             cx.listener(|this, _, _, cx| {
-                let _ = this.host.paste().toggle_sequential_queue_recording();
+                let _ = this.ports.paste().toggle_sequential_queue_recording();
                 this.toolbox_popover_open = false;
                 cx.notify();
             }),
@@ -434,7 +434,7 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) -> ToolboxBottomRows {
         // 4b. E2EE WebDAV Sync Now (only rendered when WebDAV sync is enabled & configured)
-        let sync_ui = self.host.sync().webdav_sync_ui_snapshot();
+        let sync_ui = self.ports.sync().webdav_sync_ui_snapshot();
         let sync_now = if !state.is_accounts && sync_ui.enabled_and_configured {
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -479,7 +479,7 @@ impl HistoryPanel {
                 palette,
                 cx.listener(|this, _, _, cx| {
                     this.toolbox_popover_open = false;
-                    let _ = this.host.sync().trigger_manual_webdav_sync(true);
+                    let _ = this.ports.sync().trigger_manual_webdav_sync(true);
                     cx.notify();
                 }),
             ))
@@ -571,7 +571,7 @@ impl HistoryPanel {
             palette,
             cx.listener(|this, _, _, cx| {
                 this.toolbox_popover_open = false;
-                if this.host.updates().update_status().has_actionable_update() {
+                if this.ports.updates().update_status().has_actionable_update() {
                     (this.on_request)(PanelRequest::OpenSettingsAbout);
                 } else {
                     (this.on_request)(PanelRequest::OpenSettings);

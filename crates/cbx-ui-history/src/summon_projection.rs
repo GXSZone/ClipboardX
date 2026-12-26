@@ -30,7 +30,7 @@ impl HistoryPanel {
         reset_scroll: bool,
     ) {
         let prev_scroll = self.list_state.logical_scroll_top();
-        let cfg = self.host.config().snapshot_config();
+        let cfg = self.ports.config().snapshot_config();
         let full_filter = self.current_view_filter();
         let tab = full_filter.active_tab;
         let query = full_filter.search_query.clone();
@@ -41,7 +41,7 @@ impl HistoryPanel {
         self.row_icon_drag = None;
         self.cancel_all_async_cold_loads();
 
-        let history = self.host.history();
+        let history = self.ports.query();
         let live_epochs = history.live_epochs();
         self.undo_stack
             .prune_and_invalidate_at(std::time::Instant::now(), live_epochs);

@@ -446,7 +446,7 @@ impl AppWorkspaceView {
         let interrupted_morph = self.shell_morph.map(|m| (m, m.sample(now)));
         let target_slim = !self.history.read(cx).is_slim();
 
-        let cfg = self.host.config().snapshot_config();
+        let cfg = self.ports.config().snapshot_config();
         let metrics = ToggleCompactMetrics {
             now,
             cur_h: self.current_visual_height(window),
@@ -845,7 +845,7 @@ impl AppWorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let cfg = self.host.config().snapshot_config();
+        let cfg = self.ports.config().snapshot_config();
         let next_sig = ThemeSignature::from_config(&cfg, window.appearance());
         if next_sig == self.active_theme_sig {
             return;
