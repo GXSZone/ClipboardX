@@ -745,7 +745,7 @@ pub(crate) use ole_data_object::{DragDataObject, data_obj_release};
 use windows::Win32::Foundation::{GlobalFree, HGLOBAL};
 #[cfg(test)]
 use windows::Win32::System::Memory::{
-    GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
 };
 
 #[cfg(test)]
