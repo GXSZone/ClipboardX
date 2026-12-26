@@ -12,6 +12,7 @@ pub mod engine;
 pub mod error;
 pub mod lan_drop;
 mod lan_drop_page;
+pub mod plan_budget;
 pub mod qr;
 pub mod status;
 pub mod webdav;
@@ -36,6 +37,12 @@ pub use error::SyncError;
 pub use lan_drop::{
     LanDropIngestError, LanDropReceiveCallback, LanDropServer, LanReceivedItem,
     MAX_LAN_DROP_BODY_BYTES, constant_time_token_eq, detect_lan_ipv4,
+};
+pub use plan_budget::{
+    DEFAULT_SYNC_STAGE_MAX_BYTES, checked_budget_sum, checked_estimate_fingerprint_entry_bytes,
+    checked_estimate_pulled_batch_bytes, checked_estimate_sync_commit_plan_bytes,
+    checked_estimate_sync_event_bytes, checked_estimate_sync_events_bytes,
+    estimate_sync_commit_plan_bytes_or_overflow,
 };
 pub use qr::{
     DEFAULT_QR_QUIET_ZONE, QrEcLevel, QrMatrix, encode_bch_format_bits, encode_bch_version_bits,

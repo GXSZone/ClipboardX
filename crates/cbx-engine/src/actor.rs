@@ -261,7 +261,7 @@ impl CoreEngineActor {
         self.exec_sized(256, f)
     }
 
-    fn exec_sized<T: Send + 'static>(
+    pub(crate) fn exec_sized<T: Send + 'static>(
         &self,
         estimated_bytes: usize,
         f: impl FnOnce(&mut CoreEngine) -> Result<T, ClipboardXError> + Send + 'static,
@@ -275,6 +275,11 @@ impl CoreEngineActor {
             }),
         )?;
         reply_rx.recv().map_err(|_| actor_closed_error())?
+    }
+
+    /// Returns the configured bounded queue capacity and byte-budget limits for this actor.
+    pub fn queue_limits(&self) -> EngineQueueLimits {
+        self.accounting.limits()
     }
 
     /// Executes an infallible closure `f` synchronously on the engine thread and returns its value.

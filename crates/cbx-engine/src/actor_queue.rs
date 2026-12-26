@@ -67,54 +67,66 @@ pub fn estimate_vault_draft_bytes(draft: &VaultEntryDraft) -> usize {
     total
 }
 
-/// Conservative byte cost of a slice of [`SyncBatchEvent`]s covering envelopes, metadata strings,
-/// tag vectors, inline format payloads, blob references, and group operations.
+/// Overflow-checked conservative byte cost of a slice of [`SyncBatchEvent`]s covering envelopes,
+/// metadata strings, tag vectors, inline format payloads, blob references, and group operations.
+///
+/// Returns `usize::MAX` as an explicit admission-rejection sentinel on arithmetic overflow.
 pub fn estimate_sync_batch_events_bytes(events: &[SyncBatchEvent]) -> usize {
+    fn checked_step(total: usize, add: usize) -> Option<usize> {
+        total.checked_add(add)
+    }
+
     let mut total = std::mem::size_of::<Vec<SyncBatchEvent>>();
     for ev in events {
-        total = checked_acc(total, std::mem::size_of::<SyncBatchEvent>());
-        total = checked_acc(total, ev.sync_uuid.len());
-        total = checked_acc(total, ev.hlc_clock.len());
-        if let Some(clip) = &ev.clip {
-            total = checked_acc(total, std::mem::size_of::<cbx_storage::SyncClipEnvelope>());
-            for len in [
-                clip.content_hash.len(),
-                clip.detected_lang.as_ref().map_or(0, String::len),
-                clip.preview_text.len(),
-                clip.search_text.len(),
-                clip.pinyin_index.len(),
-                clip.ocr_text.len(),
-                clip.alias.len(),
-                clip.derived_text.as_ref().map_or(0, String::len),
-                clip.group_name.as_ref().map_or(0, String::len),
-                clip.meta_json.len(),
-            ] {
-                total = checked_acc(total, len);
-            }
-            for tag in &clip.tags {
-                total = checked_acc(total, std::mem::size_of::<String>());
-                total = checked_acc(total, tag.len());
-            }
-            for fmt in &clip.formats {
-                total = checked_acc(total, std::mem::size_of::<cbx_storage::SyncFormatPayload>());
-                total = checked_acc(total, fmt.format_name.len());
-                total = checked_acc(total, fmt.inline_data.as_ref().map_or(0, Vec::len));
-                total = checked_acc(total, fmt.blob_hash.as_ref().map_or(0, String::len));
-            }
-        }
-        if let Some(group_op) = &ev.group_op {
-            total = checked_acc(total, std::mem::size_of::<cbx_storage::SyncGroupOp>());
-            match group_op {
-                cbx_storage::SyncGroupOp::Create { name }
-                | cbx_storage::SyncGroupOp::Delete { name } => {
-                    total = checked_acc(total, name.len());
+        let Some(next) = (|| -> Option<usize> {
+            let mut t = checked_step(total, std::mem::size_of::<SyncBatchEvent>())?;
+            t = checked_step(t, ev.sync_uuid.len())?;
+            t = checked_step(t, ev.hlc_clock.len())?;
+            if let Some(clip) = &ev.clip {
+                t = checked_step(t, std::mem::size_of::<cbx_storage::SyncClipEnvelope>())?;
+                for len in [
+                    clip.content_hash.len(),
+                    clip.detected_lang.as_ref().map_or(0, String::len),
+                    clip.preview_text.len(),
+                    clip.search_text.len(),
+                    clip.pinyin_index.len(),
+                    clip.ocr_text.len(),
+                    clip.alias.len(),
+                    clip.derived_text.as_ref().map_or(0, String::len),
+                    clip.group_name.as_ref().map_or(0, String::len),
+                    clip.meta_json.len(),
+                ] {
+                    t = checked_step(t, len)?;
                 }
-                cbx_storage::SyncGroupOp::Rename { from_name, to_name } => {
-                    total = checked_acc(total, from_name.len());
-                    total = checked_acc(total, to_name.len());
+                for tag in &clip.tags {
+                    t = checked_step(t, std::mem::size_of::<String>())?;
+                    t = checked_step(t, tag.len())?;
+                }
+                for fmt in &clip.formats {
+                    t = checked_step(t, std::mem::size_of::<cbx_storage::SyncFormatPayload>())?;
+                    t = checked_step(t, fmt.format_name.len())?;
+                    t = checked_step(t, fmt.inline_data.as_ref().map_or(0, Vec::len))?;
+                    t = checked_step(t, fmt.blob_hash.as_ref().map_or(0, String::len))?;
                 }
             }
-        }
+            if let Some(group_op) = &ev.group_op {
+                t = checked_step(t, std::mem::size_of::<cbx_storage::SyncGroupOp>())?;
+                match group_op {
+                    cbx_storage::SyncGroupOp::Create { name }
+                    | cbx_storage::SyncGroupOp::Delete { name } => {
+                        t = checked_step(t, name.len())?;
+                    }
+                    cbx_storage::SyncGroupOp::Rename { from_name, to_name } => {
+                        t = checked_step(t, from_name.len())?;
+                        t = checked_step(t, to_name.len())?;
+                    }
+                }
+            }
+            Some(t)
+        })() else {
+            return usize::MAX;
+        };
+        total = next;
     }
     total
 }
@@ -245,6 +257,10 @@ impl EngineQueueAccounting {
             cancelled_tasks: AtomicU64::new(0),
             completed_writes: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn limits(&self) -> EngineQueueLimits {
+        self.limits
     }
 
     pub(crate) fn mark_shutting_down(&self) {

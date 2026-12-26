@@ -418,6 +418,7 @@ fn sql_fault_during_repo_reset_rolls_back_entire_watermark_group() -> TestResult
             pushed_events: 1,
             pushed_blobs: 0,
             pulled_blobs: 0,
+            truncated_by_budget: false,
         };
 
         let res = E2eeSyncCoordinator::commit_remote_stage(&store, plan, 1_700_000_000_000);

@@ -557,6 +557,7 @@ fn characterization_commit_never_regresses_watermarks_and_counts_only_applied_ev
         pushed_events: 0,
         pushed_blobs: 0,
         pulled_blobs: 0,
+        truncated_by_budget: false,
     };
     let report = E2eeSyncCoordinator::commit_remote_stage(&store_b, stale_plan, 1_040)?;
     assert_eq!(report.pushed_events, 0);
@@ -591,6 +592,7 @@ fn characterization_commit_repo_reset_zeroes_peer_watermarks_and_group_replay_fl
         pushed_events: 2,
         pushed_blobs: 1,
         pulled_blobs: 0,
+        truncated_by_budget: false,
     };
     let report = E2eeSyncCoordinator::commit_remote_stage(&store, plan, 2_000)?;
     assert_eq!(report.pushed_events, 2);

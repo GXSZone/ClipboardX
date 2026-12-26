@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::cache::{CachedNodeBatchDescriptor, CachedNodeFingerprint, SyncRuntimeCache};
 use crate::e2ee::{E2eeMasterKey, open_e2ee_payload, seal_e2ee_payload};
 use crate::error::SyncError;
+use crate::plan_budget::{DEFAULT_SYNC_STAGE_MAX_BYTES, PullBudgetTracker};
 use crate::webdav::{ConditionalGetResult, SyncTransport};
 
 #[path = "engine_commit.rs"]
@@ -90,6 +91,7 @@ pub struct SyncCommitPlan {
     pub pushed_events: usize,
     pub pushed_blobs: usize,
     pub pulled_blobs: usize,
+    pub truncated_by_budget: bool,
 }
 
 /// Result of Stage 2 off-actor network synchronization.
@@ -397,30 +399,44 @@ impl E2eeSyncCoordinator {
 
     /// Stage 2 (off-actor background network & crypto, zero SQLite locks): executes Argon2id
     /// derivation, repository verification, encrypted blob/batch upload, peer discovery, and
-    /// remote batch download/decryption + CAS blob staging.
+    /// remote batch download/decryption + CAS blob staging under the default staging byte budget.
     pub fn execute_network_stage(
         snapshot: &LocalSyncSnapshot,
         transport: &dyn SyncTransport,
         passphrase: &[u8],
         now_ms: i64,
     ) -> Result<SyncNetworkPhaseResult, SyncError> {
+        Self::execute_network_stage_with_budget(
+            snapshot,
+            transport,
+            passphrase,
+            now_ms,
+            DEFAULT_SYNC_STAGE_MAX_BYTES,
+        )
+    }
+
+    /// Stage 2 variant enforcing an explicit in-memory `max_stage_bytes` staging cap.
+    pub fn execute_network_stage_with_budget(
+        snapshot: &LocalSyncSnapshot,
+        transport: &dyn SyncTransport,
+        passphrase: &[u8],
+        now_ms: i64,
+        max_stage_bytes: usize,
+    ) -> Result<SyncNetworkPhaseResult, SyncError> {
         let mut ephemeral_cache = SyncRuntimeCache::default();
-        Self::execute_network_stage_cached(
+        Self::execute_network_stage_cached_with_budget(
             snapshot,
             transport,
             passphrase,
             now_ms,
             SyncDirection::Bidirectional,
             &mut ephemeral_cache,
+            max_stage_bytes,
         )
     }
 
-    /// Stage 2 variant backed by [`SyncRuntimeCache`] and [`SyncDirection`]:
-    /// - Reuses verified [`E2eeMasterKey`] (0 Argon2id calls in steady state).
-    /// - Skips `4 × MKCOL`, `repo_meta.json`, `key_check.cxs`, `manifest.cxs`, and unchanged peer
-    ///   `nodes/<peer>.cxs` downloads via 1-RTT `PROPFIND` fingerprint diffing + `If-None-Match`.
-    /// - Automatically invalidates cache and falls back to full verification if the remote
-    ///   repository was wiped, re-salted, or returns `AuthenticationFailed`.
+    /// Stage 2 variant backed by [`SyncRuntimeCache`] and [`SyncDirection`] under the default
+    /// staging byte cap.
     pub fn execute_network_stage_cached(
         snapshot: &LocalSyncSnapshot,
         transport: &dyn SyncTransport,
@@ -428,6 +444,28 @@ impl E2eeSyncCoordinator {
         now_ms: i64,
         direction: SyncDirection,
         cache: &mut SyncRuntimeCache,
+    ) -> Result<SyncNetworkPhaseResult, SyncError> {
+        Self::execute_network_stage_cached_with_budget(
+            snapshot,
+            transport,
+            passphrase,
+            now_ms,
+            direction,
+            cache,
+            DEFAULT_SYNC_STAGE_MAX_BYTES,
+        )
+    }
+
+    /// Stage 2 variant backed by [`SyncRuntimeCache`] and [`SyncDirection`] enforcing
+    /// `max_stage_bytes` across staged pulled batches and candidate fingerprints before Stage 3.
+    pub fn execute_network_stage_cached_with_budget(
+        snapshot: &LocalSyncSnapshot,
+        transport: &dyn SyncTransport,
+        passphrase: &[u8],
+        now_ms: i64,
+        direction: SyncDirection,
+        cache: &mut SyncRuntimeCache,
+        max_stage_bytes: usize,
     ) -> Result<SyncNetworkPhaseResult, SyncError> {
         let cache_epoch_mismatch = if snapshot.stored_repo_epoch != 0 {
             cache.persisted.repo_epoch != snapshot.stored_repo_epoch
@@ -452,6 +490,7 @@ impl E2eeSyncCoordinator {
                     now_ms,
                     direction,
                     using_cached_session,
+                    max_stage_bytes,
                 },
                 cache,
             );
@@ -578,6 +617,7 @@ struct NetworkAttemptCtx<'a> {
     now_ms: i64,
     direction: SyncDirection,
     using_cached_session: bool,
+    max_stage_bytes: usize,
 }
 
 struct PushStageOutcome {
@@ -621,6 +661,7 @@ fn execute_network_stage_attempt(
                 pushed_events: 0,
                 pushed_blobs: 0,
                 pulled_blobs: 0,
+                truncated_by_budget: false,
             }),
         ));
     }
@@ -650,6 +691,7 @@ fn execute_network_stage_attempt(
                 pushed_events: push_out.pushed_events,
                 pushed_blobs: push_out.pushed_blobs,
                 pulled_blobs: 0,
+                truncated_by_budget: false,
             }),
         ));
     }
@@ -683,6 +725,7 @@ fn execute_network_stage_attempt(
             pushed_events: push_out.pushed_events,
             pushed_blobs: push_out.pushed_blobs,
             pulled_blobs: pull_out.pulled_blobs,
+            truncated_by_budget: pull_out.truncated_by_budget,
         }),
     ))
 }
@@ -1019,10 +1062,11 @@ struct PullStageOutcome {
     pulled_batches: Vec<PulledPeerBatch>,
     candidate_peer_fingerprints: BTreeMap<String, Option<CachedNodeFingerprint>>,
     pulled_blobs: usize,
+    truncated_by_budget: bool,
 }
 
-/// Pulls only modified peer node manifests, decrypts incremental batches, verifies
-/// SHA-256 content hashes for missing CAS blobs, and returns unconfirmed candidate peer
+/// Pulls only modified peer node manifests, decrypts incremental batches within `max_stage_bytes`,
+/// verifies SHA-256 content hashes for missing CAS blobs, and returns unconfirmed candidate peer
 /// fingerprints without mutating the confirmed cache before Stage-3 SQLite commit.
 fn execute_pull_stage(
     ctx: &NetworkAttemptCtx<'_>,
@@ -1035,8 +1079,9 @@ fn execute_pull_stage(
     let mut pulled_batches = Vec::new();
     let mut candidate_peer_fingerprints = BTreeMap::new();
     let mut pulled_blobs = 0usize;
+    let mut budget = PullBudgetTracker::new(ctx.max_stage_bytes);
 
-    for peer_node_id in &discovery.known_nodes {
+    'peers: for peer_node_id in &discovery.known_nodes {
         if peer_node_id == local_node_id || !is_safe_node_id(peer_node_id) {
             continue;
         }
@@ -1074,13 +1119,16 @@ fn execute_pull_stage(
                 ConditionalGetResult::NotModified => {
                     if let Some(rem) = remote_fp
                         && rem.has_any_signal()
+                        && budget.try_admit_fingerprint(peer_node_id, Some(rem))
                     {
                         candidate_peer_fingerprints.insert(peer_node_id.clone(), Some(rem.clone()));
                     }
                     continue;
                 }
                 ConditionalGetResult::NotFound => {
-                    candidate_peer_fingerprints.insert(peer_node_id.clone(), None);
+                    if budget.try_admit_fingerprint(peer_node_id, None) {
+                        candidate_peer_fingerprints.insert(peer_node_id.clone(), None);
+                    }
                     continue;
                 }
                 ConditionalGetResult::Found {
@@ -1141,18 +1189,25 @@ fn execute_pull_stage(
                 if batch.events.is_empty() {
                     continue;
                 }
-            } else {
-                pulled_blobs += fetch_missing_peer_blobs(ctx, master_key, &batch.events)?;
             }
             batch.events.sort_by(|a, b| a.hlc_clock.cmp(&b.hlc_clock));
-            pulled_batches.push(PulledPeerBatch {
+            let candidate_batch = PulledPeerBatch {
                 peer_node_id: peer_node_id.clone(),
                 max_seq: desc.max_seq,
                 events: batch.events,
-            });
+            };
+            if !budget.try_admit_batch(&candidate_batch, !pulled_batches.is_empty())? {
+                break 'peers;
+            }
+            if !already_consumed {
+                pulled_blobs += fetch_missing_peer_blobs(ctx, master_key, &candidate_batch.events)?;
+            }
+            pulled_batches.push(candidate_batch);
         }
 
-        if fetched_fp.has_any_signal() {
+        if fetched_fp.has_any_signal()
+            && budget.try_admit_fingerprint(peer_node_id, Some(&fetched_fp))
+        {
             candidate_peer_fingerprints.insert(peer_node_id.clone(), Some(fetched_fp));
         }
     }
@@ -1161,6 +1216,7 @@ fn execute_pull_stage(
         pulled_batches,
         candidate_peer_fingerprints,
         pulled_blobs,
+        truncated_by_budget: budget.is_truncated(),
     })
 }
 

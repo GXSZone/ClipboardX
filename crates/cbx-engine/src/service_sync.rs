@@ -13,7 +13,8 @@ use cbx_storage::{CachedDerivedSyncKey, sha256_hex};
 use cbx_sync::{
     E2eeSyncCoordinator, LanDropIngestError, LanReceivedItem, SyncCommitPlan, SyncError,
     SyncNetworkPhaseResult, SyncPlanCommitOutcome, SyncRuntimeCache, SyncTransport,
-    WebDavSyncProcessLock, WebDavTransport, compute_sync_scope_hash, load_persisted_sync_cache,
+    WebDavSyncProcessLock, WebDavTransport, compute_sync_scope_hash,
+    estimate_sync_commit_plan_bytes_or_overflow, load_persisted_sync_cache,
     save_persisted_sync_cache,
 };
 use zeroize::Zeroizing;
@@ -274,13 +275,48 @@ impl CoreEngineActor {
         Ok(())
     }
 
+    /// Submits a prepared Stage-2 [`SyncCommitPlan`] onto the bounded single-writer queue charged
+    /// against its full overflow-checked payload byte cost rather than a fixed stub weight.
+    pub fn submit_sync_commit_plan(
+        &self,
+        plan: SyncCommitPlan,
+    ) -> Result<SyncPlanCommitOutcome, SyncError> {
+        let plan_bytes = estimate_sync_commit_plan_bytes_or_overflow(&plan);
+        let max_bytes = self.queue_limits().work_max_bytes;
+        if plan_bytes == usize::MAX || plan_bytes > max_bytes {
+            self.accounting
+                .record_rejection(crate::actor_queue::EngineTaskClass::InteractiveWrite);
+            return Err(SyncError::PayloadBudgetExceeded {
+                estimated_bytes: plan_bytes,
+                max_bytes,
+            });
+        }
+        match self.exec_sized(plan_bytes, move |e| Ok(e.commit_sync_plan(plan))) {
+            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Err(err)) => Err(err),
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("byte budget exceeded") {
+                    Err(SyncError::PayloadBudgetExceeded {
+                        estimated_bytes: plan_bytes,
+                        max_bytes,
+                    })
+                } else {
+                    Err(SyncError::Transport(msg))
+                }
+            }
+        }
+    }
+
     /// Executes a non-blocking three-stage E2EE synchronization cycle against an abstract
     /// [`SyncTransport`]:
     /// 1. Stage 1 (brief `self.exec`): snapshots local incremental oplog batches & watermarks.
     /// 2. Stage 2 (caller background thread, zero engine lock): runs Argon2id key derivation,
-    ///    encryption/decryption, and all network I/O under a dedicated sync re-entrancy guard.
-    /// 3. Stage 3 (brief `self.exec`): commits decrypted remote batches, advances only snapshotted
-    ///    push watermarks (preserving local clips captured mid-sync), and republishes `RenderSnapshot`.
+    ///    encryption/decryption, and all network I/O under a dedicated sync re-entrancy guard and
+    ///    the actor's configured byte budget.
+    /// 3. Stage 3 (`submit_sync_commit_plan`): commits decrypted remote batches charged at their
+    ///    actual payload byte cost, advances only snapshotted push watermarks, and republishes
+    ///    `RenderSnapshot`.
     pub fn sync_with_transport(
         &self,
         transport: &dyn SyncTransport,
@@ -288,6 +324,7 @@ impl CoreEngineActor {
     ) -> Result<SyncRunReport, ClipboardXError> {
         let _sync_guard = self.lock_sync_pipeline();
         let now_ms = now_unix_ms();
+        let max_stage_bytes = self.queue_limits().work_max_bytes;
 
         let snapshot = self.exec(|e| {
             let device_name = e.config().local.sync_device_name.trim().to_owned();
@@ -299,11 +336,12 @@ impl CoreEngineActor {
             )?)
         })?;
 
-        let plan = match E2eeSyncCoordinator::execute_network_stage(
+        let plan = match E2eeSyncCoordinator::execute_network_stage_with_budget(
             &snapshot,
             transport,
             e2ee_passphrase,
             now_ms,
+            max_stage_bytes,
         )? {
             SyncNetworkPhaseResult::ReadyToCommit(plan) => plan,
             SyncNetworkPhaseResult::NeedsFullRescan => {
@@ -316,11 +354,12 @@ impl CoreEngineActor {
                         true,
                     )?)
                 })?;
-                match E2eeSyncCoordinator::execute_network_stage(
+                match E2eeSyncCoordinator::execute_network_stage_with_budget(
                     &reset_snapshot,
                     transport,
                     e2ee_passphrase,
                     now_ms,
+                    max_stage_bytes,
                 )? {
                     SyncNetworkPhaseResult::ReadyToCommit(plan) => plan,
                     SyncNetworkPhaseResult::NeedsFullRescan => {
@@ -333,7 +372,7 @@ impl CoreEngineActor {
             }
         };
 
-        let outcome = self.exec(move |e| Ok(e.commit_sync_plan(plan)?))?;
+        let outcome = self.submit_sync_commit_plan(plan)?;
         if let Some(err) = outcome.first_error {
             return Err(SyncError::Storage(StorageError::database(err)).into());
         }
@@ -405,6 +444,7 @@ impl CoreEngineActor {
 
         let now_ms = now_unix_ms();
         let direction = opts.direction;
+        let max_stage_bytes = self.queue_limits().work_max_bytes;
         let snapshot = self
             .exec(move |e| {
                 let device_name = e.config().local.sync_device_name.trim().to_owned();
@@ -418,13 +458,14 @@ impl CoreEngineActor {
             })
             .map_err(|err| SyncError::Transport(err.to_string()))?;
 
-        let stage_res = E2eeSyncCoordinator::execute_network_stage_cached(
+        let stage_res = E2eeSyncCoordinator::execute_network_stage_cached_with_budget(
             &snapshot,
             transport.as_ref(),
             &opts.e2ee_passphrase,
             now_ms,
             direction,
             &mut runtime_cache,
+            max_stage_bytes,
         );
 
         let plan = match stage_res {
@@ -442,13 +483,14 @@ impl CoreEngineActor {
                         )?)
                     })
                     .map_err(|err| SyncError::Transport(err.to_string()))?;
-                match E2eeSyncCoordinator::execute_network_stage_cached(
+                match E2eeSyncCoordinator::execute_network_stage_cached_with_budget(
                     &reset_snapshot,
                     transport.as_ref(),
                     &opts.e2ee_passphrase,
                     now_ms,
                     SyncDirection::Bidirectional,
                     &mut runtime_cache,
+                    max_stage_bytes,
                 )? {
                     SyncNetworkPhaseResult::ReadyToCommit(plan) => plan,
                     SyncNetworkPhaseResult::NeedsFullRescan => {
@@ -482,21 +524,8 @@ impl CoreEngineActor {
             || snapshot.stored_repo_epoch != plan.repo_epoch;
 
         let commit_outcome = if needs_sqlite_commit {
-            match self.exec(move |e| Ok(e.commit_sync_plan(plan))) {
-                Ok(Ok(outcome)) => outcome,
-                Ok(Err(err)) => {
-                    runtime_cache.persisted.node_fingerprints.clear();
-                    if let Err(cache_err) =
-                        save_persisted_sync_cache(opts.data_dir, &runtime_cache.persisted)
-                    {
-                        tracing::warn!(
-                            error = %cache_err,
-                            "failed to persist invalidated WebDAV sync cache"
-                        );
-                    }
-                    self.lock_sync_session().cache = Some(runtime_cache);
-                    return Err(err);
-                }
+            match self.submit_sync_commit_plan(plan) {
+                Ok(outcome) => outcome,
                 Err(err) => {
                     runtime_cache.persisted.node_fingerprints.clear();
                     if let Err(cache_err) =
@@ -508,7 +537,7 @@ impl CoreEngineActor {
                         );
                     }
                     self.lock_sync_session().cache = Some(runtime_cache);
-                    return Err(SyncError::Transport(err.to_string()));
+                    return Err(err);
                 }
             }
         } else {

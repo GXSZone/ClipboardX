@@ -564,6 +564,7 @@ fn sync_apply_batch_separates_partial_business_failure_projection_lag_and_guards
         pushed_events: 0,
         pushed_blobs: 0,
         pulled_blobs: 0,
+        truncated_by_budget: false,
     };
     let commit_out = engine.commit_sync_plan(plan)?;
     assert!(!commit_out.is_complete());
