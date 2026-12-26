@@ -4,7 +4,7 @@
 //! strictly in batch order and only when every event in the batch was confirmed (`Applied` or
 //! `SkippedIdempotent`) via the caller-supplied authoritative applier.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cbx_domain::{
     StorageError, SyncApplyReceipt, SyncCompletionStatus, SyncEventApplyOutcome,
@@ -12,7 +12,7 @@ use cbx_domain::{
 };
 use cbx_storage::{HistoryStore, SyncEpochTransition};
 
-use crate::error::SyncError;
+use crate::{cache::CachedNodeFingerprint, error::SyncError};
 
 use super::{
     GROUP_CLOCK_REPLAY_PEER_PREFIX, GROUP_CLOCK_REPLAY_PENDING_KEY, LOCAL_PUSHED_WATERMARK_KEY,
@@ -37,12 +37,13 @@ pub struct SyncPlanCommitOutcome {
     pub batch_summaries: Vec<PeerBatchCommitSummary>,
     pub failed_peers: BTreeSet<String>,
     pub first_error: Option<String>,
+    pub candidate_peer_fingerprints: BTreeMap<String, Option<CachedNodeFingerprint>>,
 }
 
 impl SyncPlanCommitOutcome {
-    /// Returns `true` when every pulled batch and watermark update succeeded without gaps.
+    /// Returns `true` when all discoverable work completed and all watermarks succeeded.
     pub fn is_complete(&self) -> bool {
-        self.failed_peers.is_empty() && self.first_error.is_none()
+        self.report.is_complete() && self.failed_peers.is_empty() && self.first_error.is_none()
     }
 }
 
@@ -80,7 +81,7 @@ where
     let mut failed_peers: BTreeSet<String> = BTreeSet::new();
     let mut first_error: Option<String> = None;
 
-    for batch in &plan.pulled_batches {
+    for batch in plan.pulled_batches {
         if failed_peers.contains(&batch.peer_node_id) {
             let skipped_items = batch
                 .events
@@ -102,7 +103,7 @@ where
             continue;
         }
 
-        let receipt = match apply_batch(batch) {
+        let receipt = match apply_batch(&batch) {
             Ok(r) => r,
             Err(err) => {
                 let msg = err.to_string();
@@ -306,6 +307,7 @@ where
         batch_summaries,
         failed_peers,
         first_error,
+        candidate_peer_fingerprints: plan.candidate_peer_fingerprints,
     })
 }
 

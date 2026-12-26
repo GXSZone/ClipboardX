@@ -140,7 +140,7 @@ impl PersistedSyncCache {
     pub fn apply_confirmed_peer_fingerprints(
         &mut self,
         committed_repo_epoch: i64,
-        candidates: &BTreeMap<String, Option<CachedNodeFingerprint>>,
+        candidates: BTreeMap<String, Option<CachedNodeFingerprint>>,
         failed_peers: &BTreeSet<String>,
     ) {
         if self.repo_epoch != 0 && self.repo_epoch != committed_repo_epoch {
@@ -148,17 +148,16 @@ impl PersistedSyncCache {
         }
         self.repo_epoch = committed_repo_epoch;
         for (peer_node_id, candidate) in candidates {
-            if failed_peers.contains(peer_node_id) {
-                self.node_fingerprints.remove(peer_node_id);
+            if failed_peers.contains(&peer_node_id) {
+                self.node_fingerprints.remove(&peer_node_id);
                 continue;
             }
             match candidate {
                 Some(fp) if fp.has_any_signal() => {
-                    self.node_fingerprints
-                        .insert(peer_node_id.clone(), fp.clone());
+                    self.node_fingerprints.insert(peer_node_id, fp);
                 }
                 Some(_) | None => {
-                    self.node_fingerprints.remove(peer_node_id);
+                    self.node_fingerprints.remove(&peer_node_id);
                 }
             }
         }

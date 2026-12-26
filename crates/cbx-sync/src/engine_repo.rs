@@ -11,6 +11,9 @@ use crate::e2ee::{
 };
 use crate::error::SyncError;
 use crate::webdav::SyncTransport;
+use crate::webdav_body::{
+    MAX_WEBDAV_MANIFEST_BYTES, MAX_WEBDAV_OBJECT_BYTES, MAX_WEBDAV_REPO_METADATA_BYTES,
+};
 
 use super::{
     AAD_KEY_CHECK, AAD_ROOT_MANIFEST, COMPACT_OLDEST_BATCH_COUNT, EncryptedBatchPayload,
@@ -24,7 +27,9 @@ pub(crate) fn bootstrap_or_verify_repository(
     transport: &dyn SyncTransport,
     passphrase: &[u8],
 ) -> Result<(E2eeMasterKey, String), SyncError> {
-    if let Some(meta_bytes) = transport.get_optional(REPO_META_PATH)? {
+    if let Some(meta_bytes) =
+        transport.get_optional_bounded(REPO_META_PATH, MAX_WEBDAV_REPO_METADATA_BYTES)?
+    {
         return verify_existing_repository_meta(transport, passphrase, &meta_bytes);
     }
 
@@ -45,11 +50,13 @@ pub(crate) fn bootstrap_or_verify_repository(
         return Ok((master_key, salt_hex));
     }
 
-    let winner_meta = transport.get_optional(REPO_META_PATH)?.ok_or_else(|| {
-        SyncError::Transport(
-            "repo_meta.json disappeared after conditional bootstrap conflict".to_owned(),
-        )
-    })?;
+    let winner_meta = transport
+        .get_optional_bounded(REPO_META_PATH, MAX_WEBDAV_REPO_METADATA_BYTES)?
+        .ok_or_else(|| {
+            SyncError::Transport(
+                "repo_meta.json disappeared after conditional bootstrap conflict".to_owned(),
+            )
+        })?;
     verify_existing_repository_meta(transport, passphrase, &winner_meta)
 }
 
@@ -79,7 +86,9 @@ pub(super) fn verify_existing_repository_meta(
     salt.copy_from_slice(&salt_vec);
 
     let master_key = E2eeMasterKey::derive_legacy(passphrase, &salt)?;
-    if let Some(check_bytes) = transport.get_optional(KEY_CHECK_PATH)? {
+    if let Some(check_bytes) =
+        transport.get_optional_bounded(KEY_CHECK_PATH, MAX_WEBDAV_REPO_METADATA_BYTES)?
+    {
         verify_key_check_bytes(&master_key, &check_bytes)?;
     } else {
         // `repo_meta.json` exists but `key_check.cxs` is missing (e.g. crash between the two
@@ -90,11 +99,13 @@ pub(super) fn verify_existing_repository_meta(
         verify_key_against_existing_repository_objects(transport, &master_key)?;
         let sealed = seal_key_check(&master_key)?;
         if !transport.put_bytes_if_absent(KEY_CHECK_PATH, &sealed)? {
-            let winner = transport.get_optional(KEY_CHECK_PATH)?.ok_or_else(|| {
-                SyncError::Transport(
-                    "key_check.cxs disappeared after conditional repair conflict".to_owned(),
-                )
-            })?;
+            let winner = transport
+                .get_optional_bounded(KEY_CHECK_PATH, MAX_WEBDAV_REPO_METADATA_BYTES)?
+                .ok_or_else(|| {
+                    SyncError::Transport(
+                        "key_check.cxs disappeared after conditional repair conflict".to_owned(),
+                    )
+                })?;
             verify_key_check_bytes(&master_key, &winner)?;
         }
     }
@@ -128,7 +139,9 @@ pub(super) fn verify_key_against_existing_repository_objects(
     transport: &dyn SyncTransport,
     master_key: &E2eeMasterKey,
 ) -> Result<(), SyncError> {
-    if let Some(sealed_root) = transport.get_optional(ROOT_MANIFEST_PATH)? {
+    if let Some(sealed_root) =
+        transport.get_optional_bounded(ROOT_MANIFEST_PATH, MAX_WEBDAV_MANIFEST_BYTES)?
+    {
         return open_e2ee_payload(master_key, AAD_ROOT_MANIFEST, &sealed_root)
             .map(|_| ())
             .map_err(|_| {
@@ -144,7 +157,7 @@ pub(super) fn verify_key_against_existing_repository_objects(
                 continue;
             };
             let rel = format!("nodes/{node_id}.cxs");
-            if let Some(sealed) = transport.get_optional(&rel)? {
+            if let Some(sealed) = transport.get_optional_bounded(&rel, MAX_WEBDAV_MANIFEST_BYTES)? {
                 let aad = format!("node:{node_id}");
                 return open_e2ee_payload(master_key, aad.as_bytes(), &sealed)
                     .map(|_| ())
@@ -195,7 +208,9 @@ pub(super) fn discover_known_nodes_from_root_manifest(
     let mut nodes = BTreeSet::new();
     let mut manifest_nodes = None;
 
-    if let Some(sealed_root) = transport.get_optional(ROOT_MANIFEST_PATH)? {
+    if let Some(sealed_root) =
+        transport.get_optional_bounded(ROOT_MANIFEST_PATH, MAX_WEBDAV_MANIFEST_BYTES)?
+    {
         let plain = open_e2ee_payload(master_key, AAD_ROOT_MANIFEST, &sealed_root)?;
         let root: RootManifest = serde_json::from_slice(&plain)
             .map_err(|err| SyncError::Crypto(format!("corrupt manifest.cxs: {err}")))?;
@@ -241,7 +256,8 @@ pub(super) fn compact_local_batches_if_needed(
     let mut seen_group_uuids: BTreeSet<String> = BTreeSet::new();
 
     for desc in prefix {
-        let Some(raw) = transport.get_optional(&desc.rel_path)? else {
+        let Some(raw) = transport.get_optional_bounded(&desc.rel_path, MAX_WEBDAV_OBJECT_BYTES)?
+        else {
             return Ok(false);
         };
         let aad = format!("batch:{local_node_id}:{}", desc.max_seq);
@@ -321,7 +337,7 @@ pub(super) fn load_node_manifest(
     node_id: &str,
 ) -> Result<Option<NodeManifest>, SyncError> {
     let rel = format!("nodes/{node_id}.cxs");
-    let Some(sealed) = transport.get_optional(&rel)? else {
+    let Some(sealed) = transport.get_optional_bounded(&rel, MAX_WEBDAV_MANIFEST_BYTES)? else {
         return Ok(None);
     };
     let aad = format!("node:{node_id}");

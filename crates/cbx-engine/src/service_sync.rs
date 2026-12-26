@@ -508,8 +508,6 @@ impl CoreEngineActor {
 
         let committed_repo_epoch = plan.repo_epoch;
         let was_repo_reset = plan.repo_reset;
-        let candidate_fingerprints = plan.candidate_peer_fingerprints.clone();
-
         let needs_sqlite_commit = plan.repo_reset
             || plan.pushed_watermark_seq.is_some()
             || !plan.pulled_batches.is_empty()
@@ -553,6 +551,7 @@ impl CoreEngineActor {
                 batch_summaries: Vec::new(),
                 failed_peers: std::collections::BTreeSet::new(),
                 first_error: None,
+                candidate_peer_fingerprints: plan.candidate_peer_fingerprints,
             }
         };
 
@@ -572,7 +571,7 @@ impl CoreEngineActor {
         // batches and watermarks committed cleanly; evict any failed peers for retry.
         runtime_cache.persisted.apply_confirmed_peer_fingerprints(
             committed_repo_epoch,
-            &candidate_fingerprints,
+            commit_outcome.candidate_peer_fingerprints,
             &commit_outcome.failed_peers,
         );
         if let Err(cache_err) = save_persisted_sync_cache(opts.data_dir, &runtime_cache.persisted) {

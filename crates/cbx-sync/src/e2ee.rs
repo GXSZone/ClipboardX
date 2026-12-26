@@ -145,8 +145,15 @@ pub fn open_e2ee_payload(
     aad: &[u8],
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, SyncError> {
+    open_e2ee_payload_zeroizing(key, aad, ciphertext).map(|plain| plain.to_vec())
+}
+
+pub(crate) fn open_e2ee_payload_zeroizing(
+    key: &E2eeMasterKey,
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, SyncError> {
     AeadEnvelope::open_framed(E2EE_ENVELOPE_MAGIC, key.envelope_key(), aad, ciphertext)
-        .map(|plain| plain.to_vec())
         .map_err(|err| match err {
             StorageError::InvalidMasterPassword | StorageError::Crypto(_) => {
                 SyncError::AuthenticationFailed(

@@ -86,6 +86,36 @@ fn read_group_clocks(
     Ok(out)
 }
 
+fn seed_legacy_group_members(db_path: &Path) -> TestResult {
+    let db = Connection::open(db_path)?;
+    for (group, uuid) in [
+        ("AlphaInit", "018f0000-0000-7000-8000-000000000801"),
+        ("BetaGroup", "018f0000-0000-7000-8000-000000000802"),
+    ] {
+        db.execute(
+            "INSERT INTO groups (name, created_at) VALUES (?1, 1)",
+            [group],
+        )?;
+        db.execute(
+            "INSERT INTO clip_items (
+                content_hash, kind, preview_text, search_text, sync_uuid, group_id, created_at, updated_at
+             ) VALUES (?1, 'text', ?1, ?1, ?2, (SELECT id FROM groups WHERE name = ?3), 1, 1)",
+            rusqlite::params![format!("member-{group}"), uuid, group],
+        )?;
+    }
+    Ok(())
+}
+
+fn read_group_members(db_path: &Path) -> Result<Vec<(String, Option<String>)>, rusqlite::Error> {
+    let db = Connection::open(db_path)?;
+    let mut stmt = db.prepare(
+        "SELECT c.sync_uuid, g.name FROM clip_items c LEFT JOIN groups g ON g.id = c.group_id
+         WHERE c.lifecycle_state = 'active' ORDER BY c.sync_uuid",
+    )?;
+    stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect()
+}
+
 struct PeerHistory {
     peer_a_id: String,
     peer_b_id: String,
@@ -202,6 +232,8 @@ fn truncated_group_clock_replay_preserves_progress_and_converges_to_wide_budget_
     let dir_tight = TempDirGuard::new("replay_trunc_tight")?;
     let store_wide = open_history_store(dir_wide.path())?;
     let store_tight = open_history_store(dir_tight.path())?;
+    seed_legacy_group_members(&dir_wide.path().join("history.db"))?;
+    seed_legacy_group_members(&dir_tight.path().join("history.db"))?;
 
     stamp_legacy_pending_replay(&store_wide, repo_epoch, &peer_a_id, wm_a, &peer_b_id, wm_b)?;
     stamp_legacy_pending_replay(&store_tight, repo_epoch, &peer_a_id, wm_a, &peer_b_id, wm_b)?;
@@ -221,6 +253,9 @@ fn truncated_group_clock_replay_preserves_progress_and_converges_to_wide_budget_
     );
     let expected_groups = sorted_group_names(&store_wide)?;
     let expected_clocks = read_group_clocks(&dir_wide.path().join("history.db"))?;
+    let expected_members = read_group_members(&dir_wide.path().join("history.db"))?;
+    assert_eq!(expected_members.len(), 2);
+    assert_eq!(expected_members[1].1.as_deref(), Some("BetaGroup"));
 
     // Budget sized to admit exactly one replay batch (~800-1150 B) while truncating batch 2+.
     let tight_budget = 1_200usize;
@@ -263,7 +298,7 @@ fn truncated_group_clock_replay_preserves_progress_and_converges_to_wide_budget_
         )?;
         cache.persisted.apply_confirmed_peer_fingerprints(
             repo_epoch,
-            &candidate_fps,
+            candidate_fps,
             &std::collections::BTreeSet::new(),
         );
 
@@ -338,6 +373,9 @@ fn truncated_group_clock_replay_preserves_progress_and_converges_to_wide_budget_
         read_group_clocks(&dir_tight.path().join("history.db"))?,
         expected_clocks
     );
+    let actual_members = read_group_members(&dir_tight.path().join("history.db"))?;
+    assert_eq!(actual_members, expected_members);
+    eprintln!("recovered group members={actual_members:?}");
 
     // Follow-up sync is idempotent and reports Complete with zero pulled events.
     let noop_report = E2eeSyncCoordinator::sync_once(

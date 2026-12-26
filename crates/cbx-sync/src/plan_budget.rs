@@ -19,48 +19,52 @@ fn add_checked(total: usize, add: usize) -> Option<usize> {
 /// Computes the conservative held-memory byte cost of a single [`SyncBatchEvent`], returning
 /// `None` if any size addition overflows `usize`.
 pub fn checked_estimate_sync_event_bytes(ev: &SyncBatchEvent) -> Option<usize> {
-    let mut total = std::mem::size_of::<SyncBatchEvent>();
-    total = add_checked(total, ev.sync_uuid.len())?;
-    total = add_checked(total, ev.hlc_clock.len())?;
+    std::mem::size_of::<SyncBatchEvent>().checked_add(checked_sync_event_heap_bytes(ev)?)
+}
+
+pub(crate) fn checked_sync_event_heap_bytes(ev: &SyncBatchEvent) -> Option<usize> {
+    let mut total = add_checked(ev.sync_uuid.capacity(), ev.hlc_clock.capacity())?;
 
     if let Some(clip) = &ev.clip {
-        total = add_checked(total, std::mem::size_of::<cbx_storage::SyncClipEnvelope>())?;
         for len in [
-            clip.content_hash.len(),
-            clip.detected_lang.as_ref().map_or(0, String::len),
-            clip.preview_text.len(),
-            clip.search_text.len(),
-            clip.pinyin_index.len(),
-            clip.ocr_text.len(),
-            clip.alias.len(),
-            clip.derived_text.as_ref().map_or(0, String::len),
-            clip.group_name.as_ref().map_or(0, String::len),
-            clip.meta_json.len(),
+            clip.content_hash.capacity(),
+            clip.detected_lang.as_ref().map_or(0, String::capacity),
+            clip.preview_text.capacity(),
+            clip.search_text.capacity(),
+            clip.pinyin_index.capacity(),
+            clip.ocr_text.capacity(),
+            clip.alias.capacity(),
+            clip.derived_text.as_ref().map_or(0, String::capacity),
+            clip.group_name.as_ref().map_or(0, String::capacity),
+            clip.meta_json.capacity(),
+            clip.tags
+                .capacity()
+                .checked_mul(std::mem::size_of::<String>())?,
+            clip.formats
+                .capacity()
+                .checked_mul(std::mem::size_of::<cbx_storage::SyncFormatPayload>())?,
         ] {
             total = add_checked(total, len)?;
         }
         for tag in &clip.tags {
-            total = add_checked(total, std::mem::size_of::<String>())?;
-            total = add_checked(total, tag.len())?;
+            total = add_checked(total, tag.capacity())?;
         }
         for fmt in &clip.formats {
-            total = add_checked(total, std::mem::size_of::<cbx_storage::SyncFormatPayload>())?;
-            total = add_checked(total, fmt.format_name.len())?;
-            total = add_checked(total, fmt.inline_data.as_ref().map_or(0, Vec::len))?;
-            total = add_checked(total, fmt.blob_hash.as_ref().map_or(0, String::len))?;
+            total = add_checked(total, fmt.format_name.capacity())?;
+            total = add_checked(total, fmt.inline_data.as_ref().map_or(0, Vec::capacity))?;
+            total = add_checked(total, fmt.blob_hash.as_ref().map_or(0, String::capacity))?;
         }
     }
 
     if let Some(group_op) = &ev.group_op {
-        total = add_checked(total, std::mem::size_of::<cbx_storage::SyncGroupOp>())?;
         match group_op {
             cbx_storage::SyncGroupOp::Create { name }
             | cbx_storage::SyncGroupOp::Delete { name } => {
-                total = add_checked(total, name.len())?;
+                total = add_checked(total, name.capacity())?;
             }
             cbx_storage::SyncGroupOp::Rename { from_name, to_name } => {
-                total = add_checked(total, from_name.len())?;
-                total = add_checked(total, to_name.len())?;
+                total = add_checked(total, from_name.capacity())?;
+                total = add_checked(total, to_name.capacity())?;
             }
         }
     }
@@ -83,9 +87,16 @@ pub fn checked_estimate_sync_events_bytes(events: &[SyncBatchEvent]) -> Option<u
 /// on `usize` overflow.
 pub fn checked_estimate_pulled_batch_bytes(batch: &PulledPeerBatch) -> Option<usize> {
     let mut total = std::mem::size_of::<PulledPeerBatch>();
-    total = add_checked(total, batch.peer_node_id.len())?;
+    total = add_checked(total, batch.peer_node_id.capacity())?;
+    total = add_checked(
+        total,
+        batch
+            .events
+            .capacity()
+            .checked_mul(std::mem::size_of::<SyncBatchEvent>())?,
+    )?;
     for ev in &batch.events {
-        let ev_bytes = checked_estimate_sync_event_bytes(ev)?;
+        let ev_bytes = checked_sync_event_heap_bytes(ev)?;
         total = add_checked(total, ev_bytes)?;
     }
     Some(total)
@@ -152,6 +163,7 @@ pub fn checked_budget_sum(parts: &[usize]) -> Option<usize> {
 pub(crate) struct PullBudgetTracker {
     max_bytes: usize,
     staged_bytes: usize,
+    fingerprint_bytes: usize,
     truncated: bool,
 }
 
@@ -160,6 +172,7 @@ impl PullBudgetTracker {
         Self {
             max_bytes,
             staged_bytes: std::mem::size_of::<SyncCommitPlan>(),
+            fingerprint_bytes: 0,
             truncated: false,
         }
     }
@@ -229,11 +242,25 @@ impl PullBudgetTracker {
             return false;
         }
         self.staged_bytes = next;
+        self.fingerprint_bytes += fp_bytes;
         true
+    }
+
+    pub(crate) fn discard_fingerprints(&mut self) {
+        self.staged_bytes -= self.fingerprint_bytes;
+        self.fingerprint_bytes = 0;
     }
 
     pub(crate) fn is_truncated(&self) -> bool {
         self.truncated
+    }
+
+    pub(crate) fn truncate(&mut self) {
+        self.truncated = true;
+    }
+
+    pub(crate) fn event_decode_remaining(&self) -> usize {
+        self.max_bytes.saturating_sub(self.staged_bytes)
     }
 }
 

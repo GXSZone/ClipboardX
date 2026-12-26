@@ -293,7 +293,6 @@ impl E2eeSyncCoordinator {
         };
         let committed_repo_epoch = plan.repo_epoch;
         let was_repo_reset = plan.repo_reset;
-        let candidates = plan.candidate_peer_fingerprints.clone();
         let outcome = engine_commit::commit_remote_stage_direct_outcome(store, plan, now_ms)?;
         if was_repo_reset {
             cbx_config::fault_point::notify_and_park_if_armed(
@@ -303,7 +302,7 @@ impl E2eeSyncCoordinator {
         }
         cache.persisted.apply_confirmed_peer_fingerprints(
             committed_repo_epoch,
-            &candidates,
+            outcome.candidate_peer_fingerprints,
             &outcome.failed_peers,
         );
         if let Some(err) = outcome.first_error {

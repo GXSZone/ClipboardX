@@ -6,6 +6,7 @@
 //! - Client-side `Argon2id` + `HKDF-SHA256` + `XChaCha20-Poly1305` AEAD envelope encryption ([`e2ee`])
 //! - Incremental `sync_oplog` WebDAV push/pull coordinator with `UUIDv7` + `HLC` causality merge ([`engine`], [`webdav`])
 
+mod batch_decode;
 pub mod cache;
 pub mod e2ee;
 pub mod engine;
@@ -16,6 +17,7 @@ pub mod plan_budget;
 pub mod qr;
 pub mod status;
 pub mod webdav;
+mod webdav_body;
 mod webdav_xml;
 
 pub use cache::{
