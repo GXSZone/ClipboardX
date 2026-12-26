@@ -118,11 +118,18 @@ pub fn checked_estimate_sync_commit_plan_bytes(plan: &SyncCommitPlan) -> Option<
         let batch_bytes = checked_estimate_pulled_batch_bytes(batch)?;
         total = add_checked(total, batch_bytes)?;
     }
+    for peer_id in plan.replay_skipped_peers.keys() {
+        total = add_checked(total, replay_cursor_bytes(peer_id)?)?;
+    }
     for (peer_id, fp) in &plan.candidate_peer_fingerprints {
         let fp_bytes = checked_estimate_fingerprint_entry_bytes(peer_id, fp.as_ref())?;
         total = add_checked(total, fp_bytes)?;
     }
     Some(total)
+}
+
+fn replay_cursor_bytes(peer_id: &str) -> Option<usize> {
+    add_checked(std::mem::size_of::<(String, i64)>(), peer_id.len())
 }
 
 /// Returns [`checked_estimate_sync_commit_plan_bytes`] or `usize::MAX` as an explicit rejection
@@ -169,22 +176,32 @@ impl PullBudgetTracker {
     pub(crate) fn try_admit_batch(
         &mut self,
         batch: &PulledPeerBatch,
-        already_has_batches: bool,
+        made_progress: bool,
     ) -> Result<bool, SyncError> {
-        let Some(batch_bytes) = checked_estimate_pulled_batch_bytes(batch) else {
-            return Err(SyncError::PayloadBudgetExceeded {
-                estimated_bytes: usize::MAX,
-                max_bytes: self.max_bytes,
-            });
-        };
-        let next_total = self.staged_bytes.checked_add(batch_bytes);
+        self.try_admit_progress(checked_estimate_pulled_batch_bytes(batch), made_progress)
+    }
+
+    pub(crate) fn try_admit_replay_cursor(
+        &mut self,
+        peer_id: &str,
+        made_progress: bool,
+    ) -> Result<bool, SyncError> {
+        self.try_admit_progress(replay_cursor_bytes(peer_id), made_progress)
+    }
+
+    fn try_admit_progress(
+        &mut self,
+        bytes: Option<usize>,
+        made_progress: bool,
+    ) -> Result<bool, SyncError> {
+        let next_total = bytes.and_then(|bytes| self.staged_bytes.checked_add(bytes));
         match next_total {
             Some(total) if total <= self.max_bytes => {
                 self.staged_bytes = total;
                 Ok(true)
             }
             overflow_or_exceeded => {
-                if !already_has_batches {
+                if !made_progress {
                     return Err(SyncError::PayloadBudgetExceeded {
                         estimated_bytes: overflow_or_exceeded.unwrap_or(usize::MAX),
                         max_bytes: self.max_bytes,
@@ -235,6 +252,7 @@ mod tests {
         let make_batch = |peer: &str, seq: i64, size: usize| PulledPeerBatch {
             peer_node_id: peer.to_owned(),
             max_seq: seq,
+            is_group_clock_replay: false,
             events: vec![SyncBatchEvent {
                 sync_uuid: format!("u-{seq}"),
                 op_kind: cbx_domain::SyncOpKind::Upsert,

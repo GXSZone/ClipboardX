@@ -589,7 +589,7 @@ fn execute_auto_sync_attempt(
                 let _ = ui_tx.send(UiEvent::HistoryUpdated);
                 let _ = ui_tx.send(UiEvent::UpdateStateChanged);
                 trigger_ui_wakeup(ui_wakeup);
-            } else if report.pushed_events > 0 || prev_had_error {
+            } else if report.pushed_events > 0 || !report.is_complete() || prev_had_error {
                 let _ = ui_tx.send(UiEvent::UpdateStateChanged);
                 trigger_ui_wakeup(ui_wakeup);
             }

@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use cbx_domain::{
-    ClipboardXError, LanDropConfig, LanSharedClip, StorageError, SyncRunReport,
-    WebDavSyncStatusRecord,
+    ClipboardXError, LanDropConfig, LanSharedClip, StorageError, SyncCompletionStatus,
+    SyncRunReport, WebDavSyncStatusRecord,
 };
 use zeroize::Zeroizing;
 
@@ -29,6 +29,7 @@ pub struct SyncRunFailure {
     pub message: String,
     /// Server-requested `Retry-After` cooldown.
     pub rate_limit_secs: Option<u64>,
+    pub completion_status: SyncCompletionStatus,
 }
 
 impl fmt::Display for SyncRunFailure {

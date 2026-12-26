@@ -28,9 +28,29 @@ pub struct SyncEpochTransition {
     pub repo_epoch_key: String,
     pub repo_epoch: i64,
     pub reset_remote_prefix: Option<String>,
+    pub reset_replay_prefix: Option<String>,
+    pub clear_replay_pending_key: Option<String>,
     pub local_pushed_key: String,
     pub local_pushed_seq: Option<i64>,
     pub force_local_pushed_reset: bool,
+}
+
+fn clear_sync_replay(
+    tx: &rusqlite::Transaction<'_>,
+    pending_key: &str,
+    cursor_prefix: &str,
+) -> Result<(), StorageError> {
+    tx.execute(
+        "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?1, '0')",
+        params![pending_key],
+    )
+    .map_err(|err| StorageError::database(format!("clear sync replay pending: {err}")))?;
+    tx.execute(
+        "DELETE FROM schema_meta WHERE substr(key, 1, length(?1)) = ?1",
+        params![cursor_prefix],
+    )
+    .map_err(|err| StorageError::database(format!("clear sync replay cursors: {err}")))?;
+    Ok(())
 }
 
 /// Cross-device custom group lifecycle operation carried inside [`SyncBatchEvent::group_op`].
@@ -293,8 +313,29 @@ impl SyncOplogRepo<'_> {
         Ok(())
     }
 
-    /// Atomically updates the repository epoch, optional remote peer watermark reset, and local
-    /// pushed sequence watermark inside a single SQLite `IMMEDIATE` transaction on one connection.
+    /// Clears the replay request and its per-peer cursors in one transaction.
+    pub fn complete_sync_watermark_replay(
+        &self,
+        pending_key: &str,
+        cursor_prefix: &str,
+    ) -> Result<(), StorageError> {
+        if pending_key.is_empty() || cursor_prefix.is_empty() {
+            return Err(StorageError::database(
+                "sync replay watermark key and prefix cannot be empty".to_owned(),
+            ));
+        }
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|err| StorageError::database(format!("begin sync replay cleanup: {err}")))?;
+        clear_sync_replay(&tx, pending_key, cursor_prefix)?;
+        tx.commit()
+            .map_err(|err| StorageError::database(format!("commit sync replay cleanup: {err}")))
+    }
+
+    /// Atomically updates the repository epoch, optional remote peer watermark reset, optional
+    /// group-clock replay cursor reset, and local pushed sequence watermark inside a single SQLite
+    /// `IMMEDIATE` transaction on one connection.
     ///
     /// Either the entire group commits together or SQLite rolls back every key on error or crash.
     pub fn commit_repo_epoch_transition(
@@ -368,6 +409,12 @@ impl SyncOplogRepo<'_> {
                     );
                 }
             }
+        }
+
+        if let Some(replay_prefix) = spec.reset_replay_prefix.as_deref()
+            && let Some(pending_key) = spec.clear_replay_pending_key.as_deref()
+        {
+            clear_sync_replay(&tx, pending_key, replay_prefix)?;
         }
 
         if spec.force_local_pushed_reset {

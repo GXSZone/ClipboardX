@@ -9,17 +9,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use cbx_domain::BlobStorePort;
-use cbx_storage::{HistoryStore, SyncBatchEvent, collect_sync_batch_blob_hashes, sha256_hex};
+use cbx_storage::{HistoryStore, SyncBatchEvent, collect_sync_batch_blob_hashes};
 use serde::{Deserialize, Serialize};
 
 use crate::cache::{CachedNodeBatchDescriptor, CachedNodeFingerprint, SyncRuntimeCache};
-use crate::e2ee::{E2eeMasterKey, open_e2ee_payload, seal_e2ee_payload};
+use crate::e2ee::{E2eeMasterKey, seal_e2ee_payload};
 use crate::error::SyncError;
-use crate::plan_budget::{DEFAULT_SYNC_STAGE_MAX_BYTES, PullBudgetTracker};
-use crate::webdav::{ConditionalGetResult, SyncTransport};
+use crate::plan_budget::DEFAULT_SYNC_STAGE_MAX_BYTES;
+use crate::webdav::SyncTransport;
 
 #[path = "engine_commit.rs"]
 mod engine_commit;
+#[path = "engine_pull.rs"]
+mod engine_pull;
+use engine_pull::execute_pull_stage;
 #[path = "engine_repo.rs"]
 mod engine_repo;
 pub use engine_commit::{PeerBatchCommitSummary, SyncPlanCommitOutcome};
@@ -41,6 +44,7 @@ pub(super) const KEY_CHECK_MAGIC: &str = "clipboardx-e2ee-key-check-v1";
 const LOCAL_PUSHED_WATERMARK_KEY: &str = "sync_local_pushed_seq";
 const LOCAL_REPO_SALT_WATERMARK_PREFIX: &str = "sync_repo_epoch:";
 const REMOTE_PEER_WATERMARK_PREFIX: &str = "sync_remote_seq:";
+const GROUP_CLOCK_REPLAY_PEER_PREFIX: &str = "sync_group_clock_replay_seq:";
 const GROUP_CLOCK_REPLAY_PENDING_KEY: &str = "sync_group_clock_replay_pending";
 const EXPORT_BATCH_LIMIT: usize = 200;
 const MAX_SNAPSHOT_PUSH_BATCHES: usize = 512;
@@ -64,6 +68,7 @@ pub struct LocalSyncSnapshot {
     pub stored_repo_epoch: i64,
     pub local_pushed_seq: i64,
     pub peer_watermarks: BTreeMap<String, i64>,
+    pub replay_peer_watermarks: BTreeMap<String, i64>,
     pub pending_batches: Vec<StagedPushBatch>,
     pub trailing_empty_max_seq: Option<i64>,
     pub reset_watermarks: bool,
@@ -77,6 +82,7 @@ pub struct PulledPeerBatch {
     pub peer_node_id: String,
     pub max_seq: i64,
     pub events: Vec<SyncBatchEvent>,
+    pub is_group_clock_replay: bool,
 }
 
 /// Pure data commit plan produced by Stage 2 and applied atomically in Stage 3.
@@ -87,6 +93,7 @@ pub struct SyncCommitPlan {
     pub replayed_group_clocks: bool,
     pub pushed_watermark_seq: Option<i64>,
     pub pulled_batches: Vec<PulledPeerBatch>,
+    pub replay_skipped_peers: BTreeMap<String, i64>,
     pub candidate_peer_fingerprints: BTreeMap<String, Option<CachedNodeFingerprint>>,
     pub pushed_events: usize,
     pub pushed_blobs: usize,
@@ -259,9 +266,7 @@ impl E2eeSyncCoordinator {
                     )? {
                         SyncNetworkPhaseResult::ReadyToCommit(plan) => SyncStage::Commit(plan),
                         SyncNetworkPhaseResult::NeedsFullRescan if after_rescan => {
-                            return Err(SyncError::Transport(
-                                "remote sync repository reset unexpectedly during rescan".into(),
-                            ));
+                            return Err(SyncError::ReconciliationRequired);
                         }
                         SyncNetworkPhaseResult::NeedsFullRescan => SyncStage::Rescan,
                     }
@@ -373,10 +378,18 @@ impl E2eeSyncCoordinator {
         }
 
         let replay_group_clocks = direction != SyncDirection::PushOnly
+            && !reset_watermarks
             && store
                 .sync_oplog()
                 .get_sync_watermark(GROUP_CLOCK_REPLAY_PENDING_KEY)?
                 > 0;
+        let replay_peer_watermarks = if replay_group_clocks {
+            store
+                .sync_oplog()
+                .list_sync_watermarks_with_prefix(GROUP_CLOCK_REPLAY_PEER_PREFIX)?
+        } else {
+            BTreeMap::new()
+        };
 
         let normalized_device_name = device_name
             .map(str::trim)
@@ -389,6 +402,7 @@ impl E2eeSyncCoordinator {
             stored_repo_epoch,
             local_pushed_seq,
             peer_watermarks,
+            replay_peer_watermarks,
             pending_batches,
             trailing_empty_max_seq,
             reset_watermarks,
@@ -657,6 +671,7 @@ fn execute_network_stage_attempt(
                 replayed_group_clocks: false,
                 pushed_watermark_seq: None,
                 pulled_batches: Vec::new(),
+                replay_skipped_peers: BTreeMap::new(),
                 candidate_peer_fingerprints: BTreeMap::new(),
                 pushed_events: 0,
                 pushed_blobs: 0,
@@ -687,6 +702,7 @@ fn execute_network_stage_attempt(
                 replayed_group_clocks: false,
                 pushed_watermark_seq: push_out.pushed_watermark_seq,
                 pulled_batches: Vec::new(),
+                replay_skipped_peers: BTreeMap::new(),
                 candidate_peer_fingerprints: BTreeMap::new(),
                 pushed_events: push_out.pushed_events,
                 pushed_blobs: push_out.pushed_blobs,
@@ -721,6 +737,7 @@ fn execute_network_stage_attempt(
             replayed_group_clocks: ctx.snapshot.replay_group_clocks,
             pushed_watermark_seq: push_out.pushed_watermark_seq,
             pulled_batches: pull_out.pulled_batches,
+            replay_skipped_peers: pull_out.replay_skipped_peers,
             candidate_peer_fingerprints: pull_out.candidate_peer_fingerprints,
             pushed_events: push_out.pushed_events,
             pushed_blobs: push_out.pushed_blobs,
@@ -1056,206 +1073,6 @@ fn discover_remote_peer_nodes(
         known_nodes,
         remote_meta_by_node,
     }))
-}
-
-struct PullStageOutcome {
-    pulled_batches: Vec<PulledPeerBatch>,
-    candidate_peer_fingerprints: BTreeMap<String, Option<CachedNodeFingerprint>>,
-    pulled_blobs: usize,
-    truncated_by_budget: bool,
-}
-
-/// Pulls only modified peer node manifests, decrypts incremental batches within `max_stage_bytes`,
-/// verifies SHA-256 content hashes for missing CAS blobs, and returns unconfirmed candidate peer
-/// fingerprints without mutating the confirmed cache before Stage-3 SQLite commit.
-fn execute_pull_stage(
-    ctx: &NetworkAttemptCtx<'_>,
-    master_key: &E2eeMasterKey,
-    cache: &SyncRuntimeCache,
-    discovery: &PeerDiscoveryOutcome,
-    force_full_pull: bool,
-) -> Result<PullStageOutcome, SyncError> {
-    let local_node_id = &ctx.snapshot.local_node_id;
-    let mut pulled_batches = Vec::new();
-    let mut candidate_peer_fingerprints = BTreeMap::new();
-    let mut pulled_blobs = 0usize;
-    let mut budget = PullBudgetTracker::new(ctx.max_stage_bytes);
-
-    'peers: for peer_node_id in &discovery.known_nodes {
-        if peer_node_id == local_node_id || !is_safe_node_id(peer_node_id) {
-            continue;
-        }
-        let done_seq = if force_full_pull {
-            0
-        } else {
-            ctx.snapshot
-                .peer_watermarks
-                .get(peer_node_id)
-                .copied()
-                .unwrap_or(0)
-        };
-
-        let replay_groups_only = ctx.snapshot.replay_group_clocks;
-        let remote_fp = discovery.remote_meta_by_node.get(peer_node_id);
-        let cached_fp = cache.persisted.node_fingerprints.get(peer_node_id);
-        if ctx.using_cached_session
-            && !force_full_pull
-            && !replay_groups_only
-            && let (Some(rem), Some(prev)) = (remote_fp, cached_fp)
-            && rem.matches(prev)
-        {
-            continue;
-        }
-
-        let if_none_match = if ctx.using_cached_session && !force_full_pull && !replay_groups_only {
-            cached_fp.and_then(|fp| fp.etag.as_deref())
-        } else {
-            None
-        };
-
-        let rel = format!("nodes/{peer_node_id}.cxs");
-        let (sealed_manifest, fetched_fp) =
-            match ctx.transport.get_conditional(&rel, if_none_match)? {
-                ConditionalGetResult::NotModified => {
-                    if let Some(rem) = remote_fp
-                        && rem.has_any_signal()
-                        && budget.try_admit_fingerprint(peer_node_id, Some(rem))
-                    {
-                        candidate_peer_fingerprints.insert(peer_node_id.clone(), Some(rem.clone()));
-                    }
-                    continue;
-                }
-                ConditionalGetResult::NotFound => {
-                    if budget.try_admit_fingerprint(peer_node_id, None) {
-                        candidate_peer_fingerprints.insert(peer_node_id.clone(), None);
-                    }
-                    continue;
-                }
-                ConditionalGetResult::Found {
-                    bytes,
-                    etag,
-                    last_modified,
-                    content_length,
-                } => {
-                    let merged_fp = CachedNodeFingerprint {
-                        etag: etag.or_else(|| remote_fp.and_then(|r| r.etag.clone())),
-                        last_modified: last_modified
-                            .or_else(|| remote_fp.and_then(|r| r.last_modified.clone())),
-                        content_length: content_length
-                            .or_else(|| remote_fp.and_then(|r| r.content_length)),
-                    };
-                    (bytes, merged_fp)
-                }
-            };
-
-        let aad = format!("node:{peer_node_id}");
-        let plain = open_e2ee_payload(master_key, aad.as_bytes(), &sealed_manifest)?;
-        let mut peer_manifest: NodeManifest = serde_json::from_slice(&plain)
-            .map_err(|err| SyncError::Crypto(format!("corrupt node manifest {rel}: {err}")))?;
-        peer_manifest.batches.sort_by_key(|b| b.max_seq);
-
-        for desc in peer_manifest.batches {
-            let already_consumed = desc.max_seq <= done_seq;
-            if already_consumed && !replay_groups_only {
-                continue;
-            }
-            let raw_batch = ctx.transport.get_optional(&desc.rel_path)?.ok_or_else(|| {
-                SyncError::Transport(format!(
-                    "referenced peer sync batch missing at {}",
-                    desc.rel_path
-                ))
-            })?;
-            let expected_aad = format!("batch:{peer_node_id}:{}", desc.max_seq);
-            let batch_plain = zeroize::Zeroizing::new(open_e2ee_payload(
-                master_key,
-                expected_aad.as_bytes(),
-                &raw_batch,
-            )?);
-            let mut batch: EncryptedBatchPayload =
-                serde_json::from_slice(&batch_plain).map_err(|err| {
-                    SyncError::Crypto(format!("corrupt decrypted sync batch JSON: {err}"))
-                })?;
-
-            if batch.node_id != *peer_node_id || batch.max_seq != desc.max_seq {
-                return Err(SyncError::AuthenticationFailed(
-                    "decrypted sync batch metadata does not match envelope identity".to_owned(),
-                ));
-            }
-
-            if already_consumed {
-                // Upgrade self-heal: replay only lightweight group HLC operations from already
-                // consumed batches without re-downloading blobs or resurrecting deleted clips.
-                batch.events.retain(|ev| ev.group_op.is_some());
-                if batch.events.is_empty() {
-                    continue;
-                }
-            }
-            batch.events.sort_by(|a, b| a.hlc_clock.cmp(&b.hlc_clock));
-            let candidate_batch = PulledPeerBatch {
-                peer_node_id: peer_node_id.clone(),
-                max_seq: desc.max_seq,
-                events: batch.events,
-            };
-            if !budget.try_admit_batch(&candidate_batch, !pulled_batches.is_empty())? {
-                break 'peers;
-            }
-            if !already_consumed {
-                pulled_blobs += fetch_missing_peer_blobs(ctx, master_key, &candidate_batch.events)?;
-            }
-            pulled_batches.push(candidate_batch);
-        }
-
-        if fetched_fp.has_any_signal()
-            && budget.try_admit_fingerprint(peer_node_id, Some(&fetched_fp))
-        {
-            candidate_peer_fingerprints.insert(peer_node_id.clone(), Some(fetched_fp));
-        }
-    }
-
-    Ok(PullStageOutcome {
-        pulled_batches,
-        candidate_peer_fingerprints,
-        pulled_blobs,
-        truncated_by_budget: budget.is_truncated(),
-    })
-}
-
-fn fetch_missing_peer_blobs(
-    ctx: &NetworkAttemptCtx<'_>,
-    master_key: &E2eeMasterKey,
-    events: &[SyncBatchEvent],
-) -> Result<usize, SyncError> {
-    let mut fetched = 0usize;
-    for blob_hash in collect_sync_batch_blob_hashes(events) {
-        if !is_valid_sha256_hex(&blob_hash) {
-            return Err(SyncError::Crypto(format!(
-                "malformed remote blob SHA-256 hash {blob_hash:?}"
-            )));
-        }
-        if ctx.snapshot.blobs.exists(&blob_hash) {
-            continue;
-        }
-        let blob_rel = format!("blobs/{blob_hash}.cxb");
-        let sealed_blob = ctx
-            .transport
-            .get_optional(&blob_rel)?
-            .ok_or_else(|| SyncError::Transport(format!("missing remote CAS blob {blob_rel}")))?;
-        let blob_aad = format!("blob:{blob_hash}");
-        let plain_blob = zeroize::Zeroizing::new(open_e2ee_payload(
-            master_key,
-            blob_aad.as_bytes(),
-            &sealed_blob,
-        )?);
-        let actual_hash = sha256_hex(&plain_blob);
-        if actual_hash != blob_hash {
-            return Err(SyncError::AuthenticationFailed(format!(
-                "decrypted blob digest mismatch: expected {blob_hash}, got {actual_hash}"
-            )));
-        }
-        ctx.snapshot.blobs.put_bytes(&plain_blob)?;
-        fetched += 1;
-    }
-    Ok(fetched)
 }
 
 pub(super) fn is_safe_node_id(id: &str) -> bool {

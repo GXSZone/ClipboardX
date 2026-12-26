@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use cbx_domain::{ClipboardXError, StorageError};
+use cbx_domain::{ClipboardXError, StorageError, SyncCompletionStatus};
 
 /// Error hierarchy produced by `cbx-sync` components.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,11 +31,22 @@ pub enum SyncError {
     LanDrop(String),
     /// Malformed configuration or remote repository metadata.
     InvalidConfig(String),
+    /// A fresh repository scan could not reconcile local and remote synchronization state.
+    ReconciliationRequired,
     /// Sync payload or commit plan exceeds the configured memory byte budget.
     PayloadBudgetExceeded {
         estimated_bytes: usize,
         max_bytes: usize,
     },
+}
+
+impl SyncError {
+    pub const fn completion_status(&self) -> SyncCompletionStatus {
+        match self {
+            Self::ReconciliationRequired => SyncCompletionStatus::ReconciliationRequired,
+            _ => SyncCompletionStatus::Failed,
+        }
+    }
 }
 
 impl fmt::Display for SyncError {
@@ -59,6 +70,12 @@ impl fmt::Display for SyncError {
             Self::QrEncode(msg) => write!(f, "QR encoding error: {msg}"),
             Self::LanDrop(msg) => write!(f, "LAN quick-drop error: {msg}"),
             Self::InvalidConfig(msg) => write!(f, "invalid sync configuration: {msg}"),
+            Self::ReconciliationRequired => {
+                write!(
+                    f,
+                    "remote sync repository changed again during reconciliation"
+                )
+            }
             Self::PayloadBudgetExceeded {
                 estimated_bytes,
                 max_bytes,
@@ -96,6 +113,7 @@ impl From<SyncError> for ClipboardXError {
             SyncError::QrEncode(msg) => Self::validation(msg),
             SyncError::LanDrop(msg) => Self::validation(msg),
             SyncError::InvalidConfig(msg) => Self::config(msg),
+            SyncError::ReconciliationRequired => Self::config(err.to_string()),
             SyncError::PayloadBudgetExceeded {
                 estimated_bytes,
                 max_bytes,

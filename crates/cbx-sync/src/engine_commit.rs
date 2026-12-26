@@ -7,15 +7,17 @@
 use std::collections::BTreeSet;
 
 use cbx_domain::{
-    StorageError, SyncApplyReceipt, SyncEventApplyOutcome, SyncEventApplyStatus, SyncRunReport,
+    StorageError, SyncApplyReceipt, SyncCompletionStatus, SyncEventApplyOutcome,
+    SyncEventApplyStatus, SyncRunReport,
 };
 use cbx_storage::{HistoryStore, SyncEpochTransition};
 
 use crate::error::SyncError;
 
 use super::{
-    GROUP_CLOCK_REPLAY_PENDING_KEY, LOCAL_PUSHED_WATERMARK_KEY, LOCAL_REPO_SALT_WATERMARK_PREFIX,
-    PulledPeerBatch, REMOTE_PEER_WATERMARK_PREFIX, SyncCommitPlan,
+    GROUP_CLOCK_REPLAY_PEER_PREFIX, GROUP_CLOCK_REPLAY_PENDING_KEY, LOCAL_PUSHED_WATERMARK_KEY,
+    LOCAL_REPO_SALT_WATERMARK_PREFIX, PulledPeerBatch, REMOTE_PEER_WATERMARK_PREFIX,
+    SyncCommitPlan,
 };
 
 /// Per-batch commit summary returned by [`super::E2eeSyncCoordinator::commit_remote_stage_with_applier`].
@@ -59,6 +61,12 @@ where
         reset_remote_prefix: plan
             .repo_reset
             .then(|| REMOTE_PEER_WATERMARK_PREFIX.to_owned()),
+        reset_replay_prefix: plan
+            .repo_reset
+            .then(|| GROUP_CLOCK_REPLAY_PEER_PREFIX.to_owned()),
+        clear_replay_pending_key: plan
+            .repo_reset
+            .then(|| GROUP_CLOCK_REPLAY_PENDING_KEY.to_owned()),
         local_pushed_key: LOCAL_PUSHED_WATERMARK_KEY.to_owned(),
         local_pushed_seq: plan.pushed_watermark_seq,
         force_local_pushed_reset: plan.repo_reset,
@@ -161,16 +169,45 @@ where
             continue;
         }
 
-        let wm_key = format!("{REMOTE_PEER_WATERMARK_PREFIX}{}", batch.peer_node_id);
+        cbx_config::fault_point::notify_and_park_if_armed(
+            "sync_commit_after_batch_apply_before_watermark",
+            &format!("peer={} seq={}", batch.peer_node_id, batch.max_seq),
+        );
+
         let wm_res = (|| -> Result<bool, SyncError> {
-            let current_peer_seq = store.sync_oplog().get_sync_watermark(&wm_key)?;
-            if batch.max_seq > current_peer_seq || plan.repo_reset {
-                store
-                    .sync_oplog()
-                    .set_sync_watermark(&wm_key, batch.max_seq)?;
-                Ok(true)
+            if batch.is_group_clock_replay {
+                let replay_key = format!("{GROUP_CLOCK_REPLAY_PEER_PREFIX}{}", batch.peer_node_id);
+                let current_replay_seq = store.sync_oplog().get_sync_watermark(&replay_key)?;
+                if batch.max_seq > current_replay_seq {
+                    store
+                        .sync_oplog()
+                        .set_sync_watermark(&replay_key, batch.max_seq)?;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
             } else {
-                Ok(false)
+                let wm_key = format!("{REMOTE_PEER_WATERMARK_PREFIX}{}", batch.peer_node_id);
+                let current_peer_seq = store.sync_oplog().get_sync_watermark(&wm_key)?;
+                let advanced = if batch.max_seq > current_peer_seq || plan.repo_reset {
+                    store
+                        .sync_oplog()
+                        .set_sync_watermark(&wm_key, batch.max_seq)?;
+                    true
+                } else {
+                    false
+                };
+                if plan.replayed_group_clocks && !plan.repo_reset {
+                    let replay_key =
+                        format!("{GROUP_CLOCK_REPLAY_PEER_PREFIX}{}", batch.peer_node_id);
+                    let current_replay_seq = store.sync_oplog().get_sync_watermark(&replay_key)?;
+                    if batch.max_seq > current_replay_seq {
+                        store
+                            .sync_oplog()
+                            .set_sync_watermark(&replay_key, batch.max_seq)?;
+                    }
+                }
+                Ok(advanced)
             }
         })();
 
@@ -204,11 +241,57 @@ where
         }
     }
 
-    if plan.replayed_group_clocks && failed_peers.is_empty() {
-        store
-            .sync_oplog()
-            .set_sync_watermark(GROUP_CLOCK_REPLAY_PENDING_KEY, 0)?;
+    if plan.replayed_group_clocks && !plan.repo_reset {
+        for (peer_id, skipped_seq) in &plan.replay_skipped_peers {
+            if failed_peers.contains(peer_id) {
+                continue;
+            }
+            let replay_key = format!("{GROUP_CLOCK_REPLAY_PEER_PREFIX}{peer_id}");
+            let current_replay_seq = store.sync_oplog().get_sync_watermark(&replay_key)?;
+            if *skipped_seq > current_replay_seq {
+                store
+                    .sync_oplog()
+                    .set_sync_watermark(&replay_key, *skipped_seq)?;
+            }
+        }
     }
+
+    let replay_completed = plan.replayed_group_clocks
+        && !plan.repo_reset
+        && !plan.truncated_by_budget
+        && failed_peers.is_empty();
+    if replay_completed {
+        cbx_config::fault_point::notify_and_park_if_armed(
+            "sync_commit_before_clear_replay_pending",
+            &format!("epoch={}", plan.repo_epoch),
+        );
+        store.sync_oplog().complete_sync_watermark_replay(
+            GROUP_CLOCK_REPLAY_PENDING_KEY,
+            GROUP_CLOCK_REPLAY_PEER_PREFIX,
+        )?;
+        cbx_config::fault_point::notify_and_park_if_armed(
+            "sync_commit_after_clear_replay_pending",
+            &format!("epoch={}", plan.repo_epoch),
+        );
+    }
+
+    let replay_remaining = plan.replayed_group_clocks && !plan.repo_reset && !replay_completed;
+    let has_more_pending = plan.truncated_by_budget || replay_remaining;
+    let made_progress = pulled_events > 0
+        || plan.pushed_events > 0
+        || !batch_summaries.is_empty()
+        || !plan.replay_skipped_peers.is_empty();
+    let status = if !failed_peers.is_empty() || first_error.is_some() {
+        SyncCompletionStatus::Failed
+    } else if has_more_pending {
+        if made_progress {
+            SyncCompletionStatus::PartialProgress
+        } else {
+            SyncCompletionStatus::DeferredByBudget
+        }
+    } else {
+        SyncCompletionStatus::Complete
+    };
 
     Ok(SyncPlanCommitOutcome {
         report: SyncRunReport {
@@ -216,6 +299,9 @@ where
             pulled_events,
             pushed_blobs: plan.pushed_blobs,
             pulled_blobs: plan.pulled_blobs,
+            status,
+            has_more_pending,
+            replay_remaining,
         },
         batch_summaries,
         failed_peers,

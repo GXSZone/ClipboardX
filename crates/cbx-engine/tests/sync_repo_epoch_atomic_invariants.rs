@@ -414,6 +414,7 @@ fn sql_fault_during_repo_reset_rolls_back_entire_watermark_group() -> TestResult
             replayed_group_clocks: false,
             pushed_watermark_seq: Some(3),
             pulled_batches: Vec::new(),
+            replay_skipped_peers: BTreeMap::new(),
             candidate_peer_fingerprints: BTreeMap::new(),
             pushed_events: 1,
             pushed_blobs: 0,

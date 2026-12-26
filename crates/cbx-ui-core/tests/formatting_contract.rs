@@ -202,6 +202,8 @@ fn sample_record(
         last_error: last_error.map(str::to_owned),
         rate_limited_until_ms: None,
         trigger,
+        completion_status: cbx_domain::SyncCompletionStatus::Complete,
+        has_more_pending: false,
     }
 }
 

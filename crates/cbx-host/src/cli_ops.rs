@@ -76,21 +76,55 @@ pub fn run_sync_webdav_once(cli_args: &[String]) -> ExitCode {
         &paths, &cfg, &caps, trigger, direction,
     ) {
         Ok(Some(report)) => {
-            let _ = writeln!(std::io::stdout(), "pulled={}", report.pulled_events);
+            let line = format_sync_cli_summary(report);
+            let _ = writeln!(std::io::stdout(), "{line}");
             ExitCode::SUCCESS
         }
         Ok(None) => {
-            let _ = writeln!(std::io::stdout(), "pulled=0");
+            let _ = writeln!(std::io::stdout(), "pulled=0 status=complete has_more=false");
             ExitCode::SUCCESS
         }
         Err(cbx_sync::SyncError::RateLimited {
             retry_after_secs, ..
         }) => {
-            let _ = writeln!(std::io::stdout(), "retry_after={retry_after_secs}");
+            let _ = writeln!(
+                std::io::stdout(),
+                "status=failed retry_after={retry_after_secs}"
+            );
             ExitCode::FAILURE
         }
-        Err(_) => ExitCode::FAILURE,
+        Err(cbx_sync::SyncError::PayloadBudgetExceeded {
+            estimated_bytes,
+            max_bytes,
+        }) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "status=failed reason=payload_budget_exceeded estimated_bytes={estimated_bytes} max_bytes={max_bytes}"
+            );
+            ExitCode::FAILURE
+        }
+        Err(err) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "status={}",
+                err.completion_status().as_str()
+            );
+            ExitCode::FAILURE
+        }
     }
+}
+
+/// Formats a single-line machine-readable summary for `--sync-webdav-once` preserving `pulled=`
+/// while surfacing completion status and pending continuation flags.
+pub fn format_sync_cli_summary(report: cbx_domain::SyncRunReport) -> String {
+    format!(
+        "pulled={} pushed={} status={} has_more={} replay_remaining={}",
+        report.pulled_events,
+        report.pushed_events,
+        report.status.as_str(),
+        report.has_more_pending,
+        report.replay_remaining
+    )
 }
 
 fn parse_sync_trigger(cli_args: &[String]) -> cbx_domain::WebDavSyncTrigger {
@@ -119,8 +153,53 @@ fn parse_sync_direction(cli_args: &[String]) -> cbx_domain::SyncDirection {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_sync_direction, parse_sync_trigger};
-    use cbx_domain::{SyncDirection, WebDavSyncTrigger};
+    use super::{format_sync_cli_summary, parse_sync_direction, parse_sync_trigger};
+    use cbx_domain::{SyncCompletionStatus, SyncDirection, SyncRunReport, WebDavSyncTrigger};
+
+    #[test]
+    fn sync_cli_summary_distinguishes_complete_partial_and_deferred_runs() {
+        let complete = format_sync_cli_summary(SyncRunReport {
+            pushed_events: 1,
+            pulled_events: 2,
+            pushed_blobs: 0,
+            pulled_blobs: 0,
+            status: SyncCompletionStatus::Complete,
+            has_more_pending: false,
+            replay_remaining: false,
+        });
+        assert_eq!(
+            complete,
+            "pulled=2 pushed=1 status=complete has_more=false replay_remaining=false"
+        );
+
+        let partial = format_sync_cli_summary(SyncRunReport {
+            pushed_events: 0,
+            pulled_events: 1,
+            pushed_blobs: 0,
+            pulled_blobs: 0,
+            status: SyncCompletionStatus::PartialProgress,
+            has_more_pending: true,
+            replay_remaining: true,
+        });
+        assert_eq!(
+            partial,
+            "pulled=1 pushed=0 status=partial_progress has_more=true replay_remaining=true"
+        );
+
+        let deferred = format_sync_cli_summary(SyncRunReport {
+            pushed_events: 0,
+            pulled_events: 0,
+            pushed_blobs: 0,
+            pulled_blobs: 0,
+            status: SyncCompletionStatus::DeferredByBudget,
+            has_more_pending: true,
+            replay_remaining: false,
+        });
+        assert_eq!(
+            deferred,
+            "pulled=0 pushed=0 status=deferred_by_budget has_more=true replay_remaining=false"
+        );
+    }
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_owned()).collect()

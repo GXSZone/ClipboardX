@@ -133,7 +133,9 @@ pub use sync_primitives::{
     ClipLifecycleState, HlcClock, HlcTimestamp, SyncOpKind, UuidV7, local_hlc_node_id,
 };
 pub use sync_schedule::{AutoSyncDirectionToken, AutoSyncTriggerKind, AutoWebDavSyncScheduler};
-pub use sync_status::{SyncDirection, SyncRunReport, WebDavSyncStatusRecord, WebDavSyncTrigger};
+pub use sync_status::{
+    SyncCompletionStatus, SyncDirection, SyncRunReport, WebDavSyncStatusRecord, WebDavSyncTrigger,
+};
 pub use theme::{
     CATPPUCCIN_LATTE_TOKENS, CATPPUCCIN_MOCHA_TOKENS, DsRadius, DsType, LayoutSpec,
     MINIMAL_LIGHT_TOKENS, ONE_DARK_TOKENS, RgbColor, ThemeId, ThemeMode, ThemeSignature,

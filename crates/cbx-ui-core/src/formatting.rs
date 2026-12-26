@@ -88,6 +88,20 @@ pub fn format_last_sync_summary_at(record: &WebDavSyncStatusRecord, now_ms: i64)
             .into_owned(),
             true,
         )
+    } else if record.has_more_pending
+        || record.completion_status != cbx_domain::SyncCompletionStatus::Complete
+    {
+        (
+            cbx_config::t!(
+                "sync.last_run_partial",
+                time = age.as_str(),
+                trigger = trigger_label.as_ref(),
+                pushed = record.pushed_events,
+                pulled = record.pulled_events
+            )
+            .into_owned(),
+            false,
+        )
     } else {
         (
             cbx_config::t!(

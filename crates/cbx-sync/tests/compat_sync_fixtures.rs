@@ -391,6 +391,7 @@ fn status_failure_merge_preserves_fixture_last_success_and_records_rate_limit() 
             pulled_events: 2,
             pushed_blobs: 0,
             pulled_blobs: 1,
+            ..SyncRunReport::default()
         },
     );
     save_webdav_sync_status(dir.path(), &success)?;
@@ -524,6 +525,8 @@ fn arb_status() -> impl Strategy<Value = WebDavSyncStatusRecord> {
                 last_error,
                 rate_limited_until_ms,
                 trigger,
+                completion_status: cbx_domain::SyncCompletionStatus::Complete,
+                has_more_pending: false,
             },
         )
 }

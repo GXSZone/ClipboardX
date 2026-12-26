@@ -172,10 +172,7 @@ impl CoreEngine {
                 )? {
                     SyncNetworkPhaseResult::ReadyToCommit(plan) => plan,
                     SyncNetworkPhaseResult::NeedsFullRescan => {
-                        return Err(SyncError::Transport(
-                            "remote sync repository reset unexpectedly during rescan".to_owned(),
-                        )
-                        .into());
+                        return Err(SyncError::ReconciliationRequired.into());
                     }
                 }
             }
@@ -363,10 +360,7 @@ impl CoreEngineActor {
                 )? {
                     SyncNetworkPhaseResult::ReadyToCommit(plan) => plan,
                     SyncNetworkPhaseResult::NeedsFullRescan => {
-                        return Err(cbx_sync::SyncError::Transport(
-                            "remote sync repository reset unexpectedly during rescan".to_owned(),
-                        )
-                        .into());
+                        return Err(SyncError::ReconciliationRequired.into());
                     }
                 }
             }
@@ -494,9 +488,7 @@ impl CoreEngineActor {
                 )? {
                     SyncNetworkPhaseResult::ReadyToCommit(plan) => plan,
                     SyncNetworkPhaseResult::NeedsFullRescan => {
-                        return Err(SyncError::Transport(
-                            "remote sync repository reset unexpectedly during rescan".to_owned(),
-                        ));
+                        return Err(SyncError::ReconciliationRequired);
                     }
                 }
             }
@@ -521,6 +513,8 @@ impl CoreEngineActor {
         let needs_sqlite_commit = plan.repo_reset
             || plan.pushed_watermark_seq.is_some()
             || !plan.pulled_batches.is_empty()
+            || !plan.replay_skipped_peers.is_empty()
+            || plan.replayed_group_clocks
             || snapshot.stored_repo_epoch != plan.repo_epoch;
 
         let commit_outcome = if needs_sqlite_commit {
@@ -541,18 +535,31 @@ impl CoreEngineActor {
                 }
             }
         } else {
+            let status = if plan.truncated_by_budget {
+                cbx_domain::SyncCompletionStatus::DeferredByBudget
+            } else {
+                cbx_domain::SyncCompletionStatus::Complete
+            };
             SyncPlanCommitOutcome {
                 report: SyncRunReport {
                     pushed_events: plan.pushed_events,
                     pulled_events: 0,
                     pushed_blobs: plan.pushed_blobs,
                     pulled_blobs: plan.pulled_blobs,
+                    status,
+                    has_more_pending: plan.truncated_by_budget,
+                    replay_remaining: false,
                 },
                 batch_summaries: Vec::new(),
                 failed_peers: std::collections::BTreeSet::new(),
                 first_error: None,
             }
         };
+
+        cbx_config::fault_point::notify_and_park_if_armed(
+            "sync_commit_after_watermark_before_cache_save",
+            &format!("epoch={committed_repo_epoch}"),
+        );
 
         if was_repo_reset {
             cbx_config::fault_point::notify_and_park_if_armed(

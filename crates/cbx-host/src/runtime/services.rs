@@ -560,10 +560,13 @@ impl AppRuntime {
             now_ms,
             cbx_domain::WebDavSyncTrigger::Manual,
             result.as_ref().ok().copied(),
-            result
-                .as_ref()
-                .err()
-                .map(|failure| (failure.message.as_str(), failure.rate_limit_secs)),
+            result.as_ref().err().map(|failure| {
+                (
+                    failure.message.as_str(),
+                    failure.rate_limit_secs,
+                    failure.completion_status,
+                )
+            }),
         );
         if let Some(ref persist_err) = outcome.persist_error {
             tracing::warn!(error = %persist_err, "failed to persist manual WebDAV sync status");

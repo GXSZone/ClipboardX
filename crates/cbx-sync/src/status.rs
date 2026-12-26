@@ -5,7 +5,7 @@
 //! or clipboard content) so both the app and `--sync-webdav-once` runs
 //! can surface accurate background sync health in Settings.
 
-use cbx_domain::{SyncRunReport, WebDavSyncStatusRecord, WebDavSyncTrigger};
+use cbx_domain::{SyncCompletionStatus, SyncRunReport, WebDavSyncStatusRecord, WebDavSyncTrigger};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -16,15 +16,32 @@ pub const WEBDAV_SYNC_STATUS_FILENAME: &str = "webdav_sync_status.json";
 
 const MAX_SANITIZED_ERROR_CHARS: usize = 240;
 
-/// Builds a successful sync record preserving the reported counters.
+/// Builds a sync status record for a completed or partial-progress run without misreporting
+/// budget-truncated or replay-incomplete cycles as fully completed.
 pub fn sync_record_from_success(
     now_ms: i64,
     trigger: WebDavSyncTrigger,
     report: SyncRunReport,
 ) -> WebDavSyncStatusRecord {
+    sync_record_from_report(None, now_ms, trigger, report)
+}
+
+/// Builds a sync status record for a completed or partial-progress run while preserving the
+/// previous `last_success_at_ms` whenever remaining batches or replays are still pending.
+pub fn sync_record_from_report(
+    previous: Option<&WebDavSyncStatusRecord>,
+    now_ms: i64,
+    trigger: WebDavSyncTrigger,
+    report: SyncRunReport,
+) -> WebDavSyncStatusRecord {
+    let last_success_at_ms = if report.is_complete() {
+        Some(now_ms)
+    } else {
+        previous.and_then(|p| p.last_success_at_ms)
+    };
     WebDavSyncStatusRecord {
         last_attempt_at_ms: now_ms,
-        last_success_at_ms: Some(now_ms),
+        last_success_at_ms,
         pushed_events: report.pushed_events,
         pulled_events: report.pulled_events,
         pushed_blobs: report.pushed_blobs,
@@ -32,6 +49,8 @@ pub fn sync_record_from_success(
         last_error: None,
         rate_limited_until_ms: None,
         trigger,
+        completion_status: report.status,
+        has_more_pending: report.has_more_pending || report.replay_remaining,
     }
 }
 
@@ -67,6 +86,8 @@ pub fn sync_record_from_failure_with_rate_limit(
         last_error: Some(sanitize_sync_error_summary(raw_error)),
         rate_limited_until_ms,
         trigger,
+        completion_status: SyncCompletionStatus::Failed,
+        has_more_pending: previous.is_some_and(|p| p.has_more_pending),
     }
 }
 
@@ -159,10 +180,13 @@ pub fn persist_webdav_sync_outcome(
     trigger: WebDavSyncTrigger,
     result: Result<SyncRunReport, &SyncError>,
 ) -> PersistSyncStatusOutcome {
-    let failure = result
-        .as_ref()
-        .err()
-        .map(|err| (err.to_string(), extract_rate_limit_secs(err)));
+    let failure = result.as_ref().err().map(|err| {
+        (
+            err.to_string(),
+            extract_rate_limit_secs(err),
+            err.completion_status(),
+        )
+    });
     persist_webdav_sync_attempt(
         data_dir,
         previous,
@@ -171,7 +195,7 @@ pub fn persist_webdav_sync_outcome(
         result.ok(),
         failure
             .as_ref()
-            .map(|(message, rl)| (message.as_str(), *rl)),
+            .map(|(message, rl, status)| (message.as_str(), *rl, *status)),
     )
 }
 
@@ -183,25 +207,35 @@ pub fn persist_webdav_sync_attempt(
     now_ms: i64,
     trigger: WebDavSyncTrigger,
     report: Option<SyncRunReport>,
-    failure: Option<(&str, Option<u64>)>,
+    failure: Option<(&str, Option<u64>, SyncCompletionStatus)>,
 ) -> PersistSyncStatusOutcome {
     let is_failure = failure.is_some();
     let (record, rate_limit_secs) = match failure {
-        None => (
-            sync_record_from_success(now_ms, trigger, report.unwrap_or_default()),
-            None,
-        ),
-        Some((message, rl)) => {
-            let loaded_prev = if previous.is_none() {
+        None => {
+            let report = report.unwrap_or_default();
+            let loaded_prev = if !report.is_complete() && previous.is_none() {
                 load_webdav_sync_status(data_dir)
             } else {
                 None
             };
             let prev_ref = previous.or(loaded_prev.as_ref());
             (
-                sync_record_from_failure_with_rate_limit(prev_ref, now_ms, trigger, message, rl),
-                rl,
+                sync_record_from_report(prev_ref, now_ms, trigger, report),
+                None,
             )
+        }
+        Some((message, rl, status)) => {
+            let loaded_prev = if previous.is_none() {
+                load_webdav_sync_status(data_dir)
+            } else {
+                None
+            };
+            let prev_ref = previous.or(loaded_prev.as_ref());
+            let mut record =
+                sync_record_from_failure_with_rate_limit(prev_ref, now_ms, trigger, message, rl);
+            record.completion_status = status;
+            record.has_more_pending |= status == SyncCompletionStatus::ReconciliationRequired;
+            (record, rl)
         }
     };
     let persist_error = match save_webdav_sync_status(data_dir, &record) {
@@ -267,6 +301,7 @@ mod tests {
                 pulled_events: 2,
                 pushed_blobs: 1,
                 pulled_blobs: 0,
+                ..SyncRunReport::default()
             },
         );
         save_webdav_sync_status(&dir, &ok).unwrap();

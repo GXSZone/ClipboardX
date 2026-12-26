@@ -519,11 +519,13 @@ fn sync_apply_batch_separates_partial_business_failure_projection_lag_and_guards
         repo_reset: false,
         replayed_group_clocks: false,
         pushed_watermark_seq: None,
+        replay_skipped_peers: BTreeMap::new(),
         candidate_peer_fingerprints: BTreeMap::new(),
         pulled_batches: vec![
             PulledPeerBatch {
                 peer_node_id: "peer-gap".to_owned(),
                 max_seq: 10,
+                is_group_clock_replay: false,
                 events: vec![make_upsert_event(
                     "018f0000-0000-7000-8000-000000000401",
                     "batch-10-ok",
@@ -534,6 +536,7 @@ fn sync_apply_batch_separates_partial_business_failure_projection_lag_and_guards
             PulledPeerBatch {
                 peer_node_id: "peer-gap".to_owned(),
                 max_seq: 20,
+                is_group_clock_replay: false,
                 events: vec![
                     make_upsert_event(
                         "018f0000-0000-7000-8000-000000000402",
@@ -553,6 +556,7 @@ fn sync_apply_batch_separates_partial_business_failure_projection_lag_and_guards
             PulledPeerBatch {
                 peer_node_id: "peer-gap".to_owned(),
                 max_seq: 30,
+                is_group_clock_replay: false,
                 events: vec![make_upsert_event(
                     "018f0000-0000-7000-8000-000000000404",
                     "batch-30-blocked-by-gap",

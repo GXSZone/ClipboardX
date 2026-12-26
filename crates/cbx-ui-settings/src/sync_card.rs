@@ -522,28 +522,46 @@ impl SettingsView {
                         view.ports.shell().notify_ui(UiEvent::UpdateStateChanged);
                         match save_result {
                             Ok(_) => {
-                                let message = if credentials_saved {
-                                    cbx_config::t!(
+                                let message = match (report.is_complete(), credentials_saved) {
+                                    (true, true) => cbx_config::t!(
                                         "sync.sync_ok_saved",
                                         pushed = report.pushed_events,
                                         pulled = report.pulled_events
-                                    )
-                                } else {
-                                    cbx_config::t!(
+                                    ),
+                                    (true, false) => cbx_config::t!(
                                         "sync.sync_ok",
                                         pushed = report.pushed_events,
                                         pulled = report.pulled_events
-                                    )
+                                    ),
+                                    (false, true) => cbx_config::t!(
+                                        "sync.sync_partial_saved",
+                                        pushed = report.pushed_events,
+                                        pulled = report.pulled_events
+                                    ),
+                                    (false, false) => cbx_config::t!(
+                                        "sync.sync_partial",
+                                        pushed = report.pushed_events,
+                                        pulled = report.pulled_events
+                                    ),
                                 };
                                 view.finish_sync_action(message.into_owned(), false, false, cx);
                             }
                             Err(err) => {
-                                let message = cbx_config::t!(
-                                    "sync.sync_ok_creds_save_failed",
-                                    pushed = report.pushed_events,
-                                    pulled = report.pulled_events,
-                                    error = err.to_string()
-                                );
+                                let message = if report.is_complete() {
+                                    cbx_config::t!(
+                                        "sync.sync_ok_creds_save_failed",
+                                        pushed = report.pushed_events,
+                                        pulled = report.pulled_events,
+                                        error = err.to_string()
+                                    )
+                                } else {
+                                    cbx_config::t!(
+                                        "sync.sync_partial_creds_save_failed",
+                                        pushed = report.pushed_events,
+                                        pulled = report.pulled_events,
+                                        error = err.to_string()
+                                    )
+                                };
                                 view.finish_sync_action(message.into_owned(), true, true, cx);
                             }
                         }

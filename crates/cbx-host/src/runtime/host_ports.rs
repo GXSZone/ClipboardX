@@ -756,6 +756,7 @@ impl SyncService for RuntimeSyncService {
             .map_err(|err| SyncRunFailure {
                 message: err.to_string(),
                 rate_limit_secs: cbx_sync::extract_rate_limit_secs(&err),
+                completion_status: err.completion_status(),
             })?;
         if let Some(ref new_key) = exec.updated_derived_key
             && let Err(err) = self.credentials.update_cached_derived_key(Some(new_key))
