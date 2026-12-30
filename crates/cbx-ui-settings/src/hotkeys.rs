@@ -1,4 +1,4 @@
-//! Hotkeys preferences page providing four live global hotkey recording cards,
+//! Hotkeys preferences page providing five live global hotkey recording cards,
 //! smart hybrid / hold-to-peek / toggle activation mode selection, stationary mouse-button
 //! hold invocation, capability-gated native `Win+V` registry takeover, and a read-only
 //! panel keyboard shortcut cheat sheet.
@@ -438,7 +438,7 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// Renders the two-row grid of four global hotkey recording cards plus queue hint banner.
+    /// Renders the grid of five global hotkey recording cards plus queue hint banner.
     fn render_hotkey_cards_grid(
         &self,
         cfg: &AppConfig,
@@ -511,6 +511,14 @@ impl SettingsView {
                 8.0,
                 s,
             ))
+            .child(div().w_full().flex().child(slot_card(
+                "hotkey-row-favorites",
+                &cbx_config::t!("settings.hotkeys.favorites_card"),
+                &cfg.portable.favorites_hotkey,
+                false,
+                HotkeySlot::Favorites,
+                cx,
+            )))
             .child(status_banner(
                 cbx_config::t!(
                     "settings.hotkeys.queue_workflow_hint",

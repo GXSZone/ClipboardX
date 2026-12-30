@@ -40,6 +40,7 @@ struct PanelOpenRequest {
     settings_target: Option<SettingsOpenTarget>,
     cursor_summon_override: Option<(i32, i32)>,
     open_settings_immediately: bool,
+    open_favorites: bool,
     start_in_capsule: bool,
 }
 
@@ -80,6 +81,7 @@ struct OpenedWindow {
     view: Entity<AppWorkspaceView>,
     native: Option<NativeWindowHandle>,
     latest_settings: Option<SettingsOpenTarget>,
+    open_favorites: bool,
     cursor_summon_override: Option<(i32, i32)>,
     should_standby: bool,
 }
@@ -104,7 +106,11 @@ impl ShellController {
         cursor_summon_override: Option<(i32, i32)>,
         cx: &mut App,
     ) {
-        self.ensure_window_mode(settings_target, cursor_summon_override, false, cx);
+        self.ensure_window_mode(settings_target, cursor_summon_override, false, false, cx);
+    }
+
+    pub(super) fn ensure_window_for_favorites(&mut self, cx: &mut App) {
+        self.ensure_window_mode(None, None, false, true, cx);
     }
 
     pub(super) fn ensure_window_mode(
@@ -112,6 +118,7 @@ impl ShellController {
         settings_target: Option<SettingsOpenTarget>,
         cursor_summon_override: Option<(i32, i32)>,
         start_in_capsule: bool,
+        open_favorites: bool,
         cx: &mut App,
     ) {
         cbx_host::perf_trace::mark("ensure_window");
@@ -151,6 +158,7 @@ impl ShellController {
             settings_target,
             cursor_summon_override,
             open_settings_immediately,
+            open_favorites,
             start_in_capsule,
         };
         if self.active_window.is_some() && self.present_existing_window(&request, &env, cx) {
@@ -184,7 +192,7 @@ impl ShellController {
         let mut refreshed_native = self.main_native_handle;
         let plat_in_win = Arc::clone(&platform);
         let hide_capture = cfg.portable.hide_from_screen_capture;
-        let currently_on_settings = view.read(cx).is_on_settings();
+        let currently_on_settings = view.read(cx).is_on_settings() && !req.open_favorites;
         self.summon_input(
             SummonKind::for_panel(
                 env.caps,
@@ -253,6 +261,9 @@ impl ShellController {
                         }
                     }
                 }
+                if req.open_favorites {
+                    ws.open_favorites(window, cx);
+                }
                 if use_passive_key_hook {
                     ws.is_focused = false;
                 }
@@ -268,6 +279,7 @@ impl ShellController {
             }
         });
         if res.is_ok() {
+            self.pending_open_favorites = false;
             self.finish_existing_presentation(
                 ExistingPresentation {
                     view,
@@ -389,6 +401,7 @@ impl ShellController {
                 );
             }
             self.pending_open_target = (req.settings_target, req.cursor_summon_override);
+            self.pending_open_favorites = req.open_favorites;
             self.pending_open_standby = req.start_in_capsule;
             return;
         }
@@ -408,6 +421,7 @@ impl ShellController {
         let initial_focus_mode = self.panel_focus_mode();
         self.main_window_opening = true;
         self.pending_open_target = (req.settings_target, req.cursor_summon_override);
+        self.pending_open_favorites = req.open_favorites;
         let start_in_capsule = req.start_in_capsule;
         self.pending_open_standby = start_in_capsule;
 
@@ -553,6 +567,7 @@ impl ShellController {
                     std::mem::take(&mut shell.pending_open_target);
                 let should_standby = shell.pending_open_standby;
                 shell.pending_open_standby = false;
+                let open_favorites = std::mem::take(&mut shell.pending_open_favorites);
 
                 match (opened, built_view) {
                     (Ok(handle), Some(view)) => {
@@ -563,6 +578,7 @@ impl ShellController {
                                 view,
                                 native: opened_native,
                                 latest_settings,
+                                open_favorites,
                                 cursor_summon_override,
                                 should_standby,
                             },
@@ -607,6 +623,7 @@ impl ShellController {
             view,
             native: opened_native,
             latest_settings,
+            open_favorites,
             cursor_summon_override,
             should_standby,
         } = opened;
@@ -645,6 +662,9 @@ impl ShellController {
                 view.update(cx, |ws, cx| {
                     if settled_passive_key_hook {
                         ws.is_focused = false;
+                    }
+                    if open_favorites {
+                        ws.open_favorites(window, cx);
                     }
                     ws.update_history(cx, |h, cx| h.focus_panel_host(window, cx));
                 });

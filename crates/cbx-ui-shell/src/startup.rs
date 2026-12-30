@@ -216,6 +216,7 @@ impl ShellController {
             main_window_hidden: false,
             main_window_opening: false,
             pending_open_target: (None, None),
+            pending_open_favorites: false,
             pending_open_standby: false,
             tray_menu_window: None,
             tray_menu_native_handle: None,

@@ -445,6 +445,10 @@ fn default_pause_hotkey() -> String {
     "Ctrl+Alt+P".to_owned()
 }
 
+fn default_favorites_hotkey() -> String {
+    "Alt+`".to_owned()
+}
+
 fn default_dark_theme() -> ThemeId {
     ThemeId::ZedOneDark
 }
@@ -635,6 +639,8 @@ pub struct PortablePreferences {
     pub compact_hotkey: String,
     #[serde(default = "default_pause_hotkey")]
     pub pause_hotkey: String,
+    #[serde(default = "default_favorites_hotkey")]
+    pub favorites_hotkey: String,
     #[serde(default = "default_queue_paste_hotkey")]
     pub queue_paste_hotkey: String,
     #[serde(default)]
@@ -738,6 +744,7 @@ impl PortablePreferences {
             toggle_hotkey,
             compact_hotkey: default_compact_hotkey(),
             pause_hotkey: default_pause_hotkey(),
+            favorites_hotkey: default_favorites_hotkey(),
             queue_paste_hotkey,
             quick_paste_hotkey_prefix: QuickPasteHotkeyPrefix::Disabled,
             hotkey_trigger_mode: HotkeyTriggerMode::SmartHybrid,

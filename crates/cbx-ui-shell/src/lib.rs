@@ -198,6 +198,7 @@ pub struct ShellController {
     pub(crate) main_window_hidden: bool,
     pub(crate) main_window_opening: bool,
     pending_open_target: (Option<SettingsOpenTarget>, Option<(i32, i32)>),
+    pub(crate) pending_open_favorites: bool,
     pub(crate) pending_open_standby: bool,
     pub(crate) tray_menu_window: Option<(AnyWindowHandle, Instant)>,
     pub(crate) tray_menu_native_handle: Option<NativeWindowHandle>,
@@ -350,6 +351,24 @@ impl ShellController {
 
     pub(crate) fn show_panel(&mut self, cx: &mut App) {
         self.ensure_window(None, None, cx);
+    }
+
+    /// Opens the floating panel directly on Favorites, or dismisses it when Favorites is already
+    /// the visible page.
+    pub(crate) fn toggle_favorites_panel(&mut self, cx: &mut App) {
+        let favorites_visible = self.is_full_panel_visible(cx)
+            && self.active_window.as_ref().is_some_and(|(_, view)| {
+                let workspace = view.read(cx);
+                workspace.page == ActivePage::History
+                    && workspace.history().is_some_and(|h| {
+                        h.read(cx).active_filter_tab() == cbx_domain::FilterTab::Favorites
+                    })
+            });
+        if favorites_visible {
+            self.dismiss_panel_explicitly(360, cx);
+            return;
+        }
+        self.ensure_window_for_favorites(cx);
     }
 
     pub(crate) fn summon_panel_at_cursor(&mut self, cursor_pos: (i32, i32), cx: &mut App) {
@@ -712,6 +731,9 @@ impl ShellController {
                     if toggle_outcome == HotkeyTriggerDecision::Hide {
                         self.dismiss_panel_explicitly(360, cx);
                     }
+                }
+                HotkeyEventKind::ToggleFavoritesPressed => {
+                    self.toggle_favorites_panel(cx);
                 }
                 HotkeyEventKind::ToggleCompactPressed => {
                     self.close_hover_preview(cx);

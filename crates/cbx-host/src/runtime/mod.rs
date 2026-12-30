@@ -864,6 +864,7 @@ impl AppRuntime {
         let mut next_cfg = (*prev).clone();
         match slot {
             HotkeySlot::Toggle => next_cfg.portable.toggle_hotkey = new_spec,
+            HotkeySlot::Favorites => next_cfg.portable.favorites_hotkey = new_spec,
             HotkeySlot::Compact => next_cfg.portable.compact_hotkey = new_spec,
             HotkeySlot::Pause => next_cfg.portable.pause_hotkey = new_spec,
             HotkeySlot::QueueAdvance => next_cfg.portable.queue_paste_hotkey = new_spec,
@@ -877,6 +878,7 @@ impl AppRuntime {
             .map_err(|_| "hotkey mutex poisoned".to_owned())?;
         let required_event = match slot {
             HotkeySlot::Toggle => HotkeyEventKind::TogglePanelPressed,
+            HotkeySlot::Favorites => HotkeyEventKind::ToggleFavoritesPressed,
             HotkeySlot::Compact => HotkeyEventKind::ToggleCompactPressed,
             HotkeySlot::Pause => HotkeyEventKind::TogglePausePressed,
             HotkeySlot::QueueAdvance => HotkeyEventKind::AdvancePasteQueuePressed,
@@ -894,6 +896,7 @@ impl AppRuntime {
         drop(guard);
         self.update_config(|c| {
             c.portable.toggle_hotkey = next_cfg.portable.toggle_hotkey;
+            c.portable.favorites_hotkey = next_cfg.portable.favorites_hotkey;
             c.portable.compact_hotkey = next_cfg.portable.compact_hotkey;
             c.portable.pause_hotkey = next_cfg.portable.pause_hotkey;
             c.portable.queue_paste_hotkey = next_cfg.portable.queue_paste_hotkey;
@@ -955,6 +958,7 @@ impl AppRuntime {
         self.reregister_hotkeys(&default_slots, &prev_slots)?;
         self.update_config(|c| {
             c.portable.toggle_hotkey = defaults.portable.toggle_hotkey;
+            c.portable.favorites_hotkey = defaults.portable.favorites_hotkey;
             c.portable.compact_hotkey = defaults.portable.compact_hotkey;
             c.portable.pause_hotkey = defaults.portable.pause_hotkey;
             c.portable.queue_paste_hotkey = defaults.portable.queue_paste_hotkey;

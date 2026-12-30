@@ -1,6 +1,6 @@
 //! macOS CoreGraphics physical keyboard/mouse polling, Accessibility trust checks, thread-safe
 //! synthetic paste/key-tap injection (`Cmd+V` / `Ctrl+Shift+V` / `Tab` / `Enter` via `CGEventPost`),
-//! and four-slot `global-hotkey` registration (`InputBackend`).
+//! and five-slot `global-hotkey` registration (`InputBackend`).
 
 #[cfg(target_os = "macos")]
 use std::sync::Mutex;
@@ -693,6 +693,7 @@ mod tests {
     {
         let mut slots = GlobalHotkeySlots {
             toggle: "Cmd+Shift+V".to_owned(),
+            favorites: None,
             compact: Some("Cmd+Shift+Q".to_owned()),
             pause: None,
             queue_paste: None,
@@ -765,7 +766,7 @@ mod tests {
     }
 
     #[test]
-    fn macos_four_slot_planner_disables_windows_hook_fallback_and_tolerates_queue_conflict()
+    fn macos_five_slot_planner_disables_windows_hook_fallback_and_tolerates_queue_conflict()
     -> Result<(), PlatformError> {
         let issues: Arc<Mutex<Vec<HotkeyRegistrationIssue>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&issues);
@@ -777,9 +778,11 @@ mod tests {
 
         let pause_id = parse_hotkey("Cmd+Alt+P")?.id();
         let queue_id = parse_hotkey("Cmd+Shift+G")?.id();
+        let favorites_id = parse_hotkey("Cmd+`")?.id();
         let plan = plan_macos_hotkey_registration(
             &GlobalHotkeySlots {
                 toggle: "Cmd+Shift+V".to_owned(),
+                favorites: Some("Cmd+`".to_owned()),
                 compact: Some("Cmd+\\".to_owned()),
                 pause: Some("Cmd+Alt+P".to_owned()),
                 queue_paste: Some("Cmd+Shift+G".to_owned()),
@@ -797,7 +800,11 @@ mod tests {
             |_| {},
         )?;
         assert_eq!(resolve_hotkey_event(&plan.bindings, queue_id), None);
-        assert_eq!(plan.registered.len(), 2);
+        assert_eq!(
+            resolve_hotkey_event(&plan.bindings, favorites_id),
+            Some(HotkeyEventKind::ToggleFavoritesPressed)
+        );
+        assert_eq!(plan.registered.len(), 3);
         assert!(plan.hook_bindings.is_empty());
         assert_eq!(issues.lock().map(|g| g.len()).unwrap_or(0), 2);
         Ok(())

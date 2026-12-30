@@ -1034,6 +1034,15 @@ impl AppWorkspaceView {
         self.open_settings_target(SettingsOpenTarget::ReleaseNotesExpanded, window, cx);
     }
 
+    /// Shows the Favorites history tab, leaving Settings first when it is the active page.
+    pub fn open_favorites(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.page != ActivePage::History {
+            self.exit_settings(window, cx);
+        }
+        self.update_history(cx, |history, cx| history.show_favorites_tab(cx));
+        cx.notify();
+    }
+
     /// Exits the inline Settings center back to the history panel, restoring slim geometry
     /// smoothly when Settings was entered from slim single-column mode.
     pub fn exit_settings(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {

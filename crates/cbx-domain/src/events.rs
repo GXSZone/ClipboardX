@@ -14,6 +14,7 @@ pub struct ForegroundWindowToken(pub isize);
 pub enum HotkeyEventKind {
     TogglePanelPressed,
     TogglePanelReleased,
+    ToggleFavoritesPressed,
     ToggleCompactPressed,
     TogglePausePressed,
     AdvancePasteQueuePressed,

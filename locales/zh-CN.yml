@@ -472,6 +472,7 @@ settings:
     delay_label: "+%{ms}ms"
   hotkeys:
     queue_advance_card: "顺序队列推进粘贴"
+    favorites_card: "收藏面板（再按收起）"
     queue_workflow_hint: "顺序粘贴用法：在历史中多选条目点「加入顺序队列」，或开启顶部「连续入队」边复制边排队；切回目标窗口按 %{hotkey}（可按住修饰键连按）依次粘贴下一条。"
     quick_paste_title: "面板外快捷直贴（1~9）"
     quick_paste_sub: "默认关闭（零额外占用）；开启后按前缀 + 1~9 直接粘贴历史前 9 条，绝不触碰密码保险箱"

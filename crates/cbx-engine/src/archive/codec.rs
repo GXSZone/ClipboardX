@@ -45,12 +45,16 @@ pub fn merge_imported_preferences_for_os(
     let is_cross_os = matches!(archive_source_os, Some(src) if src != local_os);
     if is_cross_os {
         imported.toggle_hotkey = local.portable.toggle_hotkey.clone();
+        imported.favorites_hotkey = local.portable.favorites_hotkey.clone();
         imported.compact_hotkey = local.portable.compact_hotkey.clone();
         imported.pause_hotkey = local.portable.pause_hotkey.clone();
         imported.queue_paste_hotkey = local.portable.queue_paste_hotkey.clone();
     } else {
         if !is_hotkey_compatible_with_os(&imported.toggle_hotkey, local_os, true) {
             imported.toggle_hotkey = local.portable.toggle_hotkey.clone();
+        }
+        if !is_hotkey_compatible_with_os(&imported.favorites_hotkey, local_os, false) {
+            imported.favorites_hotkey = local.portable.favorites_hotkey.clone();
         }
         if !is_hotkey_compatible_with_os(&imported.compact_hotkey, local_os, false) {
             imported.compact_hotkey = local.portable.compact_hotkey.clone();

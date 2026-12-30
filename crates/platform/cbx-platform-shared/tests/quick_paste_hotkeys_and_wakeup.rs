@@ -39,8 +39,9 @@ fn property_global_hotkey_table_expands_and_resolves_every_prefix_bijectively()
         let slots = GlobalHotkeySlots::from_config(&cfg);
         validate_global_hotkey_slots(&slots)?;
 
-        let expected_count = if prefix.is_enabled() { 4 + 9 } else { 4 };
-        assert_eq!(slots.core_entries().len(), 4);
+        let expected_count = if prefix.is_enabled() { 5 + 9 } else { 5 };
+        assert_eq!(slots.favorites.as_deref(), Some("Alt+`"));
+        assert_eq!(slots.core_entries().len(), 5);
         assert_eq!(slots.configured_entries().len(), expected_count);
 
         let plan = plan_and_register_global_hotkeys(
@@ -53,6 +54,13 @@ fn property_global_hotkey_table_expands_and_resolves_every_prefix_bijectively()
         )?;
         assert_eq!(plan.registered.len(), expected_count);
         assert_eq!(plan.bindings.len(), expected_count);
+        assert_eq!(
+            resolve_hotkey_event(
+                &plan.bindings,
+                cbx_platform_shared::parse_hotkey("Alt+`")?.id()
+            ),
+            Some(HotkeyEventKind::ToggleFavoritesPressed)
+        );
 
         for &(id, event) in &plan.bindings {
             assert_eq!(resolve_hotkey_event(&plan.bindings, id), Some(event));
@@ -83,6 +91,7 @@ fn counterexample_quick_paste_slot_duplicate_or_os_occupation_never_blocks_prima
     let (dup_issues, dup_cb) = recording_issue_cb();
     let slots = GlobalHotkeySlots {
         toggle: "Alt+V".to_owned(),
+        favorites: None,
         compact: Some("Ctrl+\\".to_owned()),
         pause: Some("Ctrl+Alt+1".to_owned()),
         queue_paste: Some("Ctrl+Shift+G".to_owned()),
@@ -114,6 +123,7 @@ fn counterexample_quick_paste_slot_duplicate_or_os_occupation_never_blocks_prima
     let slot5_id = cbx_platform_shared::parse_hotkey("Ctrl+Alt+5")?.id();
     let occ_slots = GlobalHotkeySlots {
         toggle: "Alt+V".to_owned(),
+        favorites: None,
         compact: Some("Ctrl+\\".to_owned()),
         pause: Some("Ctrl+Alt+P".to_owned()),
         queue_paste: Some("Ctrl+Shift+G".to_owned()),

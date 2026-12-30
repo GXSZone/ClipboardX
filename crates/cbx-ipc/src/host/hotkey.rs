@@ -1,10 +1,11 @@
 //! Global shortcut bindings and the settings shortcut recorder.
 use cbx_domain::{HotkeyCaptureSubscription, QuickPasteHotkeyPrefix};
 
-/// Identifies one of the four configurable global shortcut bindings.
+/// Identifies one of the five configurable global shortcut bindings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeySlot {
     Toggle,
+    Favorites,
     Compact,
     Pause,
     QueueAdvance,
