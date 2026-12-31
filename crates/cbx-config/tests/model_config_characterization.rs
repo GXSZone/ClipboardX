@@ -351,6 +351,7 @@ fn characterization_app_config_toml_roundtrip_preserves_user_values_and_hides_wi
     let mut cfg = AppConfig::default_for_os(OsKind::Windows);
     cfg.portable.locale = Locale::EnUs;
     cfg.portable.toggle_hotkey = "Ctrl+Alt+Space".to_string();
+    cfg.portable.favorites_hotkey = "Ctrl+Alt+F".to_string();
     cfg.portable.hotkey_trigger_mode = HotkeyTriggerMode::HoldToPeek;
     cfg.portable.list_item_style = ListItemStyle::CompactSingleLine;
     cfg.portable.ui_scale_percent = 125;
@@ -372,6 +373,7 @@ fn characterization_app_config_toml_roundtrip_preserves_user_values_and_hides_wi
     let back: AppConfig = toml::from_str(&encoded)?;
     assert_eq!(back.portable.locale, Locale::EnUs);
     assert_eq!(back.portable.toggle_hotkey, "Ctrl+Alt+Space");
+    assert_eq!(back.portable.favorites_hotkey, "Ctrl+Alt+F");
     assert_eq!(
         back.portable.hotkey_trigger_mode,
         HotkeyTriggerMode::HoldToPeek

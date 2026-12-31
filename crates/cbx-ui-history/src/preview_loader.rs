@@ -147,6 +147,16 @@ impl HistoryPanel {
         }
     }
 
+    /// Returns the currently active top-level filter tab.
+    pub fn active_filter_tab(&self) -> FilterTab {
+        self.active_tab
+    }
+
+    /// Switches the history panel directly to Favorites.
+    pub fn show_favorites_tab(&mut self, cx: &mut Context<'_, Self>) {
+        self.switch_filter_tab(FilterTab::Favorites, cx);
+    }
+
     pub(super) fn switch_filter_tab(&mut self, tab: FilterTab, cx: &mut Context<'_, Self>) {
         if self.active_tab == tab {
             let needs_shrink = self.fetch_limit > INITIAL_FETCH_LIMIT;

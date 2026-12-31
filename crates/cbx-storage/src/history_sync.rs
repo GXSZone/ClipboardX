@@ -190,6 +190,7 @@ pub fn sanitize_meta_json_for_sync(raw: &str) -> String {
         "hwnd",
         "hotkey",
         "toggle_hotkey",
+        "favorites_hotkey",
         "compact_hotkey",
         "pause_hotkey",
         "queue_paste_hotkey",

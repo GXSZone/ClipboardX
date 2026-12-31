@@ -170,7 +170,7 @@ impl ShellController {
             self.restore_capsule_from_fullscreen(cx);
             return;
         }
-        self.ensure_window_mode(None, None, true, cx);
+        self.ensure_window_mode(None, None, true, false, cx);
         self.transition_machine(ShellInput::CapsuleParked);
     }
 

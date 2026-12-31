@@ -4,6 +4,7 @@ use super::*;
 fn default_config_is_valid_and_capability_aware() {
     let cfg = AppConfig::default();
     assert_eq!(cfg.portable.toggle_hotkey, "Alt+V");
+    assert_eq!(cfg.portable.favorites_hotkey, "Alt+`");
     assert_eq!(
         AppConfig::default_for_os(OsKind::MacOs)
             .portable
@@ -45,6 +46,7 @@ fn default_config_is_valid_and_capability_aware() {
 #[test]
 fn empty_toml_deserializes_with_privacy_protections_enabled_by_default() {
     let parsed: AppConfig = toml::from_str("").unwrap_or_default();
+    assert_eq!(parsed.portable.favorites_hotkey, "Alt+`");
     assert!(parsed.portable.ignore_confidential_clipboard);
     assert!(parsed.portable.filter_sensitive_secrets);
     assert!(parsed.portable.ignore_private_browsing);

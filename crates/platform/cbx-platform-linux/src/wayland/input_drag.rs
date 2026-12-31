@@ -26,10 +26,11 @@ pub use crate::ffi::eis::{
 };
 pub use crate::ffi::portal::{
     PORTAL_APP_ID, PORTAL_HOST_REGISTRY_IFACE, PORTAL_REGISTER_RETRY_DELAYS_AFTER_WRITE,
-    PORTAL_REGISTER_RETRY_DELAYS_EXISTING, PORTAL_SHORTCUT_ID_COMPACT, PORTAL_SHORTCUT_ID_PAUSE,
-    PORTAL_SHORTCUT_ID_QUEUE, PORTAL_SHORTCUT_ID_TOGGLE, PortalRegisterOutcome,
-    default_portal_restore_token_path, desktop_entry_search_paths_from_env,
-    ensure_portal_desktop_entry_in, evaluate_portal_bound_shortcuts, format_desktop_entry_exec_arg,
+    PORTAL_REGISTER_RETRY_DELAYS_EXISTING, PORTAL_SHORTCUT_ID_COMPACT,
+    PORTAL_SHORTCUT_ID_FAVORITES, PORTAL_SHORTCUT_ID_PAUSE, PORTAL_SHORTCUT_ID_QUEUE,
+    PORTAL_SHORTCUT_ID_TOGGLE, PortalRegisterOutcome, default_portal_restore_token_path,
+    desktop_entry_search_paths_from_env, ensure_portal_desktop_entry_in,
+    evaluate_portal_bound_shortcuts, format_desktop_entry_exec_arg,
     is_portal_registry_already_registered, is_private_portal_token_mode,
     is_retryable_portal_registry_error, is_valid_portal_app_id, map_portal_shortcut_signal,
     portal_registry_retry_delays, read_portal_restore_token_at, render_portal_desktop_entry,
@@ -94,6 +95,13 @@ fn shortcut_for_requested_slot(
         Some(HotkeyEventKind::TogglePanelPressed | HotkeyEventKind::TogglePanelReleased) | None => {
             slots.toggle.clone()
         }
+        Some(HotkeyEventKind::ToggleFavoritesPressed) => slots
+            .favorites
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&slots.toggle)
+            .to_owned(),
         Some(HotkeyEventKind::ToggleCompactPressed) => slots
             .compact
             .as_deref()
@@ -213,11 +221,17 @@ impl InputBackend for LinuxWaylandInputBackend {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            match crate::ffi::portal::try_register_portal_hotkeys_with_queue(
+            let favorites_trimmed = slots
+                .favorites
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match crate::ffi::portal::try_register_portal_hotkeys(
                 &slots.toggle,
                 compact_spec,
                 pause_spec,
                 queue_trimmed,
+                favorites_trimmed,
                 required_slot,
                 Arc::clone(&self.toggle_held),
                 Arc::clone(&on_issue),
@@ -292,6 +306,15 @@ mod tests {
             Some(HotkeyEventKind::ToggleCompactPressed)
         );
         assert_eq!(map_portal_shortcut_signal("toggle_compact", false), None);
+        assert_eq!(PORTAL_SHORTCUT_ID_FAVORITES, "toggle_favorites");
+        assert_eq!(
+            map_portal_shortcut_signal(PORTAL_SHORTCUT_ID_FAVORITES, true),
+            Some(HotkeyEventKind::ToggleFavoritesPressed)
+        );
+        assert_eq!(
+            map_portal_shortcut_signal(PORTAL_SHORTCUT_ID_FAVORITES, false),
+            None
+        );
         assert_eq!(PORTAL_SHORTCUT_ID_QUEUE, "clipboardx-queue-advance");
         assert_eq!(
             map_portal_shortcut_signal(PORTAL_SHORTCUT_ID_QUEUE, true),
@@ -319,13 +342,18 @@ mod tests {
                 HotkeyEventKind::AdvancePasteQueuePressed,
                 "Ctrl+Shift+G",
             ),
+            (
+                PORTAL_SHORTCUT_ID_FAVORITES,
+                HotkeyEventKind::ToggleFavoritesPressed,
+                "Alt+`",
+            ),
         ];
 
         let partial =
             evaluate_portal_bound_shortcuts(&requested, &["toggle_panel", "toggle_compact"], 0);
         assert!(partial.is_ok());
         if let Ok(issues) = partial {
-            assert_eq!(issues.len(), 2);
+            assert_eq!(issues.len(), 3);
             assert_eq!(issues[0].slot, Some(HotkeyEventKind::TogglePausePressed));
             assert_eq!(issues[0].shortcut, "Ctrl+Alt+P");
             assert_eq!(
@@ -333,6 +361,11 @@ mod tests {
                 Some(HotkeyEventKind::AdvancePasteQueuePressed)
             );
             assert_eq!(issues[1].shortcut, "Ctrl+Shift+G");
+            assert_eq!(
+                issues[2].slot,
+                Some(HotkeyEventKind::ToggleFavoritesPressed)
+            );
+            assert_eq!(issues[2].shortcut, "Alt+`");
         }
 
         let cancelled = evaluate_portal_bound_shortcuts(&requested, &["toggle_panel"], 1);
@@ -373,6 +406,7 @@ mod tests {
         let reg_res = input.register_global_hotkeys(
             &GlobalHotkeySlots {
                 toggle: "Alt+V".to_owned(),
+                favorites: None,
                 compact: Some("Ctrl+\\".to_owned()),
                 pause: Some("Ctrl+Alt+P".to_owned()),
                 queue_paste: None,
@@ -393,6 +427,7 @@ mod tests {
         let dup_queue = input.register_global_hotkeys(
             &GlobalHotkeySlots {
                 toggle: "Alt+V".to_owned(),
+                favorites: None,
                 compact: Some("Ctrl+\\".to_owned()),
                 pause: Some("Ctrl+Alt+P".to_owned()),
                 queue_paste: Some("alt+v".to_owned()),
@@ -408,6 +443,7 @@ mod tests {
         let queue_res = input.register_global_hotkeys(
             &GlobalHotkeySlots {
                 toggle: "Alt+V".to_owned(),
+                favorites: None,
                 compact: Some("Ctrl+\\".to_owned()),
                 pause: Some("Ctrl+Alt+P".to_owned()),
                 queue_paste: Some("Ctrl+Shift+G".to_owned()),
@@ -695,6 +731,7 @@ mod tests {
             let res = backend.register_global_hotkeys(
                 &GlobalHotkeySlots {
                     toggle: toggle.to_owned(),
+                    favorites: None,
                     compact: Some(compact.to_owned()),
                     pause: Some(pause.to_owned()),
                     queue_paste: queue.map(str::to_owned),
@@ -719,6 +756,7 @@ mod tests {
         let valid = backend.register_global_hotkeys(
             &GlobalHotkeySlots {
                 toggle: "Alt+V".to_owned(),
+                favorites: None,
                 compact: Some("Ctrl+Shift+C".to_owned()),
                 pause: Some("Ctrl+Shift+P".to_owned()),
                 queue_paste: Some("Ctrl+Shift+Q".to_owned()),
@@ -759,6 +797,7 @@ mod tests {
 
             let slots = GlobalHotkeySlots {
                 toggle: t.to_owned(),
+                favorites: None,
                 compact: Some(c.to_owned()),
                 pause: Some(p.to_owned()),
                 queue_paste: q.map(str::to_owned),

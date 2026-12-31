@@ -374,6 +374,7 @@ fn cross_os_archive_config_merge_preserves_local_hotkeys_and_allows_same_os_cust
     mac_cfg.portable.ui_scale_percent = 120;
     mac_cfg.portable.compact_hotkey = "Cmd+\\".to_owned();
     mac_cfg.portable.pause_hotkey = "Cmd+Opt+P".to_owned();
+    mac_cfg.portable.favorites_hotkey = "Cmd+`".to_owned();
 
     let mac_cbx = dir.join("from_macos.cbx");
     CbxArchive::export_to_path_with_config_for_os(
@@ -402,6 +403,7 @@ fn cross_os_archive_config_merge_preserves_local_hotkeys_and_allows_same_os_cust
     assert_eq!(merged_on_win.portable.locale, cbx_domain::Locale::EnUs);
     assert_eq!(merged_on_win.portable.ui_scale_percent, 120);
     assert_eq!(merged_on_win.portable.toggle_hotkey, "Alt+V");
+    assert_eq!(merged_on_win.portable.favorites_hotkey, "Alt+`");
     assert_eq!(merged_on_win.portable.compact_hotkey, "Ctrl+\\");
     assert_eq!(merged_on_win.portable.pause_hotkey, "Ctrl+Alt+P");
     assert_eq!(
@@ -422,6 +424,7 @@ fn cross_os_archive_config_merge_preserves_local_hotkeys_and_allows_same_os_cust
         OsKind::MacOs,
     );
     assert_eq!(merged_same_mac.portable.toggle_hotkey, "Cmd+Shift+V");
+    assert_eq!(merged_same_mac.portable.favorites_hotkey, "Cmd+`");
     assert_eq!(merged_same_mac.portable.compact_hotkey, "Cmd+\\");
     assert_eq!(merged_same_mac.portable.pause_hotkey, "Cmd+Opt+P");
 
@@ -432,12 +435,17 @@ fn cross_os_archive_config_merge_preserves_local_hotkeys_and_allows_same_os_cust
     let merged_legacy_on_mac =
         merge_imported_preferences_for_os(&mac_local, legacy_win_prefs, None, OsKind::MacOs);
     assert_eq!(merged_legacy_on_mac.portable.toggle_hotkey, "Cmd+Shift+V");
+    assert_eq!(merged_legacy_on_mac.portable.favorites_hotkey, "Alt+`");
     assert_eq!(merged_legacy_on_mac.portable.pause_hotkey, "Ctrl+Alt+P");
 
     let linux_local = AppConfig::default_for_os(OsKind::Linux);
     let merged_legacy_mac_on_linux =
         merge_imported_preferences_for_os(&linux_local, mac_cfg.portable, None, OsKind::Linux);
     assert_eq!(merged_legacy_mac_on_linux.portable.toggle_hotkey, "Alt+V");
+    assert_eq!(
+        merged_legacy_mac_on_linux.portable.favorites_hotkey,
+        "Alt+`"
+    );
     assert_eq!(
         merged_legacy_mac_on_linux.portable.compact_hotkey,
         "Ctrl+\\"

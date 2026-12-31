@@ -13,7 +13,7 @@ mod tests {
 
     use cbx_config::AppPaths;
     use cbx_domain::{
-        AppConfig, CapturedHotkeyEvent, HotkeyCaptureSubscription, HotkeyEventKind,
+        AppConfig, CapturedHotkeyEvent, FilterTab, HotkeyCaptureSubscription, HotkeyEventKind,
         HotkeyTriggerMode, MouseTriggerButton, PlatformError, SimulatedKey, WindowBlurBehavior,
     };
     use cbx_host::platform_bundle::resolve_headless_test_platform_bundle;
@@ -640,6 +640,130 @@ mod tests {
                 })
                 .unwrap_or(false)
         })
+    }
+
+    fn active_filter_tab(
+        ctrl: &Rc<RefCell<ShellController>>,
+        cx: &mut TestAppContext,
+    ) -> Option<FilterTab> {
+        cx.update(|cx| {
+            let (_, view) = ctrl.borrow().active_window.as_ref()?.clone();
+            let workspace = view.read(cx);
+            workspace
+                .history()
+                .map(|history| history.read(cx).test_active_tab())
+        })
+    }
+
+    #[gpui_kit::test]
+    fn favorites_hotkey_opens_favorites_directly_and_dismisses_only_when_already_visible(
+        cx: &mut TestAppContext,
+    ) {
+        let _serial_guard = acquire_headless_ui_test_lock();
+        let dir = IsolatedTestDir::new("favorites_hotkey_navigation");
+        let mock = MockInputState::new();
+        let (runtime, ctrl) = build_shell_with_mock_input(&dir, Arc::clone(&mock), |_| {}, cx);
+
+        assert!(!panel_visible(&ctrl, cx));
+        mock.push_hotkey(HotkeyEventKind::ToggleFavoritesPressed);
+        reconcile(&ctrl, cx);
+        assert!(panel_visible(&ctrl, cx));
+        assert_eq!(active_filter_tab(&ctrl, cx), Some(FilterTab::Favorites));
+
+        let history = cx.update(|cx| {
+            let (_, view) = ctrl.borrow().active_window.as_ref().cloned()?;
+            view.read(cx).history().cloned()
+        });
+        let Some(history) = history else {
+            panic!("Favorites hotkey must mount the history panel");
+        };
+        cx.update(|cx| {
+            history.update(cx, |history, cx| {
+                history.test_switch_filter_tab(FilterTab::All, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(active_filter_tab(&ctrl, cx), Some(FilterTab::All));
+
+        mock.push_hotkey(HotkeyEventKind::ToggleFavoritesPressed);
+        reconcile(&ctrl, cx);
+        assert!(panel_visible(&ctrl, cx));
+        assert_eq!(active_filter_tab(&ctrl, cx), Some(FilterTab::Favorites));
+
+        let (window, view) = ctrl
+            .borrow()
+            .active_window
+            .clone()
+            .expect("opened Favorites panel");
+        cx.update(|cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    view.update(cx, |workspace, cx| {
+                        workspace.open_settings(None, window, cx);
+                    });
+                })
+                .expect("settings view opens on the live panel");
+        });
+        assert!(cx.update(|cx| view.read(cx).is_on_settings()));
+
+        mock.push_hotkey(HotkeyEventKind::ToggleFavoritesPressed);
+        cx.update(|cx| ctrl.borrow_mut().drain_and_reconcile(cx));
+        assert!(panel_visible(&ctrl, cx));
+        assert!(!cx.update(|cx| view.read(cx).is_on_settings()));
+        assert_eq!(active_filter_tab(&ctrl, cx), Some(FilterTab::Favorites));
+
+        mock.push_hotkey(HotkeyEventKind::ToggleFavoritesPressed);
+        cx.update(|cx| ctrl.borrow_mut().drain_and_reconcile(cx));
+        assert!(!panel_visible(&ctrl, cx));
+
+        runtime.shell().shutdown_gracefully();
+        runtime.history().shutdown();
+    }
+
+    #[gpui_kit::test]
+    fn favorites_hotkey_restores_from_capsule_standby_on_favorites(cx: &mut TestAppContext) {
+        let _serial_guard = acquire_headless_ui_test_lock();
+        let dir = IsolatedTestDir::new("favorites_hotkey_capsule_restore");
+        let mock = MockInputState::new();
+        let (runtime, ctrl) = build_shell_with_mock_input(
+            &dir,
+            Arc::clone(&mock),
+            |config| {
+                config.portable.blur_behavior = WindowBlurBehavior::DockRightCapsule;
+            },
+            cx,
+        );
+
+        mock.push_hotkey(HotkeyEventKind::ToggleFavoritesPressed);
+        reconcile(&ctrl, cx);
+        assert!(panel_visible(&ctrl, cx));
+        assert_eq!(active_filter_tab(&ctrl, cx), Some(FilterTab::Favorites));
+
+        let (window, view) = ctrl
+            .borrow()
+            .active_window
+            .clone()
+            .expect("opened Favorites panel");
+        cx.update(|cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    view.update(cx, |workspace, cx| {
+                        workspace.test_enter_capsule_stage_immediate(window, cx);
+                    });
+                })
+                .expect("live panel enters capsule standby");
+        });
+        cx.run_until_parked();
+        assert!(!panel_visible(&ctrl, cx));
+        assert_eq!(active_filter_tab(&ctrl, cx), None);
+
+        mock.push_hotkey(HotkeyEventKind::ToggleFavoritesPressed);
+        reconcile(&ctrl, cx);
+        assert!(panel_visible(&ctrl, cx));
+        assert_eq!(active_filter_tab(&ctrl, cx), Some(FilterTab::Favorites));
+
+        runtime.shell().shutdown_gracefully();
+        runtime.history().shutdown();
     }
 
     #[gpui_kit::test]

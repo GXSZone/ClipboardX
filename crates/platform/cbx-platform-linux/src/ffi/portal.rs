@@ -20,6 +20,7 @@ pub use super::portal_remote_desktop::{
 };
 
 pub const PORTAL_SHORTCUT_ID_TOGGLE: &str = "toggle_panel";
+pub const PORTAL_SHORTCUT_ID_FAVORITES: &str = "toggle_favorites";
 pub const PORTAL_SHORTCUT_ID_COMPACT: &str = "toggle_compact";
 pub const PORTAL_SHORTCUT_ID_PAUSE: &str = "toggle_pause";
 pub const PORTAL_SHORTCUT_ID_QUEUE: &str = "clipboardx-queue-advance";
@@ -152,6 +153,7 @@ pub fn map_portal_shortcut_signal(shortcut_id: &str, activated: bool) -> Option<
     match (shortcut_id, activated) {
         (PORTAL_SHORTCUT_ID_TOGGLE, true) => Some(HotkeyEventKind::TogglePanelPressed),
         (PORTAL_SHORTCUT_ID_TOGGLE, false) => Some(HotkeyEventKind::TogglePanelReleased),
+        (PORTAL_SHORTCUT_ID_FAVORITES, true) => Some(HotkeyEventKind::ToggleFavoritesPressed),
         (PORTAL_SHORTCUT_ID_COMPACT, true) => Some(HotkeyEventKind::ToggleCompactPressed),
         (PORTAL_SHORTCUT_ID_PAUSE, true) => Some(HotkeyEventKind::TogglePausePressed),
         (PORTAL_SHORTCUT_ID_QUEUE, true) => Some(HotkeyEventKind::AdvancePasteQueuePressed),
@@ -219,7 +221,7 @@ pub(crate) use linux_imp::{
     CREATE_SESSION_TIMEOUT, PORTAL_DEST, PORTAL_OBJECT_PATH, PORTAL_REQUEST_IFACE,
     PORTAL_SESSION_IFACE, close_portal_object_best_effort, extract_session_handle,
     next_portal_token, register_portal_app_id_best_effort, subscribe_portal_signals,
-    try_register_portal_hotkeys_with_queue, wait_for_portal_response,
+    try_register_portal_hotkeys, wait_for_portal_response,
 };
 
 #[cfg(target_os = "linux")]
@@ -242,11 +244,11 @@ mod linux_imp {
 
     use super::{
         PORTAL_APP_ID, PORTAL_HOST_REGISTRY_IFACE, PORTAL_SHORTCUT_ID_COMPACT,
-        PORTAL_SHORTCUT_ID_PAUSE, PORTAL_SHORTCUT_ID_QUEUE, PORTAL_SHORTCUT_ID_TOGGLE,
-        desktop_entry_search_paths_from_env, ensure_portal_desktop_entry_in,
-        evaluate_portal_bound_shortcuts, map_portal_shortcut_signal,
-        resolve_user_desktop_entry_path_from_env, sanitize_dbus_sender_token,
-        to_xdg_portal_preferred_trigger,
+        PORTAL_SHORTCUT_ID_FAVORITES, PORTAL_SHORTCUT_ID_PAUSE, PORTAL_SHORTCUT_ID_QUEUE,
+        PORTAL_SHORTCUT_ID_TOGGLE, desktop_entry_search_paths_from_env,
+        ensure_portal_desktop_entry_in, evaluate_portal_bound_shortcuts,
+        map_portal_shortcut_signal, resolve_user_desktop_entry_path_from_env,
+        sanitize_dbus_sender_token, to_xdg_portal_preferred_trigger,
     };
     use crate::ffi::dbus::has_live_dbus_session_bus;
     use crate::ffi::portal_desktop::{
@@ -560,11 +562,12 @@ mod linux_imp {
         }
     }
 
-    pub(crate) fn try_register_portal_hotkeys_with_queue(
+    pub(crate) fn try_register_portal_hotkeys(
         toggle_spec: &str,
         compact_spec: &str,
         pause_spec: &str,
         queue_spec: Option<&str>,
+        favorites_spec: Option<&str>,
         required_slot: Option<HotkeyEventKind>,
         toggle_held: Arc<AtomicBool>,
         on_issue: HotkeyRegistrationIssueCallback,
@@ -581,6 +584,15 @@ mod linux_imp {
                     PlatformError::hotkey(format!("unsupported hotkey '{q_spec}'"))
                 })?;
                 Some((q_spec.to_owned(), q_trigger))
+            }
+            None => None,
+        };
+        let favorites_pair = match favorites_spec.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(favorites_spec) => {
+                let trigger = to_xdg_portal_preferred_trigger(favorites_spec).ok_or_else(|| {
+                    PlatformError::hotkey(format!("unsupported hotkey '{favorites_spec}'"))
+                })?;
+                Some((favorites_spec.to_owned(), trigger))
             }
             None => None,
         };
@@ -640,6 +652,7 @@ mod linux_imp {
             desktop_entry_changed,
             specs: specs_owned,
             queue: queue_pair,
+            favorites: favorites_pair,
             required_slot,
             tx,
             stop_flag: worker_stop,
@@ -677,6 +690,7 @@ mod linux_imp {
         desktop_entry_changed: bool,
         specs: (String, String, String, String, String, String),
         queue: Option<(String, String)>,
+        favorites: Option<(String, String)>,
         required_slot: Option<HotkeyEventKind>,
         tx: Sender<TimedHotkey>,
         stop_flag: Arc<AtomicBool>,
@@ -691,6 +705,7 @@ mod linux_imp {
         conn: &'a Connection,
         specs: &'a (String, String, String, String, String, String),
         queue: Option<&'a (String, String)>,
+        favorites: Option<&'a (String, String)>,
         required_slot: Option<HotkeyEventKind>,
         stop_flag: &'a AtomicBool,
         active_request_path: &'a Mutex<Option<String>>,
@@ -702,6 +717,7 @@ mod linux_imp {
         compact_trig: &'a str,
         pause_trig: &'a str,
         queue_trig: Option<&'a str>,
+        favorites_trig: Option<&'a str>,
     ) -> Vec<(&'static str, HashMap<&'static str, Value<'a>>)> {
         fn build_entry<'a>(desc: &'static str, trig: &'a str) -> HashMap<&'static str, Value<'a>> {
             let mut m = HashMap::new();
@@ -729,6 +745,12 @@ mod linux_imp {
                 build_entry("Advance Paste Queue", queue_trig),
             ));
         }
+        if let Some(favorites_trig) = favorites_trig {
+            shortcuts_arg.push((
+                PORTAL_SHORTCUT_ID_FAVORITES,
+                build_entry("Toggle Favorites Panel", favorites_trig),
+            ));
+        }
         shortcuts_arg
     }
 
@@ -737,6 +759,7 @@ mod linux_imp {
         compact_spec: &'a str,
         pause_spec: &'a str,
         queue_spec: Option<&'a str>,
+        favorites_spec: Option<&'a str>,
     ) -> Vec<(&'static str, HotkeyEventKind, &'a str)> {
         let mut requested_table = vec![
             (
@@ -762,6 +785,13 @@ mod linux_imp {
                 queue_spec,
             ));
         }
+        if let Some(favorites_spec) = favorites_spec {
+            requested_table.push((
+                PORTAL_SHORTCUT_ID_FAVORITES,
+                HotkeyEventKind::ToggleFavoritesPressed,
+                favorites_spec,
+            ));
+        }
         requested_table
     }
 
@@ -772,6 +802,7 @@ mod linux_imp {
             conn,
             specs,
             queue,
+            favorites,
             required_slot,
             stop_flag,
             active_request_path,
@@ -887,6 +918,7 @@ mod linux_imp {
             compact_trig,
             pause_trig,
             queue.map(|(_, trig)| trig.as_str()),
+            favorites.map(|(_, trig)| trig.as_str()),
         );
         let mut bind_opts: HashMap<&str, Value<'_>> = HashMap::new();
         bind_opts.insert("handle_token", Value::from(bind_token.as_str()));
@@ -935,6 +967,7 @@ mod linux_imp {
             compact_spec.as_str(),
             pause_spec.as_str(),
             queue.map(|(spec, _)| spec.as_str()),
+            favorites.map(|(spec, _)| spec.as_str()),
         );
 
         match bind_outcome {
@@ -971,6 +1004,7 @@ mod linux_imp {
             desktop_entry_changed,
             specs,
             queue,
+            favorites,
             required_slot,
             tx,
             stop_flag,
@@ -987,6 +1021,7 @@ mod linux_imp {
                 conn: &conn,
                 specs: &specs,
                 queue: queue.as_ref(),
+                favorites: favorites.as_ref(),
                 required_slot,
                 stop_flag: &stop_flag,
                 active_request_path: &active_request_path,

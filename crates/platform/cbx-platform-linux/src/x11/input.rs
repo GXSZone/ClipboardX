@@ -771,6 +771,7 @@ mod tests {
         let plan = plan_and_register_global_hotkeys(
             &GlobalHotkeySlots {
                 toggle: "Alt+V".to_owned(),
+                favorites: None,
                 compact: Some("Ctrl+\\".to_owned()),
                 pause: Some("Ctrl+Alt+P".to_owned()),
                 queue_paste: Some("Ctrl+Shift+G".to_owned()),

@@ -28,6 +28,9 @@ pub fn apply_os_hotkey_defaults_for_missing_keys(cfg: &mut AppConfig, raw_toml: 
     if !table.contains_key("pause_hotkey") {
         cfg.portable.pause_hotkey = os_defaults.portable.pause_hotkey;
     }
+    if !table.contains_key("favorites_hotkey") {
+        cfg.portable.favorites_hotkey = os_defaults.portable.favorites_hotkey;
+    }
     if !table.contains_key("queue_paste_hotkey") {
         cfg.portable.queue_paste_hotkey = os_defaults.portable.queue_paste_hotkey;
     }
@@ -406,6 +409,7 @@ mod tests {
         let loaded = store.load_or_default_for_os(OsKind::MacOs)?;
         assert_eq!(loaded.portable.toggle_hotkey, "Cmd+Shift+V");
         assert_eq!(loaded.portable.queue_paste_hotkey, "Cmd+Shift+G");
+        assert_eq!(loaded.portable.favorites_hotkey, "Alt+`");
         assert_eq!(
             loaded.portable.compact_hotkey,
             macos_defaults.portable.compact_hotkey

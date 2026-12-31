@@ -164,6 +164,7 @@ pub trait HotkeySubscription {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GlobalHotkeySlots {
     pub toggle: String,
+    pub favorites: Option<String>,
     pub compact: Option<String>,
     pub pause: Option<String>,
     pub queue_paste: Option<String>,
@@ -179,6 +180,7 @@ impl GlobalHotkeySlots {
         };
         Self {
             toggle: cfg.portable.toggle_hotkey.trim().to_owned(),
+            favorites: opt(&cfg.portable.favorites_hotkey),
             compact: opt(&cfg.portable.compact_hotkey),
             pause: opt(&cfg.portable.pause_hotkey),
             queue_paste: opt(&cfg.portable.queue_paste_hotkey),
@@ -188,9 +190,17 @@ impl GlobalHotkeySlots {
 
     /// Returns the non-empty primary `(kind, spec)` entries excluding expanded `1..=9` slots.
     pub fn core_entries(&self) -> Vec<(HotkeyEventKind, &str)> {
-        let mut out = Vec::with_capacity(4);
+        let mut out = Vec::with_capacity(5);
         if !self.toggle.trim().is_empty() {
             out.push((HotkeyEventKind::TogglePanelPressed, self.toggle.trim()));
+        }
+        if let Some(spec) = self
+            .favorites
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push((HotkeyEventKind::ToggleFavoritesPressed, spec));
         }
         if let Some(spec) = self
             .compact
@@ -223,7 +233,7 @@ impl GlobalHotkeySlots {
     /// expanded `QuickPasteSlot(1..=9)` bindings when [`Self::quick_paste_prefix`] is enabled.
     pub fn configured_entries(&self) -> Vec<(HotkeyEventKind, String)> {
         let quick_slots = self.quick_paste_prefix.expand_slot_specs();
-        let mut out = Vec::with_capacity(4 + quick_slots.len());
+        let mut out = Vec::with_capacity(5 + quick_slots.len());
         for (kind, spec) in self.core_entries() {
             out.push((kind, spec.to_owned()));
         }
@@ -588,7 +598,7 @@ fn parse_and_validate_core_slots(
             "toggle shortcut cannot be empty".to_owned(),
         ));
     }
-    let mut validated = Vec::with_capacity(4);
+    let mut validated = Vec::with_capacity(5);
     for (event, spec) in slots.core_entries() {
         let parsed = parse_global_hotkey_spec(spec)?;
         validate_hotkey_policy(spec, &parsed)?;
@@ -843,6 +853,7 @@ mod tests {
         let plan = plan_and_register_global_hotkeys(
             &GlobalHotkeySlots {
                 toggle: "Win+V".to_owned(),
+                favorites: None,
                 compact: Some("Ctrl+\\".to_owned()),
                 pause: Some("Ctrl+Alt+P".to_owned()),
                 queue_paste: None,
@@ -887,6 +898,7 @@ mod tests {
         let blank_plan = plan_and_register_global_hotkeys(
             &GlobalHotkeySlots {
                 toggle: "Alt+V".to_owned(),
+                favorites: None,
                 compact: Some("Ctrl+\\".to_owned()),
                 pause: Some("Ctrl+Alt+P".to_owned()),
                 queue_paste: Some("   ".to_owned()),
@@ -904,6 +916,7 @@ mod tests {
         let dup_err = plan_and_register_global_hotkeys(
             &GlobalHotkeySlots {
                 toggle: "Alt+V".to_owned(),
+                favorites: None,
                 compact: Some("Ctrl+\\".to_owned()),
                 pause: Some("Ctrl+Alt+P".to_owned()),
                 queue_paste: Some("ctrl+alt+p".to_owned()),
@@ -921,6 +934,7 @@ mod tests {
         let occupied_plan = plan_and_register_global_hotkeys(
             &GlobalHotkeySlots {
                 toggle: "Alt+V".to_owned(),
+                favorites: None,
                 compact: Some("Ctrl+\\".to_owned()),
                 pause: Some("Ctrl+Alt+P".to_owned()),
                 queue_paste: Some("Ctrl+Shift+G".to_owned()),
@@ -956,6 +970,7 @@ mod tests {
         let required_fail = plan_and_register_global_hotkeys(
             &GlobalHotkeySlots {
                 toggle: "Alt+V".to_owned(),
+                favorites: None,
                 compact: Some("Ctrl+\\".to_owned()),
                 pause: Some("Ctrl+Alt+P".to_owned()),
                 queue_paste: Some("Ctrl+Shift+G".to_owned()),
@@ -984,6 +999,7 @@ mod tests {
         let hook_plan = plan_and_register_global_hotkeys(
             &GlobalHotkeySlots {
                 toggle: "Alt+V".to_owned(),
+                favorites: None,
                 compact: Some("Ctrl+\\".to_owned()),
                 pause: Some("Ctrl+Alt+P".to_owned()),
                 queue_paste: Some("Win+Shift+G".to_owned()),
